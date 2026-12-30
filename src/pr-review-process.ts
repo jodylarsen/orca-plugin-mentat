@@ -16,7 +16,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { deltaCapStep } from './pr-review-delta-cap.ts'
-import { MODEL_RE, VERDICT_FILE, readVerdictFile, renameWithRetry, sha256Hex, type PrReviewConfig, type ReviewVerdict, type ReviewerName } from './pr-review.ts'
+import { MODEL_RE, VERDICT_FILE, readVerdictFile, renameWithRetry, sha256Hex, type PrReviewConfig, type ReviewVerdict, type ReviewerName, type ReviewerSpec } from './pr-review.ts'
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low'
 export const SEVERITIES: readonly Severity[] = ['critical', 'high', 'medium', 'low']
@@ -517,11 +517,55 @@ export function deltaCounts(run: ReviewedRun, all: readonly ReviewedRun[], minWh
 
 export const fastBlocks = (label: string): boolean => label === 'High' || label === 'Critical'
 
-export function fastNext(policy: ReviewProcess, round: number, pr: boolean, fresh: boolean, outDir: string): string {
-  const last = round >= policy.fastRounds
+/** One completed phase-one round updates each participating model exactly once. */
+export interface FastStreak {
+  name: ReviewerName
+  model: string
+  quiet: number
+  seen: string[]
+}
+
+const QUIET_ROUNDS = 2
+
+export function validFastStreaks(value: FastStreak[], rounds: number): boolean {
+  return Array.isArray(value) && value.length <= REVIEWERS.length && value.every(s =>
+    s && REVIEWERS.includes(s.name) && typeof s.model === 'string' && MODEL_RE.test(s.model) &&
+    Number.isInteger(s.quiet) && s.quiet >= 0 && s.quiet <= Math.min(rounds, QUIET_ROUNDS) &&
+    Array.isArray(s.seen) && s.seen.every(id => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id))) &&
+    new Set(value.map(s => s.name)).size === value.length
+}
+
+export function fastTeam(team: ReviewerSpec[], streaks: FastStreak[] = []): ReviewerSpec[] {
+  return team.filter(r => !streaks.some(s => s.name === r.name && s.model === r.model && s.quiet >= QUIET_ROUNDS))
+}
+
+export function advanceFastStreaks(team: ReviewerSpec[], previous: FastStreak[] = [], blockers: ReadonlyMap<string, string[]>): FastStreak[] {
+  // Switching a provider off is not a run of that model. Preserve its streak.
+  const absent = previous.filter(s => !team.some(r => r.name === s.name))
+  const updated = team.map(({ name, model }) => {
+    const prior = previous.find(s => s.name === name && s.model === model)
+    const ids = blockers.get(name)
+    if (!ids) {
+      if (prior && prior.quiet >= QUIET_ROUNDS) return prior
+      throw new Error('Missing phase 1 answer from ' + name)
+    }
+    const seen = new Set(prior?.seen)
+    const size = seen.size
+    for (const id of ids) seen.add(id)
+    return { name, model, seen: [...seen], quiet: seen.size > size ? 0 : (prior?.quiet ?? 0) + 1 }
+  })
+  return [...updated, ...absent]
+}
+
+export function canRunFastRound(policy: ReviewProcess, completed: number, reviewers: ReviewerSpec[]): boolean {
+  return completed < policy.fastRounds && reviewers.length >= policy.minReviewers
+}
+
+export function fastNext(policy: ReviewProcess, round: number, pr: boolean, fresh: boolean, outDir: string, remaining: ReviewerSpec[]): string {
+  const last = !canRunFastRound(policy, round, remaining)
   return 'Phase 1 round ' + round + ' of ' + policy.fastRounds + '. Fix all Critical and High findings, retest, commit' +
     (pr ? ' and push' : '') + ', then review the new head. ' +
-    (last ? 'The next commit starts phase 2. ' : '') + 'Medium findings are queued for repository issues.' +
+    (last ? 'The next commit starts phase 2. ' : 'The next phase 1 review will use ' + remaining.map(r => r.name).join(', ') + '. ') + 'Medium findings are queued for repository issues.' +
     (fresh ? '' : ' The last review is in ' + outDir)
 }
 

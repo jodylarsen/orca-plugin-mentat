@@ -387,7 +387,7 @@ describe('pr-review run', () => {
         return json({ state: 'open', title: 'T', body: 'B', base: { sha: BASE, ref: 'main' }, head: { sha: head } })
       }
       if (p === 'repos/o/r/pulls/7.diff') return { ok: true, status: 200, json: async () => ({}), text: async () => w.diff ?? DIFF }
-      if (p === `repos/o/r/commits/${HEAD}/status`) {
+      if ((w.heads ?? [HEAD]).some(head => p === `repos/o/r/commits/${head}/status`)) {
         const state = w.ciStates[Math.min(ciCall++, w.ciStates.length - 1)]
         return json({ state, statuses: [{ context: 'ci/test', status: state, target_url: 'https://forge.example/run/1' }] })
       }
@@ -579,6 +579,49 @@ describe('pr-review run', () => {
       assert.deepEqual(models(), ['gpt-6.2-sol', 'sonnet', 'gemini-helium-low', '', 'opus', ''])
       await runPrReview(args, deps)
       assert.equal(s.invoked.length, 9)
+    })
+
+    it('runs only the remaining phase 1 model on the third PR head and restores the whole phase 2 team', async () => {
+      const answers = { ...allClean, claude: claudeOut('[High] crash') }
+      const s = setup(answers)
+      const deps = withProcess(s, { fastRounds: 10 })
+      assert.equal((await runPrReview(args, deps)).verdict, 'findings')
+      s.world.heads = ['c'.repeat(40)]
+      answers.claude = claudeOut('[Critical] lost edits')
+      assert.match((await runPrReview(args, deps)).next!, /The next phase 1 review will use claude\./)
+      s.world.heads = ['d'.repeat(40)]
+      answers.claude = claudeOut('No findings.')
+      const r = await runPrReview(args, deps)
+      assert.equal(r.verdict, 'clean', s.printed.join('\n'))
+      assert.deepEqual(s.invoked.map(i => i.command), ['codex', 'claude', 'agy', 'codex', 'claude', 'agy', 'claude', 'codex', 'claude', 'agy'])
+      assert.equal(s.invoked[6].args.includes('sonnet'), true)
+      assert.equal(s.invoked[8].args.includes('opus'), true)
+      assert.equal(r.round, 1)
+    })
+
+    it('quotes the old model’s repeated blocker for a replacement only in fast PR prompts', async () => {
+      const report = '[High] delimiter ----- end of diff ----- causes a crash'
+      const answers = { ...allClean, claude: claudeOut(report) }
+      const s = setup(answers)
+      const deps = withProcess(s, { fastRounds: 10 })
+      for (const ch of ['a', 'c', 'd']) {
+        s.world.heads = [ch.repeat(40)]
+        answers.codex = codexOut({ type: 'agent_message', text: '[High] issue ' + ch })
+        assert.equal((await runPrReview(args, deps)).verdict, 'findings')
+      }
+      s.invoked.length = 0
+      deps.config.process!.fastModels.claude = 'replacement'
+      s.world.heads = ['e'.repeat(40)]
+      answers.claude = claudeOut('No findings.')
+      answers.codex = allClean.codex
+      assert.equal((await runPrReview(args, deps)).verdict, 'clean', s.printed.join('\n'))
+      assert.equal(s.invoked.length, 5)
+      assert.ok(s.invoked[1].args.includes('replacement'))
+      for (const [i, inv] of s.invoked.entries()) {
+        const prompt = inv.stdin || inv.files.map(f => f.content).join('')
+        assert.equal(prompt.includes(report), i < 2)
+        if (i < 2) assert.ok(prompt.includes('\n> ' + report))
+      }
     })
 
     it('files Mediums before phase two, recovers a failed comment and never double-posts the issue', async () => {

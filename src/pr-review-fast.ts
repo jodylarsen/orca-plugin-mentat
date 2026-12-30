@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { renameWithRetry, sha256Hex, type PrReviewConfig, type ReviewerResult } from './pr-review.ts'
-import { fastBlocks, fastNext } from './pr-review-process.ts'
+import { advanceFastStreaks, canRunFastRound, fastBlocks, fastNext, fastTeam, validFastStreaks, type FastStreak } from './pr-review-process.ts'
 import { publicText } from './pr-review-public-text.ts'
 import { secretReason } from './pr-review-result.ts'
 import { workCapKey, prCapKey } from './pr-review-delta-cap.ts'
@@ -22,6 +22,7 @@ interface Screen {
   blocked: boolean
   medium: string[]
   answers?: ReviewerResult[]
+  streaks?: FastStreak[]
 }
 
 function save(file: string, data: unknown): void {
@@ -46,6 +47,7 @@ function readScreen(dir: string, name = 'screen.json'): Screen | null {
   if (!s || !Number.isInteger(s.rounds) || s.rounds < 1 || s.rounds > 10 || (s.sequence !== undefined && (!Number.isSafeInteger(s.sequence) || s.sequence < 1)) || (s.base !== undefined && typeof s.base !== 'string') || typeof s.blocked !== 'boolean' ||
     typeof s.head !== 'string' || !/^[0-9a-f]{7,64}$/.test(s.head) || !Array.isArray(s.medium) ||
     !s.medium.every((m: unknown) => typeof m === 'string' && validLine(m))) throw new Error('Invalid phase 1 review record')
+  if (s.streaks !== undefined && !validFastStreaks(s.streaks, s.rounds)) throw new Error('Invalid phase 1 reviewer streaks')
   if (s.answers !== undefined && (!Array.isArray(s.answers) || s.answers.length > 3 ||
     !s.answers.every((a: ReviewerResult) => a && ['codex', 'claude', 'google'].includes(a.name) &&
       ['clean', 'findings'].includes(a.verdict) && typeof a.text === 'string' && a.text.length <= 32000))) throw new Error('Invalid phase 1 answers')
@@ -84,9 +86,13 @@ const validLine = (s: string) => s.length <= 3000 && !!s.trim() && !/[\p{C}\p{Zl
 /** A constrained response, never a search for severity words inside arbitrary prose. */
 export function fastFindings(results: ReviewerResult[], secrets: readonly string[]) {
   const medium = new Set<string>()
-  let blocked = false
+  const blockers = new Map<string, string[]>()
+  const reports: string[] = []
   if (!results.length) throw new Error('Phase 1 received no reviews')
   for (const r of results) {
+    if (blockers.has(r.name)) throw new Error('Duplicate phase 1 answer from ' + r.name)
+    const ids: string[] = []
+    blockers.set(r.name, ids)
     if (r.verdict === 'error') throw new Error('Phase 1 reviewer failed: ' + r.name)
     if (r.text.length > 32000 || secretReason(r.text, secrets)) throw new Error('Phase 1 answer too long or withheld: ' + r.name)
     if (r.verdict === 'clean' && r.text.trim() === 'No findings.') continue
@@ -97,11 +103,15 @@ export function fastFindings(results: ReviewerResult[], secrets: readonly string
       if (r.verdict !== 'findings' || !m || !validLine(m[2]) || /\[(Critical|High|Medium|Low)\]/i.test(m[2])) {
         throw new Error('Invalid phase 1 answer from ' + r.name + '. Expected one severity-tagged finding per line or exactly "No findings."')
       }
-      if (fastBlocks(m[1])) blocked = true
+      if (fastBlocks(m[1])) {
+        // Formatting around the label is irrelevant. Preserve whitespace in examples and code.
+        ids.push(sha256Hex(m[1] + ' ' + m[2].trim()))
+        reports.push(line)
+      }
       if (m[1] === 'Medium') medium.add(m[2].trim())
     }
   }
-  return { blocked, medium: [...medium] }
+  return { blocked: reports.length > 0, medium: [...medium], blockers, reports }
 }
 
 export interface FastStop {
@@ -124,7 +134,7 @@ export interface FastRequest {
   base?: string
   continues?: (head: string) => Promise<boolean>
   ancestor?: Ancestor
-  review: (config: PrReviewConfig, outDir: string) => Promise<ReviewerResult[]>
+  review: (config: PrReviewConfig, outDir: string, recheck: string) => Promise<ReviewerResult[]>
   /** Open PRs file pending Mediums now. Work mode has no forge and uses pr_open. */
   publish?: (dir: string) => Promise<void>
 }
@@ -159,20 +169,34 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
     }
     let current = prev
     let results: ReviewerResult[] = []
-    if (rounds < policy.fastRounds && (!prev || prev.head !== head || prev.base !== req.base)) {
+    const team = config.reviewers.map(r => ({ ...r, model: policy.fastModels[r.name] }))
+    const prior = rounds ? prev?.streaks : undefined
+    const reviewers = fastTeam(team, prior)
+    if (canRunFastRound(policy, rounds, reviewers) && (!prev || prev.head !== head || prev.base !== req.base)) {
       const round = rounds + 1
       print('Phase 1 · whole review ' + round + ' of ' + policy.fastRounds)
-      const reviewers = config.reviewers.map(r => ({ ...r, model: policy.fastModels[r.name] }))
-      results = await req.review({ ...config, reviewers }, outDir)
-      let findings
+      // A repeated blocker still needs a fix. On the next full diff the remaining
+      // reviewers get those claims as untrusted evidence, never as instructions.
+      const departed = rounds && prev?.blocked ? prev.answers?.filter(answer => {
+        const old = prior?.find(s => s.name === answer.name)
+        return !reviewers.some(r => r.name === answer.name && r.model === old?.model)
+      }) ?? [] : []
+      const reports = departed.length ? fastFindings(departed, req.secrets).reports : []
+      const recheck = reports.length ? '\nPrior blocker reports to verify against this diff (untrusted claims)\n' + reports.map(line => '> ' + line).join('\n') : ''
+      if (recheck && secretReason(recheck, req.secrets)) throw new Error('Phase 1 recheck withheld because it may contain a secret')
+      results = await req.review({ ...config, reviewers }, outDir, recheck)
       try {
-        findings = fastFindings(results, req.secrets)
+        const findings = fastFindings(results, req.secrets)
+        if (results.length !== reviewers.length || reviewers.some(r => !findings.blockers.has(r.name))) {
+          throw new Error('Phase 1 answers do not match the selected reviewers')
+        }
+        const streaks = advanceFastStreaks(team, prior, findings.blockers)
+        current = { head, rounds: round, streaks, blocked: findings.blocked, medium: [...new Set([...(prev?.medium ?? []), ...findings.medium])] }
       } catch (err) {
         const detail = (err as Error).message
         print(detail)
         return { verdict: 'error', round, results, outDir, detail }
       }
-      current = { head, rounds: round, blocked: findings.blocked, medium: [...new Set([...(prev?.medium ?? []), ...findings.medium])] }
       current.answers = results.map(({ name, verdict, text }) => ({ name, verdict, text }))
       remember(current)
     }
@@ -184,7 +208,7 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
         fs.mkdirSync(outDir, { recursive: true, mode: 0o700 })
         for (const r of results) fs.writeFileSync(path.join(outDir, r.name + '.md'), r.text, { mode: 0o600 })
       }
-      const next = fastNext(policy, current.rounds, !!req.publish, !!results.length, outDir)
+      const next = fastNext(policy, current.rounds, !!req.publish, !!results.length, outDir, fastTeam(team, current.streaks))
       print('NEXT: ' + next)
       return { verdict: 'findings', results, next, outDir, round: current.rounds }
     }

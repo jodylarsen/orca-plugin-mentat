@@ -11,11 +11,13 @@ const result = (text: string, verdict: ReviewerResult['verdict'] = 'findings'): 
 
 it('rejects missing, ambiguous, unbounded and secret-bearing fast answers without declaring the screen passed', () => {
   for (const r of [
-    [], [result('failed', 'error'), result('[High] crash')], [result('No findings.\n[High] crash', 'clean')],
+    [], [result('failed', 'error'), { ...result('[High] crash'), name: 'codex' }], [result('No findings.\n[High] crash', 'clean')],
     [result('[Medium] first [High] second')], [result('[Low] ' + 'x'.repeat(3001))],
     [result('High: unstructured')], [result('[Medium] private-example-token')], [result('[Medium] hidden\u200btext')]
   ]) assert.throws(() => fastFindings(r, ['private-example-token']))
-  assert.deepEqual(fastFindings([result('[Medium] bug\n[Low] nit'), result('[Critical] loss\n[Medium] bug')], []), { blocked: true, medium: ['bug'] })
+  const findings = fastFindings([result('[Medium] bug\n[Low] nit'), { ...result('[Critical] loss\n[Medium] bug'), name: 'codex' }], [])
+  assert.equal(findings.blocked, true)
+  assert.deepEqual(findings.medium, ['bug'])
 })
 
 it('validates the two model sets and the ten-round ceiling', () => {
@@ -35,7 +37,7 @@ it('stops at ten, requires a different head after the tenth blocker and carries 
   const req: FastRequest = {
     config: applyReviewProcess(parsePrReviewSettings({ prReviewClaudeCommand: 'claude' }).config, defaultReviewProcess()),
     runsDir, key, head: '', secrets: [], print: () => {},
-    review: async () => [result('[High] crash\n[Medium] item ' + ++calls)],
+    review: async () => [result('[High] crash ' + ++calls + '\n[Medium] item ' + calls)],
     publish: async dir => {
       await publishMediums(dir, 9, [], {
         create: async (_, body) => { bodies.push(body); return 35 },
@@ -97,13 +99,15 @@ it('revisits an ancestor without spending another round or losing a later queue,
     continues: async earlier => earlier === a || (earlier === b && req.head === c),
     review: async () => {
       seen.push(req.head)
-      return [result('[Medium] report ' + req.head[0])]
+      return [result((req.head === b ? '[High] fix before c\n' : '') + '[Medium] report ' + req.head[0])]
     }
   }
   const dir = fastFolder(runsDir, req.key)
   for (const head of [a, b, a, b, a, sibling, a]) {
     req.head = head
-    assert.equal(await screenChange(req), null)
+    const stop = await screenChange(req)
+    if (head === b) assert.equal(stop?.verdict, 'findings')
+    else assert.equal(stop, null)
   }
   assert.deepEqual(seen, [a, b, sibling])
   const bodies: string[] = []
@@ -141,4 +145,144 @@ it('prefers a screened descendant even if an ancestor was reviewed later or sequ
     })
     assert.deepEqual(issues, [43])
   }
+})
+
+function rotationFixture() {
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rotation-'))
+  const config = applyReviewProcess(parsePrReviewSettings({
+    prReviewCodexCommand: 'codex', prReviewClaudeCommand: 'claude', prReviewGoogleCommand: 'agy'
+  }).config, defaultReviewProcess())
+  const calls: string[][] = []
+  const rechecks: string[] = []
+  const run = (round: number, answers: Partial<Record<ReviewerResult['name'], string>>, base = 'main') =>
+    screenChange({
+      config, runsDir, key: 'rotation', head: round.toString(16).padStart(40, '0'), base,
+      secrets: [], print: () => {}, continues: async () => true,
+      review: async (fast, _dir, recheck) => {
+        rechecks.push(recheck)
+        calls.push(fast.reviewers.map(r => r.name))
+        return fast.reviewers.map(({ name }) => {
+          const text = answers[name] ?? 'No findings.'
+          return { name, text, verdict: text === 'No findings.' ? 'clean' : 'findings' }
+        })
+      }
+    })
+  return { run, calls, config, rechecks, file: path.join(fastFolder(runsDir, 'rotation'), 'screen.json'), cleanup: () => fs.rmSync(runsDir, { recursive: true, force: true }) }
+}
+
+it('drops individual fast models after two successful quiet rounds and resets each streak on a new blocker', async t => {
+  const { run, calls, cleanup } = rotationFixture()
+  t.after(cleanup)
+  const team = ['codex', 'claude', 'google']
+  await run(1, { google: '[High] crash', claude: '[Medium] typo' })
+  await run(1, {})
+  assert.equal((await run(2, { codex: 'invalid reply', google: '[High] lost edits' }))?.verdict, 'error')
+  await run(2, { codex: '[Critical] deletion', claude: '[Low] spacing' })
+  await run(3, { google: '[High] lost edits' })
+  await run(4, { google: '[High] corruption' })
+  assert.equal(await run(5, {}), null)
+  assert.deepEqual(calls, [team, team, team, ['codex', 'google'], ['codex', 'google'], ['google']])
+})
+
+it('gives a replacement model a fresh streak and resets all models on a new local merge base', async t => {
+  const { run, calls, config, cleanup } = rotationFixture()
+  t.after(cleanup)
+  await run(1, { google: '[Critical] deletion' })
+  await run(2, { google: '[High] crash' })
+  config.process!.fastModels.claude = 'replacement'
+  await run(3, { google: '[High] lost edits' })
+  await run(4, {}, 'new-base')
+  assert.deepEqual(calls[2], ['claude', 'google'])
+  assert.deepEqual(calls[3], ['codex', 'claude', 'google'])
+})
+
+it('still blocks on repeats but they do not restart a streak, even when every model drops out', async t => {
+  const { run, calls, cleanup } = rotationFixture()
+  t.after(cleanup)
+  await run(1, { claude: '[High] bad update' })
+  await run(2, { claude: '[High]   bad update  \r' })
+  const stop = await run(3, { claude: '[High] bad update' })
+  assert.equal(stop?.verdict, 'findings')
+  assert.match(stop!.next!, /next commit starts phase 2/)
+  assert.equal((await run(3, {}))?.verdict, 'findings')
+  assert.equal(await run(4, {}), null)
+  assert.deepEqual(calls.slice(2), [['claude']])
+})
+
+it('moves to the full review after fixes when the remaining team falls below the configured minimum', async t => {
+  const { run, config, calls, cleanup } = rotationFixture()
+  t.after(cleanup)
+  config.process!.minReviewers = 2
+  await run(1, { claude: '[High] crash' })
+  assert.match((await run(2, { claude: '[High] shutdown' }))!.next!, /next commit starts phase 2/)
+  assert.equal(await run(3, {}), null)
+  assert.equal(calls.length, 2)
+})
+
+it('keeps a retired model out when its provider is temporarily disabled', async t => {
+  const { run, calls, config, cleanup } = rotationFixture()
+  t.after(cleanup)
+  await run(1, { google: '[High] one' })
+  await run(2, { google: '[High] two' })
+  const team = config.reviewers
+  config.reviewers = team.filter(r => r.name !== 'codex')
+  await run(3, { google: '[High] three' })
+  config.reviewers = team
+  await run(4, {})
+  assert.deepEqual(calls.slice(2), [['google'], ['google']])
+})
+
+it('never counts a partial or duplicate set of replies as a completed rotation', async t => {
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'incomplete-'))
+  t.after(() => fs.rmSync(runsDir, { recursive: true, force: true }))
+  const config = applyReviewProcess(parsePrReviewSettings({ prReviewCodexCommand: 'codex', prReviewClaudeCommand: 'claude' }).config, defaultReviewProcess())
+  const reply = result('[High] crash')
+  for (const results of [[reply], [reply, reply], [reply, { ...reply, name: 'google' }]]) {
+    const stop = await screenChange({
+      config, runsDir, key: 'rotation', head: 'a'.repeat(40), secrets: [], print: () => {},
+      review: async () => results
+    })
+    assert.equal(stop?.verdict, 'error')
+    assert.equal(fs.existsSync(path.join(fastFolder(runsDir, 'rotation'), 'screen.json')), false)
+  }
+})
+
+it('requires a new commit and gives surviving models the repeated blocker to recheck', async t => {
+  const { run, calls, rechecks, cleanup } = rotationFixture()
+  t.after(cleanup)
+  for (const i of [1, 2, 3]) {
+    const stop = await run(i, { claude: '[High] crash in f(x)\n[Medium] detail', google: '[High] defect ' + i })
+    assert.equal(stop?.verdict, 'findings')
+  }
+  assert.equal((await run(3, {}))?.verdict, 'findings')
+  assert.equal(calls.length, 3)
+  assert.equal(await run(4, {}), null)
+  assert.deepEqual(calls[3], ['google'])
+  assert.match(rechecks[3], /> \[High\] crash in f\(x\)/)
+  assert.doesNotMatch(rechecks[3], /detail|defect/)
+})
+
+it('keeps legacy budgets and Mediums but starts counting only identifiable models', async t => {
+  const { run, file, calls, cleanup } = rotationFixture()
+  t.after(cleanup)
+  await run(1, { google: '[High] one', claude: '[Medium] keep' })
+  await run(2, { google: '[High] two' })
+  const legacy = JSON.parse(fs.readFileSync(file, 'utf8'))
+  delete legacy.streaks
+  fs.writeFileSync(file, JSON.stringify(legacy))
+  assert.equal((await run(3, { google: '[High] three' }))?.round, 3)
+  await run(4, { google: '[High] four' })
+  await run(5, {})
+  assert.deepEqual(calls.slice(2), [['codex', 'claude', 'google'], ['codex', 'claude', 'google'], ['google']])
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).medium, ['keep'])
+})
+
+it('preserves spaces in quoted inputs when identifying a new blocker', async t => {
+  const { run, calls, cleanup } = rotationFixture()
+  t.after(cleanup)
+  await run(1, { claude: '[High] parser accepts "a b"' })
+  await run(2, { google: '[High] crash' })
+  await run(3, { claude: '[High] parser accepts "ab"' })
+  await run(4, {})
+  assert.deepEqual(calls[3], ['claude', 'google'])
 })

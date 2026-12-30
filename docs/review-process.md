@@ -14,7 +14,7 @@ flowchart TD
     B --> C{Critical or High?}
     C -->|No| M[Record Medium findings]
     C -->|Yes| D[Fix, test and commit]
-    D --> E{10 rounds used?}
+    D --> E{10 rounds used or too few reviewers left?}
     E -->|No| B
     E -->|Yes| M
     M --> F[Phase 2 · whole review]
@@ -43,6 +43,25 @@ withheld reply stops the run without spending a round. Any reported Critical or 
 remains a blocker. A repeat is still a blocker. Retrying an unchanged blocked commit preserves the round and its blockers. The session fixes blockers and reruns tests before resubmitting.
 After round 10 with blockers, the tool waits for a new commit for phase 2. It cannot
 prove that the new commit fixed the defects. Phase 2 independently reviews the full diff.
+
+Each phase 1 model sits out the remaining fast rounds after **two consecutive completed
+rounds without a new Critical or High**. Mentat tracks each provider and model separately
+for this PR or line of work. An error, a retry or a cached result adds no round. A new
+blocker resets that model’s count. A repeat still blocks the change. Mentat compares
+the severity and text with that model’s earlier reports. It trims the label and report
+boundaries and preserves spaces inside the report, including code and quoted inputs.
+A reworded report counts as new. When a model leaves with a repeated blocker,
+the remaining fast reviewers get the prior report as a claim to check against the next
+full diff. The tool requires a new commit. Only review can judge the fix.
+
+Records from before this feature keep their round count and queued Mediums.
+They have no record of the model IDs that produced the answers, so each model starts
+its streak at zero on upgrade.
+
+When fewer models remain than the configured minimum, fix the outstanding blockers
+and commit before proceeding directly to phase 2. Phase 2 starts with every configured
+and enabled reviewer. Changing a fast model starts its count over. A new local merge
+base restarts all fast counts.
 
 Phase 1 collects distinct Medium reports across rounds. Low reports stay out of the
 backlog. For an open PR, Mentat creates repository issues with checklists and links them
