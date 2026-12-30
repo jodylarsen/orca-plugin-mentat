@@ -15,6 +15,8 @@ export const PROTECTED_REPOS: readonly string[] = ['ITMC', 'ITMCOld', 'NASDTEC',
 export const DISPOSABLE_IGNORED: ReadonlySet<string> = new Set(['node_modules', 'target', 'dist', 'build', '.next', 'coverage', '__pycache__', '.venv', '.pytest_cache', '.mypy_cache'])
 /** The title of the terminal Orca opens to run a worktree's setup script. */
 export const SETUP_TITLE = 'Setup'
+/** How long a review worktree must be unchanged before it is retired, unless the setting says otherwise. */
+export const DEFAULT_QUIET_MS = 24 * 3600 * 1000
 
 export interface AgentRow {
   state: string
@@ -61,6 +63,25 @@ export interface GitView {
   ignoredEntries: string[]
   /** The branch's own log records a commit, merge or rebase of the worker's; null when the log could not say. A new, unused worktree has none. */
   hasOwnWork: boolean | null
+  /** Read only for a detached HEAD. HEAD is reachable from a ref of origin (a branch or a pull request head), asked of the remote just now; null when it could not be told. */
+  headOnOrigin?: boolean | null
+  /** The untracked files, as git lists them (a folder with a trailing slash). Read only for a detached HEAD. */
+  untrackedEntries?: string[]
+  /** The newest change in the worktree (its HEAD file, an untracked or ignored file), in ms; null when it could not be read. */
+  lastChangeMs?: number | null
+  /** Why the untracked and ignored files cannot be moved safely (a link, a special file, a path out of the folder); null when they can. */
+  moveProblem?: string | null
+}
+
+/** What a launcher records when it makes a worktree for a review: the only thing that makes a detached worktree a review worktree. */
+export interface ReviewRecord {
+  purpose: 'review'
+  repo: string
+  pr: string
+  /** The commit the review looked at; the record counts only while the worktree is still at it. */
+  head: string
+  outDir: string
+  recordedAtMs: number
 }
 
 export interface RetireFacts {
@@ -79,6 +100,13 @@ export interface RetireFacts {
   /** Protected repos the caller named on purpose. */
   allowProtected: ReadonlySet<string>
   callerPath: string
+  /** Review records by the real path of the worktree they were written for. */
+  reviewRecords?: ReadonlyMap<string, ReviewRecord>
+  nowMs?: number
+  /** How long a review worktree must have been unchanged. */
+  quietMs?: number
+  /** Retire only a worktree with a review record (the scheduled run); a named one is not enough. */
+  reviewOnly?: boolean
 }
 
 export interface Reason {
@@ -99,6 +127,10 @@ export interface Verdict {
   closeConnected: string[]
   /** Connected terminals left alone; Orca stops them with the worktree. */
   connected: string[]
+  /** How a detached worktree counts as finished review work: by its record, or because the request names it. Null for any other. */
+  review: 'record' | 'named' | null
+  /** Untracked and ignored paths to move out before removal (a review worktree only); empty for a keep. */
+  moveEntries: string[]
 }
 
 export interface Plan {
@@ -140,6 +172,40 @@ function lastSegment(entry: string): string {
   return parts[parts.length - 1] ?? ''
 }
 
+const keptIgnored = (g: GitView): string[] => g.ignoredEntries.filter((e) => !(e.endsWith('/') && DISPOSABLE_IGNORED.has(lastSegment(e))))
+
+/** A detached worktree is review work when its record still fits its HEAD, or the request names it. */
+export function reviewKind(facts: RetireFacts, w: WorktreeRow, g: GitView, finished: boolean): 'record' | 'named' | null {
+  if (g.branch !== '' || w.branch !== '') return null
+  const record = facts.reviewRecords?.get(w.path)
+  if (record !== undefined && record.head === g.tip) return 'record'
+  return finished && facts.reviewOnly !== true ? 'named' : null
+}
+
+/** The files a review worktree leaves behind, which are moved out before it is removed. */
+export const moveEntriesOf = (g: GitView): string[] => [...(g.untrackedEntries ?? []), ...keptIgnored(g)]
+
+/**
+ * A review worktree has no branch to merge. It is done when its HEAD is on a ref of origin (so no commit is
+ * only here), nothing tracked changed, it has been quiet, and what it holds besides can be moved out safely.
+ */
+function reviewReasons(facts: RetireFacts, g: GitView, record: ReviewRecord | undefined): Reason[] {
+  const out: Reason[] = []
+  if (g.mainCheckout) out.push({ code: 'main-checkout', text: 'git says this is the main checkout' })
+  if (g.headOnOrigin !== true) out.push({ code: 'not-on-origin', text: `HEAD ${g.tip.slice(0, 8)} is not proven to be on a branch or pull request head of origin` })
+  if (g.treeUnknown !== undefined) out.push({ code: 'tree-unknown', text: `whether the tree is clean is unknown: ${g.treeUnknown}` })
+  if (g.dirty > 0) out.push({ code: 'dirty', text: `${g.dirty} tracked file(s) changed` })
+  if (g.untracked > 0 && (g.untrackedEntries === undefined || g.untrackedEntries.length === 0)) out.push({ code: 'unmovable', text: 'untracked files could not be listed, so they cannot be moved out' })
+  if (g.moveProblem) out.push({ code: 'unmovable', text: g.moveProblem })
+  if (record !== undefined) {
+    const quietMs = facts.quietMs ?? DEFAULT_QUIET_MS
+    const last = g.lastChangeMs === undefined || g.lastChangeMs === null ? null : Math.max(g.lastChangeMs, record.recordedAtMs)
+    if (last === null || facts.nowMs === undefined) out.push({ code: 'not-quiet', text: 'when the worktree last changed could not be read' })
+    else if (facts.nowMs - last < quietMs) out.push({ code: 'not-quiet', text: `changed ${Math.round((facts.nowMs - last) / 60000)} minute(s) ago; it must be quiet for ${Math.round(quietMs / 3600000)} hour(s)` })
+  }
+  return out
+}
+
 function gitReasons(w: WorktreeRow, g: GitView, finished: boolean): Reason[] {
   const out: Reason[] = []
   if (g.mainCheckout) out.push({ code: 'main-checkout', text: 'git says this is the main checkout' })
@@ -168,7 +234,7 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
   if (w.isMain) add('main-checkout', 'the repository\'s main checkout')
   const caller = path.resolve(facts.callerPath)
   const here = path.resolve(w.path)
-  if (caller === here || caller.startsWith(here + path.sep)) add('caller', 'the worktree of the session that asked')
+  if (facts.callerPath !== '' && (caller === here || caller.startsWith(here + path.sep))) add('caller', 'the worktree of the session that asked')
   const allowed = new Set([...facts.allowProtected].map(lower))
   if (PROTECTED_REPOS.some((p) => lower(p) === lower(w.repo)) && !allowed.has(lower(w.repo))) add('protected-repo', `${w.repo} is protected; name it explicitly to override`)
   if ([...facts.holds].some((h) => holdsWorktree(h, w))) add('hold', 'under a documented hold')
@@ -178,10 +244,20 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
 
   const finished = [...facts.finished].some((f) => namesWorktree(f, w))
   const g = facts.git.get(w.path)
+  let review: 'record' | 'named' | null = null
+  let moveEntries: string[] = []
   if (w.kind !== 'git') {
     // nothing to read: not-git already says it
   } else if (g === undefined || 'error' in g) add('git-unread', g === undefined ? 'git was not read' : `git could not be read: ${g.error}`)
-  else for (const r of gitReasons(w, g, finished)) add(r.code, r.text)
+  else {
+    review = reviewKind(facts, w, g, finished)
+    if (review === null) for (const r of gitReasons(w, g, finished)) add(r.code, r.text)
+    else {
+      for (const r of reviewReasons(facts, g, review === 'record' ? facts.reviewRecords?.get(w.path) : undefined)) add(r.code, r.text)
+      moveEntries = moveEntriesOf(g)
+    }
+  }
+  if (facts.reviewOnly === true && review !== 'record') add('not-review', 'this run retires only worktrees with a review record')
 
   const mine = facts.terminals.filter((t) => sameFolder(t.worktreePath || '/\0', w.path))
   if (w.agents.some(isLiveAgent)) add('live-agent', 'an agent that is not done (working, waiting, blocked or unknown)')
@@ -193,19 +269,21 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
       close.push(t.handle)
       continue
     }
-    // A connected terminal, whatever its title or its orphan flag: only a worktree named finished may lose it.
-    if (!finished) add('live-agent', `connected terminal ${t.handle} (name the worktree in finished to retire it)`)
+    // A connected terminal, whatever its title or its orphan flag: only a worktree named finished may lose it,
+    // and a review worktree with a record only its Setup shell.
+    const mayClose = finished || (review === 'record' && t.title === SETUP_TITLE)
+    if (!mayClose) add('live-agent', `connected terminal ${t.handle} (name the worktree in finished to retire it)`)
     else if (!facts.asksRead) add('asks-unread', 'open asks could not be read')
     else if (facts.pendingAskHandles.has(t.handle)) add('open-ask', `terminal ${t.handle} has an open ask`)
     // A finished Setup shell is closed here; a connected agent is only reported, and Orca stops it with the worktree.
-    if (t.title === SETUP_TITLE && finished && !w.agents.some(isLiveAgent)) {
+    if (t.title === SETUP_TITLE && mayClose && !w.agents.some(isLiveAgent)) {
       close.push(t.handle)
       closeConnected.push(t.handle)
     }
     else connected.push(t.handle)
   }
   const keep = reasons.length > 0
-  return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close, closeConnected: keep ? [] : closeConnected, connected }
+  return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close, closeConnected: keep ? [] : closeConnected, connected, review, moveEntries: keep ? [] : moveEntries }
 }
 
 /** The folder a terminal title names when it is a workspace folder (`user@host:~/…/workspaces/<repo>/<name>`), as `<repo>/<name>`; null for any other title. */
@@ -254,7 +332,7 @@ export function planFingerprint(plan: Plan, who: ReadonlyMap<string, PlannedIden
       .filter((v) => v.verdict === 'retire')
       .map((v) => {
         const i = who.get(v.path)
-        return `retire ${v.path} ${i?.id ?? ''} ${i?.branch ?? ''} ${i?.tip ?? ''} ${[...v.closeTerminals].sort().join(',')}|${[...v.closeConnected].sort().join(',')}|${[...v.connected].sort().join(',')}`
+        return `retire ${v.path} ${i?.id ?? ''} ${i?.branch ?? ''} ${i?.tip ?? ''} ${[...v.closeTerminals].sort().join(',')}|${[...v.closeConnected].sort().join(',')}|${[...v.connected].sort().join(',')}|${v.review ?? ''}|${createHash('sha256').update([...v.moveEntries].sort().join('\0')).digest('hex').slice(0, 12)}`
       }),
     ...plan.orphans.map((o) => `orphan ${o.handle}`)
   ].sort()
@@ -315,7 +393,8 @@ export function renderPlan(plan: Plan, options: { apply: boolean }): string {
     const key = `${v.repo}/${v.name}`
     if (v.verdict === 'retire') {
       const extra = [v.closeTerminals.length ? `close ${v.closeTerminals.length} terminal(s)` : '', v.connected.length ? `Orca will stop connected ${v.connected.join(', ')}` : ''].filter(Boolean)
-      return `RETIRE ${key} (${v.branch})${extra.length ? ' — ' + extra.join('; ') : ''}`
+      if (v.moveEntries.length) extra.push(`move ${v.moveEntries.length} untracked/ignored path(s) to the review queue first`)
+      return `RETIRE ${key} (${v.branch || (v.review === 'record' ? 'detached, review record' : 'detached, named')})${extra.length ? ' — ' + extra.join('; ') : ''}`
     }
     return `KEEP   ${key} — ${v.reasons.map((r) => `${r.code}: ${r.text}`).join('; ')}`
   })

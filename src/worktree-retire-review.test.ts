@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import { judgeWorktree, planFingerprint, planRetirement, renderPlan, type GitView, type RetireFacts, type ReviewRecord, type TerminalRow, type WorktreeRow } from './worktree-retire'
+
+const TIP = 'c'.repeat(40)
+const PATH = '/w/ocuio/review-ocuio-362-claude'
+const NOW = Date.UTC(2026, 11, 30, 12, 0, 0)
+const HOUR = 3600 * 1000
+
+const wt = (over: Partial<WorktreeRow> = {}): WorktreeRow => ({ id: `r::${PATH}`, path: PATH, repo: 'ocuio', name: 'review-ocuio-362-claude', branch: '', isMain: false, isArchived: false, kind: 'git', agents: [], ...over })
+const git = (over: Partial<GitView> = {}): GitView => ({
+  tip: TIP, branch: '', base: 'main', dirty: 0, untracked: 0, mergedIntoBase: false, aheadOfBase: 3, mainCheckout: false,
+  liveBaseTip: 'b'.repeat(40), baseRefTip: 'b'.repeat(40), ignoredEntries: [], hasOwnWork: false,
+  headOnOrigin: true, untrackedEntries: [], lastChangeMs: NOW - 30 * HOUR, moveProblem: null, ...over
+})
+const record = (over: Partial<ReviewRecord> = {}): ReviewRecord => ({ purpose: 'review', repo: 'ocuio', pr: '362', head: TIP, outDir: `${PATH}/out`, recordedAtMs: NOW - 40 * HOUR, ...over })
+const term = (over: Partial<TerminalRow> = {}): TerminalRow => ({ handle: 'term_1', worktreePath: PATH, title: 'Setup', connected: false, orphaned: false, ...over })
+
+function facts(over: Partial<RetireFacts> = {}, g: GitView = git(), rec: ReviewRecord | null = record()): RetireFacts {
+  return {
+    worktrees: [wt()], terminals: [], git: new Map([[PATH, g]]), pendingAskHandles: new Set(), asksRead: true, holds: new Set(), finished: new Set(),
+    allowProtected: new Set(), callerPath: '/w/me', reviewRecords: new Map(rec === null ? [] : [[PATH, rec]]), nowMs: NOW, quietMs: 24 * HOUR, ...over
+  }
+}
+const codes = (f: RetireFacts): string[] => judgeWorktree(f, f.worktrees[0]).reasons.map((r) => r.code)
+
+describe('a detached review worktree', () => {
+  it('is retired when its record fits, HEAD is on origin, it is clean and quiet', () => {
+    const v = judgeWorktree(facts(), wt())
+    assert.equal(v.verdict, 'retire')
+    assert.equal(v.review, 'record')
+  })
+
+  it('stays a keep without a record, with the detached reasons it always had', () => {
+    assert.ok(codes(facts({}, git(), null)).includes('no-branch'))
+  })
+
+  it('does not trust a record whose head is not the worktree\'s HEAD', () => {
+    assert.ok(codes(facts({}, git(), record({ head: 'd'.repeat(40) }))).includes('no-branch'))
+  })
+
+  it('keeps a worktree whose HEAD is not proven to be on origin, or whose answer is unknown', () => {
+    assert.ok(codes(facts({}, git({ headOnOrigin: false }))).includes('not-on-origin'))
+    assert.ok(codes(facts({}, git({ headOnOrigin: null }))).includes('not-on-origin'))
+    assert.ok(codes(facts({}, git({ headOnOrigin: undefined }))).includes('not-on-origin'))
+  })
+
+  it('keeps tracked changes and an unknown tree, but not untracked or ignored files', () => {
+    assert.ok(codes(facts({}, git({ dirty: 1 }))).includes('dirty'))
+    assert.ok(codes(facts({}, git({ treeUnknown: 'filter' }))).includes('tree-unknown'))
+    const v = judgeWorktree(facts({}, git({ untracked: 2, untrackedEntries: ['out/a.json', 'notes.md'], ignoredEntries: ['cache.bin', 'node_modules/'] })), wt())
+    assert.equal(v.verdict, 'retire')
+    assert.deepEqual(v.moveEntries, ['out/a.json', 'notes.md', 'cache.bin'])
+  })
+
+  it('keeps it when the files cannot be listed or cannot be moved safely', () => {
+    assert.ok(codes(facts({}, git({ untracked: 2, untrackedEntries: [] }))).includes('unmovable'))
+    assert.ok(codes(facts({}, git({ moveProblem: 'out/link is a symbolic link' }))).includes('unmovable'))
+  })
+
+  it('waits for the quiet time, counted from the later of the last change and the record', () => {
+    assert.ok(codes(facts({}, git({ lastChangeMs: NOW - 2 * HOUR }))).includes('not-quiet'))
+    assert.ok(codes(facts({}, git(), record({ recordedAtMs: NOW - 2 * HOUR }))).includes('not-quiet'))
+    assert.ok(codes(facts({}, git({ lastChangeMs: null }))).includes('not-quiet'))
+    assert.ok(codes(facts({ nowMs: undefined })).includes('not-quiet'))
+    assert.equal(judgeWorktree(facts({ quietMs: 1 * HOUR }, git({ lastChangeMs: NOW - 2 * HOUR })), wt()).verdict, 'retire')
+    assert.equal(judgeWorktree(facts({ quietMs: 24 * HOUR }, git({ lastChangeMs: NOW - 24 * HOUR })), wt()).verdict, 'retire')
+  })
+
+  it('still keeps for every blocker that applies to any worktree', () => {
+    assert.ok(codes(facts({ holds: new Set(['ocuio/review-ocuio-362-claude']) })).includes('hold'))
+    assert.ok(codes(facts({ callerPath: PATH })).includes('caller'))
+    assert.ok(codes(facts({}, git(), record())).length === 0)
+    const protectedRepo = facts()
+    protectedRepo.worktrees = [wt({ repo: 'ITMC' })]
+    assert.ok(codes(protectedRepo).includes('protected-repo'))
+    const live = facts()
+    live.worktrees = [wt({ agents: [{ state: 'working', live: true }] })]
+    assert.ok(codes(live).includes('live-agent'))
+  })
+
+  it('closes a connected Setup shell, but a connected agent terminal keeps it', () => {
+    const setup = judgeWorktree(facts({ terminals: [term({ connected: true })] }), wt())
+    assert.equal(setup.verdict, 'retire')
+    assert.deepEqual(setup.closeConnected, ['term_1'])
+    assert.ok(codes(facts({ terminals: [term({ connected: true, title: 'Claude' })] })).includes('live-agent'))
+  })
+
+  it('keeps it while a connected terminal has an open question, or the questions are unread', () => {
+    assert.ok(codes(facts({ terminals: [term({ connected: true })], pendingAskHandles: new Set(['term_1']) })).includes('open-ask'))
+    assert.ok(codes(facts({ terminals: [term({ connected: true })], asksRead: false })).includes('asks-unread'))
+  })
+
+  it('is judged as a branch worktree when it has one', () => {
+    const f = facts()
+    f.worktrees = [wt({ branch: 'x' })]
+    f.git = new Map([[PATH, git({ branch: 'x' })]])
+    assert.equal(judgeWorktree(f, f.worktrees[0]).review, null)
+  })
+})
+
+describe('a detached worktree without a record', () => {
+  it('is retired only when the request names it, and then without the quiet time', () => {
+    const named = facts({ finished: new Set(['ocuio/review-ocuio-362-claude']) }, git({ lastChangeMs: NOW }), null)
+    const v = judgeWorktree(named, named.worktrees[0])
+    assert.equal(v.verdict, 'retire')
+    assert.equal(v.review, 'named')
+  })
+
+  it('is kept when named but HEAD is not on origin, as the two on an unmerged commit', () => {
+    const f = facts({ finished: new Set(['ocuio/review-ocuio-362-claude']) }, git({ headOnOrigin: false }), null)
+    assert.ok(codes(f).includes('not-on-origin'))
+  })
+
+  it('is never retired by a run that takes review records only', () => {
+    const f = facts({ finished: new Set(['ocuio/review-ocuio-362-claude']), reviewOnly: true }, git(), null)
+    assert.ok(codes(f).includes('not-review'))
+    const withRecord = facts({ reviewOnly: true })
+    assert.equal(judgeWorktree(withRecord, withRecord.worktrees[0]).verdict, 'retire')
+  })
+})
+
+describe('a review-only run with no caller', () => {
+  it('does not take the current folder for the caller', () => {
+    assert.ok(!codes(facts({ callerPath: '', reviewOnly: true })).includes('caller'))
+  })
+
+  it('keeps a branch worktree that would be retired in a full run', () => {
+    const f = facts({ reviewOnly: true }, git({ branch: 'b', mergedIntoBase: true, aheadOfBase: 0, hasOwnWork: true, liveBaseTip: 'b'.repeat(40) }), null)
+    f.worktrees = [wt({ branch: 'b' })]
+    assert.ok(codes(f).includes('not-review'))
+  })
+})
+
+describe('the plan of review worktrees', () => {
+  it('binds the fingerprint to the files that will be moved and to how it counted', () => {
+    const who = new Map([[PATH, { id: `r::${PATH}`, branch: '', tip: TIP }]])
+    const a = planFingerprint(planRetirement(facts({}, git({ untracked: 1, untrackedEntries: ['a'] }))), who)
+    const b = planFingerprint(planRetirement(facts({}, git({ untracked: 1, untrackedEntries: ['b'] }))), who)
+    assert.notEqual(a, b)
+  })
+
+  it('says what it will move', () => {
+    const text = renderPlan(planRetirement(facts({}, git({ untracked: 1, untrackedEntries: ['a'] }))), { apply: false })
+    assert.match(text, /RETIRE ocuio\/review-ocuio-362-claude/)
+    assert.match(text, /move 1 untracked\/ignored path/)
+  })
+})
