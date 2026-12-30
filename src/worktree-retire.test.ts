@@ -254,6 +254,7 @@ describe('judgeWorktree', () => {
     const skip = orphanSkip({ holds: new Set(['/home/me/orca/workspaces/p/gone']), allowProtected: new Set() })
     assert.equal(skip('p/gone'), true)
     assert.equal(skip('p/other'), false)
+    assert.equal(orphanSkip({ holds: new Set(['/home/me/orca/workspaces/p/gone']), allowProtected: new Set() })('p/gone'), true)
   })
 
   it('matches a hold, but not a finished entry, by the folder\'s name as well as Orca\'s display name', () => {

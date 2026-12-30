@@ -341,6 +341,14 @@ describe('runRetirement', () => {
     assert.equal(rmCalls(calls).length, 0)
   })
 
+  it('removes a finished worktree whose closed Setup shell is still shown as connected for a moment', async () => {
+    const setup = { handle: 'term_setup', worktreePath: '/w/p/a', title: 'Setup', connected: true, orphaned: false }
+    const { d, calls } = deps({ ps: ps([WT_A, WT_ME]), terminals: [setup] })
+    const out = await apply(d, { finished: ['p/a'] })
+    assert.equal(out.applied[0].ok, true, JSON.stringify(out.applied))
+    assert.equal(rmCalls(calls).length, 1)
+  })
+
   it('removes a finished worktree whose connected Setup shell this run closed, though it is gone from the list afterwards', async () => {
     const closed = new Set<string>()
     const setup = { handle: 'term_setup', worktreePath: '/w/p/a', title: 'Setup', connected: true, orphaned: false }

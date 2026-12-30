@@ -222,7 +222,7 @@ interface Planned {
 }
 
 /** Reads the worktree again and returns its verdict, or why it is no longer what was planned. */
-async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned): Promise<{ ok: true; verdict: Verdict; row: WorktreeRow; view: GitView } | { ok: false; error: string }> {
+async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned, closed: readonly string[] = []): Promise<{ ok: true; verdict: Verdict; row: WorktreeRow; view: GitView } | { ok: false; error: string }> {
   const facts = await collect(deps, request, planned.row.path)
   const row = facts.worktrees.find((w) => w.path === planned.row.path)
   const view = facts.git.get(planned.row.path)
@@ -233,7 +233,9 @@ async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned
   if (view.tip !== planned.tip) return { ok: false, error: 'changed since the plan: the tip moved' }
   if ([...verdict.connected].sort().join() !== [...planned.connected].sort().join()) return { ok: false, error: 'changed since the plan: its connected terminals differ' }
   // A terminal to close that was not in the plan is a new one: it is not closed unseen.
-  if ([...verdict.closeConnected].sort().join() !== [...planned.closeConnected].sort().join()) return { ok: false, error: 'changed since the plan: a terminal to close changed its connection' }
+  // A shell this run closed may be gone from the list or still shown for a moment: either way it is no change.
+  const notClosed = (hs: readonly string[]): string => hs.filter((h) => !closed.includes(h)).sort().join()
+  if (notClosed(verdict.closeConnected) !== notClosed(planned.closeConnected)) return { ok: false, error: 'changed since the plan: a terminal to close changed its connection' }
   if (verdict.closeTerminals.some((h) => !planned.close.includes(h))) return { ok: false, error: 'changed since the plan: a terminal appeared that the plan did not list' }
   return { ok: true, verdict, row, view }
 }
@@ -249,8 +251,7 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
       await deps.cli(['terminal', 'close', '--terminal', handle])
       closed.push(handle)
     }
-    // What this run closed is gone from the list now, and expected to be.
-    const last = await reread(deps, request, { ...planned, closeConnected: planned.closeConnected.filter((h) => !closed.includes(h)) })
+    const last = await reread(deps, request, planned, closed)
     if (!last.ok) return { worktree: label, ok: false, closed, error: last.error }
     await deps.cli(rmCommand(last.row))
     try {

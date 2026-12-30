@@ -140,6 +140,14 @@ describe('readGitView on real repositories', () => {
     assert.equal(v.hasOwnWork, false, 'a fast-forward is synchronization, not work')
   })
 
+  it('does not count a fast-forward made with -m, whatever suffix git writes after it', async () => {
+    g(main, 'worktree', 'add', '-b', 'idle2', wt('idle2'), 'HEAD~1')
+    g(wt('idle2'), 'merge', '-m', 'sync', 'main')
+    const v = await readGitView(nodeGitRunner, wt('idle2'))
+    assert.ok(!('error' in v))
+    assert.equal(v.hasOwnWork, false)
+  })
+
   it('counts a real merge as work even when the merged branch is called fix-fast-forward', async () => {
     g(main, 'worktree', 'add', '-b', 'mergey', wt('mergey'), 'HEAD~1')
     g(main, 'branch', 'fix-fast-forward', 'HEAD~1')
@@ -147,10 +155,7 @@ describe('readGitView on real repositories', () => {
     fs.writeFileSync(path.join(wt('ffsrc'), 'ff.txt'), 'x\n')
     g(wt('ffsrc'), 'add', '.')
     g(wt('ffsrc'), 'commit', '-m', 'ff source')
-    fs.writeFileSync(path.join(wt('mergey'), 'm.txt'), 'y\n')
-    g(wt('mergey'), 'add', '.')
-    // merge subject is "merge fix-fast-forward: Merge made by the 'ort' strategy." with no commit of its own made on top
-    g(wt('mergey'), 'commit', '-q', '-m', 'wip')
+    // the only entry that can count is "merge fix-fast-forward: Merge made by the 'ort' strategy." (no commit of its own)
     g(wt('mergey'), 'merge', '--no-ff', '-m', 'merge it', 'fix-fast-forward')
     const v = await readGitView(nodeGitRunner, wt('mergey'))
     assert.ok(!('error' in v))

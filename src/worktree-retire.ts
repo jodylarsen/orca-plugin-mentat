@@ -230,7 +230,7 @@ export function orphanSkip(facts: Pick<RetireFacts, 'holds' | 'allowProtected'>)
     const [repo, name] = folder.split('/')
     const stub = { repo, name, path: `/${folder}` } as WorktreeRow
     // An absolute hold names the full folder; the title shows the same folder under a home or workspaces root.
-    const heldByPath = (h: string): boolean => path.isAbsolute(h) && lower(path.resolve(h)).endsWith(lower(`/${folder}`))
+    const heldByPath = (h: string): boolean => path.isAbsolute(h) && lower(path.resolve(h).replace(/\\/g, '/')).endsWith(lower(`/${folder}`))
     return [...facts.holds].some((h) => holdsWorktree(h, stub) || heldByPath(h)) || (PROTECTED_REPOS.some((p) => lower(p) === lower(repo)) && !allowed.has(lower(repo)))
   }
 }
