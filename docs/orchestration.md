@@ -98,7 +98,7 @@ left in the list because Orca cannot remove a Run):
   unlinked work dispatchable or file it under another goal's Run. The owner sets it through an owner-only
   path (open question 2). A work key whose tasks carry different non-empty goals is dispatched under none:
   the conflict is shown and nothing is sent.
-- **Run**: one per goal, objective `Mentat <goal key> <goal title>`, id stored in `orca.storage`
+- **Run**: one per goal, objective `Mentat <goal key> <goal title> [<claim id>]`, id stored in `orca.storage`
   (`orchestration.runs`, keyed by the goal key). A Run is never found by objective text alone.
   - A stored id is replaced only when `run-show --id` answers that the Run does not exist. Any other error
     (timeout, runtime unavailable, `no_active_sender_terminal`) is a pass with no dispatch, never a new Run.
@@ -106,27 +106,28 @@ left in the list because Orca cannot remove a Run):
     record **swaps the stored id for a `creating` claim** under the dispatch-wide lock (section 5 step 2),
     so two records cannot both replace it.
   - Only one record creates a goal's Run. Under the dispatch-wide lock it writes the claim
-    `runs[goal] = { status: "creating", by, startedAt }`, releases the lock, and only then calls `run-create`
-    (the call is outside every lock, section 3). Another record of the goal that finds the claim waits
-    (`run-creating`) with no reservation. The claim is replaced by the Run id when it is stored. It is
-    **cleared**, under the same lock, when the record aborts before the call (section 5 step 3), when
-    `run-create` fails for good (step 5), and when a pass finds no Run after the two-read window below.
-  - **One rule for a claim that is still there, whoever finds it** (the creating record may be gone): any
-    record of the goal reads, and the Run is **adopted** only when exactly one Run satisfies all of:
-    objective equals ours, `coordinator_handle` is the supervisor's, `created_at` is not before the claim's
-    `startedAt` minus `RUN_ADOPT_SKEW_SECONDS` (proposed 5, for timestamp resolution and clock skew between
-    Mentat and Orca). One match: adopt and clear the claim. More than one: alarm, no dispatch. None, on two
-    passes at least twice the call's time limit apart (section 5 step 4): clear the claim, and the next
-    record that reserves writes its own and creates.
+    `runs[goal] = { status: "creating", id: <claim id>, by, startedAt }`, where the claim id is unique to this
+    intent, releases the lock, and only then calls `run-create` with the claim id in the objective (the call
+    is outside every lock, section 3). Another record of the goal that finds the claim waits (`run-creating`)
+    with no reservation. The claim is replaced by the Run id when it is stored, and cleared, under the same
+    lock, when the record aborts before the call (section 5 step 3) or `run-create` fails for good (step 5).
+  - **A `run-create` of uncertain outcome is never repeated** (a Run cannot be removed, and Orca has no
+    server-side uniqueness). The claim stays and the goal waits. Every pass reads: the Run is **adopted** only
+    when exactly one Run has an objective that equals ours **including the claim id** and
+    `coordinator_handle` is the supervisor's; more than one is an alarm. If none is found by the end of the
+    ambiguity window (section 5 step 4), the owner is told with the gate of step 7, which offers only
+    "release": it clears the claim and the next intent writes a new one with a new claim id, so a Run that
+    appears late for the old claim is never adopted as the new one (it is alarmed).
   - Several PRs of one goal share its Run; the Run is never closed (decision 6).
 - **Task**: title `Mentat <kind> <repo>#<n> @<head8>` (the lifecycle engine's `--task-title` form, with
   the `PRL` prefix replaced). Its spec file is the brief of section 4.2 and carries the step key below on
-  its first line, beside the work key and the **dispatch key**.
+  its first line, beside the work key and the **dispatch key**. The step key holds the intent's unique
+  nonce, so a task of an earlier intent is never taken for this intent's.
 - **Work key**: every task carries the driver's work key `${host}:${worktreePath}#${branch}` in its spec's
   first line and in Mentat's own dispatch record. That key is the one join: the driver's record, the task
   store of `feat/mentat-tasks` (`workKeyOf`), the lifecycle record and the Orca task are all found by it.
   A task whose key has no driver record is shown as having no live session.
-- **Step key**: `prl:<recordKey>:<kind>:<head12>:<series>:<attempt>:<step>` with `<step>` one of `run`,
+- **Step key**: `prl:<recordKey>:<kind>:<head12>:<series>:<nonce>:<attempt>:<step>` with `<step>` one of `run`,
   `task`, `start`. It is Mentat's own idempotency key, stored in the intent and written into the task spec
   on its first line (the spec is written once, so it names the first attempt); it is **not** an Orca request
   id, because Orca assigns those (section 3) and the CLI offers no way to choose one.
@@ -150,10 +151,12 @@ left in the list because Orca cannot remove a Run):
    series**, both stored on the record and surviving a failed intent: **starts** (every `worker-start` or
    reuse `send` that was sent, in any intent and including the in-place retry of step 7, charged before it
    is sent) at most **two** (the first and one retry, the rule behind the engine's `dispatch-failed`,
-   `docs/pr-lifecycle-engine.md` §8.1), and **failed intents before any start** (a `run-create` or
-   `task-create` that failed for good) at most **two**. **An intent that a step-3 guard aborted, before a
-   `worker-start` or `send` was sent, counts for neither counter**, whether or not it had already sent a
-   `run-create` or a `task-create`. So a dispatch that fails fast, a `run-create` that keeps failing
+   `docs/pr-lifecycle-engine.md` §8.1), **failed intents before any start** (a `run-create` or
+   `task-create` that failed for good) at most **two**, and **aborts after a create** (an intent that a step-3
+   guard stopped after its `run-create` or `task-create` had been sent, before a start) at most **two**, so a
+   flapping guard cannot make a new Run or task every pass. **An intent that a step-3 guard aborted before
+   it sent any mutating call, or before a `worker-start` or `send` was sent, counts for neither of the first
+   two.** So a dispatch that fails fast, a `run-create` that keeps failing
    included, is not redispatched on the next pass. A timeout with no start left goes straight to step 7's
    exhausted path (stop, task `failed` with result `cancelled`, alarm, gate). At either limit the
    record is held `dispatch-failed` and the owner is told: with the gate when a task exists, with an alarm
@@ -166,28 +169,19 @@ left in the list because Orca cannot remove a Run):
    (section 6), overall and for the repository, against the caps; if they allow it, write the reservation.
    If the goal has no stored Run, or its stored Run is to be replaced (section 4), write the claim
    `runs[goal] = { status: "creating", by: <recordKey>, startedAt }` in the same step. Then, under the record
-   lock, write the intent `{ goal, kind, head, startHead, series, stepKeys, steps: { run, task, start }, startedAt,
-   attempts, dispatchIds }` and set the record's `dispatch`. The record also holds, beside the intent, the Task's
-   `dispatchKey` (frozen at its creation, section 4), the ids of the dispatches the Task has had (`dispatchIds`,
-   across series) and the abandoned creates of step 3. Both locks are released before any CLI call.
+   lock, write the intent `{ goal, nonce, kind, head, startHead, series, stepKeys, steps: { run, task, start },
+   startedAt, attempts }` and set the record's `dispatch`. The record also holds, beside the intent, the Task's
+   `dispatchKey` (frozen at its creation, section 4) and the ids of the dispatches the Task has had
+   (`dispatchIds`, across series; one home, not in the intent). Both locks are released before any CLI call.
    A reservation holds its cap slot and its worktree until it ends (step 9). At start-up, a reservation with
    no intent is released (no call can have been sent) and its claim cleared; every other one is reconciled
    from Mentat's own records.
-3. **Act, one step at a time.** Immediately before each **new** mutating call, and before any replay or
-   repeat of one (step 4), re-read the pause, the hold (`holdFact`), the record's head and the supervisor
+3. **Act, one step at a time.** Immediately before each **new** mutating call, re-read the pause, the hold (`holdFact`), the record's head and the supervisor
    handle. Reads are never held back by this. A change ends the dispatch **before a new call**: the
    reservation is released, a created task is set `failed` (a pending action when it cannot be sent now),
    a created Run stays (it is the goal's), and a claim of ours is cleared under the dispatch-wide lock.
-   For a **repeat** of a `run-create` or `task-create` that may already have landed, a failed guard only
-   means the call is not made. Once the two-pass reads of step 4 have found nothing, the repeat is treated
-   as a pre-call abort (the reservation is released, the claim cleared, a created task set `failed`); if one
-   of them shows an object that did land, that object is adopted or settled first (a landed task is set
-   `failed`) and the reservation is released. **The abandoned create is remembered**: the dispatch record keeps
-   an entry `{ call, stepKey, sentAt }` that every later adoption read excludes (a Run or task whose spec
-   carries that step key, or a Run created after `sentAt` that is not the stored one, is never adopted as
-   the new one) and that every pass reads for until the owner clears it or the Run or task has been seen
-   and settled; an object that appears is alarmed, never used. A `worker-start` or `send` is never
-   repeated, so no worker is stopped by this rule. Each
+   A call whose outcome is uncertain is never repeated (step 4), so a guard has nothing to stop there: the
+   reservation is kept as step 4 says. Each
    step stores what it returned (the Run id, the task id, the dispatch id, appended to `dispatchIds`, and any
    request id) in `steps` before the next begins:
    1. Run: use the stored Run id, or adopt, or `run-create` (section 4), then store the id and clear the claim.
@@ -204,10 +198,9 @@ left in the list because Orca cannot remove a Run):
    reservation.** Once a mutating call has been sent, the reservation stays (and step 3's abort rule does not
    apply) until a read proves what happened. Reads are never blocked.
    - Orca reported a request id with an error: `request-show --request <id>`. `completed` adopts the
-     receipt. For `run-create` and `task-create`, `pending` with no live original replays with
-     `--retry-request` after step 3's guards. For `worker-start` and `send` **a `pending` request is never
-     replayed** (a dead caller does not prove the call failed, and Orca does not promise exactly-once
-     execution for a replay): it is read again on later passes and held like an unknown outcome below.
+     receipt. **A `pending` request is never replayed** with `--retry-request`, for any call (a dead caller does
+     not prove the call failed, and Orca does not promise exactly-once execution for a replay): it is read
+     again on later passes and held like an unknown outcome below.
      `absent` is read again on the next pass, and a second `absent` falls through to the reads below.
      A terminal `failed` goes to step 5, which decides whether a worker may exist; it never releases the
      reservation by itself.
@@ -215,7 +208,7 @@ left in the list because Orca cannot remove a Run):
      `dispatch-show --task <task_id>` for the task's latest dispatch, and for a Run `run-list` then
      `run-show --id <id> --full` (section 4). A dispatch counts as the new one only when its id is not in
      `dispatchIds` and it started no earlier than **this attempt's** send time minus
-     `RUN_ADOPT_SKEW_SECONDS` (section 4: the same allowance for timestamp resolution and clock skew; the
+     `DISPATCH_ADOPT_SKEW_SECONDS` (an allowance for timestamp resolution and clock skew between Mentat and Orca; the
      excluded ids keep an earlier attempt from matching; a retry's `retry_of` names the previous id where
      `--full` shows it). Exactly one match is adopted and its id stored; more than one: alarm,
      no dispatch.
@@ -223,13 +216,13 @@ left in the list because Orca cannot remove a Run):
      and the dispatch alarmed until a read finds the worker or the result, or the timeout (step 7) raises
      the gate. Repeating a start cannot be made safe: Orca has no server-side uniqueness (section 10), and a
      second worker in the worktree is the failure this design must not allow.
-   - `run-create` and `task-create` of unknown outcome are repeated only after reads on two passes, at least
-     twice the call's time limit apart, found nothing, and after step 3's guards. A repeat of `run-create`
-     first takes the goal's claim again under the dispatch-wide lock, and waits when another record holds
-     it (section 4). A delayed commit that lands
-     after a repeat makes two matches, which section 4's rule turns into an alarm and no dispatch.
-   - Every step is tested for an interruption after its mutation, for a repeat and for a delayed commit
-     (section 9).
+   - **No mutating call of unknown outcome is ever repeated**: not `run-create`, not `task-create`, not
+     `worker-start`, not `send`. Orca has no server-side uniqueness (section 10), so a repeat can leave a
+     second Run (never removable), a second task or a second worker in the worktree. A `pending` request is
+     not replayed either, except as the first bullet allows. The reservation is kept, every pass reads, and
+     the ambiguity window (`AMBIGUITY_WINDOW_MINUTES`, proposed to be the dispatch timeout of step 7) ends
+     with the gate of step 7 offering only "release".
+   - Every step is tested for an interruption after its mutation and for a late commit (section 9).
 5. **Failure of a step** (a `worker-start` that returns a `failedStage`, a terminal `failed` request, or any
    step that errors for good): the intent becomes terminal `failed` with the `failedStage` recorded, so it
    is never rerun. A task already created is set `failed`, and a claim of ours is cleared. The dispatch id is
@@ -266,15 +259,21 @@ left in the list because Orca cannot remove a Run):
      in place under the dispatch-wide lock): `worker-start --task <task_id> --retry-of <dispatch_id> ...`;
    - on `stop_unknown`: keep the reservation, make no retry and no `task-update`, read `worker-show` on later
      passes, alarm and raise the gate `dispatch-failed`;
-   - **no dispatch id can be found** (a `worker-start` of unknown outcome that no read shows): there is
-     nothing to stop. After a last read, skip `worker-stop`, alarm and raise the gate `dispatch-failed` with
-     the warning that a late worker may still appear. This gate offers **only "release"** ("retry" and
-     "leave" wait for a worker to settle, which cannot be seen without an id). "Release" ends the
-     reservation, sets the Task `failed`, and keeps the record held `dispatch-failed`. The owner clears the
-     hold in the panel; clearing it opens the **next series** (both counters at zero, a fresh reservation, the
-     failed Task reopened as in the "retry" answer below), so it can be done only once a read of the worktree
-     shows no worker of ours. If a result is already on the forge, it is recorded and shown in the gate text. If a dispatch whose id is not in `dispatchIds` is read later in that worktree,
-     the record is held and alarmed again.
+   - **no object can be found for a mutation of unknown outcome** (a `worker-start` that no read shows a
+     dispatch for, or a `run-create` or `task-create` that no read shows): there is nothing to stop. After a
+     last read, skip `worker-stop`, alarm and raise the gate `dispatch-failed` (or, when no task exists, the
+     alarm and pending-resolution entry of step 1) with the warning that a late object or worker may still
+     appear. This gate offers **only "release"** ("retry" and "leave" wait for a worker to settle, which
+     cannot be seen without an id). "Release" ends the reservation, clears the Run claim if there is one,
+     sets the Task `failed` if one exists, and keeps the record held `dispatch-failed`. The owner clears the
+     hold in the panel; the panel states that **a late worker may still appear and a second worker may
+     result**, and clearing needs the owner's confirmation of that text and a read of the worktree that
+     shows no worker of ours. Clearing opens the **next series** (counters at zero, a fresh reservation under
+     step 2, the failed Task reopened as in the "retry" answer below). A dispatch whose id is not in
+     `dispatchIds`, read later in that worktree, holds the record and alarms again; adoption never takes it
+     for a newer attempt's (it needs a send time no earlier than that attempt's and an id not in
+     `dispatchIds`), and never takes a task or Run of an earlier nonce. If a result is already on the forge,
+     it is recorded and shown in the gate text.
    After the retry also times out: the same stop rule, then `task-update --status failed --result
    cancelled`, an alarm and the gate. Resolving the gate with "retry" is pending until `worker-show` shows
    the old worker settled; it then opens the **next series**: the same Task is reopened (`task-update
@@ -297,9 +296,7 @@ left in the list because Orca cannot remove a Run):
 9. **Settled and released.** The reservation ends when one of these holds, and nothing else ends it: the
    worker has settled (the `task-update` is queued as a pending display call if it cannot be sent), a
    terminal `failed` intent with no worker left (step 5), the gate answered "leave" with the worker settled,
-   the reuse path's end condition (step 6), a pre-call abort (step 3, including a guard-aborted repeat once its reads found nothing or its landed
-   object was adopted or settled), or the owner's "release" of a start
-   with no dispatch id (step 7). A confirmed `timeout` stop whose retry has not yet started does **not**
+   the reuse path's end condition (step 6), a pre-call abort (step 3), or the owner's "release" of a mutation of unknown outcome (step 7). A confirmed `timeout` stop whose retry has not yet started does **not**
    end the reservation: the retry moves it in place (step 7). The dispatcher does not call
    `worker-release` or `worker-abandon` (Orca closes finished workers by itself; `worker-abandon` fences
    without proving exit, which this design never accepts).
@@ -355,13 +352,14 @@ write code; that is the work, not a Mentat decision. Code validates the outcome 
   module makes (a test over its call sites) is in the table.
 - The whole first dispatch for a goal with no stored Run: `run-create`, store, `task-create`, `worker-start`.
 - A fake Orca for the runner, in `src/fixtures/driver-fakes.ts` style: an interruption after each successful
-  mutation (Run, task, start) with the response lost, each adopted or repeated as section 5 step 4 says;
+  mutation (Run, task, start) with the response lost, each adopted by reading, never repeated (section 5 step 4);
   `request-show` answering each of `completed`, `pending` and `absent`; a stored Run id that no longer exists
   against a transient error; an unknown response shape (must dispatch nothing); `worker-start` failing with
   a `failedStage` (must not rerun, must release the slot).
 - Two lifecycle records dispatching at once against a cap of 1: exactly one reserves. Two records of one goal
   with no stored Run and caps above 1: one creates, the other waits (`run-creating`).
-- A delayed commit: a mutation that lands after its repeat gives two matches, an alarm and no second worker.
+- A delayed commit: a mutation that lands after the ambiguity window, and after the owner's "release", is
+  alarmed and never adopted as a newer intent's (its claim id or step-key nonce differs).
 - A pause or head change between `task-create` and `worker-start`: the task is settled `failed`.
 - Attribution: an unrelated descendant push followed by the worker settling with nothing pushed is no result;
   a commit with the `Mentat-Dispatch` trailer is, on the first attempt and on the retry (same dispatch key).
@@ -380,12 +378,15 @@ write code; that is the work, not a Mentat decision. Code validates the outcome 
 - A `run-create` or `task-create` that fails for good on every pass is bounded by the failed-intents-before-start
   counter with zero starts, and ends in an alarm and a pending-resolution entry. A first intent that fails
   and a second whose worker times out leave exactly one start for the retry, then step 7's exhausted path.
-  An intent aborted by a guard consumes neither counter.
-- A guard that fails before the repeat of an unsent `task-create` releases the reservation after the two
-  empty reads; an object that appears afterwards raises an alarm.
+  An intent aborted by a guard before any mutating call consumes neither counter; a guard that flaps after
+  each `task-create` is bounded by the aborts-after-a-create counter.
+- An uncertain `run-create`, `task-create`, `worker-start` or `send` is never repeated, whatever the guards
+  say: the reservation is held, every pass reads, and the window ends in the gate that offers only "release".
+- A late Run for an old claim id is alarmed, never adopted by a newer claim.
+- Clearing a held record after "release" needs the owner's confirmation and a worktree read with no worker.
 - The owner's "retry" after the branch head moved: the trailer is matched against the stored dispatch key,
   the commit range starts at the new `startHead`.
-- Dispatch adoption tolerates `RUN_ADOPT_SKEW_SECONDS` of skew and still excludes known ids.
+- Dispatch adoption tolerates `DISPATCH_ADOPT_SKEW_SECONDS` of skew and still excludes known ids.
 - A failed start that left a worker is stopped with reason `failed-start`, with no retry.
 - A dispatch that fails before a task exists has an alarm and a pending-resolution entry, not a gate.
 - A settled worker whose `task-update` is still pending frees its slot: a second dispatch can reserve.
@@ -414,11 +415,11 @@ write code; that is the work, not a Mentat decision. Code validates the outcome 
   the owner links it.
 - Worker sprawl: the caps of section 6 are the only limit, so they are checked in code, under one lock, before
   every start and every send.
-- Orca gives no server-side uniqueness for a mutation, so a `run-create` or `task-create` that commits late
-  can still be repeated once. The step key makes it visible (two matches, an alarm, no dispatch) but cannot
-  prevent a duplicate Run or task; a duplicate Run cannot be removed. The two-pass wait of section 5 step 4
-  lowers the chance. `worker-start` and `send` are never repeated, so no second worker comes from a
-  lost response; the price is that an uncertain start waits for its timeout and the owner's gate.
+- Orca gives no server-side uniqueness for a mutation, so no mutation of uncertain outcome is repeated (a
+  Run cannot be removed and a second worker would share the worktree). The price is that a lost response
+  to `run-create`, `task-create`, `worker-start` or `send` holds its reservation until a read finds the
+  object or the owner answers the gate with "release", and a late object after a release is alarmed, not
+  used. Lost responses are expected to be rare.
 - Attribution rests on a trailer the worker must write. A worker that forgets it gets no credit, so its
   dispatch counts as failed and the attempt limit applies: the safe direction, but it costs a retry. The
   brief's fixed line and the engine's commit format (`docs/pr-lifecycle-engine.md` §4.2) must agree.
@@ -458,7 +459,8 @@ Open, because the answers need a choice or a check the owner has not asked for:
    (a record already has one dispatch at a time), drop the cross-task `--deps`, and order by Mentat's own
    records. The design follows that until the owner decides.
 5. **The settle period, the trailer and two constants.** `prLifecycleSettleMinutes` (proposed 15) is a new
-   setting, `RUN_ADOPT_SKEW_SECONDS` (proposed 5) a new constant, and the `Mentat-Dispatch` commit trailer is
+   setting, `DISPATCH_ADOPT_SKEW_SECONDS` (proposed 5) and `AMBIGUITY_WINDOW_MINUTES` (proposed: the
+   dispatch timeout) two new constants, and the `Mentat-Dispatch` commit trailer is
    a new rule in every brief. Both need the owner's confirmation and an
    entry in the lifecycle engine's settings table (`docs/pr-lifecycle-engine.md` §11).
 6. **Request ids.** `docs/pr-lifecycle-engine.md` §6.4 and the earlier text of this design assumed a
