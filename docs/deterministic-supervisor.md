@@ -1,7 +1,7 @@
 # Deterministic supervisor
 
-Status: implementation plan, 2026-12-29, fourth draft: after a five-lens review, a review by three
-models from three providers, and a review by the same three of what changed after that (§12).
+Status: implementation plan, 2026-12-29, fifth draft: after a five-lens review, a review by three
+models from three providers, and two reviews by the same three of what had changed since (§12).
 Nothing in it is built. Written against `main` at `8872efa` and read again at `f91d02d` (§12). It
 applies the rule "Determinism first" in `AGENTS.md` to the supervisor. The owner's answers to its
 decisions are in §10.
@@ -22,11 +22,13 @@ matters, whom to mail and when it is finished. This plan turns that around:
 - **The agent tools' own features are used where facts still decide** (§4.10): a goal line for
   workers that Mentat starts, a turn-end hook that hands a session the driver's next step, and the
   flags that keep a model call from asking anything.
+- **Mail that asks for something says so, and code's own texts can go straight into a chat**
+  (§4.11). Nothing is typed into a terminal, and a model's text stays mail.
 
 The work is in eight phases (§7). Phases 0 to 2 change nothing the model may do: they add reads, a
 shadow decision and a facts block. Phase 3 adds the new mode behind a switch that is off by default.
 Phases 4 to 6 move the remaining rules out of the prompt one at a time. Phase 7 uses what the agent
-tools can do themselves.
+tools and Orca offer beyond mail.
 
 Words used here, chosen so that they do not collide with `GLOSSARY.md` (*run*, *observe / act*,
 *facts key* and the driver's *judgement* keep their meaning there):
@@ -123,6 +125,14 @@ Each is fixed in the step named.
 11. **Questions across tasks are handed out with nowhere for the answer to go.** `runAskHandoff`
     starts the question session also when no supervisor handle is known. Its prompt then names no
     recipient, the items are recorded as sent, and the batch's time slot is used up. (Step 1.2.)
+12. **The supervisor's own mail asks for nothing.** The built-in prompt says to send mail with
+    `orca orchestration send` and names no type. Without `--type` a mail is a `status`, and Orca's
+    own guide tells agents that a `status` "asks for no answer". On the installation this plan was
+    written on, the supervisor sessions sent 469 mails to other sessions in one week: 426 as
+    `status`, 43 as `dispatch`, none as `question`. 440 of them were read, and the median time to
+    the delivery of mail to a terminal session was one second. So the mail arrives, is read, and is
+    then taken for information from another agent. What code sends itself already has a type
+    (`question` for a nudge and a hand-out, `dispatch` for a check). (Steps 1.3 and 7.4, §4.11.)
 
 ## 3. Rules this plan keeps
 
@@ -142,9 +152,9 @@ plan; a step that needs one reworded says so and is a decision in §10.
 - **The driver's own acts** stay a mail to a session and a gate command. It does not launch or close
   a session, merge or push. It asks for no merge while `driverNudgeMerge` is off and does not say
   yes when a session offers one; no path of this plan does either (§4.2, §4.6). By the owner's
-  decision D20, step 7.3 adds a third act behind a switch that is off by default: an answer to a
-  session's turn-end hook, which carries the same nudge by another route. `AGENTS.md` is reworded in
-  that pull request.
+  decisions D20 and D22, steps 7.3 and 7.4 add two routes for the same nudge, each behind a switch
+  that is off by default: an answer to a session's turn-end hook, and a message put into a chat
+  session. Neither sends keys. `AGENTS.md` is reworded in those pull requests.
 - **Who asks the owner.** The supervisor never asks. Questions go out through `planAskHandoff`.
 - **Briefs are written by a model from sources it was shown**, never from a template. Code checks
   them and code states when each source was read.
@@ -210,14 +220,14 @@ interface SupervisorFacts {
 
 | Part | Source | What is new |
 |---|---|---|
-| sessions, coverage | `collectOrcaMindMap` for the lists | The collection runs for the panel today, not in a wake. A wake reuses one younger than 60 seconds and collects otherwise; the cost is measured (step 0.6). A list that failed, or came back as long as its limit, makes that host's part unknown. `uncoveredProjects` moves here and tells "no session" from "only idle sessions". Whether a session has a prompt open is not in those lists: it is read per host with the driver's reader (`readPermissionWaits`, which reads the local host today and takes a host from step 3.3), and where it was not read no `message` is offered for that host's sessions. |
+| sessions, coverage | `collectOrcaMindMap` for the lists | The collection runs for the panel today, not in a wake. A wake reuses one younger than 60 seconds and collects otherwise; the cost is measured (step 0.6). A list that failed, or came back as long as its limit, makes that host's part unknown. `uncoveredProjects` moves here and tells "no session" from "only idle sessions". Whether a session has a prompt open is not in those lists: it is read per host with the driver's reader (`readPermissionWaits`, which reads the local host today and takes a host from step 0.4). That reader lists terminals: a terminal is known to have no prompt open only when the reader looked at it and found none, and one it did not look at stays unknown, as the driver's guard `prompt-unknown` has it. A chat is not in that list: its own status says when it waits, as the driver reads it. Where the fact is unknown no `message` is offered for the session. |
 | the end of a session's last message | The driver's own readers (`src/driver-chat-message.ts`), never the collector, whose `lastMessage` is the first 320 characters, cut before any scrub | Used only when the driver's proof says the message is whole and redaction leaves its end unchanged; otherwise the evidence says "the session's last message is not available". Held in memory only, as the driver's rule requires. The driver judges a session by the agent's last four messages (`decidingMessage`); of the ones before the last, the evidence holds only the words of a blocker that the driver's row already quotes (`blockerReason`), never their text, which the driver's rule keeps out of every record and view. That the ends of last messages go to a provider is decision D18; it covers nothing older. |
 | a session's tree and branch state | The driver's git readers (`src/driver-git.ts`), which run no filter program | The collector reads no git state. Taken from the driver's last pass where there is one; with the driver off, read for the sessions that could become a case. Local host only, as all of the driver's reads are today: for a session on a paired host it is unknown, and its case says so. |
-| mail | `orca orchestration inbox --terminal <handle> --json` for ids, and `--full --json` for whole bodies (the plain view cuts a body at 200 characters) | New read. Taken in by message id. Per handle Mentat keeps a cut-off (every mail up to it has an outcome) and the ids of newer mail that has one, and it reads newest first **down to the cut-off**, not to the first id it knows: mail is not dealt with in the order it came, and an older answer report whose model call failed would otherwise never be read again. The cut-off moves only over mail that has an outcome. Mail that was taken in and is still open (an answer report with an entry that has no outcome, a `mail` case without an answer) is kept in a list of its own, which no limit of age or size empties (§6). Mentat's own mail to the supervisor (one check per wake in `prompt` mode) is left out before any limit is applied. Read for every handle that still has an unresolved hand-out, however old, and for every handle used as the supervisor in the last 7 days. If a page is full before the cut-off is reached, the rows read are still used and the owner is told that older mail was not read; it is not a halt. Whether the inbox can be read in that order or by a filter is part of spike S2. |
+| mail | `orca orchestration inbox --terminal <handle> --json` for ids, and `--full --json` for whole bodies (the plain view cuts a body at 200 characters) | New read. Taken in by message id. Per handle Mentat keeps a cut-off (every mail up to it has an outcome) and the ids of newer mail that has one, and it reads newest first **down to the cut-off**, not to the first id it knows: mail is not dealt with in the order it came, and an older answer report whose model call failed would otherwise never be read again. The cut-off moves only over mail that has an outcome. Mail that was taken in and is still open (an answer report with an entry that has no outcome, a `mail` case without an answer) is kept in a list of its own until it has an outcome, within the bounds of §6. Mentat's own mail to the supervisor (one check per wake in `prompt` mode) is left out before any limit is applied. Read for every handle that still has an unresolved hand-out, however old, and for every handle used as the supervisor in the last 7 days. If a page is full before the cut-off is reached, further pages are read where the inbox can be paged or filtered (spike S2). Where it cannot, the rows read are still used, the owner is told once that older mail was not read, and the cut-off is moved to the oldest row read: a gap that can never be read must not hold the cut-off for ever. It is not a halt. |
 | ledger, briefs, drafts | `readLedgerDetailed`, `collectBriefGaps`, `readDecisionDrafts`, `findPriorAnswers`, `readStandingDefaults`, `planAskHandoff` | The readers exist; step 0.3 gives each a form that reports a failure instead of an empty list (defect 7). A decisions file that cannot be read makes that project's drafts unknown and is a notice, not an empty list. |
 | handedOut | new record written by the hand-out | Step 0.5. |
 | driver | `driver.escalations()`, new: the rows as data, the counts by state and the driven projects, so that `driverNote` can be built from it unchanged | Unknown, with the reason, when the mode is `act` and there is no pass yet, the last pass is too old, the folder is unsafe or the holds are unknown. Known and empty when the mode is `observe` or `off`. |
-| ownerOnly | `driver.ownerOnly()`, new: for every worker session, whether it is in an owner-only state (§4.2) and which reason applies. Nothing else of the driver's judgement leaves the driver. | The driver judges a session it only observes and does not act on it. This part carries one bit of that judgement, to take an option away, also for an observed session and also in `observe` mode, where the `driver` part holds no rows. With `driverMode` `off` there is no pass: the supervisor side reads the same facts for the sessions that could become a case and runs the same pure judgement (`decideSession`) on them. It is unknown for a session when there is no pass yet, the pass is too old, its pull request was not read, or it is on a host the readers do not reach. **A session for which it is unknown counts as owner-only.** |
+| ownerOnly | `driver.ownerOnly()`, new: for every worker session, whether it is in an owner-only state (§4.2) and which reason applies. Nothing else of the driver's judgement leaves the driver. | The driver judges a session it only observes and does not act on it. This part carries one bit of that judgement, to take an option away, also for an observed session and also in `observe` mode, where the `driver` part holds no rows. With `driverMode` `off` there is no pass: the supervisor side reads the same facts for the sessions that could become a case and runs the same pure judgement (`decideSession`) on them. It is unknown for a session only where the judgement needed a fact that was not read: there is no pass yet or the pass is too old, the session's holds are unknown, it is on a host the readers do not reach, or its work has reached the stage at which the pull request decides and the pull request was not read. A session without a work item, and one whose state is settled before the pull request is looked at (uncommitted work, failed gates, unpushed commits, a repository without a forge), is known not to be in one. **Where it is unknown, the case is still raised, and no model text is offered or sent (§4.2).** |
 | pulls | `driver-forge.ts` readers | New: a list of open pull requests per repository and the CI state of the default branch's head. Same request counting (`driver-forge-reads.ts`). **Only for a project whose rules name its repository**: `remoteMatchesPin` is true when no repository is named, and a worker can point `origin` at a fork whose checks it controls. Without a pin the part is `not-configured` for that project, which is not an outage; no `trunk-red` case, `stack` notice or start rests on it. |
 | tickets | `refreshOpenProjectIndex` | The read exists; step 0.4 runs it on a timer, outside every lock, adds the fields of defect 4, and stores for each tracker the time of its last good read. Rows of a tracker whose last good read is too old are shown with their age and are not used for a decision. An older refresh that ends after a newer one does not replace it. |
 | load | new `src/machine-load.ts` | `os.cpus()` time deltas between two samples and `os.freemem()`/`os.totalmem()`. No `/proc`, no `os.loadavg()` (zero on Windows). The roadmap (2.4) already asks for this. |
@@ -281,14 +291,14 @@ step.
 | Kind | Raised by code when | The model judges or writes | Decisions | Why a model | Step |
 |---|---|---|---|---|---|
 | `owner-answer` | Code has cut an answer report into entries, one per handed-out item (below). One case per entry. | Whether the entry's text is the owner's answer, the owner's wish to keep the item on hold, or neither | `answer`, `hold`, `not-an-answer` | "Is this a real answer" is the example `AGENTS.md` itself gives of a judgement over free text. Which item, which words and who reported them are code's. | 3.8 |
-| `mail` | Other mail to the supervisor from a session, of any type but `status`, that Mentat has not answered | What the mail asks; a reply, or that the owner has to decide | `reply`, `ask-owner`, `nothing`. No `reply` is offered when the sender is in an owner-only state (below). | Reading what a message asks and writing a reply are both prose. The recipient is the sender, picked by code. | 3.8 |
+| `mail` | Other mail to the supervisor from a session, of any type but `status`, that Mentat has not answered | What the mail asks; a reply, or that the owner has to decide | `reply`, `ask-owner`, `nothing`. No `reply` is offered when the sender is in an owner-only state, or when that is unknown (below). | Reading what a message asks and writing a reply are both prose. The recipient is the sender, picked by code. | 3.8 |
 | `escalation` | A driver row with `needsDecision` whose reason is `blocked`, `session_lost` or a stall, in a project the driver acts in | From the end of the session's last message and the row's facts: whether there is a step to tell it, or the owner has to decide | `message`, `ask-owner`, `refused`, `wait`, `nothing` | The driver escalates exactly when its rules have no next step. What a stuck session's last message means is free text. | 3.8 |
-| `idle-session` (D1) | A worker session in a project the driver does not act in, idle for `idleCaseMinutes`, not held, not in an owner-only state, its repository's identity not shared with another; with plain facts only (dirty tree, unpushed commits, pull request state) | The same | `message`, `ask-owner`, `refused`, `wait`, `nothing`. No `message` when its pull request is closed or merged. | In such a project the owner has chosen that code does not act; today the model reads these sessions itself. | 3.8 |
+| `idle-session` (D1) | A worker session in a project the driver does not act in, idle for `idleCaseMinutes`, not held, not known to be in an owner-only state, its repository's identity not shared with another; with plain facts only (dirty tree, unpushed commits, pull request state) | The same | `message`, `ask-owner`, `refused`, `wait`, `nothing`. No `message` when its pull request is closed or merged. | In such a project the owner has chosen that code does not act; today the model reads these sessions itself. | 3.8 |
 | `brief-gap` | An active blocker, a blocked agent or a pending draft without a complete brief. It counts as waiting unless a fact says it is resolved (an `answer`, a ticket status, a merged or closed pull request); an item with no pull request and no ticket is waiting. An item listed in the `covers` of an open, complete brief counts as having one. | The brief | `brief`, `needs-evidence`, `not-waiting` | A brief is prose for the owner. Code fills the fields that are data. | 3.8 |
 | `settles` | A pending draft has something that may settle it: an earlier answer of the owner's own (`findPriorAnswers`, never an answer a model settled), or a standing default of that project | Whether that one answer or default covers the new question | `settled`, `not-settled` | "An answer covers what it names" is a judgement over two texts. | 3.8 |
 | `capacity` | A project has a candidate ticket and either no session or a session idle with no work item; the load is under the limit | The task text for the ticket code picked; or that the ticket cannot be worked as written | `task`, `not-workable` | Code picks the ticket (first in order), the worker (the idle session, else a new one) and whether the guards pass. Turning a ticket into a task for an agent is prose. | 4.2 |
 | `trunk-red` | CI is `failure` on the head of a pinned repository's default branch (`pending`, `none` and `unknown` are not red) | The cause, from the end of the failed step's log | `cause`, `unclear` | Code picks who is told. Reading a log for a cause is a judgement over free text. | 4.3 |
-| `task-target` (D16) | The owner sent a task without naming its target, and code has at least one candidate: an idle worker session that could take a message and has no unfinished work of its own (no work item, or one in the state `merged`), or a project in which a worker may be started | Which candidate fits the task | `target`, `no-fit` | Today the supervisor model picks who gets such a task, and the owner chose to leave that with a model, inside a list that code makes. Matching a task's text to what a session or a project is for is a judgement over free text. | 3.4 |
+| `task-target` (D16) | The owner sent a task without naming its target, and code has at least one candidate: an idle worker session that could take a message, is known not to be in an owner-only state, has no step of the driver's due and has no unfinished work of its own (no work item, or work that is `done`, or `merged` with its exit routine already asked for and no unchecked merge), or a project in which a worker may be started | Which candidate fits the task | `target`, `no-fit` | Today the supervisor model picks who gets such a task, and the owner chose to leave that with a model, inside a list that code makes. Matching a task's text to what a session or a project is for is a judgement over free text. | 3.4 |
 | `survey` | A forced check, or the one `maxQuietMinutes` sets off | Whether anything in the facts needs someone and has no case | `missing`, `nothing` | The safety net against a fault in `listCases`. Its answer is shown to the owner and never sets off an act. It is one of the two calls that see more than one project (§4.4). | 3.8 |
 
 A `wait` is not a time the model chooses: each kind has a fixed rest time, and a change of
@@ -313,18 +323,26 @@ unique only within one project's file. Code, not a model, cuts such a mail up:
    `project/id`, or the bare id where only one item handed to that sender has it. The reference must
    end there: the next character cannot be part of an id (letters, digits, `.`, `_`, `-`), so `Q-10`
    is never read as `Q-1`. The lines up to the next such line belong to the entry.
-3. Nothing is guessed. A reference that opens two entries in one mail, a bare id that two items
-   handed to that sender share, and a mail that opens no entry and yet names one of the sender's
-   items anywhere in its text all go to the unmatched-report notice (rule 8), with the whole mail,
-   for the owner to confirm. They are never a `mail` case that a model might answer.
+3. Nothing is guessed. All of these go to the unmatched-report notice (rule 8), with the whole mail,
+   for the owner to confirm, and none is ever a `mail` case that a model might answer: a reference
+   that opens two entries in one mail; a bare id that two items handed to that sender share; a mail
+   that opens no entry and yet names one of the sender's items anywhere in its text; and an entry
+   whose own text names another item handed to that sender, by its reference or by a bare id with
+   the boundary of rule 2. In that last case code records neither the entry's item nor the one it
+   names: a line "For [app/Q-2] keep this on hold" under the entry of `[app/Q-1]` would otherwise
+   become part of the answer to Q-1.
 4. Each entry is one `owner-answer` case. Its evidence is the question as it was handed out and the
    entry's text (the model sees at most 4,000 characters of a longer one; code keeps the whole).
-5. **Code reads a hold before any model does.** An entry that the panel's own rule takes for a hold
-   (`recordAnswer`: the words "keep … on hold") is recorded as a hold by code, and no model is asked
-   about it. For the rest the model answers `answer`, `hold` or `not-an-answer` for that entry and
-   nothing else. It cannot move an answer to another item: there is no field for it. An entry longer
+5. **No hold is recorded from a report by code.** The panel's own rule for a hold is the words "keep
+   … on hold" anywhere in a line. They also match "no need to keep this on hold", and the label of
+   an option. In the panel the owner typed the words and sees the result at once; in a report nobody
+   does. So an entry that this rule matches is not shown to a model and not recorded: it waits for
+   the owner's click in the panel, which shows it whole. For the rest the model answers `answer`,
+   `hold` or `not-an-answer` for that entry and nothing else. It cannot move an answer to another
+   item: there is no field for it. A model's `hold` is recorded as one and is shown in the panel
+   with the entry's text and a button that records that text as the answer instead. An entry longer
    than the model was shown is never recorded on the model's `answer`: it waits for the owner's
-   click in the panel, which shows it whole.
+   click too.
 6. Text of the mail outside every entry, and a mail from such a sender that names none of its items,
    is an ordinary `mail` case when the sender is a worker session. From a question session, which is
    never the subject of a case, it is shown to the owner as a notice.
@@ -353,8 +371,7 @@ in an owner-only state from the first wake that sees one of these, and not only 
   somebody else's merge from the moment it gets there. (With `driverNudgeMerge` on, the driver's
   fixed text asks for the merge; a model never does.)
 - an unchecked merge or an `uncertain` hold stands against it;
-- it has an unresolved question of its own;
-- the `ownerOnly` part of §4.1 is unknown for it.
+- it has an unresolved question of its own.
 
 (`needs_owner` is among the states that can stall; without the first line a stalled one would be an
 `escalation` with `message` on offer.) These are the driver's findings. The `ownerOnly` part carries
@@ -362,16 +379,27 @@ them to the supervisor side for every worker session, also for one the driver on
 while `driverMode` is `observe` or `off`, where the `driver` part holds no rows. It carries that one
 bit and its reason, and it is used only to take an option away.
 
-For such a session no model text is sent by any path:
+The bit has three values, and they are not treated alike:
 
-- no `escalation` or `idle-session` case is raised;
-- a `mail` case from it offers only `ask-owner` and `nothing`, with a fixed line of code's as the
-  only reply ("received; this is the owner's to decide and Mentat cannot answer it");
-- the brief of that `ask-owner` is not handed to the session itself. Its `terminal` stays empty, so
-  a question session puts the question to the owner, and the session never reads a model's
-  recommendation on its own request. The hand-out record notes which session the item concerns, and
-  when the owner has answered, code tells that session in the owner's recorded words (the
-  `answer-relay` notice below).
+- *Known, and owner-only.* No model text is sent to the session by any path. No `escalation` or
+  `idle-session` case is raised, since there is nothing for a model to judge. The owner is told by
+  the driver's own row where the driver reports the session, and otherwise (a project the driver
+  only observes, or `driverMode` not `act`) by the `waiting-for-owner` notice below, so that such a
+  session never waits with nobody told. A `mail` case from it offers only `ask-owner` and `nothing`,
+  with a fixed line of code's as the only reply ("received; this is the owner's to decide and Mentat
+  cannot answer it").
+- *Unknown* (§4.1). The case is raised as it would be, and what a model could send is taken away:
+  `message`, `reply`, `task` and `cause` are not offered, so the case offers `ask-owner`, `wait` and
+  `nothing`. Not knowing whether a session waits for the owner is no reason to tell nobody about it.
+- *Known, and not owner-only.* Nothing is taken away.
+
+The brief of an `ask-owner` about a session that is owner-only, or for which that is unknown, is not
+handed to the session itself. Its `terminal` stays empty, so a question session puts the question to
+the owner, and the session never reads a model's recommendation on its own request. **Which session
+the item concerns is stored by the brief writer when the brief is written** (§4.6), not when it is
+handed out: the owner may answer in the panel before any hand-out. The hand-out, the `answer-relay`
+notice and the driver's hold for an open owner question read it there, so that the session is held
+as it would be with its handle in `terminal`.
 
 This is how the plan keeps the rule that the driver "does not say yes when one offers to": a model
 is never in a position to say yes.
@@ -384,11 +412,12 @@ Rules over data, with fixed texts that quote the data. Each goes to the panel an
 | Notice | Raised when | What code does |
 |---|---|---|
 | `outage` | A part has been unknown (`failed` or `stale`) for longer than `outageAfterMinutes` | Tells the owner once per part and reason (digits removed from the reason, as `notifyWakeWarning` keys a warning). No model is called for it: a model cannot repair a read. |
-| owner-only driver rows | As defined above | Nothing new: the driver's own row and notification stand. |
+| owner-only driver rows | A session known to be in an owner-only state, in a project the driver acts in | Nothing new: the driver's own row and notification stand. |
+| `waiting-for-owner` | A session known to be in an owner-only state that the driver does not report: its project is one the driver only observes, or `driverMode` is not `act` | One line per session in the panel, with the reason and since when, and one notification per project and day with the count. No model. |
 | `unanswered-question` | An item was handed out more than `unansweredQuestionDays` ago and has no outcome | Tells the owner once, with whom it went to. The panel offers to hand it out again; that is the owner's click. |
 | unmatched answer report | Rules 3 and 8 above | The owner confirms or discards each entry. |
-| `answer-relay` | An answer was recorded for an item that concerns a live session other than the one that reported it (the brief's `terminal`, or the session the hand-out record notes): a question session asked, or the owner answered in the panel | Mails that session once, through the send path: a fixed line of code's and the owner's recorded words, quoted. No model text. The owner-only test does not hold it back, since the words are the owner's and are what the session waits for; every other guard does. A hold is not relayed. An answer recorded on a session's word alone (D8's fallback) is relayed as "reported by …", in those words. |
-| an objection to a settlement | A session that was told of a settlement answers `NOT COVERED` (rule 10) | Code marks the mail as dealt with, stores the pair as never to be settled again, and writes the brief again under a new id (`<ID>-R2`) through the brief writer, with its hash, so that the hand-out takes it. The old item keeps its record, marked as reopened. No model is asked. |
+| `answer-relay` | An answer was recorded for an item that concerns a live session other than the one that reported it (the session the brief writer stored): a question session asked, or the owner answered in the panel | Mails that session once, through the send path: a fixed line of code's and the owner's words, quoted. Code relays only words that are shown to be the owner's: an answer from the owner's panel action, from a report whose words a question tool's result holds, or from a report the owner confirmed. An answer recorded on the owner's presence or on a session's word alone (§4.6) is not relayed by code: the notice shows the text and the session, and the owner's click on that exact text sends it. No model text. The owner-only test does not hold a relay back, since the words are the owner's and are what the session waits for; every other guard does. A hold is not relayed. |
+| an objection to a settlement | A session that was told of a settlement answers `NOT COVERED` (rule 10) | Code stores the pair as never to be settled again and writes the brief again, through the brief writer and with its hash, under a new id that it allocates under the project's write lock: the old id with `-R<n>`, its front cut so that the whole stays within the 80 characters an id may have, with the lowest n for which neither the decisions file nor the ledger has that id. The pair of old and new id is stored before the mail is marked as dealt with, so that a crash between the two repeats nothing. The old item keeps its record, marked as reopened. No model is asked. |
 | unreadable decisions file | `readDecisionDrafts` reports an error for a project | Tells the owner which file and why. No model is asked to write briefs into it. |
 | a question that cannot be handed out | A question for the owner arises in a project the plans list does not name, or one without a plan file. The hand-out holds every such draft, and the panel reads no drafts of a project outside the list. | No draft is written. The brief is shown to the owner in the Cases card, with the reason. |
 | an audit nobody reported | An evaluator's audit file has no `reported` event. In `prompt` mode the supervisor reads and reports it. | Shown with its file; the owner's click records it as reported. |
@@ -404,13 +433,14 @@ Rules over data, with fixed texts that quote the data. Each goes to the panel an
 #### What is never a case
 
 - anything in a paused or excluded project, about a paused agent or a coordinator's worker;
-- a case *about* a question session, a briefing session or the supervisor session, and any
-  `message` to one. Their answer reports are still read, also from a session that was paused
-  afterwards, because recording the owner's words acts on no session;
+- a case *about* a question session, a briefing session, the supervisor session, the mailbox or a
+  thinking session (§4.7), and any `message` to one. Their answer reports are still read, also from
+  a session that was paused afterwards, because recording the owner's words acts on no session;
 - mail whose sender is the supervisor's own handle (Mentat's checks, self-reviews and task mail);
 - the driver's judgement of a session it observes;
-- an `escalation` or `idle-session` case about a session in an owner-only state, and any text of a
-  model's to one. Its mail is still a `mail` case, with `ask-owner` and `nothing` only;
+- an `escalation` or `idle-session` case about a session known to be in an owner-only state, and any
+  text of a model's to a session that is in one or for which that is unknown. Its mail is still a
+  `mail` case, with `ask-owner` and `nothing` only;
 - a session in no project (a folder session, or one Orca maps to no repository): counted in the
   facts, as the driver counts it.
 
@@ -505,13 +535,21 @@ The hand-out of an item ends in one of three ways, and they are kept apart (step
 - *failed*: nothing can have gone out. There was no sender, or the command was refused before it
   sent anything. Only a failed item is due again at the next wake;
 - *unknown*: the command timed out or its reply was lost, or the item went out and its record could
-  not be written. Code never hands such an item out again. A launch whose reply was lost is asked
-  for again with `orca agent launch --retry-launch` and the operation id from its error, which is
-  Orca's own way to learn the outcome of a launch without starting a second session; the intent
-  holds that id. A mail is looked for in the recipient's inbox at the next wakes, where spike S2
-  shows that it can be. What is still unknown after an hour is a notice to the owner, with a button
-  to hand the item out again: a second session that asks the same questions is the owner's choice,
-  never a retry.
+  not be written. Code never hands such an item out again. For a launch, the intent holds what code
+  knows before it starts one: the worktree, the time and the ids of the sessions Orca lists there.
+  No operation id exists at that point. Orca gives one in the error of a launch whose reply was
+  lost, and the hand-out keeps it when it gets one (`OrcaCliError` keeps only a message and a code
+  today; step 0.5 lets it carry that field). With an id, the launch is asked for again with
+  `orca agent launch --retry-launch`, which is Orca's own way to learn the outcome without starting
+  a second session. Without one (a time limit that ended the command, a worker that stopped) nothing
+  is retried and nothing is guessed: a session that appears in that worktree afterwards, and that no
+  other record explains, is kept out of the choice of the supervisor while the outcome is unknown,
+  so that the driver's pass does not stop over two sessions in the supervisor's worktree, and it is
+  not taken for the recipient. A report from it goes to the owner's confirmation (rule 8 of the
+  answer reports). Whether a launch takes an id that the caller chooses is part of spike S2. A mail
+  is looked for in the recipient's inbox at the next wakes, where spike S2 shows that it can be.
+  What is still unknown after an hour is a notice to the owner, with a button to hand the item out
+  again: a second session that asks the same questions is the owner's choice, never a retry.
 
 The batch's time slot is marked as used when no due item is left *failed*.
 
@@ -539,14 +577,15 @@ outside the one-project rule, and their cases carry no project.
 The whole request is at most `MAX_REQUEST_CHARS` (28,000); the largest guidance leaves 13,500 for
 cases. At most 12 cases per call, by urgency and then age; two of the twelve places go to the two
 oldest open cases whatever their urgency, so that a steady flow of urgent cases cannot starve an old
-one; at most 3 cases of one sender. `owner-answer` cases come first, the oldest entry first, and the
+one; at most 3 cases of one sender. `owner-answer` cases come next, the oldest entry first, and the
 limit per sender does not apply to them: a report of eight entries is eight cases of one sender. A
-call takes as many of them as fit (three of the longest, each with 4,000 characters and its
-question; more when they are short), and the rest go into the next call for that project, in order
-and before any other kind. So a long report takes several calls, and no other case takes a place
-while an entry waits. An evidence item is at most 1,500 characters (an answer report's entry and the
-end of a failed CI step's log: 4,000), cut by code and marked as cut. The request ends with the
-number of cases left out, by kind.
+call takes as many of them as fit beside those two. An entry of 4,000 characters with its question
+of up to 1,500 and its keys comes to about 5,800, so with the largest guidance that is one or two of
+the longest, and more when they are short. The rest go into the next call for that project, in order
+and before any other kind but the two oldest. So a long report takes several calls, and it never
+takes the places of the two oldest cases. An evidence item is at most 1,500 characters (an answer
+report's entry and the end of a failed CI step's log: 4,000), cut by code and marked as cut. The
+request ends with the number of cases left out, by kind.
 
 The request is built from the snapshot only, so the same snapshot gives the same text; that is a
 golden-file test. The request itself is not stored, because it holds the ends of sessions' last
@@ -610,14 +649,18 @@ other answers stand.
   checks read `sources` today, and they differ: the wake's (`briefProblems`) asks only that the list
   is not empty, and the editor's view checks each entry and shows a file it cannot find as missing.
   A label with a slash in it is read as a file, so the owner would be shown a brief of Mentat's with
-  a missing source. The writer therefore checks each source as the editor does, and writes no brief
-  with one it cannot confirm. Two forms are added to `classifySource` and to the editor's check,
-  tested before its file test, for a case that has no other reference: `ledger:<id>`, checked
-  against the ledger, for a blocker that names no pull request, ticket or mail; and
-  `session:<handle>`, checked against the live sessions, for a session whose branch tip cannot be
-  read (a paired host, a branch with no commit). A session whose tip can be read is cited by that
-  commit, with its full hash. A test writes a brief for each kind of case, these two among them, and
-  reads it back as complete.
+  a missing source. The writer therefore runs the editor's check on each source and writes no brief
+  with one that check finds missing. That check confirms a file, a commit, a mail and a ticket it
+  has in its index; a URL, and a reference it does not hold, stay unchecked in the editor's view
+  too, and such a source passes, taken as it is from the cited evidence. Two forms are added to
+  `classifySource` and to the editor's check, tested before its file test, for a case that has no
+  other reference: `ledger:<id>`, checked against the ledger, for a blocker that names no pull
+  request, ticket or mail; and `session:<id>` with Orca's id of the session, for a session whose
+  branch tip cannot be read (a paired host, a branch with no commit) or that is gone. It is checked
+  against the live sessions and the sessions the driver's records still know, since a lost session
+  is a case exactly because Orca no longer lists it. A session whose tip can be read is cited by
+  that commit, with its full hash. A test writes a brief for each kind of case, these two among
+  them, and reads it back as complete.
 - **`settled`**: `by` names one of the candidates code listed for that draft.
 - **`target`**: `to` names one of the candidates code listed for that task. The answer has no text
   that is sent anywhere; its reason is shown in the panel.
@@ -625,9 +668,9 @@ other answers stand.
   `session-message`, `ledger`).
 - **`urgent`**: `reason` is one of the four the ask policy names (a security exposure, a risk of
   data loss, a live outage, a deadline today) and cites evidence.
-- **`covers`**: only keys of the same `group`, and the list is shown to the owner wherever the
-  question is asked (§4.6). An accepted `brief` that covers another case of the request is that
-  case's answer as well: no missing answer is counted against it.
+- **`covers`**: only keys of the same `group`. The list is shown to the owner in the panel, and only
+  the owner's action there releases the listed items (§4.6). An accepted `brief` that covers another
+  case of the request is that case's answer as well: no missing answer is counted against it.
 - **Reserved steps.** A message, reply or task text that names one of a short list of steps
   (`--admin`, `--force` and force-push, bypass, approve, deploy, credential, password) is refused
   unless that word occurs in evidence of origin `mentat`, and the case then offers `ask-owner`.
@@ -655,7 +698,7 @@ whole list: what is not in it cannot happen.
 | `ask-owner`, `brief` | Write the brief into `decisions/<project>.json`, and record its hash. In `cases` mode the `block` is appended when the item is handed out, in the step that records it as sent, as the prompt's rule has it; never for a ticket's own id (a `block` on a ticket id would stop the ticket's status from ever resolving it). For an `ask-owner` on a mail, also the fixed line of §4.2 as the reply. In a project the hand-out cannot serve, the brief becomes a notice instead (§4.2). | The brief writer, below; `appendLedger` under the ledger lock. **Not** `recordBriefingAction`: it refuses a project the plans list does not name and an id that was ever blocked before, and its `block` starts an evaluator agent, which stays with the owner's own click in the panel. |
 | `urgent` on a brief | Hand the item out at this wake | `planAskHandoff` with every hold kept; at most 3 a day |
 | `needs-evidence` | Fetch the named source for the next call | facts reader |
-| `settled` | Record an answer for the draft that quotes the earlier answer or the default whole, with `settledBy` and `by: 'model'`; tell the session that raised it, with a fixed text that quotes it and says how to object. Only where a live session raised the question; the record follows the mail (below). | The one function that records an answer; send path |
+| `settled` | Record an answer for the draft that quotes the earlier answer or the default whole, with `settledBy` and `by: 'model'`; tell the session that raised it, with a fixed text that quotes it and says how to object. Only where a live session raised the question; nothing is recorded before that mail is known to have arrived (below). | The one function that records an answer; send path |
 | `not-settled` | Store the pair (draft, candidate); the hand-out no longer waits for it | `planAskHandoff`'s inputs |
 | `task` | Give the ticket to the worker code picked: a message to the idle session, or `orca worktree create` and `orca agent launch`. The text is built by code: the ticket's id, link and quoted title, then the model's text as a quoted block. | The assignment function, below |
 | `cause` | Code's fixed "the trunk is red" message to the session code picked, or a start of the kind "trunk", with the model's cause as a quoted block marked as a model's reading of the log. With neither a session nor a start allowed: a notice to the owner, with the cause. | send path; the assignment function; notice |
@@ -674,9 +717,9 @@ on who asks, because the three are not alike:
 
 | Who asks | Required | Otherwise |
 |---|---|---|
-| The owner's panel action | The item is open and has no answer. An earlier hold does not stand in the way: the owner's answer ends it, as today (`recordAnswer` refuses only a second answer). No hand-out, hash or session is asked for, so an item that was never handed out can be answered. | Refused with the reason, as today |
+| The owner's panel action | The item is open and has no answer. An earlier hold does not stand in the way: the owner's answer ends it, as today (`recordAnswer` refuses a second answer, an id that is neither an active blocker nor an open decision, and an action it does not know). No hand-out, hash or session is asked for, so an item that was never handed out can be answered. | Refused with the reason, as today |
 | An answer report (`answer` or `hold`) | The item is open and has no answer; the owner has not put it on hold in the panel since the hand-out; the brief has the hash it had when it was handed out; the reporting session is the one the item went to; and the proof that decision D8 asks for | A line for the owner to confirm in the panel. The owner's click is then a panel action. |
-| A settlement | The item is open, has neither an answer nor a hold and is not handed out; the candidate is what it was and is still in Mentat's record of answers (below) | The question goes to the owner with the candidate beside it |
+| A settlement | The item is open, has neither an answer nor a hold and is not handed out; the candidate is what it was: an answer that is still in Mentat's record of answers, or a standing default that is still in the project's defaults file with the sha256 the owner accepted (below) | The question goes to the owner with the candidate beside it |
 
 A sender that could be forged (spike S2) turns every report into a line for the owner to confirm.
 `LedgerEvent` gains the fields that say where an answer came from (`by`, `reportedBy`, `mailId`,
@@ -686,11 +729,18 @@ answer it writes into **Mentat's own record of answers** (the item, the sha256 o
 asked and on what proof; in the plugin's store, §6), and that record is what a later step trusts.
 
 The proof of decision D8 is taken from the session's own record, per entry where the record allows
-it: the result of a question tool names its question, so code can see that the owner answered that
-item after the hand-out. Where the record shows only a turn the owner typed, that turn must lie
-after the hand-out and before the report, and it counts for the entries of that one report; the
-panel then marks the answer as proved by the owner's presence, not by the owner's words. An entry
-with neither waits for the owner's click.
+it: the result of a question tool names its question and holds the answer, so code can see that the
+owner answered that item after the hand-out, and in which words. Where the record shows only a turn
+the owner typed, that turn must lie after the hand-out and before the report, and it counts for the
+entries of that one report; the panel then marks the answer as proved by the owner's presence, not
+by the owner's words. An entry with neither waits for the owner's click.
+
+**What a proof allows.** Recording an answer and using it are two things. Words that are shown to be
+the owner's (a panel action, a question tool's result that holds them, a report the owner confirmed)
+may be relayed to another session and may be a candidate for a settlement. An answer proved by
+presence, or recorded on a session's word under D8's fallback, is recorded and shown as such, and
+the session that reported it acts on what it heard. That is all: code does not relay it to another
+session and settles nothing with it. Either needs the owner's click on the exact text.
 
 **What may settle a question** (decision D9). A model's judgement closes a question only when all of
 these hold, and otherwise the question goes to the owner with the candidate beside it:
@@ -703,8 +753,8 @@ these hold, and otherwise the question goes to the owner with the candidate besi
   nothing in them says who wrote an entry; today the model takes them on trust. An answer a model
   settled is never a candidate, so one settlement cannot breed another, and neither is an answer
   recorded on a session's word or on the owner's presence alone;
-- if spike S5 shows that a session can write the plugin's store, Mentat's record proves nothing
-  against a session, and code settles no question: the model's `settled` is then shown to the owner
+- if spike S5 shows that a session can write the plugin's store, no record in it carries the owner's
+  authority (§6), and code settles no question: the model's `settled` is then shown to the owner
   with the candidate, and the owner's click records it;
 - it is of the same project, and its whole text was shown (a candidate longer than an evidence item
   cannot settle);
@@ -713,10 +763,12 @@ these hold, and otherwise the question goes to the owner with the candidate besi
 - the candidate has settled fewer than 3 questions before. Code cannot tell that "retry once" was
   for one use; a cap bounds what a misreading can cost;
 - a live session raised the question. It is told the earlier answer word for word, and that a mail
-  whose first line is `NOT COVERED` and the item's reference sends the question to the owner. The
-  settlement is recorded only after that mail went out (`done` or `unknown`); while it is held,
-  nothing is settled. Code reads the objection itself (rule 10 of the answer reports): the question
-  is open again under a new id, and that pair is never settled again. A question that no live
+  whose first line is `NOT COVERED` and the item's reference sends the question to the owner. **The
+  settlement is recorded only when that mail is known to have arrived** (`sent`, with its id). A
+  send that failed, and one whose outcome is `unknown`, settles nothing: the question goes to the
+  owner with the candidate beside it, since a session that never got the mail cannot object. Code
+  reads the objection itself (rule 10 of the answer reports): the question is open again under a new
+  id (the objection notice of §4.2), and that pair is never settled again. A question that no live
   session raised has nobody to object, so code does not settle it.
 
 In `cases` mode a draft with a candidate is not handed out until its `settles` case has an answer,
@@ -726,26 +778,29 @@ up before you ask" becomes. In `prompt` mode the hand-out stays as it is today: 
 earlier answer and tells the supervisor to sort it out, and a standing default holds nothing.
 
 **One answer for several questions.** When a brief `covers` other items of its group, code writes
-the list into the brief and shows it wherever the question is asked: in the panel ("this answer also
-releases …") and, as a line of code's own, in the hand-out text of that item. The hand-out's hash
-covers the list. An answer releases the listed items only when it was given where the list was
-shown: a report on a hand-out whose recorded hash includes it, or a panel action on a view that
-named it (the request carries what was shown, as the driver's owner actions do). Otherwise it is
-recorded for the one item. Each listed item is looked at again under the ledger lock when the answer
-is written: still open, still in that group. While that brief is open, a listed item counts as
-having a brief (§4.2), so no second brief is asked for it. A shared pull request or ticket alone
-never makes a group answer: it needs the model's `covers`, code's check that the items share the
-reference, and the owner having seen the list.
+the list into the brief and shows it in the panel ("this answer also releases …"). **An answer
+releases the listed items only by the owner's own action in the panel**, on a view that named the
+list (the request carries what was shown, as the driver's owner actions do). The hand-out text names
+the list too, as a line of code's own, so that the asking session can tell the owner; that releases
+nothing. An answer that came as a report is recorded for the one item it names: Mentat can show that
+it sent the list to the asking session, not that the session showed it to the owner. The panel then
+offers the listed items with that answer, for the owner's click. Each listed item is looked at again
+under the ledger lock when the answer is written: still open, still in that group. While that brief
+is open, a listed item counts as having a brief (§4.2), so no second brief is asked for it. A shared
+pull request or ticket alone never makes a group answer: it needs the model's `covers`, code's check
+that the items share the reference, and the owner having seen the list.
 
 **The brief writer** (`src/brief-writer.ts`). No code writes the decisions file today. The writer
 reads the project's file, puts the entry in by id, checks the whole array with the reader's own
 check and only then renames it into place; if the file changed meanwhile it starts again. A file
 that cannot be read is left alone and becomes a notice. A test writes an entry beside existing ones
-and reads the file back through `readDecisionDrafts` and `planAskHandoff`. The writer records the
-hash of every brief it wrote. **In `cases` mode the hand-out takes only a draft whose hash Mentat
-recorded or the owner adopted**: `planAskHandoff` reads a draft's `terminal` and launches a
-question session with its text, so a draft that any session can write is otherwise a way to put
-text before the owner and to start an agent.
+and reads the file back through `readDecisionDrafts` and `planAskHandoff`. The writer records, in
+one write to Mentat's store, the hash of every brief it wrote and the session the item concerns. The
+hand-out, the answer relay and the driver's hold for an open owner question read the session there,
+since `terminal` is empty for a session that waits for the owner (§4.2). **In `cases` mode the
+hand-out takes only a draft whose hash Mentat recorded or the owner adopted**: `planAskHandoff`
+reads a draft's `terminal` and launches a question session with its text, so a draft that any
+session can write is otherwise a way to put text before the owner and to start an agent.
 
 **Giving work to a worker** (`src/work-assign.ts`). One function for a new worker and for an idle
 session, so that neither path skips a check: it reserves the subject in Mentat's record of
@@ -767,8 +822,11 @@ agent installed on that host; a new ticket's worker is not started while that re
 red.
 
 The `owner` kind is built first (step 3.4), for one target, a session that exists, and it is live
-with `cases` mode (step 3.8): its text is the owner's and its guards are those of a send. The other
-kinds, and a new worker for any kind, come with step 4.1 in shadow and act from step 4.9.
+with `cases` mode (step 3.8). Its text is the owner's, and its guards are those of a `message`, the
+owner-only test among them: a task is new work, and it is not delivered into a session that waits
+for the owner or for which that is unknown. Such a task is shown to the owner, who names another
+target. The other kinds, and a new worker for any kind, come with step 4.1 in shadow and act from
+step 4.9.
 
 **The envelope.** Every text a model wrote goes out inside a fixed text of code's, modelled on
 `supervisorTaskMail`. It says that a model wrote the quoted lines and the owner has not seen them;
@@ -783,9 +841,9 @@ driver's fixed step texts.
 | Guard | `message`, `task` | `reply` |
 |---|---|---|
 | The recipient is the session the case names, live in this wake's lists and again at the second look; its host is the case's, with `--on` for a paired host | yes | yes: the mail's sender must be a live session under that handle. The `from` of a mail is a claim until spike S2 has shown that one session cannot set another's. |
-| Not held (`holdFact`, `isPausedAsWorker`), not in a paused or excluded project, not a supervisor, question or briefing session, not a coordinator's worker; and, for text a model wrote, not in an owner-only state. Code's own fixed lines (the acknowledgement of §4.2, the answer relay) hold no model text and pass that last test. | yes | yes |
+| Not held (`holdFact`, `isPausedAsWorker`), not in a paused or excluded project, not a supervisor, question or briefing session, not a coordinator's worker; and, for text a model wrote and for an owner's task, known not to be in an owner-only state. Code's own fixed lines (the acknowledgement of §4.2, the answer relay) hold no model text and pass that last test. | yes | yes |
 | `holds` is known | yes | yes |
-| What holds a nudge back, without the observed test: reachable, idle, no prompt open, no unsent text of the owner's, no earlier act unconfirmed, the last message read whole. `heldGuards` itself starts with the observed test and would refuse every session outside the driven projects, so the supervisor side gets a function of its own built from the same findings. Its facts come from the driver's last pass where there is one. The driver reads the local host only, and nothing while it is off, so step 3.3 gives its readers a host and lets the supervisor side read them for one session at the second look. While they cannot be read for a host, a `message` to a session there is refused and its case goes to the owner. | yes | no: the session wrote first |
+| What holds a nudge back, without the observed test: reachable, idle, no prompt open, no unsent text of the owner's, no earlier act unconfirmed, the last message read whole. `heldGuards` itself starts with the observed test and would refuse every session outside the driven projects, so the supervisor side gets a function of its own built from the same findings. Its facts come from the driver's last pass where there is one. The driver reads the local host only, and nothing while it is off, so step 3.3 gives the rest of its readers a host (the prompt read has one from step 0.4) and lets the supervisor side read them for one session at the second look. While they cannot be read for a host, a `message` to a session there is refused and its case goes to the owner. | yes | no: the session wrote first |
 | The driver has no step due for that session | yes | no |
 | Observed by the driver | allowed, by decision D1. The driver's judgement of such a session is used only to take an option away. | allowed (D11) |
 | A chat session | only while `driverDriveChats` is on: whether chats are sent work unasked is the owner's setting | allowed: the session wrote first |
@@ -801,7 +859,8 @@ a send that may have arrived is `unknown`, counts against every cap and is not r
 puts a supervisor send behind a driver send today: the lock on the driver's folder lets every caller
 of the same process in, the driver service lets one pass run at a time and runs an owner's action at
 once beside it, and with `driverMode` `off` there is no pass at all. **So a queue for outgoing mail
-is built** (step 3.3). Every send to a session, the driver's and the supervisor side's, takes its
+is built** (step 3.3, or step 7.3 or 7.4 where one of them comes first). Every send to a session,
+the driver's and the supervisor side's, takes its
 turn in it and makes its second look inside that turn, where it reads both delivery records, so that
 a message the other side sent a moment ago is seen. An owner's action in the panel is no send and
 does not wait in the queue: it runs at once, as today. The queue belongs to the worker and runs
@@ -809,38 +868,56 @@ whatever `driverMode` is, `off` included: the supervisor side's sends do not dep
 being allowed to act. A send to a paired host uses `--on` and a reply uses
 `orca orchestration reply`; the driver's own send knows neither today.
 
+Every mail of code's that asks a session to do or to answer something goes out as `--type question`,
+as the driver's nudges and the hand-out do today, and never as `status`, which asks for no answer
+(defect 12). Where the recipient is a chat session and the owner has switched it on, code's own
+fixed texts take the direct route of §4.11 in place of mail. A model's text never does.
+
 **One runner.** Only a wake takes in answers and runs acts. The job's end does nothing but ask the
 clock for a wake now. Each model call carries a generation that `checks.json` holds; output of
-another generation is thrown away. The raw output of a call is kept in the private folder until its
-check is closed, and no longer. Pending acts are a file in the supervisor folder, changed in one
-synchronous step; the plugin's store is asynchronous and cannot give that. Tests run a job's end
-against a wake that has just begun, and a worker that is replaced during a call.
+another generation is thrown away. Pending operations are a file in the supervisor folder, changed
+in one synchronous step; the plugin's store is asynchronous and cannot give that. Tests run a job's
+end against a wake that has just begun, and a worker that is replaced during a call.
 
 **The order of work**, so that a crash loses nothing and repeats nothing:
 
-1. plan the acts from the accepted answers and store them as pending. An act's id is its check's
-   number and its case key, so storing one twice stores it once;
-2. close the check (§4.8);
+1. read the output against the request, which the wake still holds in memory, and plan the
+   operations of the accepted answers. One answer can need several: an `ask-owner` on a mail is a
+   brief and a reply, a settlement is a mail and then a record. Each operation has an id of its own
+   (the check's number, the case key and the operation's kind) and names the operation it waits for,
+   if any;
+2. write the pending file once: the planned operations and, with them, the check's number as taken
+   in. Then bring `cases.json` and `checks.json` to that state (the new states of the check's cases,
+   the check as closed, §4.8). A wake that finds a check taken in and those two files behind
+   finishes this step first;
 3. store the accepted answers and the refusals, for the panel and the self-review;
-4. for each pending act: mark it `started`, read the facts its guards use again, decide again, act
-   only on the same decision, write the outcome. Marking it `started` is the claim and the `intent`
-   in one write, with the time and the wake that took it, so there is no claimed act without an
-   intent.
+4. for each pending operation whose predecessor is done: mark it `started`, read the facts its
+   guards use again, decide again, act only on the same decision, write the outcome. Marking it
+   `started` is the claim and the `intent` in one write, with the time and the wake that took it, so
+   there is no claimed operation without an intent.
 
-Every state between these steps has one way on. A wake that finds a check with output and not closed
-takes the output in again: the same output gives the same answers and the same act ids, so nothing
-is planned twice. A check that is closed and has no results file is shown as such, and nothing
-depends on that file. An act found `started` with no outcome was cut off: a local write is done
-again, and a send is `unknown`. Nothing is ever planned from `results/`: stored answers are for
-reading (§9).
+**Output is never read twice.** The request is not stored (§4.4), so output cannot be checked again
+after a restart, and a model's raw output is not kept on disk: it may quote the ends of messages
+that the driver's rule keeps in memory only. A worker that stops between the end of a call and the
+write of step 2 has lost that output. The wake that finds the check open with no call running closes
+it as failed, counts nothing against its cases and sets them back to `open`. Nothing of it was
+executed. From step 2 on, everything a wake needs is in the pending file.
+
+Every state after step 2 has one way on. A check that is closed and has no results file is shown as
+such, and nothing depends on that file. An operation found `started` with no outcome was cut off: a
+local write is done again, and a send is `unknown`. An operation that waits for one whose outcome is
+`failed` or `unknown` is not run, and its case goes to the owner; a settlement whose mail is not
+known to have arrived is the example. Nothing is ever planned from `results/`: stored answers are
+for reading (§9).
 
 A local write (an answer, a hold, a brief) is keyed by its item and is safe to do twice: the answer
 function refuses a second answer and the brief writer replaces by id. It is tried again until it is
-done and is never dropped. The `block` of a question is not an act of a check: the hand-out writes
-it with its own record (§4.3) and skips it when the item has an open one. A send is not repeated. A
-pending send older than 60 minutes is dropped and its case is open again. Every act is a line in
+done and is never dropped. The `block` of a question is not an operation of a check: the hand-out
+writes it with its own record (§4.3) and skips it when the item has an open one. A send is not
+repeated. A pending send that was not started within 60 minutes is dropped and its case is open
+again; one that was started has an outcome, `unknown` at the least. Every operation is a line in
 `<stateDir>/supervisor/journal.jsonl` with result `done`, `would`, `held`, `failed` or `unknown`. In
-shadow (§8) every act is `would`.
+shadow (§8) every operation is `would`.
 
 Not in the table, and so not done by code or model under this plan: approving or merging a pull
 request, pushing, removing a worktree or a branch, closing a session, closing a ticket, changing a
@@ -925,23 +1002,35 @@ reaches it through the approved guidance (§4.9), which code bounds and records.
 **`session`** (step 3.10; by decision D3 both callers are built). The model thinks in an agent
 session with tools. That session is neither the supervisor of `prompt` mode nor the mailbox:
 
-- **Its life.** Mentat launches it itself, in the supervisor home, with the frame as its prompt, and
-  records its handle as the thinking session. A job starts one when none is recorded or the recorded
-  one is gone, and replaces one that failed to answer two calls in a row; the old handle is retired.
-  Its context is the agent tool's to manage: each of the three compacts by itself (§4.10), so no
-  `/compact` is decided for it.
+- **Its life.** Mentat launches it itself, with the frame as its prompt, in a folder of its own that
+  Mentat makes and registers with Orca the way it registers the supervisor home. It is not the
+  supervisor home: question sessions run there, and whatever is registered for that folder would be
+  theirs as well. There is one thinking session for each project and one for the calls that see more
+  than one project (§4.4), and a request goes only to the session of its own project. A call sees
+  one project because text from one must not shape a reply for another, and a session's context
+  carries text as a request does. A job starts a session when a call for that project is due and
+  none is recorded or the recorded one is gone, and replaces one that failed to answer two calls in
+  a row. The old handle is retired: it stays recorded, is never mailed again, and is listed in the
+  panel for the owner to close, since Mentat closes no session. A switch to `prompt` mode, or back
+  to the headless caller, retires them all. The context is the agent tool's to manage: each of the
+  three compacts by itself (§4.10), so no `/compact` is decided for it.
 - **Its mail.** It gets requests and nothing else. Mail and answer reports go to the mailbox, as
-  with the headless caller, and code reads them there, so no mail is dealt with twice. The thinking
+  with the headless caller, and code reads them there, so no mail is dealt with twice. A thinking
   session's handle is never the sender, is never picked as the supervisor and is told to no session.
+  It is never the subject of a case and never gets a nudge: the driver's list of protected sessions
+  gains it and the mailbox (step 3.10).
 - **One call at a time.** A request is mailed to it only while Orca lists it as idle, and the next
   one only after its answer came or its time limit passed. A session that is in a turn when a call
   is due makes that call wait within the limit and then fail, which the backoff of §4.8 handles.
-- **The answer** comes back through a tool on a stdio MCP server of its own, registered only in the
-  supervisor home's settings and not in the server every agent session gets. The tool does one
-  thing: it writes the raw answer into a private folder. The worker runs `readAnswers`, so the
-  server needs none of the worker's modules and can follow the rules of the `pr-review-*.ts` files.
-  The nonce is used once and expires with the check; it keeps a late answer out and is not
-  authentication, since mail can be read by other sessions.
+- **The answer** comes back through a tool on a stdio MCP server of its own, registered only for the
+  thinking folder, in the form the chosen agent tool reads for a folder, and not in the server every
+  agent session gets. The session caller can be chosen only for an agent tool for which Mentat can
+  write that registration. Today that is Claude Code, and another tool is refused with that reason.
+  The tool does one thing: it writes the raw answer into a private folder. The worker runs
+  `readAnswers`, so the server needs none of the worker's modules and can follow the rules of the
+  `pr-review-*.ts` files. The nonce is used once and expires with the check; it keeps a late answer
+  out and is not authentication, since mail can be read by other sessions. Whoever sends an answer,
+  it is a model's output and is checked like one.
 - **When it may be chosen.** The conditions of §4.8 hold for it as for the headless caller: a
   mailbox in one of the two forms, and no `prompt`-mode supervisor connected. Choosing it, by any
   route, runs those checks and launches the thinking session; while they fail, the caller in force
@@ -990,9 +1079,11 @@ a headless one that passed its containment test or the `session` caller under it
 - *To `cases`:* refused while an agent session is connected as the supervisor: it has the mail
   rights of `prompt` mode and a prompt that tells it to record answers, so it would act beside code.
   The owner closes it; Mentat closes no session. Then an open check is marked superseded, and code's
-  counter starts at the larger of `requested` and `completed`. **Mail older than the switch is
-  recorded as dealt with, except what may be an answer nobody recorded.** Mail from a session with
-  an unresolved hand-out, sent after that hand-out, is taken in as an answer report, for every
+  counter starts at the larger of `requested` and `completed`. The hand-out record is brought up to
+  date from the ledger's `sent` events first: in `prompt` mode the supervisor hands out urgent items
+  itself, up to the moment of the switch, and writes only the ledger. **Mail older than the switch
+  is recorded as dealt with, except what may be an answer nobody recorded.** Mail from a session
+  with an unresolved hand-out, sent after that hand-out, is taken in as an answer report, for every
   handle the hand-out record names, older supervisor handles among them; and mail that names an open
   handed-out item whose recipient is not known goes to the unmatched-report notice. The panel shows
   how many were set aside and how many were kept, so that a week of mail the supervisor already
@@ -1004,23 +1095,35 @@ a headless one that passed its containment test or the `session` caller under it
   sends are dropped, each as a journal line, since the supervisor's own survey will find those
   sessions again; code's counter is written to the `requested` and the `completed` file, the open
   check and its re-send count in the wake state are cleared, and the counter is the floor from then
-  on. A mailbox session's handle is recorded as one and is never picked as the supervisor.
+  on. A mailbox session's handle is recorded as one and is never picked as the supervisor, and
+  thinking sessions are retired (§4.7).
 - **What the owner put in is never dropped by a switch**: a task the owner sent that is not yet
   delivered goes the way of the mode it lands in (in `prompt` mode, the task mail of today), and
   the panel lists what was carried over.
 
-**The mode in force is not the setting.** It is a value in `checks.json`, and only the switch
-procedure changes it. A setting can change by three routes: the panel, `mentat.setSetting`
-(`changeSetting` in the worker), and Orca's own settings screen or a webview's `orca.settings.set`,
-which reach the worker only as `takeUpSettings`. So the procedure hangs on `takeUpSettings`, which
-runs for all three. When the stored `supervisorMode` differs from the mode in force it runs the
-switch; when the switch is refused the mode in force stays, the owner is told why, and the panel
-shows both values. The same place raises the notice for a starred setting (§4.2), by comparing each
-with the value last seen, which is kept in Mentat's store, so that a change made in Orca's settings
-screen is told as well. `supervisorCaller` goes the same way: the caller in force changes only when
-the checks of §4.7 pass. `supervisorCallerAgent` must be an id of the caller table, and
-`supervisorCallerModel` must fit the pattern `src/launch.ts` uses for a model id, which cannot begin
-with `-`.
+**The mode in force is not the setting, and not a file.** It is a value the worker holds in memory,
+and only the switch procedure changes it. `checks.json` shows it and proves nothing, since sessions
+can write the state folder. At every start, and again before the first model call of every wake, the
+worker looks at the conditions of the mode and the caller that the settings name: no agent session
+connected as the supervisor, a mailbox in one of the two forms of §4.7, a caller that passes its
+test. While one fails in `cases` mode, no model is called and no act of a check runs: the wake is
+skipped with a warning that names the condition, and the hand-out of the owner's questions and the
+notices go on. The worker does not fall back to `prompt` mode by itself, which would start mailing
+checks to a session the owner did not choose.
+
+A setting can change by three routes: the panel, `mentat.setSetting` (`changeSetting` in the
+worker), and Orca's own settings screen or a webview's `orca.settings.set`, which reach the worker
+only as `takeUpSettings`. So the procedure hangs on `takeUpSettings`, which runs for all three, one
+run at a time: a second change waits for the first, so that two runs cannot both find no thinking
+session and launch two. When the stored `supervisorMode` differs from the mode in force it runs the
+switch. **A switch that is refused is undone in the settings**: the worker writes the value in force
+back and tells the owner why, so that nothing stays stored that a later, unrelated change of
+settings could carry out. The same place raises the notice for a starred setting (§4.2), by
+comparing each with the value last seen, which is kept in Mentat's store, so that a change made in
+Orca's settings screen is told as well. `supervisorCaller` goes the same way: the caller in force
+changes only when the checks of §4.7 pass. `supervisorCallerAgent` must be an id of the caller
+table, and `supervisorCallerModel` must fit the pattern `src/launch.ts` uses for a model id, which
+cannot begin with `-`.
 
 Both directions are tested with a check open, with a late write to `completed` after the switch
 back, and after two switches and a restart.
@@ -1083,14 +1186,16 @@ do is shorten the time a session stands still: today a session stops after each 
    the criteria, the way the nudge templates quote data. It names only steps the session may take
    itself (commit, push, open the pull request, get CI green, mark it ready), never the merge and
    nothing that a criterion leaves to the owner. It says to ask the owner in the session and stop
-   when the owner is needed. It carries a bound in its own words (a number of turns), which is the
-   documented way to bound a goal in Claude Code. It is at most 4,000 characters, the limit the
-   tools' documentation gives. The line goes only to an agent tool the owner named in
-   `workerGoalAgents` (empty by default), and a tool can be named only after spike S6 has shown, for
-   that tool, that a launch prompt that begins with the command sets the goal, and that the goal has
-   a bound that Mentat can state or that the owner has set in the tool. No goal line goes to a
-   question session, the mailbox, a thinking session or the briefing agent: each of those has to
-   stop when its one job is done.
+   when the owner is needed. It is at most 4,000 characters, the limit the tools' documentation
+   gives. **A bound written into the goal is advice to a model and no limit**, and a session in goal
+   turns is `working` to the driver, which counts no stall for a working session. So the line goes
+   only to an agent tool the owner named in `workerGoalAgents` (empty by default), and a tool can be
+   named only after spike S6 has shown, for that tool, that a launch prompt that begins with the
+   command sets the goal and that the tool itself ends a goal at a limit the owner has set in the
+   tool (Codex has a token budget for one). Beside that, step 7.2 adds a rule of code's for every
+   session that was given a goal line: working for `noProgressHours` with the same tip and the same
+   tree is a notice to the owner. No goal line goes to a question session, the mailbox, a thinking
+   session or the briefing agent: each of those has to stop when its one job is done.
 3. *A turn-end hook that hands over the driver's next step* (decision D20, step 7.3). This is the
    one feature that fits "facts decide" wholly, because code and not a model decides that the
    session goes on. Its rules are below.
@@ -1111,37 +1216,114 @@ no keys).
 which Mentat already installs in each tool from a stable copy, carries one:
 
 - **What it is.** A small script that follows the rules of the `pr-review-*.ts` files (Node's own
-  modules only). It asks the worker one question, "is a step due for this session", naming the
-  session by the id Orca gave it in its environment, through a handler that answers only the command
-  line (`callerProblem`, as for `mentat.setSetting`). With a step due it tells the tool to go on,
-  with the driver's fixed nudge text for that step; otherwise it lets the session stop.
-- **Who decides.** `decideSession`, as in a pass, on facts read at that moment: the tree and the
-  branch on the spot, the session's words through the driver's own readers as at a second look, the
-  forge facts of the last pass under the rules for a part that was not read. What the hook's input
-  says of the last message is not used. Every rule of a nudge holds. The driver is in `act` mode and
-  the project is one it acts in (`isObserved`). The step's rule is in `NUDGE_RULES` and not switched
-  off. No merge is asked for while `driverNudgeMerge` is off. A session that is held, is in an
-  owner-only state, or whose words ask the owner something or wait for the owner (the newest of the
-  agent's last four messages that does, by `decidingMessage`) gets no step, and so does one whose
-  last message cannot be read whole. Of the guards only the two that wait for idle time fall away,
-  since the turn has just ended. The handler writes an `intent`, decides again and answers only on
-  the same decision, under the driver's lock, as an owner action does.
-- **It is a nudge in every count.** An answer with a step is entered in the driver's delivery record
-  and counts against the daily and the hourly cap. Mentat cannot see whether the tool acted on it,
-  so it counts as sent. At most three such answers in a row go to one session while the facts of its
-  work stay the same; after that the answer is "no step", and the ordinary pass and its stall rules
-  take over.
+  modules only). It asks the worker one question, "is a step due for this session", through a
+  handler that answers only the command line (`callerProblem`, as for `mentat.setSetting`). With a
+  step due it tells the tool to go on, with the driver's fixed nudge text for that step; otherwise
+  it lets the session stop.
+- **Whose turn ended.** The script answers only for the tool's own top-level session. An agent
+  process that a session starts (a reviewer of the review tool, a nested headless run) inherits the
+  session's environment and would otherwise ask in its parent's name. So the script checks what the
+  hook's input says of the session against what Orca knows of it, and Mentat's own starts of an
+  agent tool (the review tool, the model call, the plugin installer) take Orca's session variables
+  out of the child's environment. Whether the hook's input allows that check is part of spike S6; a
+  tool for which it does not gets no hook.
+- **Who decides.** `decideSession`, through the second look that a pass makes before every act
+  (`src/driver-pass-look.ts`): the tree, the branch, the session's words through the driver's own
+  readers, and the forge facts read again for every rule that needs them. Nothing of the last pass
+  stands in for a read, beyond what a pass itself may remember. What the hook's input says of the
+  last message is not used. If the reads do not end within the hook's time limit, the answer is "no
+  step". Every rule of a nudge holds. The driver is in `act` mode and the project is one it acts in
+  (`isObserved`). The step's rule is in `NUDGE_RULES` and not switched off. No merge is asked for
+  while `driverNudgeMerge` is off. A session that is held, is in an owner-only state, or whose words
+  ask the owner something or wait for the owner (the newest of the agent's last four messages that
+  does, by `decidingMessage`) gets no step, and so does one whose last message cannot be read whole.
+- **Which guards fall away.** Two, by their ids: `idle-time` and `not-idle`, since the turn has just
+  ended. Whether Orca still lists the session as working while its hook runs is part of spike S6; if
+  it does, the hook's call counts as the end of the turn only where the check of the session above
+  has passed. Every other guard holds, `renudge-time` and the budget for one step on unchanged facts
+  among them. So the hook hands over a step that was not asked for yet: the next one after the
+  session's own progress. A step the session was already asked for and did not take is left to the
+  ordinary pass.
+- **One at a time.** The handler takes its turn in the queue for outgoing mail (§4.6) and makes its
+  second look inside that turn, so that a pass and a hook answer cannot both hand one step to a
+  session, and a pass never finds the handler's `intent` half-way and takes it for a send that was
+  cut off. The driver's lock does not give that: it lets every caller of the same process in. Step
+  7.3 therefore needs the queue, and builds it if no earlier step has.
+- **How it counts.** There is at most one answer for one ended turn of a session, told by the id of
+  the last message Orca lists. An answer with a step is entered as `handed` in a record of its own
+  beside the driver's delivery record, which an older version of the plugin must still be able to
+  read. It counts against an hourly cap of its own of the same size as the mail's, so
+  that neither route can use up the other's. It never counts towards the state `blocked` for nudges
+  that brought no change, and it never becomes the hold for a message that may have arrived. A later
+  pass settles it: a newer turn of the session means the step was taken up, and it then counts as
+  that step's nudge; a session still idle on the same message means it was not, and the pass decides
+  as if nothing had been handed over.
 - **It fails towards today's behaviour.** No answer within the hook's time limit, a worker that is
-  not running, an answer the script does not understand, a hook the tool does not trust: the session
-  stops, and the next pass mails the nudge as it does now.
+  not running, an answer the script does not understand, a hook the tool does not trust or
+  overrules: the session stops, and the next pass mails the nudge after `driverIdleMinutes`, as it
+  does now.
 - **It costs nothing while it is off.** The switch is `driverTurnEndNudge`, off by default. The
-  script reads it from a file Mentat writes beside it, and ends at once when it is off or when it
-  does not run inside an Orca session. The hook's own file never changes with the switch, because
-  Codex skips a hook that changed until it is trusted again. Mentat never passes a flag that skips a
-  tool's trust in hooks.
-- **What it is not.** It sends no keys, answers no prompt and sets no goal. It is the driver's third
-  outward act beside a mail and a gate command; `AGENTS.md` says the driver has two, and step 7.3
+  script reads it from a file in the driver's own folder under the state folder, whose path is an
+  argument of the hook's command. Mentat generates that command into its copy of the plugin, as it
+  generates the MCP entry with its `--config`. The file is not in the copied tree, so a change of
+  the switch changes neither the tree's hash nor the hook's own file (Codex skips a hook that
+  changed until it is trusted again), and a tool that runs the plugin from a cache of its own finds
+  it all the same. The script ends at once when the switch is off or when it does not run inside an
+  Orca session. Mentat never passes a flag that skips a tool's trust in hooks.
+- **What it is not.** It sends no keys, answers no prompt and sets no goal. It is an outward act of
+  the driver beside a mail and a gate command; `AGENTS.md` says the driver has two, and step 7.3
   rewords that sentence in the same pull request.
+
+### 4.11 How text reaches a session
+
+Sessions often read the supervisor's mail and then do nothing with it. Defect 12 has the numbers:
+the mail arrives within a second and is read, and nine in ten of the supervisor's own mails are of
+the type that asks for no answer. There are three ways to put text before a session, and they differ
+in what the session takes it for:
+
+| Route | Command | What the session sees | Proof of delivery |
+|---|---|---|---|
+| Mail | `orca orchestration send` | A chat gets the mail as a message of its own. A terminal gets a note that names a `check` command and has to run it. Either way it is mail from another agent, with a type. | A receipt that it was stored, and `read` once a check took it |
+| A message in a chat | `orca agent send <session id> <text>` | The text, as a person's message would arrive. Queued behind a turn that is running. Terminal sessions are refused. | `orca agent wait` says how the turn that took it ended; a lost reply is asked for again with `--retry-request`, which never sends twice |
+| Typing into a terminal | `orca terminal send --text … --enter` | The text in the session's input, submitted with whatever stood there | Whether a turn started, for as long as `--wait-submit` watches |
+
+What the plan does with them (decisions D22 and D23):
+
+1. *Mail that asks for something has a type that says so.* Code's own sends already do: `question`
+   for a nudge and a hand-out, `dispatch` for a check and a task. In `cases` mode every send is
+   code's (§4.6). In `prompt` mode the model sends, so the built-in prompt names the types in one
+   line, as a reminder, and the wake log shows how many mails the supervisor sent since the last
+   check and of which type, counted by code (step 1.3).
+2. *Code's own texts may go straight into a chat* (step 7.4), behind the setting
+   `directChatDelivery`, which is off by default. It applies to texts that code built and to the
+   owner's own words: the driver's nudges, the relay of the owner's answer, the notice of a
+   settlement, and an owner's task. Every guard of a send holds, and the message takes its turn in
+   the queue for outgoing mail. `--now`, which steers a turn that is running, is never passed. A
+   chat is sent to only while `driverDriveChats` is on, as with mail.
+3. *A model's text stays mail* (D23). A `message`, a `reply`, a `task`, a `cause` and the hand-out
+   of a question, whose brief is a model's prose, go out as mail, in the envelope where one applies,
+   whatever the setting. What arrives where the owner's turns arrive is never a model's.
+4. *Nothing is typed into a terminal.* `orca terminal send` to another agent's session is not used
+   by any path: it would submit the owner's unsent text with its own, Orca's guide forbids it, and
+   the driver's rule that it sends no keys stays.
+
+**It must never be taken for the owner's turn.** A message put into a chat stands in the
+conversation where the owner's messages stand. Three things keep it apart:
+
+- its first line is fixed and says so: that the message is from the Mentat plugin, under which rule,
+  and that the owner did not type it;
+- Mentat records every such send (the session, Orca's request id, the sha256 of the text) in a
+  record of its own, beside the driver's delivery record, before it sends;
+- every reader of a conversation looks that record up. The proof of the owner's turn that decision
+  D8 asks for does not count an entry of Mentat's. The driver's readers, for which an entry of the
+  owner's ends the window of the last four messages and answers an open question, treat an entry of
+  Mentat's as a message that was delivered and nothing more. An entry is Mentat's by the record,
+  never by its first line alone, which a session could write.
+
+How an entry sent this way looks in `orca agent read`, and whether it can be matched to the request
+id, is spike S7; without that match there is no direct route. The outcome of `orca agent wait` is
+the outcome of the delivery: `done` with success is `sent`; `refused` and `fenced` are `failed`;
+`timed_out` and `unproven` are `unknown`, count as sent and are not repeated, as for mail.
 
 ## 5. Every rule in prose today, and where it goes
 
@@ -1286,33 +1468,38 @@ and model calls stay outside it.
 |---|---|
 | `snapshot.json` | The facts at the last completed check, without session or mail text |
 | `cases.json` | Each case: key, state, first seen, last five `changeKey`s, last decision, attempts, times asked, rest until |
-| `checks.json` | The mode and the caller in force, the counters, the generation and outcome of each check in `cases` mode, the backoff |
-| `calls/<check>.out` | The raw output of a model call, kept until its check is closed |
-| `pending.json` | Planned acts, each with its id (check and case key), its state (`planned`, `started`) and its outcome |
+| `checks.json` | The mode and the caller in force (shown, not trusted: §4.8), the counters, the generation and outcome of each check in `cases` mode, the backoff |
+| `pending.json` | Planned operations, each with its id (check, case key and kind), the operation it waits for, its state (`planned`, `started`) and its outcome; and which checks were taken in |
 | `results/<check>.json` | The accepted answers and the refusals of one check; the request's hash, case keys and evidence ids |
 | `sends.json` | The supervisor side's sends of the last day: recipient, thread, kind, result |
 | `journal.jsonl` | One line per wake's need, per answer and per act; rotated at 5 MiB |
 
 In the plugin's own store (`orca.storage`, where the briefing agent's handles and counts already
-live), written through one queue: the hand-out record, the hashes of the briefs Mentat wrote, the
-record of assignments, the owner's tasks, the mail cut-offs with the ids of mail dealt with and the
-list of open mail, the handles used as supervisor, Mentat's record of answers, the standing defaults
-the owner accepted, and the last seen value of each starred setting. These are the records an act
-takes its authority from, and they are kept out of a folder that sessions are told about. Whether a
-session can write that store all the same is spike S5; until it is known, nothing in the store
-counts as protected from a session.
+live), written through one queue: the hand-out record, the hashes of the briefs Mentat wrote with
+the session each one concerns, the record of assignments, the owner's tasks, the mail cut-offs with
+the ids of mail dealt with and the list of open mail, the handles used as supervisor, as mailbox and
+as thinking sessions, Mentat's record of answers, the standing defaults the owner accepted, and the
+last seen value of each starred setting. These are the records an act takes its authority from, and
+they are kept out of a folder that sessions are told about. Whether a session can write that store
+all the same is spike S5, and until it is known nothing in the store counts as protected from a
+session. **If a session can write it, no stored record carries the owner's authority by itself**,
+and each act that would rest on one waits for the owner's click instead: no question is settled, no
+answer is recorded from a report, no answer is relayed, and an owner's task is delivered only by the
+handler of the owner's own Send, from the text that click showed. A task that could not be delivered
+then is listed for the owner to send again and is never delivered from the store.
 
 Orca caps a plugin's store at 5 MB, and the briefing agent's record is already pruned for that
 reason. Every record here has a bound. Mail ids are kept per handle as a cut-off plus the ids of
-newer mail that has an outcome (at most 2,000; when that is full the owner is told, and mail is
-still read). The cut-off moves only over mail with an outcome, so open mail is never behind it. Open
-mail is kept until it has an outcome: an answer report for as long as its item is open, other mail
-for 30 days, after which it counts as skipped mail and is shown as such. Hand-outs with an outcome
-go after 30 days; unresolved ones are kept (at most 500, and the oldest beyond that is a notice to
-the owner). An assignment goes 30 days after its subject closed, a delivered owner task after 30
-days. The record of answers keeps an entry for as long as it can settle anything (at most 2,000; the
-oldest then stop being candidates). A write to the store that fails stops the act it belongs to and
-warns the owner.
+newer mail that has an outcome, at most 2,000. When that list is full, no further mail of that
+handle is taken in until the cut-off has moved, and the owner is told: reading on would bring back,
+as new, mail that was already answered. The cut-off moves only over mail with an outcome, so open
+mail is never behind it. Open mail is kept until it has an outcome: an answer report for as long as
+its item is open, other mail for 30 days, after which it counts as skipped mail and is shown as
+such. Hand-outs with an outcome go after 30 days; unresolved ones are kept (at most 500, and the
+oldest beyond that is a notice to the owner). An assignment goes 30 days after its subject closed, a
+delivered owner task after 30 days. The record of answers keeps an entry for as long as it can
+settle anything (at most 2,000; the oldest then stop being candidates). A write to the store that
+fails stops the act it belongs to and warns the owner.
 
 **Settings** (`orca-plugin.json`), each validated in one place (`src/supervisor-settings.ts`) and
 reachable from the command line through `mentat.setSetting` with that validator (`ruleProblem`).
@@ -1347,6 +1534,7 @@ timer.
 | `driverStacks` | boolean | false | The driver waits for a parent pull request (step 4.4; a `driver*` setting, validated in `src/driver-settings.ts`) |
 | `workerGoalAgents` * | text | empty | Agent tools whose new workers get a goal line (D19, step 7.2); only a tool that passed spike S6 can be named |
 | `driverTurnEndNudge` * | boolean | false | The driver answers a session's turn-end hook with a step that is due (D20, step 7.3; a `driver*` setting, validated in `src/driver-settings.ts`) |
+| `directChatDelivery` * | boolean | false | Code's own texts to a chat session go straight into the chat in place of mail (D22, step 7.4, §4.11); a model's text never does (D23) |
 
 **Panel**, Supervisor tab, built as HTML strings by pure modules like the Driver tab:
 
@@ -1382,9 +1570,9 @@ the conventions of `AGENTS.md` in the same pull request, not later.
 |---|---|---|
 | 0.1 | A precheck that blocks dispatch returns `warning: true` with the reason. | `src/worker.test.ts` (where the notify-once logic lives): a missing backlog report notifies once. |
 | 0.2 | The ledger and clock locks move to the Node lock, as a migration (below). | Two processes; a stale holder; an older version holding the old lock; an older clock that starts after the new one; a downgrade. |
-| 0.3 | `supervisor-facts.ts` and its types, from reads that exist, each in a form that reports failure (defect 7). `driver.escalations()` returns rows, counts and driven projects as data, or unknown with its reason; `driverNote` is built from it, text unchanged. The driver's rows for sessions it only observes are not in it (D1). `driver.ownerOnly()` gives, for every worker session, the one bit of §4.2 and its reason. | Table tests per part: known, each kind of unknown, held, observed, a repository name two repositories share. A golden test that `driverNote` did not change. An unreadable decisions file is unknown, not empty. An observed session that waits for a merge is owner-only; one whose pull request was not read is unknown, and counts as owner-only. |
-| 0.4 | New reads: supervisor mail by handle, down to its cut-off, with the list of open mail; whether a session has a prompt open, per host; open pull requests and trunk CI per pinned repository; `machine-load.ts`; the ticket index on a timer for the trackers read through Orca's CLI, with priority, position, blocked-by, "assigned to this account" and the time of each tracker's last good read; a list as long as its limit is read on, or marked incomplete. Spike S2 first. | Fakes in `src/fixtures/driver-fakes.ts` extended; a failed read is unknown; a full page is told, not taken as complete; no forge read for a project without a pin; a tracker that fails keeps its old age; an older mail that is still open is read again after a newer one was dealt with. |
-| 0.5 | The hand-out record. The intent is written before the send or the launch: the item, the brief's hash and what else the hand-out text showed (the list a brief covers), the target, the host, the session the item concerns, and for a launch its operation id. The outcome is written after it: `sent` with the mail's id or the launched session's handle and id, `failed`, or `unknown` (§4.3). A launch whose reply was lost is asked for again with `--retry-launch`, never as a new launch. Items handed out before this step are entered once from the `sent` events and the record of question sessions; one whose recipient cannot be told is marked so. The `unanswered-question` notice. | `src/worker.test.ts`: the record after a mail hand-out and after a launch; a launch that timed out and started all the same is found again, and no second session is started; a send whose record write failed is `unknown` and is not repeated; an item that is unknown for an hour is a notice; the one-time entry of old items. |
+| 0.3 | `supervisor-facts.ts` and its types, from reads that exist, each in a form that reports failure (defect 7). `driver.escalations()` returns rows, counts and driven projects as data, or unknown with its reason; `driverNote` is built from it, text unchanged. The driver's rows for sessions it only observes are not in it (D1). `driver.ownerOnly()` gives, for every worker session, the one bit of §4.2 and its reason. | Table tests per part: known, each kind of unknown, held, observed, a repository name two repositories share. A golden test that `driverNote` did not change. An unreadable decisions file is unknown, not empty. An observed session that waits for a merge is owner-only; one whose work is at the pull request and whose pull request was not read is unknown, and its case is raised without any text of a model's on offer; a session with no work item is known not to be owner-only. |
+| 0.4 | New reads: supervisor mail by handle, down to its cut-off, with the list of open mail; whether a session has a prompt open, per host (`readPermissionWaits` takes a host here; a terminal it did not look at stays unknown, and a chat is read by its status); open pull requests and trunk CI per pinned repository; `machine-load.ts`; the ticket index on a timer for the trackers read through Orca's CLI, with priority, position, blocked-by, "assigned to this account" and the time of each tracker's last good read; a list as long as its limit is read on, or marked incomplete. Spike S2 first. | Fakes in `src/fixtures/driver-fakes.ts` extended; a failed read is unknown; a full page is told, not taken as complete; no forge read for a project without a pin; a tracker that fails keeps its old age; an older mail that is still open is read again after a newer one was dealt with. |
+| 0.5 | The hand-out record. The intent is written before the send or the launch: the item, the brief's hash and what else the hand-out text showed (the list a brief covers), the target, the host, the session the item concerns, and for a launch the worktree with the ids of the sessions Orca lists there. The outcome is written after it: `sent` with the mail's id or the launched session's handle and id, `failed`, or `unknown` (§4.3). `OrcaCliError` keeps the operation id of a launch whose reply was lost, and such a launch is asked for again with `--retry-launch`, never as a new launch. A session that appears in that worktree while a launch is unknown is kept out of the choice of the supervisor. The record is brought up to date from the ledger's `sent` events at every wake, since in `prompt` mode the supervisor hands out urgent items itself; an item whose recipient cannot be told is marked so. The `unanswered-question` notice. | `src/worker.test.ts`: the record after a mail hand-out and after a launch; a launch that timed out with an operation id and started all the same is found again, and no second session is started; one that timed out with no id is `unknown`, starts nothing more, and the session it left behind does not stop the driver's pass; a send whose record write failed is `unknown` and is not repeated; an item that is unknown for an hour is a notice; an item the supervisor handed out between two wakes is in the record at the next. |
 | 0.6 | `supervisor-cases.ts`, `case-life.ts` and `check-need.ts` with the phase 3 kinds, computed at every wake and written to the wake log with the wake's duration; the Clock card shows the last wakes and gets a "check now" button. Nothing is skipped. The owner's tasks are an empty list until step 3.4. | Table tests for every kind, every "never a case" line and every transition; every state can be left; a clock-only change moves no `changeKey`; a worker test that a wake sends exactly what it sent before. |
 | 0.7 | "Since the last completed check": the signals of §4.3 from two snapshots, the case keys of 0.6 among them. | Table tests on two snapshots, including an unknown part on either side. |
 | 0.8 | `src/prompt-rules.ts`: one entry per sentence of every prompt text, with its exact words, where it goes (`code`, `judgement`, `format`, `data`) and its step. | The test renders each text with fixed inputs (also the texts built inside `performWake`, `digestLine` and `buildEvaluatorPrompt`), splits it into sentences and requires equality with the list, so a new or reworded sentence fails until someone classifies it. The number of `code` entries still present in a prompt may fall and never rise. |
@@ -1422,7 +1610,8 @@ window does the same for the ledger. So:
 | Step | Change | Tests |
 |---|---|---|
 | 1.1 | `decideWake` takes the need as its last step. With `checkWhenNeeded` on, a wake with no need is `skipped` with the reason `quiet`. `maxQuietMinutes` and a forced check override it. The counter never goes back (§4.8). | `src/wake.test.ts`: every order of busy, offline, open check, re-send, self-review due, compact pending and quiet; the warnings still come; a late lower number in `completed` is not taken. |
-| 1.2 | A due batch of owner questions is handed out first at every wake, before the precheck and the presence decision. A question session is started only when the handle for its report is known (defect 11). The batch's slot is used up when no due item is left failed, and an item whose outcome is unknown is not handed out again by code (§4.3, defect 10). | `src/worker.test.ts`: quiet, busy, open-check and offline wakes with a due batch; recorded once; with no sender nothing is started, nothing is recorded as sent and the slot stays open; a launch whose reply was lost gives one session, not two; a hand-out done twice writes one `block`. |
+| 1.2 | A due batch of owner questions is handed out first at every wake, before the precheck and the presence decision. A question session is started only when the handle for its report is known (defect 11). The batch's slot is used up when no due item is left failed, and an item whose outcome is unknown is not handed out again by code (§4.3, defect 10). | `src/worker.test.ts`: quiet, busy, open-check and offline wakes with a due batch; recorded once; with no sender nothing is started, nothing is recorded as sent and the slot stays open; a launch whose reply was lost is never started a second time; a hand-out done twice writes one `block`. |
+| 1.3 | The mail types (defect 12, §4.11): the built-in prompt names them in one line, as a reminder, and the wake log shows how many mails the supervisor sent since the last check and of which type, counted by code from the inbox. | The count from a fixture inbox; the size budget of the prompt still holds. |
 
 Depends on 0.6 and 0.7. The owner turns `checkWhenNeeded` on after looking at the shadow counts.
 
@@ -1443,14 +1632,14 @@ and nothing of the driver's judgement of them. Step 2.1 rewords the sentence in 
 |---|---|---|
 | 3.1 | `check-request.ts` and `check-answer.ts`. In `prompt` mode the case list is appended as "what needs you". | Golden request for one project; the budget with guidance at its limit; a refusal test for every check in §4.5; fuzzed answers never throw; an unknown field is refused; the short list of reserved steps passes the driver's nudge texts and sample ticket titles. |
 | 3.2 | `model-call.ts` and `model-invocation.ts`: the headless caller as a job, its settings, its containment test, the flags of §4.10 that give a fixed shape and deny what would ask, and the panel's lines about it. Spike S3 first. No call is made while the caller settings are empty. | Fake process: time limit, empty output, output that is not JSON, a secret in the output, a worker replaced during a call, a changed version that fails the containment test. A real call is a manual step in the pull request, as for the review tool. |
-| 3.3 | `supervisor-acts.ts`: the answer function with its second look, the brief writer, the envelope, the send path with its record and caps, the new queue for outgoing mail, which the driver's sends use as well, the journal; the provenance fields of a ledger event; `findPriorAnswers` widened (§5.2); the driver's guard readers take a host, so that the supervisor side can read them for one session. In shadow, with `supervisorShadowCalls` on: `supervisorMode` stays `prompt`, a call runs beside the check at most once an hour, every act is `would`, and shadow memory is a file of its own so that it marks nothing as dealt with. | Guard tables for `message` and `reply`; the caps; a driver send and a supervisor send to one session through the queue, in both orders; an owner's action that waits for neither; intent, second look, outcome; a crash at each step of the order of work; a brief written beside existing ones and read back through the hand-out. |
-| 3.4 | The owner's task store and the task box, with a target the owner may name; the `task-target` case for a task without one (D16); and the `owner` kind of the assignment function for one target, a session that exists: reservation, second look, delivery through the send path, outcome. Nothing is delivered before step 3.8 switches `cases` mode on. The briefing card's Send gets the same optional target, and `briefing.sendTask` takes it. In `cases` mode `briefing.sendTask` needs no supervisor handle (today it refuses without one) and writes to the store, with the same hash check, the same claim before use, the same count and the same statement of who wrote the text; the claim holds the approved text and the target, so that an undelivered task survives a switch of modes. | A task is stored once and claimed once; text with invisible characters is refused as today; a record without a matching stored hash is ignored; the `owner` kind passes its own test once and is refused for each guard. Delivery, and a task carried across a switch, are tested in step 3.8. |
+| 3.3 | `supervisor-acts.ts`: the answer function with its second look, the brief writer, the envelope, the send path with its record and caps, the queue for outgoing mail, which the driver's sends use as well (a pull request of its own, built here unless step 7.3 or 7.4 came first), the journal; the provenance fields of a ledger event; `findPriorAnswers` widened (§5.2); the driver's guard readers take a host, so that the supervisor side can read them for one session. In shadow, with `supervisorShadowCalls` on: `supervisorMode` stays `prompt`, a call runs beside the check at most once an hour, every act is `would`, and shadow memory is a file of its own so that it marks nothing as dealt with. | Guard tables for `message` and `reply`; the caps; a driver send and a supervisor send to one session through the queue, in both orders; an owner's action that waits for neither; intent, second look, outcome; a crash at each step of the order of work, the loss of a call's output among them; an answer with two operations, cut off between them; a brief written beside existing ones and read back through the hand-out. |
+| 3.4 | The owner's task store and the task box, with a target the owner may name; the `task-target` case for a task without one (D16); and the `owner` kind of the assignment function for one target, a session that exists: reservation, second look, delivery through the send path, outcome. Nothing is delivered before step 3.8 switches `cases` mode on. The briefing card's Send gets the same optional target, and `briefing.sendTask` takes it. In `cases` mode `briefing.sendTask` needs no supervisor handle (today it refuses without one) and writes to the store, with the same hash check, the same claim before use, the same count and the same statement of who wrote the text; the claim holds the approved text and the target, so that an undelivered task survives a switch of modes. | A task is stored once and claimed once; text with invisible characters is refused as today; a record without a matching stored hash is ignored; the `owner` kind passes its own test once and is refused for each guard; a task for a session that waits for the owner goes back to the owner. Delivery, and a task carried across a switch, are tested in step 3.8. |
 | 3.5 | The guidance text with its own check and approval; `checks.json`. | Approval bound to the bytes shown; too long is refused on every route; a text without placeholders is accepted as guidance and still refused as a prompt. |
-| 3.6 | Answer reports: the reference in square brackets in the hand-out texts, the cutting into entries, the hold that code reads, the `owner-answer` case, the notices for unmatched reports and unanswered questions. | A report of eight entries, longer than any evidence item, over several calls; two entries whose answers a model would swap; `Q-1` and `Q-10` in one report; one bare id in two projects; a line that starts with a list mark; an id in the middle of a line; "keep this on hold" is a hold by code, whatever the model says; an entry the model saw only in part waits for the owner; a sender that matches no hand-out; a report to an old supervisor handle. |
+| 3.6 | Answer reports: the reference in square brackets in the hand-out texts, the cutting into entries, the hold wording that waits for the owner, the `owner-answer` case, the notices for unmatched reports and unanswered questions. | A report of eight entries, longer than any evidence item, over several calls; two entries whose answers a model would swap; `Q-1` and `Q-10` in one report; one bare id in two projects; a line that starts with a list mark; an id in the middle of a line; an entry that names a second item (`For [app/Q-2] …` under `[app/Q-1]`) is recorded for neither; "keep this on hold" and "no need to keep this on hold" both wait for the owner, and no model sees them; an entry the model saw only in part waits for the owner; a sender that matches no hand-out; a report to an old supervisor handle. |
 | 3.7 | The mailbox, in the form spike S1 gives: the plain terminal, or the agent session in its own folder with the checked settings file. | The hash check; a changed settings file stops the mode; a question session in the supervisor home can still mail its report. |
-| 3.8 | `cases` mode: `decideCasesWake`; the wake starts model calls instead of mailing a check; the acts of §4.6 run except new workers, the delivery of an owner's task to a session that exists among them; Mentat's record of answers; the acceptance of a standing default in the panel; the `answer-relay` and objection notices; the list a brief covers in the hand-out text; the switch procedure in both directions, hung on `takeUpSettings`. The setting is refused until this step, the caller and the mailbox are in place. `AGENTS.md` is reworded where it says the supervisor hands out urgent items and where `askDelegationLine` is "in every check". | The scenario tests below. |
+| 3.8 | `cases` mode: `decideCasesWake`; the wake starts model calls instead of mailing a check; the acts of §4.6 run except new workers, the delivery of an owner's task to a session that exists among them; Mentat's record of answers; the acceptance of a standing default in the panel; the `answer-relay`, `waiting-for-owner` and objection notices; the session a brief concerns as a source of the driver's hold; the list a brief covers and its release by the owner's click; the conditions of the mode looked at again at every start; the switch procedure in both directions, hung on `takeUpSettings`. The setting is refused until this step, the caller and the mailbox are in place. `AGENTS.md` is reworded where it says the supervisor hands out urgent items and where `askDelegationLine` is "in every check". | The scenario tests below. |
 | 3.9 | Panel: Cases card, mode switch with shadow counts, the entries that wait for confirmation. | `panel/*.test.js` for the HTML builders. |
-| 3.10 | The `session` caller (D3: both callers are built, the headless one first): the thinking session that Mentat launches and records, its MCP server, and the checks that run when the caller is chosen (§4.7). | As for `src/pr-review-mcp.test.ts`; a second use of a nonce is refused; the thinking session is never the sender and never picked as the supervisor; one request at a time, and none while it is in a turn; choosing `session` with no mailbox is refused, and the caller in force stays `headless`. |
+| 3.10 | The `session` caller (D3: both callers are built, the headless one first): the thinking sessions that Mentat launches and records, one for each project and one for calls across projects, in a folder of their own; the MCP server registered for that folder; their handles and the mailbox's added to the driver's protected sessions; and the checks that run when the caller is chosen (§4.7). | As for `src/pr-review-mcp.test.ts`; a second use of a nonce is refused; a thinking session is never the sender, never picked as the supervisor and never nudged; a request for one project never goes to another's session; one request at a time, and none while it is in a turn; an agent tool without a folder registration is refused; choosing `session` with no mailbox is refused, and the setting goes back to `headless`; a switch to `prompt` mode retires them. |
 
 **Scenario tests** (`src/supervisor-scenarios.test.ts`), over whole wakes in simulated time with a
 fake model, Orca, ledger and forge. The table tests cannot catch faults that span several wakes:
@@ -1465,7 +1654,8 @@ fake model, Orca, ledger and forge. The table tests cannot catch faults that spa
 - a session that answers every message: the caps hold;
 - a session that has just become ready to merge, in a project the driver only observes, mails "can I
   merge now": no model text goes to it, the question reaches the owner through a question session,
-  and the owner's answer reaches the session in the owner's words;
+  and the owner's answer reaches the session in the owner's words, by code where the words are shown
+  to be the owner's and after the owner's click where they are not;
 - two mails arrive, the newer one is dealt with and the older one's model call fails: the older one
   is read again and its answer is recorded;
 - a switch to `cases` mode with an answer report in the inbox that nobody recorded: it is taken in;
@@ -1520,30 +1710,33 @@ In the order given; each needs phase 3.
 | 6.2 | A last pass over `GLOSSARY.md`, `AGENTS.md`, `README.md` and the progress table of `docs/factory-roadmap.md` for anything the steps left behind. |
 | 6.3 | A release note for owners with a prompt version of their own: which lines code now owns, taken from the rule list of 0.8. |
 
-### Phase 7: what the agent tools can do themselves
+### Phase 7: what the agent tools and Orca offer beyond mail
 
-Step 7.1 needs nothing before it. Step 7.2 needs step 4.9. Step 7.3 needs only the driver and spike
-S6; it does not wait for `cases` mode.
+Step 7.1 needs nothing before it. Step 7.2 needs step 4.9. Step 7.3 needs the driver, the queue for
+outgoing mail and spike S6; step 7.4 needs that queue and spike S7. Neither waits for `cases` mode:
+the queue is built by whichever of steps 3.3, 7.3 and 7.4 comes first, as a pull request of its own.
 
 | Step | Change | Tests |
 |---|---|---|
 | 7.1 | `src/agent-harness.ts`, pure: the table of §4.10 as data, keyed by the ids of `AGENT_PLUGIN_AGENTS`, each entry with the version it was read for. A tool or a feature that is not in it is not used. The Launch card shows, per agent tool, what the table holds and what is switched on. | The table's ids are those of the agent list; a tool that is not in it gets no goal line and no hook answer. |
-| 7.2 | The goal line (D19): `goalLine(work, tool)` with its fixed template, the setting `workerGoalAgents`, and its use where the assignment function launches a new worker. Spike S6 first; a tool that did not pass cannot be named. | Golden text per tool; never the merge, and never a criterion that is the owner's; the bound is in the text; a text over 4,000 characters is cut at a criterion, not inside one; a question session, the mailbox, a thinking session and the briefing agent get none; a tool that is not named gets none. |
-| 7.3 | The turn-end hook (D20): the script in the agent plugin for each tool that passed S6, the handler `driver.turnEnded`, the setting `driverTurnEndNudge` (off by default), the file that carries the switch to the script, and the reworded sentence in `AGENTS.md`. The agent-plugin installer installs the hook with the plugin and runs no new kind of command for it. | The handler answers only the command line; observed, held, owner-only and asked-owner sessions get no step, and neither does one whose last message is cut; no merge step while `driverNudgeMerge` is off; intent, second look, outcome; the caps count it; three answers in a row on unchanged facts, then none; with the switch off the script ends before any call; a worker that does not answer lets the session stop; the hook's file is the same with the switch on and off. |
+| 7.2 | The goal line (D19): `goalLine(work, tool)` with its fixed template, the setting `workerGoalAgents`, and its use where the assignment function launches a new worker. Spike S6 first; a tool that did not pass cannot be named. With it, the rule for a session that was given a goal line and works without its tip or tree changing (§4.10). | Golden text per tool; never the merge, and never a criterion that is the owner's; a text over 4,000 characters is cut at a criterion, not inside one; a question session, the mailbox, a thinking session and the briefing agent get none; a tool that is not named gets none; a session with a goal line that is working for `noProgressHours` on an unchanged tip is a notice. |
+| 7.3 | The turn-end hook (D20): the script in the agent plugin for each tool that passed S6, the hook's command generated into the copy with the path of the switch file, the handler `driver.turnEnded`, the result `handed` with its own hourly cap, the setting `driverTurnEndNudge` (off by default), and the reworded sentence in `AGENTS.md`. Mentat's own starts of an agent tool stop passing Orca's session variables on. The agent-plugin installer installs the hook with the plugin and runs no new kind of command for it. | The handler answers only the command line; observed, held, owner-only and asked-owner sessions get no step, and neither does one whose last message is cut; no merge step while `driverNudgeMerge` is off; the forge is read again, and a slow read gives no step; a step already asked for on these facts is not handed over; one answer for one ended turn; a pass and a hook answer through the queue, in both orders; a `handed` answer the session did not take holds no mail back, and one it took counts as the nudge; calls in another session's name do not use up the mail's cap and block no session; a nested agent process gets no step; with the switch off the script ends before any call; the tree's hash is the same with the switch on and off. |
+| 7.4 | Code's texts straight into a chat (D22, D23, §4.11): the route in the send path and in the driver's send, the fixed first line, the record of each send before it goes, the outcome from `orca agent wait`, the lookup of Mentat's own entries in the driver's conversation readers and in the proof of D8, the setting `directChatDelivery` (off by default), and the reworded sentence in `AGENTS.md`. Spike S7 first. | Only a chat, and only while `driverDriveChats` is on; never `--now`; a model's text takes the mail route whatever the setting; an entry of Mentat's is no proof of the owner's turn and answers no question of the session; an entry with the first line and no record is not Mentat's; `timed_out` is `unknown` and is not repeated; nothing is ever sent with `orca terminal send`. |
 
 ### Spikes
 
 Short experiments whose result decides a later step. Each ends with a paragraph in this file. S1 to
-S3 and S5 are done in phase 0, S4 before step 5.1, S6 before steps 7.2 and 7.3.
+S3 and S5 are done in phase 0, S4 before step 5.1, S6 before steps 7.2 and 7.3, S7 before step 7.4.
 
 | Spike | Question | If yes | If no |
 |---|---|---|---|
 | S1 | Can the worker send mail that sessions can answer without an agent session behind the supervisor's handle (a plain terminal as the mailbox, or no `--from`)? Does mail to an agent session start a turn in it? | No supervisor session is needed in `cases` mode | The mailbox is an agent session under the conditions of §4.7, and `cases` mode is refused where they cannot be shown |
-| S2 | Can one session send mail with another session's handle as `--from`? Can the inbox be read newest first, or by a filter? What sets `handled` and `questionStatus`? Can a session on a paired host mail the supervisor's handle, and with which option? Can code see in a session's own record that the owner answered there after the hand-out (the result of a question tool, or a turn the owner typed), and tell that from mail Mentat sent? Can a mail that Mentat sent be found again in the recipient's inbox? | The owner's turn is the proof decision D8 asks for | If `from` can be forged, no answer report is recorded by code: every entry waits for the owner's confirmation (D8), and a reply goes only to a sender Mentat can match otherwise. |
+| S2 | Can one session send mail with another session's handle as `--from`? Can the inbox be read newest first, or by a filter? What sets `handled` and `questionStatus`? Can a session on a paired host mail the supervisor's handle, and with which option? Can code see in a session's own record that the owner answered there after the hand-out (the result of a question tool, or a turn the owner typed), and tell that from mail Mentat sent? Can a mail that Mentat sent be found again in the recipient's inbox? Does a launch take an operation id that the caller chooses, and what does the error of a lost launch hold? Can the inbox be read past one page? | The owner's turn is the proof decision D8 asks for | If `from` can be forged, no answer report is recorded by code: every entry waits for the owner's confirmation (D8), and a reply goes only to a sender Mentat can match otherwise. |
 | S3 | Does each agent tool return one JSON document reliably from a call with no tool at all, with a planted file, hook and environment variable out of reach? | It is accepted as a caller | It is refused as a caller, with the reason shown |
 | S4 | Does `agent.launch.before` fire for a launch the worker starts through the CLI; can the worker see afterwards that the session was narrowed; what does a hook fault do? | 5.1 as written | The narrowing stays in the profile and the headless call only |
-| S5 | Can a session of the same user write the plugin's store, or call a panel handler from the command line? | The records in the store are no safer than the state folder, and §9 says what that allows | The store is the protected place §6 takes it for |
-| S6 | For each agent tool: does a launch prompt that begins with the goal command set a goal, how is that goal bounded, and what does Orca report of a session that is in goal turns? Does the tool run a `Stop` hook that Mentat's agent plugin carries, after what trust step, within what time limit, and what does the hook's input hold (the session's folder, its last message, an id Orca knows)? Can the hook's process reach the worker through Orca's CLI inside that limit? | Steps 7.2 and 7.3 for that tool | That tool gets no goal line, or no hook, and the panel says why |
+| S5 | Can a session of the same user write the plugin's store, or call a panel handler from the command line? | No stored record carries the owner's authority by itself: every act that would rest on one waits for the owner's click (§6), and §9 says what is left | The store is the protected place §6 takes it for |
+| S6 | For each agent tool: does a launch prompt that begins with the goal command set a goal, how is that goal bounded, and what does Orca report of a session that is in goal turns? Does the tool run a `Stop` hook that Mentat's agent plugin carries, after what trust step, within what time limit, and what does the hook's input hold (the session's folder, its last message, an id Orca knows)? Can the hook's process reach the worker through Orca's CLI inside that limit, and do the driver's second-look reads fit in it? What does Orca list for a session (its state, its last message) while its hook runs? Does the hook's input tell a top-level session from a nested or headless run, and does it hold an id that can be checked against Orca's record of the session? Does the tool end a goal at a limit the owner set in the tool? | Steps 7.2 and 7.3 for that tool | That tool gets no goal line, or no hook, and the panel says why |
+| S7 | How does a message put into a chat with `orca agent send` show in `orca agent read`: can code match the entry to the request id of its own send, and so tell it from an entry the owner typed? What does `orca agent wait` report for a chat that is busy, held or closed? Does a chat on a paired host take it? | Step 7.4 | No direct route: code's texts stay mail |
 
 ## 8. Rollout
 
@@ -1560,8 +1753,9 @@ As for the driver: look first, then act, one switch at a time.
    Compare each `would` with the same observable effects in the same hour.
 5. **`cases` mode**, with new workers off.
 6. **`supervisorStartProjects`**, one project at a time, after its own shadow (step 4.9).
-7. **The agent tools' own features** (phase 7), each behind its own switch and each after spike S6:
-   the turn-end hook in one project the driver acts in, then the goal line for one agent tool.
+7. **What the agent tools and Orca offer beyond mail** (phase 7), each behind its own switch and
+   each after its spike: the turn-end hook in one project the driver acts in, the direct route for
+   chats in one such project, then the goal line for one agent tool.
 
 Going back from `cases` mode is the setting `supervisorMode`, and it restores what was there: the
 `prompt`-mode approved prompt was never replaced, the counter is handed back and cannot go lower,
@@ -1578,7 +1772,7 @@ That switch is tested.
 | The model call fails or times out | Nothing is acted on; the check is closed as failed; no case is counted against; retried with backoff without end; one warning per outage |
 | The model answers with a decision the case does not offer, cites what it was not shown, or adds a field | That answer is refused; the others stand |
 | The model writes a secret | That answer is refused on a high-precision match and redacted on a loose one; the other answers stand |
-| The model swaps two answers, or takes "keep on hold" for an answer | It cannot swap: an entry belongs to one item by code. The hold wording the panel knows is read by code over the whole entry, and no model overrules it. An entry the model saw only in part waits for the owner's click. A hold in other words that the model misreads is still recorded as an answer; the panel marks answers recorded from a report, and the owner asks again under a new id. That last risk exists today, with no mark. |
+| The model swaps two answers, or takes "keep on hold" for an answer | It cannot swap: an entry belongs to one item by code, and an entry that names a second item is recorded for neither. An entry with the panel's hold wording is not shown to a model and waits for the owner's click, and so does an entry the model saw only in part. A hold in other words that the model misreads is still recorded as an answer; the panel marks answers recorded from a report, and the owner asks again under a new id. That last risk exists today, with no mark. |
 | An owner's answer comes by a path Mentat has no record of | It is never dropped: an unmatched report is a notice for the owner to confirm, and a question with no outcome after `unansweredQuestionDays` is a notice too |
 | A session reports an answer the owner never gave, because text in a repository told it to or because it decided for itself | Today the supervisor model records whatever a session reports. Under this plan the report must come from the session the item went to, for an unchanged brief, and it is marked in the panel. Whether code can also require proof of the owner's turn is spike S2 and decision D8; without that proof this risk stays as it is today. |
 | Text from outside (a pull request title, a ticket, a CI log, another session's mail) tells the model what to write | The model may repeat it. What limits the harm: the model never picks the recipient or the act; one call holds one project; its text goes out inside the envelope, which says the owner has not seen it and that it approves nothing reserved; evidence is labelled with its origin; a session in an owner-only state gets no model text at all; the caps bound how often. What remains: a recipient that obeys quoted text in spite of all that, within its own project. The guard then is what that recipient may do, as with today's supervisor mail. |
@@ -1594,9 +1788,13 @@ That switch is tested.
 | A hand-out whose outcome is not known | Code does not hand the item out again. A lost launch is asked for with Orca's own retry; after an hour the owner is told and decides (§4.3). |
 | An older mail is still open when a newer one is dealt with | The inbox is read down to the cut-off, which moves only over mail with an outcome (§4.1) |
 | A setting is changed in Orca's settings screen, past the panel and the command line | The mode and the caller in force are Mentat's own values and change only through the checks that hang on `takeUpSettings`; a starred setting's change is told by comparing it with the value last seen (§4.8) |
-| A goal keeps a worker turning without progress | The goal line carries its own bound and never asks for the merge; the worker was started in a project the owner named; the driver's stall rules see a branch that does not move. What Orca reports of such a session is part of spike S6. |
+| A goal keeps a worker turning without progress | The goal line never asks for the merge. A tool is named only when it ends a goal at a limit the owner set in the tool (S6), and a session with a goal line that works for `noProgressHours` on an unchanged tip and tree is a notice (step 7.2). The bound in the goal's text is advice and is not relied on. |
 | The turn-end hook fails, is slow, or is not trusted by its tool | The session stops as it does today, and the next pass mails the nudge |
-| A session calls the turn-end handler in the name of another session | It learns a fixed nudge text and uses up at most three of that session's nudges. Nothing is sent to the other session. |
+| A session calls the turn-end handler in the name of another session | Any process of the same user can call it. It gets a step only when Orca lists that session as having just ended a turn, and at most one for that turn. It learns a fixed nudge text built from facts the same user can read anyway. The answer counts against the hook's own hourly cap and never against the mail's, never makes a session `blocked` and never holds a mail back. The worst case is that the real hook of that turn gets "no step" and the next pass mails, which is today's behaviour. Nothing is sent to the other session. |
+| An agent process started inside a session ends a turn | The hook answers only for the tool's top-level session, and Mentat's own starts of an agent tool do not pass Orca's session variables on (§4.10) |
+| A message of Mentat's in a chat is taken for the owner's turn | It is in Mentat's record of direct sends before it is sent, and every reader of a conversation looks there: it is no proof for decision D8 and no answer to a session's question (§4.11). Only code's texts and the owner's words go that way (D23). |
+| A session edits `checks.json` to change the mode or the caller | The file is for display. The mode and the caller in force are worked out at every start from the settings and the conditions of the switch (§4.8). |
+| A question session reports words the owner did not say | They are recorded only with the proof of D8. They are relayed to another session, or used to settle a question, only when the words themselves are shown to be the owner's; otherwise both wait for the owner's click on the exact text (§4.6). |
 
 **A session that writes Mentat's files or changes its settings.** Sessions run as the owner's user,
 can write the state folder and can call `mentat.setSetting`. This is true today; what it could do
@@ -1609,7 +1807,7 @@ under this plan:
 | `pending.json` | Make Mentat send something | A pending act can only be one of the table; its recipient, guards and text are checked again at the second look; the caps are counted elsewhere. A forged send gives a session nothing it cannot do itself with `orca orchestration send`. A forged start still needs the project in `supervisorStartProjects` and a subject that the tracker or the forge confirms. |
 | `results/`, `journal.jsonl` | Mislead the panel and the self-review | No act is ever taken from a stored answer |
 | The ledger, `decisions/*.json` | Forge a brief or an answer | Agents write these files today. In `cases` mode a draft is handed out only when Mentat recorded its hash or the owner adopted it; an answer is a candidate for a settlement only when Mentat's own record of answers has it, and a standing default only when the owner accepted its text in the panel. |
-| The plugin's store | Forge a hand-out record, an assignment, an owner task | Whether a session of the same user can write that store is spike S5. If it can, a forged owner task is delivered as the owner's: a hash kept beside a task in the same store proves nothing against a writer of both. The start guards still apply to it. A forged record of answers would let a forged answer settle a question, which is why, in that case, nothing is settled without the owner's click (§4.6). |
+| The plugin's store | Forge a hand-out record, an assignment, an owner task | Whether a session of the same user can write that store is spike S5. If it can, a hash kept beside a task in the same store proves nothing against a writer of both, and the same holds for every record there. So in that case no act rests on a stored record: a task is delivered only by the handler of the owner's own Send, and settlements, answers from reports and relays wait for the owner's click (§6). |
 | Settings | Switch `supervisorMode`, add a project to `supervisorStartProjects`, raise `loadLimitPercent`, name another caller, switch the goal line or the turn-end hook on | Each such change is a notice to the owner with the old and the new value, by whatever route it was made. `owner-answer` and `survey` cannot be switched off. A headless caller must pass the containment test; the `session` caller has none, and the notice says so. The mode in force changes only through the switch procedure, which refuses it without its parts. |
 
 **Where a model's word now sets something off that it did not before, or does by another route.**
@@ -1625,9 +1823,9 @@ the driver's own decision.
 
 ## 10. Decisions
 
-The owner answered D1 to D18 on 2026-12-29, and D19 to D21 and the follow-up to D9 later the same
-day, after the third review. Where an answer differs from what the plan had recommended, the row
-says so and the plan was changed to match.
+The owner answered D1 to D18 on 2026-12-29, D19 to D21 and the follow-up to D9 later the same day,
+after the third review, and D22 and D23 after the fourth. Where an answer differs from what the plan
+had recommended, the row says so and the plan was changed to match.
 
 | | Decision | Answer | What follows |
 |---|---|---|---|
@@ -1638,8 +1836,8 @@ says so and the plan was changed to match.
 | D5 | Stacks in the driver | The driver waits for the parent, behind `driverStacks` (off by default) | Step 4.4. Closes open decision 6 of `docs/session-driver.md`. |
 | D6 | The launch hook of step 5.1 | Built once S4 shows that it works; a fault in the hook lets the launch pass | The check after the launch is the guard. The owner approves the plugin again when the hook is added. |
 | D7 | The built-in prompt after phase 6 | Keeps its rules | Step 6.1 removes only the reading list and the texts the facts block replaces. |
-| D8 | Who records an answer that a session reports | Code: for an entry it cut out itself, from the session the item went to, for an unchanged brief, judged a real answer by a model, and with proof from the session's own record that the owner answered there after the hand-out. An entry without the proof waits for the owner's click. | If S2 shows that the owner's turn cannot be read, code records without the proof and marks the answer as reported by that session. If S2 shows that a sender can be forged, every entry waits for the owner's click. The proof is taken per entry where the session's record allows it, and a hold in the panel's own wording is read by code (§4.2, §4.6). |
-| D9 | A model judges that an earlier answer or a standing default settles a new question | Code records it as settled within the limits of §4.6 and tells the session, which can object. Follow-up after the third review: a standing default settles only once the owner has accepted its exact text in the panel. | Step 3.8. An earlier answer is a candidate only when Mentat's own record of answers has it. If spike S5 shows that a session can write that record, every settlement waits for the owner's click. |
+| D8 | Who records an answer that a session reports | Code: for an entry it cut out itself, from the session the item went to, for an unchanged brief, judged a real answer by a model, and with proof from the session's own record that the owner answered there after the hand-out. An entry without the proof waits for the owner's click. | If S2 shows that the owner's turn cannot be read, code records without the proof and marks the answer as reported by that session. If S2 shows that a sender can be forged, every entry waits for the owner's click. The proof is taken per entry where the session's record allows it. An entry in the panel's hold wording waits for the owner. An answer proved by presence, or recorded on a session's word, is not relayed to another session and settles nothing (§4.2, §4.6). |
+| D9 | A model judges that an earlier answer or a standing default settles a new question | Code records it as settled within the limits of §4.6 and tells the session, which can object. Follow-up after the third review: a standing default settles only once the owner has accepted its exact text in the panel. | Step 3.8. An earlier answer is a candidate only when Mentat's own record of answers has it. If spike S5 shows that a session can write that record, every settlement waits for the owner's click. A settlement is recorded only when the session that raised the question is known to have got the mail that lets it object. |
 | D10 | Urgent questions | Code hands out on the model's stated reason, one of the four, with every hold kept, at most 3 a day | Step 3.8 rewords `AGENTS.md` where it says the supervisor hands out urgent items itself. |
 | D11 | Replies to a session in an observed project that wrote first | Allowed | The reply guards and caps of §4.6. |
 | D12 | The supervisor side's send cap | Its own: 8 an hour, counted apart from the driver's 12 | §4.6. |
@@ -1650,8 +1848,10 @@ says so and the plan was changed to match.
 | D17 | The broad `orca` rule of the `prompt`-mode profile (defect 9) | Left as it is. The plan had recommended narrowing it. | Defect 9 stays a known gap of `prompt` mode. The mailbox of `cases` mode does not rest on that profile (§4.7). |
 | D18 | What a headless call sends | Accepted, with the list shown in the panel before the first call | §4.7. |
 | D19 | A goal line for workers that Mentat starts | Per agent tool, after a spike, off by default | `workerGoalAgents`, step 7.2, spike S6. |
-| D20 | A turn-end hook as a third outward act of the driver | Planned as a step now, behind a switch that is off by default. The plan had recommended deciding after the spike. | `driverTurnEndNudge`, step 7.3, built after spike S6. `AGENTS.md` is reworded where it says the driver has two outward acts. |
+| D20 | A turn-end hook as a third outward act of the driver | Planned as a step now, behind a switch that is off by default. The plan had recommended deciding after the spike. | `driverTurnEndNudge`, step 7.3, built after spike S6. `AGENTS.md` is reworded where it says the driver has two outward acts. The hook hands over only a step that was not asked for yet, takes its turn in the queue for outgoing mail and has a cap of its own (§4.10). |
 | D21 | Who sets the approval mode of a session | The owner's own setup of each agent tool and of the sandbox it runs in. Mentat sets none. | No step. §4.10 says what Mentat never passes or writes. |
+| D22 | How text reaches a session, since sessions often set the supervisor's mail aside | Mail that asks for something goes out with a type that says so, never as `status`. For chat sessions code may put its text straight into the chat, marked and recorded as Mentat's, behind a switch that is off by default. Nothing is typed into a terminal. | §4.11, defect 12, steps 1.3 and 7.4, spike S7, `directChatDelivery`. |
+| D23 | Which text may go straight into a chat | Code's fixed texts and the owner's own words. A model's message stays mail. | §4.11. |
 
 ## 11. Not in this plan
 
@@ -1673,6 +1873,8 @@ says so and the plan was changed to match.
 - Removing `prompt` mode. That is a later decision, once `cases` mode has run for a while.
 - The owner's own prompt versions and commands. Nothing here edits them.
 - Setting an agent tool's approval mode or sandbox, or writing its configuration (D21).
+- Typing into a terminal session's input (`orca terminal send`), and steering a turn that is running
+  (`orca agent send --now`) (D22).
 - `codex queue`, `turn/steer` and the app server as a second route for messages; a hook that answers
   a permission request by code; a goal set in a session that is already running (§4.10).
 - A long-lived headless process (stream-json input) as a third kind of caller. It would keep a
@@ -1697,6 +1899,9 @@ says so and the plan was changed to match.
 - §4.10 was read from the help text of Codex 0.180.0, Claude Code 2.1.358 and Antigravity 1.6.5 and
   from the three vendors' documentation, and for Codex's goals also from its public source at the
   tag of that version. No goal was set and no hook was run. Spike S6 tries them.
+- The three routes of §4.11 were read from Orca's help text and its bundled guide. The numbers of
+  defect 12 were counted from the newest 2,000 mails of one installation, by type, sender and
+  whether each was read. `orca agent send` was not run; spike S7 tries it.
 - Tried once, by hand: a call of the claude tool with `--safe-mode`, no tools and the owner's login
   returned an answer. That is not the containment test of S3.
 - Not known: whether a session of the same user can write the plugin's store; whether Claude Code's
@@ -1825,3 +2030,48 @@ request.
 **The agent tools' own features.** §4.10, phase 7, spike S6 and decisions D19 to D21 were added in
 the fourth draft, at the owner's request, after the third review. D20 differs from what the plan had
 recommended, which was to decide after the spike.
+
+**Review, round 4.** The three models read what the fourth draft had changed and reported 45
+findings again. Most of the severe ones were of one kind: a place where code acted on something it
+could not show to be the owner's. The fifth draft answers those by taking the act away from code
+wherever the proof is missing, in place of adding a mechanism:
+
+- an answer recorded on a session's word, or on the owner's presence, could be relayed to a session
+  that waits for the owner: only words shown to be the owner's are relayed or settle anything;
+- the panel's hold wording matches "no need to keep this on hold", and an entry could swallow a line
+  about a second item: such entries wait for the owner, and code records no hold from a report;
+- the list a brief covers was proved sent to the asking session, not shown to the owner: only the
+  owner's action in the panel releases the listed items;
+- a settlement stood although the mail that lets the session object might never have arrived: it
+  needs a confirmed delivery;
+- the id of a reopened item could collide or grow too long: it is allocated under the write lock;
+- "unknown counts as owner-only" dropped the case of every session whose pull request was not read:
+  unknown now takes only the model's text away, and a session known to wait for the owner is always
+  reported, by the driver or by a notice;
+- the session a brief concerns was known only at the hand-out: the brief writer stores it;
+- hand-outs the supervisor makes itself in `prompt` mode were not in the record: it is brought up to
+  date at every wake and at the switch;
+- the mode in force lay in a file that sessions can write, and a refused switch stayed stored: it is
+  worked out at every start, and a refused change is written back;
+- output could not be checked again after a restart, and one id stood for several operations: output
+  is never read twice, and every operation has an id of its own;
+- one thinking session for all projects carried text from one to another and shared its folder with
+  question sessions: one for each project, in a folder of its own;
+- the operation id of a launch was to be stored before it existed: the intent holds the worktree's
+  sessions, and the id is kept when Orca gives one;
+- the turn-end hook used the last pass's forge facts, promised three answers that the driver's
+  budgets do not allow, relied on a lock that does not keep callers of one process apart, answered
+  for any session a caller named, would have run inside nested agent processes, and kept its switch
+  in a tree that is copied and hashed: its rules in §4.10 are rewritten;
+- a bound written into a goal is no limit, and a working session never stalls: a limit the tool
+  enforces, and a rule of code's;
+- the brief writer refused sources that its own check never confirms: only a source found missing is
+  refused.
+
+Findings on text that the change did not touch, and the ones below the severity that blocks, are in
+the same follow-up issue.
+
+**How text reaches a session.** §4.11, defect 12, steps 1.3 and 7.4, spike S7 and decisions D22 and
+D23 were added in the fifth draft, after the owner asked whether text could be put straight into a
+session. The mail records of one installation showed that delivery was not the fault: the type of
+the supervisor's own mail was.
