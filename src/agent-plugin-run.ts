@@ -1,0 +1,96 @@
+/**
+ * Runs the command plan of one agent tool: each step in order, to the first that fails. A step is
+ * a command of the tool or, for Hermes, the skills link. Says what was tried, what a removal took
+ * out and what an install made, so that the installer can tell its own removal from the owner's
+ * and take back what a failed first install left behind. Never throws.
+ */
+import { AGENT_PLUGIN_TIMEOUT_MS, hermesServerRemoval, stepLine, stepProblem, tookOut, type AgentDef, type CommandStep, type RunResult } from './agent-plugin-commands'
+import { makeSkillLink, removeSkillLink, type SkillLinkIo } from './agent-plugin-skill-link'
+
+export interface PlanHost {
+  run(executable: string, args: string[], options: { timeoutMs: number; cwd: string }): Promise<RunResult>
+  links?: SkillLinkIo
+  /** Where the commands run. */
+  stateDir: string
+  stableDir: string
+  stopped(): boolean
+  /** A problem text fit to store and show (`scrubDetail`). */
+  scrub(text: string): string
+}
+
+export interface PlanResult {
+  /** '' or why the plan stopped, scrubbed. */
+  problem: string
+  /** The steps that were tried, as the log names them: none after the one that failed, none once Mentat is stopping. */
+  ran: string[]
+  /** A removal step of this run took the plugin out of the tool. */
+  removed: boolean
+  /** A step that writes the tool's server entry was tried: the entry may be there now. */
+  serverTouched: boolean
+  /** This run put the skills link where nothing was. */
+  linkMade: boolean
+}
+
+const STOPPING = 'Mentat is stopping, so the command was not run'
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+
+/** A step that is no command: the link to the copy's skills, made or removed. */
+function linkStep(host: PlanHost, what: 'make' | 'remove'): { problem: string; made: boolean } {
+  if (!host.links) return { problem: 'this Mentat cannot make links', made: false }
+  try {
+    return what === 'make' ? makeSkillLink(host.links, host.stableDir) : { problem: removeSkillLink(host.links, host.stableDir), made: false }
+  } catch (err: unknown) {
+    return { problem: errorText(err), made: false }
+  }
+}
+
+async function command(host: PlanHost, executable: string, step: CommandStep): Promise<RunResult> {
+  try {
+    return await host.run(executable, step.args, { timeoutMs: AGENT_PLUGIN_TIMEOUT_MS, cwd: host.stateDir })
+  } catch (err: unknown) {
+    return { code: null, stdout: '', stderr: '', timedOut: false, error: errorText(err) }
+  }
+}
+
+export async function runPlan(host: PlanHost, agent: AgentDef, executable: string, steps: readonly CommandStep[]): Promise<PlanResult> {
+  let result: PlanResult = { problem: '', ran: [], removed: false, serverTouched: false, linkMade: false }
+  for (const step of steps) {
+    if (host.stopped()) return { ...result, problem: STOPPING }
+    const line = stepLine(agent.command, step)
+    result = { ...result, ran: [...result.ran, line] }
+    if (step.link) {
+      const done = linkStep(host, step.link)
+      if (done.problem) return { ...result, problem: host.scrub(`${line} failed: ${done.problem}`) }
+      result = { ...result, linkMade: result.linkMade || done.made }
+      continue
+    }
+    if (step.answer === 'hermes-set') result = { ...result, serverTouched: true }
+    const res = await command(host, executable, step)
+    const problem = stepProblem(step, res)
+    if (problem) return { ...result, problem: host.scrub(`${line} ${problem}`) }
+    result = { ...result, removed: result.removed || tookOut(step, res) }
+  }
+  return result
+}
+
+/**
+ * After a first install that failed: takes back what this attempt made, the server entry it may
+ * have written and the link it put where nothing was, so that no half install stays for the tool
+ * to load. Only for an install into a tool that had nothing of Mentat's before; what was there
+ * before is never touched. Returns what was tried and '' or why something could not be taken back.
+ */
+export async function takeBack(host: PlanHost, agent: AgentDef, executable: string, failed: PlanResult): Promise<{ ran: string[]; problem: string }> {
+  const problems: string[] = []
+  let ran: string[] = []
+  if (failed.serverTouched) {
+    const undone = await runPlan(host, agent, executable, [hermesServerRemoval()])
+    ran = undone.ran
+    if (undone.problem) problems.push(undone.problem)
+  }
+  if (failed.linkMade) {
+    const undone = await runPlan(host, agent, executable, [{ args: [], link: 'remove' }])
+    ran = [...ran, ...undone.ran]
+    if (undone.problem) problems.push(undone.problem)
+  }
+  return { ran, problem: problems.join('; ') }
+}

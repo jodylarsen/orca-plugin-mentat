@@ -1,0 +1,150 @@
+/**
+ * Hermes' `config.yaml`, read by line: whether the MCP server `mentat` is under `mcp_servers`, and
+ * what its entry holds. Pure. This is no YAML parser. It follows the block form Hermes writes
+ * (Hermes Agent 0.22.5, `docs/agent-plugins.md`):
+ *
+ *   mcp_servers:
+ *     mentat:
+ *       args:
+ *         - --use-system-ca
+ *         - '/a path/with: a colon.ts'
+ *       command: node
+ *       enabled: false
+ *
+ * Whatever may name the mapping or the server in a form it does not decode is `unreadable`, never
+ * `absent`: what it does not understand must not read as "the owner removed it", and must not read
+ * as "nothing of that name is there" either, since Mentat installs only where nothing is.
+ */
+
+/** What the server's entry holds. `plain`: nothing but `command`, `args` and `enabled`, each decoded. */
+export interface HermesEntry {
+  command?: string
+  args?: string[]
+  /** `enabled: false`: Hermes does not start the server. */
+  off: boolean
+  plain: boolean
+}
+
+export interface HermesReading {
+  state: 'present' | 'absent' | 'unreadable'
+  entry?: HermesEntry
+}
+
+interface Line {
+  indent: number
+  text: string
+  /** A tab in the indentation: YAML does not allow it, and this reader does not guess. */
+  tab: boolean
+}
+
+const NAME = 'mentat'
+const key = (name: string): string => `(?:${name}|"${name}"|'${name}')`
+/** `mcp_servers:` at the left margin, with what follows the colon. */
+const SERVERS = new RegExp(`^${key('mcp_servers')}\\s*:(?:\\s+(.*))?$`)
+/** `mentat:` with nothing, or a value, after a space. */
+const SERVER = new RegExp(`^${key(NAME)}\\s*:(?:\\s+(.*))?$`)
+/** The server's name with a colon in any other spelling: `"mentat":{…}`, `mentat:x`. */
+const SERVER_LIKE = new RegExp(`^["']?${NAME}["']?\\s*:`)
+/** What a line of a block mapping may start with that is not followed: a merge, a complex key, an alias, a list, a flow collection. */
+const ODD = /^(?:<<|[?*\-{[])/
+/** A quoted key with an escape in it may spell any name. */
+const ESCAPED_KEY = /^(?:"[^"]*\\|'[^']*'')/
+const ENTRY_KEY = /^([A-Za-z_][\w-]*)\s*:(?:\s+(.*))?$/
+const withoutComment = (value: string): string => value.replace(/(^|\s)#.*$/, '').trim()
+
+function linesOf(text: string): Line[] {
+  return text
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .flatMap((raw): Line[] => {
+      const trimmed = raw.trim()
+      if (!trimmed || trimmed.startsWith('#')) return []
+      const lead = raw.slice(0, raw.length - raw.trimStart().length)
+      return [{ indent: lead.length, text: trimmed, tab: lead.includes('\t') }]
+    })
+}
+
+/** A scalar as Hermes writes it: plain, or quoted without an escape sequence. Null when it is anything else. */
+function scalar(raw: string): string | null {
+  const value = raw.trim()
+  if (value.startsWith("'")) {
+    const quoted = /^'((?:[^']|'')*)'\s*(?:#.*)?$/.exec(value)
+    return quoted ? quoted[1].replaceAll("''", "'") : null
+  }
+  if (value.startsWith('"')) return /^"([^"\\]*)"\s*(?:#.*)?$/.exec(value)?.[1] ?? null
+  const plain = withoutComment(value)
+  if (!plain || /^[[{&*!|>%@`,?]/.test(plain) || /:(\s|$)/.test(plain)) return null
+  return plain
+}
+
+/** The entry's lines, which lie deeper than `mentat:`. Anything that is not `command`, `args` or `enabled` in the plain form makes it not `plain`. */
+function entryOf(inline: string, lines: readonly Line[]): HermesEntry {
+  const base: HermesEntry = { off: false, plain: withoutComment(inline) === '' }
+  if (!lines.length) return base
+  const depth = lines[0].indent
+  let entry = base
+  let inArgs = false
+  for (const line of lines) {
+    const item = /^-(?:\s+(.*))?$/.exec(line.text)
+    if (inArgs && item && line.indent >= depth) {
+      const value = scalar(item[1] ?? '')
+      entry = value === null ? { ...entry, plain: false } : { ...entry, args: [...(entry.args ?? []), value] }
+      continue
+    }
+    inArgs = false
+    const pair = line.indent === depth && !line.tab ? ENTRY_KEY.exec(line.text) : null
+    const value = pair ? withoutComment(pair[2] ?? '') : ''
+    if (pair?.[1] === 'args' && value === '' && entry.args === undefined) {
+      inArgs = true
+      entry = { ...entry, args: [] }
+    } else if (pair?.[1] === 'command' && entry.command === undefined && scalar(pair[2] ?? '') !== null) entry = { ...entry, command: scalar(pair[2] ?? '')! }
+    else if (pair?.[1] === 'enabled' && (value === 'false' || value === 'true')) entry = { ...entry, off: value === 'false' }
+    else entry = { ...entry, plain: false }
+  }
+  return entry
+}
+
+/** What a line at the left margin says of `mcp_servers`: the block opens, it is not there, or a form that is not followed. */
+function marginLine(text: string): 'block' | 'none' | 'other' | 'unknown' {
+  const servers = SERVERS.exec(text)
+  if (servers) {
+    const value = withoutComment(servers[1] ?? '')
+    return value === '' ? 'block' : ['{}', 'null', '~'].includes(value) ? 'none' : 'unknown'
+  }
+  return text.startsWith('{') || ODD.test(text) || ESCAPED_KEY.test(text) || /^["']?mcp_servers\b/.test(text) ? 'unknown' : 'other'
+}
+
+export function hermesRecord(text: string): HermesReading {
+  const lines = linesOf(text)
+  let inServers = false
+  let childIndent = -1
+  let unknownForm = false
+  const found: HermesEntry[] = []
+  for (let at = 0; at < lines.length; at += 1) {
+    const line = lines[at]
+    if (line.tab) {
+      if (inServers) unknownForm = true
+      continue
+    }
+    // The mark that opens the one document; a second one starts a document this reader does not follow.
+    if (at === 0 && line.indent === 0 && line.text === '---') continue
+    if (line.indent === 0) {
+      const says = marginLine(line.text)
+      inServers = says === 'block'
+      childIndent = -1
+      if (says === 'unknown') unknownForm = true
+      continue
+    }
+    if (!inServers) continue
+    if (childIndent < 0) childIndent = line.indent
+    if (line.indent > childIndent) continue
+    const server = SERVER.exec(line.text)
+    if (line.indent < childIndent || ODD.test(line.text) || ESCAPED_KEY.test(line.text) || (!server && SERVER_LIKE.test(line.text))) unknownForm = true
+    if (!server) continue
+    const end = lines.findIndex((next, index) => index > at && next.indent <= childIndent)
+    found.push(entryOf(server[1] ?? '', lines.slice(at + 1, end < 0 ? lines.length : end)))
+  }
+  // The same name twice: which one Hermes takes is not Mentat's to guess.
+  if (unknownForm || found.length > 1) return { state: 'unreadable' }
+  return found.length ? { state: 'present', entry: found[0] } : { state: 'absent' }
+}

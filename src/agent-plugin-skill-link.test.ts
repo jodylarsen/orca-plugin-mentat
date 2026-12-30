@@ -54,15 +54,15 @@ describe('skill link: where', () => {
 describe('skill link: made', () => {
   it('makes the link where there is none, and nothing the second time', () => {
     const f = fake(HOME_READY)
-    assert.equal(makeSkillLink(f.io, STABLE), '')
+    assert.deepEqual(makeSkillLink(f.io, STABLE), { problem: '', made: true })
     assert.deepEqual(f.acts, [`link ${LINK} -> ${TARGET}`])
-    assert.equal(makeSkillLink(f.io, STABLE), '')
+    assert.deepEqual(makeSkillLink(f.io, STABLE), { problem: '', made: false }, 'the link that was there is not this call\'s to take back')
     assert.equal(f.acts.length, 1)
   })
 
   it('replaces a link that leads elsewhere into the stable copy', () => {
     const f = fake({ ...HOME_READY, [LINK]: { kind: 'link', to: '/state/agent-plugin/old/skills' } })
-    assert.equal(makeSkillLink(f.io, STABLE), '')
+    assert.deepEqual(makeSkillLink(f.io, STABLE), { problem: '', made: false }, 'a link of Mentat\'s was there before')
     assert.deepEqual(f.acts, [`unlink ${LINK}`, `link ${LINK} -> ${TARGET}`])
   })
 
@@ -70,7 +70,8 @@ describe('skill link: made', () => {
     const owners: Entry[] = [{ kind: 'folder' }, { kind: 'other' }, { kind: 'link', to: '/home/u/my-skills' }, { kind: 'link', to: '../../elsewhere' }, { kind: 'link', to: '/state/agent-plugin-old/mentat/skills' }, { kind: 'link', to: '/state/agent-plugin/../secrets' }]
     for (const entry of owners) {
       const f = fake({ ...HOME_READY, [LINK]: entry })
-      const problem = makeSkillLink(f.io, STABLE)
+      const { problem, made } = makeSkillLink(f.io, STABLE)
+      assert.equal(made, false)
       assert.match(problem, /is not a link Mentat made/, JSON.stringify(entry))
       assert.ok(problem.includes(LINK))
       assert.deepEqual(f.acts, [])
@@ -79,19 +80,19 @@ describe('skill link: made', () => {
 
   it('makes no folder: without the skills folder of Hermes, or of the copy, it says so', () => {
     const noHome = fake({ [TARGET]: { kind: 'folder' } })
-    assert.match(makeSkillLink(noHome.io, STABLE), /Hermes has no skills folder \(\/home\/u\/\.hermes\/skills\)/)
+    assert.match(makeSkillLink(noHome.io, STABLE).problem, /Hermes has no skills folder \(\/home\/u\/\.hermes\/skills\)/)
     const noCopy = fake({ '/home/u/.hermes/skills': { kind: 'folder' } })
-    assert.match(makeSkillLink(noCopy.io, STABLE), /the copy has no skills folder/)
+    assert.match(makeSkillLink(noCopy.io, STABLE).problem, /the copy has no skills folder/)
     assert.deepEqual([...noHome.acts, ...noCopy.acts], [])
   })
 
   it('never throws: a link that cannot be made is a reason, as on Windows without the right to make one', () => {
     const f = fake(HOME_READY, { link: 'EPERM: operation not permitted, symlink' })
-    assert.match(makeSkillLink(f.io, STABLE), /the link .* could not be made \(EPERM: operation not permitted, symlink\)/)
+    assert.match(makeSkillLink(f.io, STABLE).problem, /the link .* could not be made \(EPERM: operation not permitted, symlink\)/)
     const moved: SkillLinkIo = { ...f.io, place: { env: { HERMES_HOME: 'relative' }, home: '/home/u', pathApi: p } }
-    assert.match(makeSkillLink(moved, STABLE), /HERMES_HOME is not an absolute path/)
+    assert.match(makeSkillLink(moved, STABLE).problem, /HERMES_HOME is not an absolute path/)
     const blind: SkillLinkIo = { ...f.io, fs: { ...f.io.fs, look: () => { throw new Error('EACCES') } } }
-    assert.match(makeSkillLink(blind, STABLE), /EACCES/)
+    assert.match(makeSkillLink(blind, STABLE).problem, /EACCES/)
   })
 })
 
@@ -145,7 +146,7 @@ describe('skill link: the real file view', { skip: process.platform === 'win32' 
     fs.mkdirSync(path.join(hermes, 'skills'), { recursive: true })
     const io: SkillLinkIo = { fs: nodeLinkFs, place: { env: { HERMES_HOME: hermes }, home: root } }
     const link = path.join(hermes, 'skills', 'mentat')
-    assert.equal(makeSkillLink(io, stable), '')
+    assert.deepEqual(makeSkillLink(io, stable), { problem: '', made: true })
     assert.equal(fs.readlinkSync(link), skills)
     assert.equal(fs.readFileSync(path.join(link, 'tdd', 'SKILL.md'), 'utf8'), '# tdd\n')
     assert.equal(removeSkillLink(io, stable), '')
@@ -154,7 +155,7 @@ describe('skill link: the real file view', { skip: process.platform === 'win32' 
     // A folder of the owner's under that name stays, with what it holds.
     fs.mkdirSync(link)
     fs.writeFileSync(path.join(link, 'mine.md'), 'mine')
-    assert.match(makeSkillLink(io, stable), /is not a link Mentat made/)
+    assert.match(makeSkillLink(io, stable).problem, /is not a link Mentat made/)
     assert.equal(removeSkillLink(io, stable), '')
     assert.equal(fs.readFileSync(path.join(link, 'mine.md'), 'utf8'), 'mine')
     assert.throws(() => nodeLinkFs.unlink(link), 'the view itself removes no folder')

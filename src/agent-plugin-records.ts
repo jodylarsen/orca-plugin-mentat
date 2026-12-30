@@ -20,6 +20,9 @@
  */
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { hermesRecord, type HermesEntry } from './agent-plugin-hermes-record'
+
+export type { HermesEntry } from './agent-plugin-hermes-record'
 
 export type ToolRecordAgent = 'claude' | 'codex' | 'antigravity' | 'qwen-code' | 'hermes'
 
@@ -35,6 +38,10 @@ export interface ToolRecord {
   path: string
   /** Why it is unreadable. */
   reason?: string
+  /** Qwen Code: the folder the extension was installed from, when its record says it came from a folder. */
+  source?: string
+  /** Hermes: what the server's entry holds. */
+  entry?: HermesEntry
 }
 
 const PLUGIN_ID = 'mentat@mentat'
@@ -106,12 +113,23 @@ const isObject = (value: unknown): value is Record<string, unknown> => Boolean(v
 const NAME = 'mentat'
 
 /**
+ * Where Qwen Code's install record says the extension came from: the folder of a `local` install,
+ * '' for any other kind. Throws when the record has not the fields Qwen Code writes (`source` and
+ * `type`, both text): what Mentat cannot place is not taken for an extension it knows.
+ */
+export function qwenRecordSource(record: string): string {
+  const parsed: unknown = JSON.parse(record)
+  if (!isObject(parsed) || typeof parsed.source !== 'string' || !parsed.source || typeof parsed.type !== 'string') throw new Error('the install record has not the "source" and "type" Qwen Code writes')
+  return parsed.type === 'local' ? parsed.source : ''
+}
+
+/**
  * Qwen Code's install record of the extension, and its `extension-enablement.json` (null when
  * there is none). `qwen extensions disable mentat` puts `"!<folder>/*"` into `mentat.overrides`;
  * an install after an uninstall switches the extension on again. Throws when either is not that file.
  */
 export function qwenRecordState(record: string, enablement: string | null): 'present' | 'disabled' {
-  if (!isObject(JSON.parse(record))) throw new Error('the install record is not an object')
+  qwenRecordSource(record)
   if (enablement === null) return 'present'
   const parsed: unknown = JSON.parse(enablement)
   if (!isObject(parsed)) throw new Error('extension-enablement.json is not an object')
@@ -122,54 +140,8 @@ export function qwenRecordState(record: string, enablement: string | null): 'pre
   return overrides.some((rule: string) => rule.startsWith('!')) ? 'disabled' : 'present'
 }
 
-const yamlKey = (name: string): string => `(?:${name}|"${name}"|'${name}')`
-/** `mcp_servers:` at the left margin, with what follows the colon. */
-const SERVERS = new RegExp(`^${yamlKey('mcp_servers')}\\s*:(?:\\s+(.*))?$`)
-const SERVER = new RegExp(`^${yamlKey(NAME)}\\s*:(?:\\s|$)`)
-/** What a line of a block mapping may start with that this reader does not follow: a merge, a complex key, an alias, a list, a flow collection. */
-const ODD_CHILD = /^(?:<<|[?*\-{[])/
-const withoutComment = (value: string): string => value.replace(/(^|\s)#.*$/, '').trim()
-
-/**
- * Hermes' `config.yaml`, read by line: the block `mcp_servers:` at the left margin, as Hermes
- * writes it, and the server names one level under it. This is no YAML parser: `mcp_servers` with a
- * value on its own line (a flow mapping, an alias, an anchor, a tag), a block with a merge, a
- * complex key, a tab or an escaped name, and `mcp_servers` in any other spelling at the left margin
- * are `unreadable`, never `absent`. A server that is switched off (`enabled: false`) is there.
- */
-export function hermesRecordState(text: string): 'present' | 'absent' | 'unreadable' {
-  let inServers = false
-  let childIndent = -1
-  let present = false
-  let unknownForm = false
-  for (const raw of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
-    const line = raw.trim()
-    if (!line || line.startsWith('#')) continue
-    const lead = raw.slice(0, raw.length - raw.trimStart().length)
-    if (lead.includes('\t')) {
-      if (inServers) unknownForm = true
-      continue
-    }
-    if (lead.length === 0) {
-      const servers = SERVERS.exec(line)
-      inServers = false
-      if (servers) {
-        const value = withoutComment(servers[1] ?? '')
-        if (value === '') {
-          inServers = true
-          childIndent = -1
-        } else if (!['{}', 'null', '~'].includes(value)) unknownForm = true
-      } else if (line.startsWith('{') || /^["']?mcp_servers\b/.test(line)) unknownForm = true
-      continue
-    }
-    if (!inServers) continue
-    if (childIndent < 0) childIndent = lead.length
-    if (lead.length > childIndent) continue
-    if (lead.length < childIndent || ODD_CHILD.test(line) || /^"[^"]*\\/.test(line)) unknownForm = true
-    else if (SERVER.test(line)) present = true
-  }
-  return unknownForm ? 'unreadable' : present ? 'present' : 'absent'
-}
+/** Hermes' `config.yaml`: whether the server `mentat` is under `mcp_servers` (`agent-plugin-hermes-record.ts`). */
+export const hermesRecordState = (text: string): 'present' | 'absent' | 'unreadable' => hermesRecord(text).state
 
 export interface ToolRecordPlace {
   /** The environment the agent tools run in: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `QWEN_HOME` and `HERMES_HOME` move their configuration. */
@@ -231,11 +203,16 @@ function stateOf(id: Exclude<ToolRecordAgent, 'antigravity'>, file: string, text
     } catch (err: unknown) {
       return { state: 'unreadable', path: file, reason: `${enablement}: ${reasonOf(err)}` }
     }
-    return { state: qwenRecordState(text, switches), path: file }
+    const source = qwenRecordSource(text)
+    return { state: qwenRecordState(text, switches), path: file, ...(source ? { source } : {}) }
   }
-  const state = id === 'claude' ? claudeRecordState(text) : id === 'codex' ? codexRecordState(text) : hermesRecordState(text)
+  if (id === 'hermes') {
+    const read = hermesRecord(text)
+    return read.state === 'unreadable' ? { state: 'unreadable', path: file, reason: 'it has mcp_servers or the server mentat in a form Mentat does not know' } : { state: read.state, path: file, ...(read.entry ? { entry: read.entry } : {}) }
+  }
+  const state = id === 'claude' ? claudeRecordState(text) : codexRecordState(text)
   if (state !== 'unreadable') return { state, path: file }
-  return { state, path: file, reason: id === 'hermes' ? 'it has mcp_servers in a form Mentat does not know' : `it names ${PLUGIN_ID} in a form Mentat does not know` }
+  return { state, path: file, reason: `it names ${PLUGIN_ID} in a form Mentat does not know` }
 }
 
 /** Reads the record on this machine. Never throws: what cannot be read is `unreadable`, never `absent`. */

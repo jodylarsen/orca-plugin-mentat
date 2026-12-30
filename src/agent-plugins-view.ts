@@ -24,8 +24,8 @@ export interface AgentPluginAgentView {
   at: string
   /**
    * Codex, Antigravity and Qwen Code: whether headless sessions may start a review, `unknown` when
-   * Mentat cannot tell; '' where Mentat writes no rule or has not looked. Hermes: `allowed` while it
-   * has the plugin with the review tools (`headlessByDefault`).
+   * Mentat cannot tell; '' where Mentat writes no rule or has not looked. Hermes gets no rule
+   * (`headlessByDefault`): `allowed` while its server is there and switched on, as last looked at.
    */
   headless: 'allowed' | 'not-allowed' | 'unknown' | ''
   /** The tool's headless sessions ask for no approval, so Mentat writes no allow rule for it. */
@@ -81,7 +81,7 @@ export function agentPluginsView(input: { state: AgentPluginState; tree: Current
         recordLost: record?.recordLost === true,
         detail: record?.detail ?? '',
         at: record?.at ?? '',
-        headless: byDefault ? (record?.status === 'installed' && record.hasTools ? 'allowed' : '') : headlessOf(record?.headless),
+        headless: headlessOf(record?.headless),
         headlessByDefault: byDefault,
         headlessDetail: record?.headless?.detail ?? ''
       }

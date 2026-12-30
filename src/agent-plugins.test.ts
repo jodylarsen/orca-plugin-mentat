@@ -1867,3 +1867,19 @@ describe('agent plugins, review round 2: Mentat does not lose track of the rule 
     assert.equal(readText(codexFile(offPath)), CODEX_CONFIG + CODEX_RULE)
   })
 })
+
+describe('agent plugins: one configuration folder for every part', { skip: process.platform === 'win32' }, () => {
+  it('gives the commands, the record, the allow rule and the link the same QWEN_HOME and HERMES_HOME', async () => {
+    const home = tempDir()
+    const env = { PATH: path.dirname(process.execPath), HOME: home, QWEN_HOME: path.join(home, 'q'), HERMES_HOME: path.join(home, 'h') }
+    const io = nodeAgentPluginIo(env, process.platform)
+    // What a tool started by Mentat sees: `trustedEnvironment` changes PATH and nothing else.
+    const seen = await io.run(process.execPath, ['-e', 'process.stdout.write(JSON.stringify([process.env.QWEN_HOME, process.env.HERMES_HOME, process.env.HOME]))'], { timeoutMs: 20_000, cwd: home })
+    assert.deepEqual(JSON.parse(seen.stdout), [env.QWEN_HOME, env.HERMES_HOME, home])
+    assert.equal(io.pluginRecord('qwen-code').path, path.join(env.QWEN_HOME, 'extensions', 'mentat', '.qwen-extension-install.json'))
+    assert.equal(io.pluginRecord('hermes').path, path.join(env.HERMES_HOME, 'config.yaml'))
+    assert.equal(io.allowRule?.place.env.QWEN_HOME, env.QWEN_HOME)
+    assert.equal(io.links?.place.env.HERMES_HOME, env.HERMES_HOME)
+    assert.equal(io.links?.place.home, home)
+  })
+})

@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
-import { AGENT_PLUGIN_AGENTS, installSteps, isAgentPluginAgentId, refreshSteps, removeSteps, stepLine, stepProblem, type CommandStep, type RunResult } from './agent-plugin-commands'
+import { AGENT_PLUGIN_AGENTS, installSteps, isAgentPluginAgentId, refreshSteps, removeSteps, stepLine, stepProblem, tookOut, type CommandStep, type RunResult } from './agent-plugin-commands'
 
 const stable = '/state/agent-plugin'
 const MCP = { command: 'node', args: ['--use-system-ca', '/plugin/src/pr-review-mcp-cli.ts', '--config', '/state/pr-review.json'] }
@@ -63,12 +63,13 @@ describe('agent plugin commands: Qwen Code', () => {
 })
 
 describe('agent plugin commands: Hermes', () => {
-  it('links the skills first, then sets the MCP server with config set, with the node arguments of the MCP entry', () => {
+  it('links the skills first, then sets the MCP server with config set: the arguments of the MCP entry, then the command', () => {
     // The link needs the skills folder Hermes makes when it first runs: a Hermes that never ran gets no command.
+    // The command comes last: a server with a command and no arguments is one Hermes would start.
     assert.deepEqual(plain(installSteps('hermes', stable, path.posix, MCP)), [
       'link:make',
-      ['config', 'set', 'mcp_servers.mentat.command', 'node'],
-      ['config', 'set', 'mcp_servers.mentat.args', '["--use-system-ca","/plugin/src/pr-review-mcp-cli.ts","--config","/state/pr-review.json"]']
+      ['config', 'set', 'mcp_servers.mentat.args', '["--use-system-ca","/plugin/src/pr-review-mcp-cli.ts","--config","/state/pr-review.json"]'],
+      ['config', 'set', 'mcp_servers.mentat.command', 'node']
     ])
     assert.deepEqual(refreshSteps('hermes', stable, path.posix, MCP), installSteps('hermes', stable, path.posix, MCP))
   })
@@ -88,7 +89,7 @@ describe('agent plugin commands: Hermes', () => {
   })
 
   it('takes config set for done only when Hermes says it set that key: an unknown key exits 0 too', () => {
-    const [, command, args] = installSteps('hermes', stable, path.posix, MCP)
+    const [, args, command] = installSteps('hermes', stable, path.posix, MCP)
     assert.equal(stepProblem(command, said('✓ Set mcp_servers.mentat.command = node in /home/u/.hermes/config.yaml\n')), '')
     assert.equal(stepProblem(args, said("✓ Set mcp_servers.mentat.args = ['--use-system-ca'] in /home/u/.hermes/config.yaml\n")), '')
     assert.match(stepProblem(command, said('  Did you mean: mcp_servers.mentat.command\n  (Use --force to skip this notice.)\n')), /^gave an answer Mentat cannot read/)
@@ -101,6 +102,18 @@ describe('agent plugin commands: Hermes', () => {
     assert.equal(stepProblem(remove, said("  Remove server 'mentat'? [Y/n]: \n  ✓ Removed 'mentat' from config\n  ✓ Cleaned up OAuth tokens\n")), '')
     assert.equal(stepProblem(remove, said("  ✗ Server 'mentat' not found in config.\n")), '')
     assert.match(stepProblem(remove, said("  Remove server 'mentat'? [Y/n]: \n  Cancelled.\n")), /^gave an answer Mentat cannot read/)
+  })
+
+  it('tells a removal that took something out from one that found nothing', () => {
+    const remove = removeSteps('hermes')[0]
+    assert.equal(tookOut(remove, said("  ✓ Removed 'mentat' from config\n")), true)
+    assert.equal(tookOut(remove, said("  ✗ Server 'mentat' not found in config.\n")), false)
+    const uninstall = removeSteps('qwen-code')[0]
+    assert.equal(tookOut(uninstall, said('Extension "mentat" successfully uninstalled.\n')), true)
+    assert.equal(tookOut(uninstall, said('', 1, 'Extension not found.')), false)
+    assert.equal(tookOut(uninstall, { code: null, stdout: '', stderr: '', timedOut: false, error: 'ENOENT' }), false)
+    assert.equal(tookOut(uninstall, { code: null, stdout: '', stderr: '', timedOut: true }), false)
+    assert.equal(tookOut(installSteps('qwen-code', stable, path.posix)[1], said('Extension "mentat" installed successfully and enabled.\n')), false, 'no removal step')
   })
 
   it('names a link step in the log without a command line', () => {

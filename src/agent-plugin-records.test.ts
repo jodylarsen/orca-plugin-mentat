@@ -189,9 +189,9 @@ describe('agent tool records: Qwen Code', () => {
     put(enablement, '{}')
     assert.deepEqual(readToolRecord('qwen-code', place), { state: 'absent', path: record }, 'as after qwen extensions uninstall')
     put(record, QWEN_INSTALLED)
-    assert.deepEqual(readToolRecord('qwen-code', place), { state: 'present', path: record })
+    assert.deepEqual(readToolRecord('qwen-code', place), { state: 'present', path: record, source: '/state/agent-plugin/mentat' })
     put(enablement, QWEN_OFF)
-    assert.deepEqual(readToolRecord('qwen-code', place), { state: 'disabled', path: record })
+    assert.deepEqual(readToolRecord('qwen-code', place), { state: 'disabled', path: record, source: '/state/agent-plugin/mentat' })
     put(enablement, '{ cut off')
     assert.equal(readToolRecord('qwen-code', place).state, 'unreadable')
     fs.rmSync(enablement)
@@ -253,7 +253,7 @@ describe('agent tool records: Hermes', () => {
     const file = path.join(home, 'hh', 'config.yaml')
     assert.deepEqual(readToolRecord('hermes', place), { state: 'absent', path: file })
     put(file, HERMES_SET)
-    assert.deepEqual(readToolRecord('hermes', place), { state: 'present', path: file })
+    assert.deepEqual(readToolRecord('hermes', place), { state: 'present', path: file, entry: { command: 'node', args: ['--use-system-ca', '/x/src/pr-review-mcp-cli.ts'], off: false, plain: true } })
     put(file, 'mcp_servers: {mentat: {command: node}}\n')
     const odd = readToolRecord('hermes', place)
     assert.deepEqual([odd.state, odd.path], ['unreadable', file])
@@ -264,5 +264,70 @@ describe('agent tool records: Hermes', () => {
     fs.mkdirSync(file)
     assert.equal(readToolRecord('hermes', place).state, 'unreadable')
     assert.match(readToolRecord('hermes', { env: { HERMES_HOME: 'relative' }, home }).reason ?? '', /HERMES_HOME is not an absolute path/)
+  })
+})
+
+describe('agent tool records, review round 1', () => {
+  it('Qwen Code: a record without its source fields is no record, and the source is told', () => {
+    for (const bad of ['{}', '{"source":"/x"}', '{"type":"local"}', '{"source":7,"type":"local"}', '{"source":"","type":"local"}']) assert.throws(() => qwenRecordState(bad, null), Error, bad)
+    const home = tempDir()
+    const record = path.join(home, '.qwen', 'extensions', 'mentat', '.qwen-extension-install.json')
+    put(record, '{"source":"/state/agent-plugin/mentat","type":"local"}')
+    assert.deepEqual(readToolRecord('qwen-code', { env: {}, home }), { state: 'present', path: record, source: '/state/agent-plugin/mentat' })
+    put(record, '{"source":"https://github.com/x/mentat","type":"git"}')
+    assert.deepEqual(readToolRecord('qwen-code', { env: {}, home }), { state: 'present', path: record })
+    put(record, '{}')
+    assert.equal(readToolRecord('qwen-code', { env: {}, home }).state, 'unreadable')
+  })
+
+  it('Hermes: what may name the mapping or the server in a form the reader does not decode is unreadable', () => {
+    const forms = [
+      '"mcp\\u005fservers":\n  mentat:\n    command: node\n',
+      "'mcp_servers''':\n  mentat:\n",
+      'mcp_servers:\n  "mentat":{command: node}\n',
+      "mcp_servers:\n  'mentat':x\n",
+      'mcp_servers:\n  mentat:x\n',
+      'mcp_servers:\n  "ment\\u0061t":\n    command: node\n',
+      "mcp_servers:\n  'ment''at':\n",
+      '? mcp_servers\n: {mentat: {command: node}}\n',
+      '<<: *servers\n',
+      'mcp_servers:\n  mentat:\n    command: node\n  mentat:\n    command: python\n',
+      'model: x\n---\nmcp_servers:\n  mentat:\n    command: node\n'
+    ]
+    for (const text of forms) assert.equal(hermesRecordState(text), 'unreadable', text)
+    // The mark that opens the one document is no such form.
+    assert.equal(hermesRecordState('---\nmcp_servers:\n  mentat:\n    command: node\n'), 'present')
+    assert.equal(hermesRecordState('---\nmodel: x\n'), 'absent')
+  })
+
+  it('Hermes: tells what the entry holds, as Hermes writes it', () => {
+    const home = tempDir()
+    const file = path.join(home, '.hermes', 'config.yaml')
+    const entryOf = (text: string) => {
+      put(file, text)
+      return (readToolRecord('hermes', { env: {}, home }) as any).entry
+    }
+    // As written by Hermes Agent 0.22.5 for `config set … args` and then `… command`.
+    assert.deepEqual(entryOf("mcp_servers:\n  mentat:\n    args:\n      - --use-system-ca\n      - '/x/a: b.ts'\n      - --config\n      - 'C:\\Users\\u\\pr #1.json'\n    command: node\n_config_version: 52\n"), {
+      command: 'node',
+      args: ['--use-system-ca', '/x/a: b.ts', '--config', 'C:\\Users\\u\\pr #1.json'],
+      off: false,
+      plain: true
+    })
+    assert.deepEqual(entryOf('mcp_servers:\n  mentat:\n    command: "node"   # mine\n    args:\n    - a b\n    - \'it\'\'s\'\n    enabled: false\n'), { command: 'node', args: ['a b', "it's"], off: true, plain: true })
+    assert.deepEqual(entryOf('mcp_servers:\n  mentat:\n    args:\n      - x\n'), { args: ['x'], off: false, plain: true })
+    // More than Mentat writes, or a value it does not decode: there, and not plain.
+    for (const text of [
+      'mcp_servers:\n  mentat:\n    command: node\n    env:\n      A: b\n',
+      'mcp_servers:\n  mentat:\n    url: https://example.org/mcp\n',
+      'mcp_servers:\n  mentat:\n    command: "no\\x64e"\n',
+      'mcp_servers:\n  mentat:\n    command: node\n    args: [a, b]\n',
+      'mcp_servers:\n  mentat:\n    command: node\n    args:\n      - {a: b}\n',
+      'mcp_servers:\n  mentat: {command: node}\n',
+      'mcp_servers:\n  mentat:\n    command: node\n    enabled: no\n'
+    ]) {
+      assert.equal(entryOf(text)?.plain, false, text)
+    }
+    assert.equal(entryOf('_config_version: 52\n'), undefined)
   })
 })

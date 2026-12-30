@@ -244,3 +244,14 @@ test('agent plugins: rows for Qwen Code and Hermes like the others, and Hermes n
   const skillsOnly = agentPluginsHtml(view({ agents: [agent({ id: 'hermes', label: 'Hermes', hasTools: false, headless: '', headlessByDefault: true })] }), {})
   assert.doesNotMatch(row(skillsOnly, 'hermes'), /headless/i)
 })
+
+test('agent plugins: a Hermes whose server is switched off or cannot be read is not said to allow headless reviews', () => {
+  const hermes = (over) => agent({ id: 'hermes', label: 'Hermes', executable: '/usr/bin/hermes', headlessByDefault: true, ...over })
+  const off = agentPluginsHtml(view({ agents: [hermes({ headless: 'not-allowed', headlessDetail: 'Headless Hermes sessions cannot start a review: the server mentat is switched off.' })] }), {})
+  assert.match(row(off, 'hermes'), /headless sessions cannot start a review/)
+  assert.match(row(off, 'hermes'), /the server mentat is switched off/)
+  assert.doesNotMatch(row(off, 'hermes'), /asks for no approval/)
+  const blind = agentPluginsHtml(view({ agents: [hermes({ headless: 'unknown', headlessDetail: 'x' })] }), {})
+  assert.match(row(blind, 'hermes'), /Mentat cannot tell whether headless sessions may start a review/)
+  assert.doesNotMatch(row(blind, 'hermes'), /asks for no approval/)
+})

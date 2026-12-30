@@ -112,12 +112,13 @@ export function installSteps(id: AgentPluginAgentId, stableDir: string, pathApi:
     ]
   }
   if (id === 'hermes') {
+    // The arguments before the command: an entry with a command and no arguments is a server Hermes would start.
     const server: CommandStep[] = mcp
       ? [
-          { args: ['config', 'set', `${HERMES_SERVER}.command`, 'node'], answer: 'hermes-set' },
-          { args: ['config', 'set', `${HERMES_SERVER}.args`, JSON.stringify(mcp.args)], answer: 'hermes-set' }
+          { args: ['config', 'set', `${HERMES_SERVER}.args`, JSON.stringify(mcp.args)], answer: 'hermes-set' },
+          { args: ['config', 'set', `${HERMES_SERVER}.command`, 'node'], answer: 'hermes-set' }
         ]
-      : [{ args: ['mcp', 'remove', AGENT_PLUGIN_NAME], answer: 'hermes-removed' }]
+      : [{ args: ['mcp', 'remove', AGENT_PLUGIN_NAME], answer: 'hermes-removed', removal: true }]
     return [{ args: [], link: 'make' }, ...server]
   }
   // Antigravity takes the plugin's own folder, not a marketplace.
@@ -159,9 +160,25 @@ export function removeSteps(id: AgentPluginAgentId): CommandStep[] {
     ]
   }
   if (id === 'qwen-code') return [{ args: ['extensions', 'uninstall', AGENT_PLUGIN_NAME], removal: true }]
-  if (id === 'hermes') return [{ args: ['mcp', 'remove', AGENT_PLUGIN_NAME], answer: 'hermes-removed' }, { args: [], link: 'remove' }]
+  if (id === 'hermes') return [hermesServerRemoval(), { args: [], link: 'remove' }]
   return [{ args: ['plugin', 'uninstall', AGENT_PLUGIN_NAME], removal: true }]
 }
+
+/** Takes Hermes' server out; also what takes back a server entry a failed first install made. */
+export const hermesServerRemoval = (): CommandStep => ({ args: ['mcp', 'remove', AGENT_PLUGIN_NAME], answer: 'hermes-removed', removal: true })
+
+/**
+ * The tools whose commands would replace or delete whatever is named `mentat` in them, whoever put
+ * it there: before any command, Mentat makes sure the thing is its own (`agent-plugin-ownership.ts`).
+ * The other tools name the plugin by its marketplace, `mentat@mentat`.
+ */
+export const NAMED_MENTAT_ONLY: readonly AgentPluginAgentId[] = ['qwen-code', 'hermes']
+
+/**
+ * The tools whose record of the plugin is there only with the review tools: Hermes' record is its
+ * server entry, and a Hermes with the skills only has none. Its absence then says nothing.
+ */
+export const RECORD_ONLY_WITH_TOOLS: readonly AgentPluginAgentId[] = ['hermes']
 
 export interface RunResult {
   /** The exit code; null when the process did not end by itself. */
@@ -192,6 +209,16 @@ function saysDone(step: CommandStep, stdout: string): boolean {
   if (step.answer === 'qwen-installed') return stdout.includes(`Extension "${AGENT_PLUGIN_NAME}" installed successfully`)
   if (step.answer === 'hermes-set') return stdout.includes(`Set ${step.args[2]} = `)
   return stdout.includes(`Removed '${AGENT_PLUGIN_NAME}'`) || stdout.includes(`Server '${AGENT_PLUGIN_NAME}' not found`)
+}
+
+/**
+ * Whether a removal step that went well took something out of the tool, as opposed to finding
+ * nothing there: exit 0 (a tool that fails with "not there" took nothing out), and for Hermes,
+ * which exits 0 either way, its word "Removed".
+ */
+export function tookOut(step: CommandStep, res: RunResult): boolean {
+  if (!step.removal || res.code !== 0 || res.error || res.timedOut) return false
+  return step.answer === 'hermes-removed' ? res.stdout.includes(`Removed '${AGENT_PLUGIN_NAME}'`) : true
 }
 
 /** Why a step failed, or '' when it did what it was run for. */

@@ -55,32 +55,39 @@ function leadsIntoCopy(p: PathApi, at: string, to: string, stableDir: string): b
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 const notMine = (at: string): string => `${at} is there and is not a link Mentat made, so Mentat left it. Move it away to have the skills in Hermes`
 
-function make(io: SkillLinkIo, stableDir: string): string {
+/** `problem`: '' or why the skills are not in Hermes. `made`: this call put a link where nothing was, which a failed install takes back. */
+export interface MadeLink {
+  problem: string
+  made: boolean
+}
+const notMade = (problem: string): MadeLink => ({ problem, made: false })
+
+function make(io: SkillLinkIo, stableDir: string): MadeLink {
   const p = apiOf(io.place)
   const at = skillLinkPath(io.place)
-  if (!at) return configHomeProblem('hermes')
+  if (!at) return notMade(configHomeProblem('hermes'))
   const to = skillLinkTarget(stableDir, p)
-  if (!io.fs.isFolder(to)) return `the copy has no skills folder (${to})`
+  if (!io.fs.isFolder(to)) return notMade(`the copy has no skills folder (${to})`)
   const folder = p.dirname(at)
-  if (!io.fs.isFolder(folder)) return `Hermes has no skills folder (${folder}) yet, and Mentat does not create one. Start Hermes once`
+  if (!io.fs.isFolder(folder)) return notMade(`Hermes has no skills folder (${folder}) yet, and Mentat does not create one. Start Hermes once`)
   const seen = io.fs.look(at)
-  if (seen.kind === 'link' && p.resolve(folder, seen.to) === p.resolve(to)) return ''
-  if (seen.kind !== 'missing' && !(seen.kind === 'link' && leadsIntoCopy(p, at, seen.to, stableDir))) return notMine(at)
+  if (seen.kind === 'link' && p.resolve(folder, seen.to) === p.resolve(to)) return notMade('')
+  if (seen.kind !== 'missing' && !(seen.kind === 'link' && leadsIntoCopy(p, at, seen.to, stableDir))) return notMade(notMine(at))
   try {
     if (seen.kind === 'link') io.fs.unlink(at)
     io.fs.link(to, at)
-    return ''
+    return { problem: '', made: seen.kind === 'missing' }
   } catch (err: unknown) {
-    return `the link ${at} could not be made (${errorText(err)})`
+    return notMade(`the link ${at} could not be made (${errorText(err)})`)
   }
 }
 
-/** Makes the link, or leaves the one that is right. Returns '' or why the skills are not in Hermes. Never throws. */
-export function makeSkillLink(io: SkillLinkIo, stableDir: string): string {
+/** Makes the link, or leaves the one that is right. Never throws. */
+export function makeSkillLink(io: SkillLinkIo, stableDir: string): MadeLink {
   try {
     return make(io, stableDir)
   } catch (err: unknown) {
-    return `the skills folder of Hermes could not be looked at (${errorText(err)})`
+    return notMade(`the skills folder of Hermes could not be looked at (${errorText(err)})`)
   }
 }
 

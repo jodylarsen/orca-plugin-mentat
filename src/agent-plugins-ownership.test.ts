@@ -1,0 +1,447 @@
+/**
+ * Review round 1 for Qwen Code and Hermes: Mentat changes and removes only what is its own, a run
+ * that is cut short or fails half way is not read as the owner's removal, and what a failed first
+ * install made is taken back. The two tools are stand-ins that change real files in a temporary
+ * folder the way Qwen Code 0.35.0 and Hermes Agent 0.22.5 did by hand (`docs/agent-plugins.md`);
+ * no test starts an agent tool.
+ */
+import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import { nodeTreeFs } from './agent-plugin-copy'
+import { installAgentPlugin, noteRemoveWish, readAgentPluginState, removeAgentPlugin, stableCopyDir, syncAgentPlugins, type AgentPluginSetup, type RunResult } from './agent-plugins'
+import { nodeSettingsFiles } from './agent-plugin-allow-rule'
+import { readToolRecord } from './agent-plugin-records'
+import { nodeLinkFs } from './agent-plugin-skill-link'
+import { agentPluginsView } from './agent-plugins-view'
+
+const tempDirs: string[] = []
+afterEach(() => {
+  while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
+
+const BIN: Record<string, string> = { qwen: '/opt/bin/qwen', hermes: '/opt/bin/hermes' }
+const ok = (stdout = ''): RunResult => ({ code: 0, stdout, stderr: '', timedOut: false })
+const fail = (stderr: string, code = 1): RunResult => ({ code, stdout: '', stderr, timedOut: false })
+const cannotStart: RunResult = { code: null, stdout: '', stderr: '', timedOut: false, error: 'spawn ENOENT' }
+
+interface World {
+  setup: AgentPluginSetup
+  calls: string[]
+  stateDir: string
+  home: string
+  qwenRecord: string
+  hermesConfig: string
+  mcpCliPath: string
+  skillFile: string
+  /** What the stand-in tool does with a command. */
+  tool(executable: string, args: string[]): RunResult
+  /** Replace what a command answers; undefined lets the stand-in tool act. */
+  answer: { fn: (executable: string, args: string[]) => RunResult | undefined }
+  stop: { now: boolean }
+}
+
+type Server = { command?: string; args?: string[] }
+const yamlOf = (server: Server | null): string => {
+  if (!server) return '_config_version: 52\n'
+  const args = server.args ? `    args:\n${server.args.map((arg) => `      - ${arg}\n`).join('')}` : ''
+  return `mcp_servers:\n  mentat:\n${args}${server.command ? `    command: ${server.command}\n` : ''}_config_version: 52\n`
+}
+
+function world(options: { found?: string[]; mcp?: boolean } = {}): World {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-ownership-'))
+  tempDirs.push(home)
+  const stateDir = path.join(home, 'state')
+  const sourceDir = path.join(home, 'plugin', 'agent-plugin')
+  const qwenHome = path.join(home, 'qwen-home')
+  const hermesHome = path.join(home, 'hermes-home')
+  const skillFile = path.join(sourceDir, 'mentat', 'skills', 'tdd', 'SKILL.md')
+  fs.mkdirSync(path.dirname(skillFile), { recursive: true })
+  fs.writeFileSync(path.join(sourceDir, 'mentat', 'plugin.json'), '{"name":"mentat","version":"0.1.0"}')
+  fs.writeFileSync(skillFile, '# tdd\n')
+  fs.mkdirSync(path.join(hermesHome, 'skills'), { recursive: true })
+  fs.mkdirSync(qwenHome, { recursive: true })
+  const mcpCliPath = path.join(home, 'plugin', 'src', 'pr-review-mcp-cli.ts')
+  fs.mkdirSync(path.dirname(mcpCliPath), { recursive: true })
+  if (options.mcp !== false) fs.writeFileSync(mcpCliPath, '// server\n')
+  const qwenRecord = path.join(qwenHome, 'extensions', 'mentat', '.qwen-extension-install.json')
+  const hermesConfig = path.join(hermesHome, 'config.yaml')
+  let server: Server | null = null
+  const qwen = (args: string[]): RunResult => {
+    const there = fs.existsSync(qwenRecord)
+    if (args[1] === 'uninstall') {
+      if (!there) return fail('Extension not found. Use uninstall --slot to target another installed version.')
+      fs.rmSync(path.dirname(qwenRecord), { recursive: true })
+      return ok('Extension "mentat" successfully uninstalled.\n')
+    }
+    if (there) return fail('Extension "mentat" is already installed. Please uninstall it first.')
+    fs.mkdirSync(path.dirname(qwenRecord), { recursive: true })
+    fs.writeFileSync(qwenRecord, JSON.stringify({ source: args[2], type: 'local', originSource: 'Claude', externalContent: false }, null, 2))
+    return ok('Extension "mentat" installed successfully and enabled.\n')
+  }
+  const hermes = (args: string[]): RunResult => {
+    if (args[0] === 'config') {
+      const key = args[2].split('.')[2] as 'command' | 'args'
+      server = { ...(server ?? {}), [key]: key === 'args' ? JSON.parse(args[3]) : args[3] }
+      fs.writeFileSync(hermesConfig, yamlOf(server))
+      return ok(`✓ Set ${args[2]} = ${args[3]} in ${hermesConfig}\n`)
+    }
+    // The stand-in forgets what a test wrote into the file by hand: it removes whatever is there.
+    const had = fs.existsSync(hermesConfig) && /^mcp_servers:/m.test(fs.readFileSync(hermesConfig, 'utf8'))
+    server = null
+    fs.writeFileSync(hermesConfig, yamlOf(null))
+    return ok(had ? "  ✓ Removed 'mentat' from config\n" : "  ✗ Server 'mentat' not found in config.\n")
+  }
+  const tool = (executable: string, args: string[]): RunResult => (executable === BIN.qwen ? qwen(args) : hermes(args))
+  const calls: string[] = []
+  const answer: World['answer'] = { fn: () => undefined }
+  const found: Record<string, string | null> = Object.fromEntries((options.found ?? ['qwen', 'hermes']).map((name) => [name, BIN[name]]))
+  const stop = { now: false }
+  const place = { env: { QWEN_HOME: qwenHome, HERMES_HOME: hermesHome }, home }
+  const setup: AgentPluginSetup = {
+    sourceDir,
+    stateDir,
+    mcpCliPath,
+    stopped: () => stop.now,
+    io: {
+      pluginRecord: (id) => readToolRecord(id, place),
+      fs: nodeTreeFs,
+      which: (command) => found[command] ?? null,
+      run: async (executable, args) => {
+        calls.push(`${path.basename(executable)} ${args.join(' ')}`)
+        return answer.fn(executable, args) ?? tool(executable, args)
+      },
+      allowRule: { files: nodeSettingsFiles, place },
+      links: { fs: nodeLinkFs, place },
+      now: () => Date.UTC(2026, 11, 30, 12, 0, 0),
+      home
+    }
+  }
+  return { setup, calls, stateDir, home, qwenRecord, hermesConfig, mcpCliPath, skillFile, tool, answer, stop }
+}
+
+const stored = (w: World): Partial<Record<string, any>> => readAgentPluginState(w.stateDir, nodeTreeFs)
+const start = (w: World) => syncAgentPlugins(w.setup, { autoInstall: true })
+let edits = 0
+const changeTree = (w: World): void => fs.writeFileSync(w.skillFile, `# tdd ${++edits}\n`)
+const link = (w: World): string => path.join(path.dirname(w.hermesConfig), 'skills', 'mentat')
+const linked = (w: World): boolean => fs.lstatSync(link(w), { throwIfNoEntry: false })?.isSymbolicLink() === true
+const config = (w: World): string => fs.readFileSync(w.hermesConfig, 'utf8')
+const FOREIGN_SERVER = 'mcp_servers:\n  mentat:\n    command: python\n    args:\n      - my-server.py\n_config_version: 52\n'
+const foreignExtension = (w: World): void => {
+  fs.mkdirSync(path.dirname(w.qwenRecord), { recursive: true })
+  fs.writeFileSync(w.qwenRecord, '{"source":"https://github.com/someone/mentat","type":"git"}')
+}
+
+describe('review round 1: a server named mentat in Hermes that is not Mentat\'s', () => {
+  it('is not overwritten at start or on Install: nothing runs, nothing changes, and the row says why', async () => {
+    const w = world({ found: ['hermes'] })
+    fs.writeFileSync(w.hermesConfig, FOREIGN_SERVER)
+    const atStart = await start(w)
+    const pressed = await installAgentPlugin(w.setup, 'hermes')
+    assert.deepEqual([w.calls, atStart.ran, pressed.ran], [[], [], []])
+    assert.equal(config(w), FOREIGN_SERVER)
+    assert.equal(linked(w), false)
+    assert.equal(stored(w).hermes?.status, 'failed')
+    assert.match(stored(w).hermes!.detail, /A server named mentat is already in Hermes' configuration .* and is not Mentat's/)
+  })
+
+  it('is not deleted by an install without the review tools', async () => {
+    const w = world({ found: ['hermes'], mcp: false })
+    fs.writeFileSync(w.hermesConfig, FOREIGN_SERVER)
+    await installAgentPlugin(w.setup, 'hermes')
+    assert.deepEqual(w.calls, [])
+    assert.equal(config(w), FOREIGN_SERVER)
+  })
+
+  it('is left by Remove, which says so and still takes out Mentat\'s own link', async () => {
+    const w = world({ found: ['hermes'] })
+    await installAgentPlugin(w.setup, 'hermes')
+    assert.equal(linked(w), true)
+    // The record of the install is lost, and the entry is another one now.
+    fs.rmSync(path.join(w.stateDir, 'agent-plugins.json'))
+    fs.writeFileSync(w.hermesConfig, FOREIGN_SERVER)
+    w.calls.length = 0
+    const out = await removeAgentPlugin(w.setup, 'hermes')
+    assert.deepEqual(w.calls, [])
+    assert.deepEqual(out.ran, ['hermes: remove the link skills/mentat'])
+    assert.equal(config(w), FOREIGN_SERVER)
+    assert.equal(linked(w), false)
+    const record = stored(w).hermes!
+    assert.deepEqual([record.status, record.removedByOwner], ['removed', true])
+    assert.match(record.detail, /is not Mentat's, so Mentat left it/)
+  })
+
+  it('is Mentat\'s when it is exactly what Mentat writes, also with no record of the install', async () => {
+    const w = world({ found: ['hermes'] })
+    await installAgentPlugin(w.setup, 'hermes')
+    fs.rmSync(path.join(w.stateDir, 'agent-plugins.json'))
+    w.calls.length = 0
+    await installAgentPlugin(w.setup, 'hermes')
+    assert.equal(w.calls.length, 2)
+    assert.equal(stored(w).hermes?.status, 'installed')
+    await removeAgentPlugin(w.setup, 'hermes')
+    assert.doesNotMatch(config(w), /mcp_servers/)
+  })
+
+  it('is Mentat\'s when Mentat\'s record says it installed it, whatever it holds now', async () => {
+    const w = world({ found: ['hermes'] })
+    await start(w)
+    fs.writeFileSync(w.hermesConfig, config(w).replace('command: node', 'command: nodejs'))
+    changeTree(w)
+    w.calls.length = 0
+    await start(w)
+    assert.equal(w.calls.length, 2)
+    assert.match(config(w), /command: node\n/)
+  })
+
+  it('is left alone while config.yaml cannot be followed', async () => {
+    const w = world({ found: ['hermes'] })
+    fs.writeFileSync(w.hermesConfig, 'mcp_servers: {mentat: {command: node}}\n')
+    await installAgentPlugin(w.setup, 'hermes')
+    await removeAgentPlugin(w.setup, 'hermes')
+    assert.deepEqual(w.calls, [])
+    assert.equal(stored(w).hermes?.status, 'failed')
+    assert.match(stored(w).hermes!.detail, /^Not removed: .*cannot tell/)
+  })
+})
+
+describe('review round 1: an extension named mentat in Qwen Code that is not Mentat\'s', () => {
+  it('is not uninstalled at start, on Install or on Remove', async () => {
+    const w = world({ found: ['qwen'] })
+    foreignExtension(w)
+    const before = fs.readFileSync(w.qwenRecord, 'utf8')
+    await start(w)
+    assert.equal(stored(w)['qwen-code']?.status, 'failed')
+    assert.match(stored(w)['qwen-code']!.detail, /An extension named mentat is already in Qwen Code .* and is not Mentat's/)
+    await installAgentPlugin(w.setup, 'qwen-code')
+    const out = await removeAgentPlugin(w.setup, 'qwen-code')
+    assert.deepEqual([w.calls, out.ran], [[], []])
+    assert.equal(fs.readFileSync(w.qwenRecord, 'utf8'), before)
+    assert.match(stored(w)['qwen-code']!.detail, /is not Mentat's, so Mentat left it/)
+  })
+
+  it('is not Mentat\'s when it was installed from another folder', async () => {
+    const w = world({ found: ['qwen'] })
+    fs.mkdirSync(path.dirname(w.qwenRecord), { recursive: true })
+    fs.writeFileSync(w.qwenRecord, JSON.stringify({ source: path.join(w.home, 'elsewhere', 'mentat'), type: 'local' }))
+    await installAgentPlugin(w.setup, 'qwen-code')
+    assert.deepEqual(w.calls, [])
+  })
+
+  it('is left alone when its record has a shape Mentat does not know', async () => {
+    const w = world({ found: ['qwen'] })
+    fs.mkdirSync(path.dirname(w.qwenRecord), { recursive: true })
+    fs.writeFileSync(w.qwenRecord, '{}')
+    await installAgentPlugin(w.setup, 'qwen-code')
+    assert.deepEqual(w.calls, [])
+    assert.match(stored(w)['qwen-code']!.detail, /cannot be read/)
+  })
+
+  it('is Mentat\'s when its record names the stable copy, also with no record of the install', async () => {
+    const w = world({ found: ['qwen'] })
+    await installAgentPlugin(w.setup, 'qwen-code')
+    assert.equal(JSON.parse(fs.readFileSync(w.qwenRecord, 'utf8')).source, path.join(stableCopyDir(w.stateDir), 'mentat'))
+    fs.rmSync(path.join(w.stateDir, 'agent-plugins.json'))
+    w.calls.length = 0
+    await installAgentPlugin(w.setup, 'qwen-code')
+    assert.equal(w.calls.length, 2)
+    await removeAgentPlugin(w.setup, 'qwen-code')
+    assert.equal(fs.existsSync(w.qwenRecord), false)
+  })
+})
+
+describe('review round 1: a Qwen Code refresh that is cut short or fails', () => {
+  it('installs again after the worker died between its own uninstall and the install', async () => {
+    const w = world({ found: ['qwen'] })
+    await start(w)
+    changeTree(w)
+    // The worker stops right after the uninstall: no install, and nothing more is written.
+    w.answer.fn = (exe, args) => {
+      const done = w.tool(exe, args)
+      w.stop.now = true
+      return done
+    }
+    await start(w)
+    assert.equal(fs.existsSync(w.qwenRecord), false)
+    assert.deepEqual([stored(w)['qwen-code']?.status, stored(w)['qwen-code']?.selfRemoved], ['installed', true], 'the intent was stored before the uninstall')
+    w.stop.now = false
+    w.answer.fn = () => undefined
+    w.calls.length = 0
+    await start(w)
+    assert.equal(w.calls.filter((call) => call.includes('extensions install')).length, 1)
+    const record = stored(w)['qwen-code']!
+    assert.deepEqual([record.status, record.removedByOwner, record.selfRemoved, fs.existsSync(w.qwenRecord)], ['installed', undefined, undefined, true])
+  })
+
+  it('lets a Remove the owner pressed meanwhile win over the unfinished refresh', async () => {
+    const w = world({ found: ['qwen'] })
+    await start(w)
+    changeTree(w)
+    w.answer.fn = (exe, args) => {
+      const done = w.tool(exe, args)
+      w.stop.now = true
+      return done
+    }
+    await start(w)
+    w.stop.now = false
+    w.answer.fn = () => undefined
+    noteRemoveWish(w.setup, 'qwen-code')
+    w.calls.length = 0
+    await start(w)
+    assert.deepEqual(w.calls, [])
+    assert.equal(stored(w)['qwen-code']?.removedByOwner, true)
+  })
+
+  it('installs again after an install that failed behind its own uninstall', async () => {
+    const w = world({ found: ['qwen'] })
+    await start(w)
+    changeTree(w)
+    w.answer.fn = (_exe, args) => (args[1] === 'install' ? fail('ENOSPC: no space left on device') : undefined)
+    await start(w)
+    assert.deepEqual([stored(w)['qwen-code']?.status, stored(w)['qwen-code']?.selfRemoved], ['failed', true])
+    w.answer.fn = () => undefined
+    await start(w)
+    assert.deepEqual([stored(w)['qwen-code']?.status, stored(w)['qwen-code']?.removedByOwner, stored(w)['qwen-code']?.selfRemoved], ['installed', undefined, undefined])
+  })
+
+  it('keeps the owner\'s removal when the uninstall of this run never ran', async () => {
+    const w = world({ found: ['qwen'] })
+    await start(w)
+    changeTree(w)
+    // The owner uninstalls it in Qwen Code in the moment before Mentat's uninstall, which cannot be started.
+    w.answer.fn = () => {
+      fs.rmSync(path.dirname(w.qwenRecord), { recursive: true, force: true })
+      return cannotStart
+    }
+    await start(w)
+    assert.deepEqual([stored(w)['qwen-code']?.status, stored(w)['qwen-code']?.selfRemoved, stored(w)['qwen-code']?.toolRecord], ['failed', undefined, w.qwenRecord])
+    w.answer.fn = () => undefined
+    w.calls.length = 0
+    await start(w)
+    assert.deepEqual(w.calls, [])
+    assert.deepEqual([stored(w)['qwen-code']?.status, stored(w)['qwen-code']?.removedByOwner], ['removed', true])
+  })
+})
+
+describe('review round 1: Hermes with and without the review tools', () => {
+  it('does not take its own removal of the server for the owner\'s when the tools go', async () => {
+    const w = world({ found: ['hermes'] })
+    await start(w)
+    assert.equal(stored(w).hermes?.toolRecord, w.hermesConfig)
+    fs.rmSync(w.mcpCliPath)
+    await start(w)
+    assert.doesNotMatch(config(w), /mcp_servers/)
+    assert.deepEqual([stored(w).hermes?.status, stored(w).hermes?.hasTools, stored(w).hermes?.toolRecord], ['installed', false, undefined])
+    changeTree(w)
+    await start(w)
+    const record = stored(w).hermes!
+    assert.deepEqual([record.status, record.removedByOwner, record.detail], ['installed', undefined, ''])
+  })
+
+  it('gets the server when the tools appear for a Hermes that had the skills only', async () => {
+    const w = world({ found: ['hermes'], mcp: false })
+    await start(w)
+    assert.deepEqual([stored(w).hermes?.status, stored(w).hermes?.hasTools], ['installed', false])
+    fs.writeFileSync(w.mcpCliPath, '// server\n')
+    w.calls.length = 0
+    await start(w)
+    assert.equal(w.calls.length, 2)
+    assert.match(config(w), /mcp_servers:\n  mentat:\n    args:\n      - --use-system-ca\n/)
+    assert.deepEqual([stored(w).hermes?.status, stored(w).hermes?.hasTools, stored(w).hermes?.detail, stored(w).hermes?.toolRecord], ['installed', true, '', w.hermesConfig])
+  })
+
+  it('does not get it over a server of that name that is not Mentat\'s', async () => {
+    const w = world({ found: ['hermes'], mcp: false })
+    await start(w)
+    fs.writeFileSync(w.mcpCliPath, '// server\n')
+    fs.writeFileSync(w.hermesConfig, FOREIGN_SERVER)
+    w.calls.length = 0
+    await start(w)
+    assert.deepEqual(w.calls, [])
+    assert.equal(config(w), FOREIGN_SERVER)
+  })
+})
+
+describe('review round 1: a Hermes install that fails half way', () => {
+  it('sets the arguments before the command, so that no server without them is ever there', async () => {
+    const w = world({ found: ['hermes'] })
+    await installAgentPlugin(w.setup, 'hermes')
+    assert.deepEqual(w.calls.map((call) => call.split(' ')[3]), ['mcp_servers.mentat.args', 'mcp_servers.mentat.command'])
+  })
+
+  it('takes back the server entry and the link a failed first install made, and lists what it ran', async () => {
+    const w = world({ found: ['hermes'] })
+    w.answer.fn = (_exe, args) => (args[2] === 'mcp_servers.mentat.command' ? fail('boom') : undefined)
+    const out = await installAgentPlugin(w.setup, 'hermes')
+    assert.doesNotMatch(config(w), /mcp_servers/)
+    assert.equal(linked(w), false)
+    assert.equal(stored(w).hermes?.status, 'failed')
+    assert.match(stored(w).hermes!.detail, /hermes config set mcp_servers\.mentat\.command node failed \(exit 1\): boom/)
+    assert.doesNotMatch(stored(w).hermes!.detail, /could not be taken back/)
+    assert.deepEqual(out.ran.map((line) => line.split(' ').slice(0, 4).join(' ')), [
+      'hermes: link skills/mentat to',
+      'hermes config set mcp_servers.mentat.args',
+      'hermes config set mcp_servers.mentat.command',
+      'hermes mcp remove mentat',
+      'hermes: remove the link'
+    ])
+  })
+
+  it('never takes back what was there before: a link that already led to the copy, a server of Mentat\'s', async () => {
+    const w = world({ found: ['hermes'] })
+    await installAgentPlugin(w.setup, 'hermes')
+    const before = config(w)
+    changeTree(w)
+    w.answer.fn = () => fail('boom')
+    w.calls.length = 0
+    await start(w)
+    assert.equal(stored(w).hermes?.status, 'failed')
+    assert.equal(config(w), before)
+    assert.equal(linked(w), true)
+    assert.equal(w.calls.length, 1)
+  })
+
+  it('says so when what it made could not be taken back', async () => {
+    const w = world({ found: ['hermes'] })
+    w.answer.fn = (_exe, args) => (args[2] === 'mcp_servers.mentat.command' ? fail('boom') : args[0] === 'mcp' ? ok('  Cancelled.\n') : undefined)
+    await installAgentPlugin(w.setup, 'hermes')
+    assert.match(stored(w).hermes!.detail, /could not be taken back/)
+    assert.match(config(w), /mcp_servers/)
+  })
+
+  it('lists a step only once it was tried: none after a failure, none once Mentat is stopping', async () => {
+    const w = world()
+    w.answer.fn = () => fail('boom')
+    const out = await start(w)
+    assert.deepEqual(out.ran, ['qwen extensions uninstall mentat', 'hermes: link skills/mentat to the copy', `hermes config set mcp_servers.mentat.args ${w.calls[1].split(' ').slice(4).join(' ')}`, 'hermes mcp remove mentat', 'hermes: remove the link skills/mentat'])
+    const stopping = world()
+    stopping.stop.now = true
+    const none = await installAgentPlugin(stopping.setup, 'hermes')
+    assert.deepEqual([none.ran, stopping.calls], [[], []])
+  })
+})
+
+describe('review round 1: what the card says of headless reviews in Hermes', () => {
+  const hermesRow = (w: World, out: Awaited<ReturnType<typeof start>>) =>
+    agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true }).agents.find((a) => a.id === 'hermes')!
+
+  it('allowed with the server there, not allowed while it is switched off, unknown while the file cannot be followed', async () => {
+    const w = world({ found: ['hermes'] })
+    assert.deepEqual([hermesRow(w, await start(w)).headless, hermesRow(w, await start(w)).headlessDetail], ['allowed', ''])
+    const on = config(w)
+    fs.writeFileSync(w.hermesConfig, on.replace('    command: node\n', '    command: node\n    enabled: false\n'))
+    const off = hermesRow(w, await start(w))
+    assert.equal(off.headless, 'not-allowed')
+    assert.match(off.headlessDetail, /switched off/)
+    fs.writeFileSync(w.hermesConfig, 'mcp_servers: {mentat: {command: node}}\n')
+    const blind = hermesRow(w, await start(w))
+    assert.equal(blind.headless, 'unknown')
+    assert.match(blind.headlessDetail, /cannot be read/)
+    fs.writeFileSync(w.hermesConfig, on)
+    assert.equal(hermesRow(w, await start(w)).headless, 'allowed')
+    assert.equal(w.calls.length, 2, 'looking again runs no command')
+  })
+})

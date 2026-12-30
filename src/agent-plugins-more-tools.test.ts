@@ -69,13 +69,21 @@ function world(options: { found?: string[]; mcp?: boolean; links?: boolean; real
   const records: World['records'] = {}
   const stop = { now: false }
   const place = { env: { QWEN_HOME: qwenHome, HERMES_HOME: hermesHome }, home }
+  // Without real records every tool shows what Mentat itself would have put there.
+  const seenAsMentats = (id: AgentPluginAgentId): ToolRecord => {
+    const at = path.join(home, 'tool-config', id)
+    if (id === 'qwen-code') return { state: 'present', path: at, source: path.join(stableCopyDir(stateDir), 'mentat') }
+    if (id !== 'hermes') return { state: 'present', path: at }
+    if (options.mcp === false) return { state: 'absent', path: at }
+    return { state: 'present', path: at, entry: { command: 'node', args: ['--use-system-ca', mcpCliPath, '--config', path.join(stateDir, 'pr-review.json')], off: false, plain: true } }
+  }
   const setup: AgentPluginSetup = {
     sourceDir,
     stateDir,
     mcpCliPath,
     stopped: () => stop.now,
     io: {
-      pluginRecord: (id) => records[id] ?? (options.realRecords ? readToolRecord(id, place) : { state: 'present', path: path.join(home, 'tool-config', id) }),
+      pluginRecord: (id) => records[id] ?? (options.realRecords ? readToolRecord(id, place) : seenAsMentats(id)),
       fs: nodeTreeFs,
       which: (command) => found[command] ?? null,
       run: async (executable, args) => {
@@ -149,7 +157,7 @@ describe('agent plugins: Qwen Code', () => {
     const w = world({ found: ['qwen'], realRecords: true })
     const record = path.join(w.qwenHome, 'extensions', 'mentat', '.qwen-extension-install.json')
     fs.mkdirSync(path.dirname(record), { recursive: true })
-    fs.writeFileSync(record, '{"source":"/x","type":"local"}')
+    fs.writeFileSync(record, JSON.stringify({ source: path.join(stableCopyDir(w.stateDir), 'mentat'), type: 'local' }))
     await syncAgentPlugins(w.setup, { autoInstall: true })
     assert.equal(stored(w)['qwen-code']?.toolRecord, record)
     w.calls.length = 0
@@ -171,67 +179,18 @@ describe('agent plugins: Qwen Code', () => {
   })
 })
 
-describe('agent plugins: Qwen Code, a refresh that failed half way', () => {
-  it('does not take its own uninstall for the owner\'s removal: the next start installs again', async () => {
-    const w = world({ found: ['qwen'], realRecords: true })
-    const record = path.join(w.qwenHome, 'extensions', 'mentat', '.qwen-extension-install.json')
-    const qwenDoes = (args: string[]): void => {
-      if (args[1] === 'uninstall') fs.rmSync(path.dirname(record), { recursive: true, force: true })
-      else {
-        fs.mkdirSync(path.dirname(record), { recursive: true })
-        fs.writeFileSync(record, '{"source":"/x","type":"local"}')
-      }
-    }
-    w.answer.fn = (_exe, args) => {
-      qwenDoes(args)
-      return undefined
-    }
-    await syncAgentPlugins(w.setup, { autoInstall: true })
-    assert.equal(stored(w)['qwen-code']?.toolRecord, record)
-    // A new tree: the uninstall goes through, the install after it fails.
-    fs.writeFileSync(path.join(w.home, 'plugin', 'agent-plugin', 'mentat', 'skills', 'tdd', 'SKILL.md'), '# tdd 2\n')
-    w.answer.fn = (_exe, args) => {
-      if (args[1] === 'install') return fail('ENOSPC: no space left on device')
-      qwenDoes(args)
-      return undefined
-    }
-    await syncAgentPlugins(w.setup, { autoInstall: true })
-    assert.deepEqual([stored(w)['qwen-code']?.status, stored(w)['qwen-code']?.toolRecord], ['failed', undefined])
-    w.calls.length = 0
-    w.answer.fn = (_exe, args) => {
-      qwenDoes(args)
-      return undefined
-    }
-    await syncAgentPlugins(w.setup, { autoInstall: true })
-    assert.equal(w.calls.length, 2)
-    const now = stored(w)['qwen-code']!
-    assert.deepEqual([now.status, now.removedByOwner, now.toolRecord], ['installed', undefined, record])
-  })
-
-  it('keeps where the extension was seen when the failed run took nothing out', async () => {
-    const w = world({ found: ['qwen'], realRecords: true })
-    const record = path.join(w.qwenHome, 'extensions', 'mentat', '.qwen-extension-install.json')
-    fs.mkdirSync(path.dirname(record), { recursive: true })
-    fs.writeFileSync(record, '{"source":"/x","type":"local"}')
-    await syncAgentPlugins(w.setup, { autoInstall: true })
-    fs.writeFileSync(path.join(w.home, 'plugin', 'agent-plugin', 'mentat', 'skills', 'tdd', 'SKILL.md'), '# tdd 2\n')
-    w.answer.fn = () => fail('node: not found', 127)
-    await syncAgentPlugins(w.setup, { autoInstall: true })
-    assert.deepEqual([stored(w)['qwen-code']?.status, stored(w)['qwen-code']?.toolRecord], ['failed', record])
-  })
-})
-
 describe('agent plugins: Hermes', () => {
   it('gets the MCP server by config set with the node arguments of the MCP entry, and the skills by a link', async () => {
     const w = world({ found: ['hermes'] })
     const out = await syncAgentPlugins(w.setup, { autoInstall: true })
     const args = JSON.stringify(['--use-system-ca', w.mcpCliPath, '--config', path.join(w.stateDir, 'pr-review.json')])
-    assert.deepEqual(w.calls, ['hermes config set mcp_servers.mentat.command node', `hermes config set mcp_servers.mentat.args ${args}`])
+    assert.deepEqual(w.calls, [`hermes config set mcp_servers.mentat.args ${args}`, 'hermes config set mcp_servers.mentat.command node'])
     assert.deepEqual(out.ran, ['hermes: link skills/mentat to the copy', ...w.calls])
     assert.equal(linked(w), skillsOfCopy(w))
     assert.equal(fs.readFileSync(path.join(linkOf(w), 'tdd', 'SKILL.md'), 'utf8'), '# tdd\n')
     const record = stored(w).hermes!
-    assert.deepEqual([record.status, record.hasTools, record.detail, record.headless], ['installed', true, '', undefined])
+    // No rule is written: what is recorded is only that the server is there and switched on.
+    assert.deepEqual([record.status, record.hasTools, record.detail, record.headless], ['installed', true, '', { allowed: true, detail: '' }])
     for (const call of w.calls) assert.doesNotMatch(call, /mcp add/)
   })
 
@@ -284,7 +243,7 @@ describe('agent plugins: Hermes', () => {
     w.answer.fn = (_exe, args) => (args[0] === 'config' ? ok('  Did you mean: mcp_servers?\n  (Use --force to skip this notice.)\n') : undefined)
     await installAgentPlugin(w.setup, 'hermes')
     assert.equal(stored(w).hermes?.status, 'failed')
-    assert.match(stored(w).hermes!.detail, /hermes config set mcp_servers\.mentat\.command node gave an answer Mentat cannot read/)
+    assert.match(stored(w).hermes!.detail, /hermes config set mcp_servers\.mentat\.args .* gave an answer Mentat cannot read/)
     assert.equal(w.calls.length, 1)
   })
 
@@ -326,7 +285,8 @@ describe('agent plugins: Hermes', () => {
   it('sets the server again for a changed tree only while config.yaml still has it', async () => {
     const w = world({ found: ['hermes'], realRecords: true })
     const config = path.join(w.hermesHome, 'config.yaml')
-    fs.writeFileSync(config, 'mcp_servers:\n  mentat:\n    command: node\n')
+    // As Hermes writes what Mentat sets.
+    fs.writeFileSync(config, `mcp_servers:\n  mentat:\n    args:\n      - --use-system-ca\n      - ${w.mcpCliPath}\n      - --config\n      - ${path.join(w.stateDir, 'pr-review.json')}\n    command: node\n`)
     await syncAgentPlugins(w.setup, { autoInstall: true })
     assert.equal(stored(w).hermes?.toolRecord, config)
     w.calls.length = 0
