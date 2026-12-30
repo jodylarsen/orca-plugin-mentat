@@ -5,6 +5,7 @@
  */
 import { execFile } from 'node:child_process'
 import os from 'node:os'
+import path from 'node:path'
 import { collectGitFact, gitEnvironment, type GitRunner } from './driver-git'
 import type { GitView } from './worktree-retire'
 
@@ -21,7 +22,7 @@ export type RemoteAsk = (worktreePath: string, url: string, ref: string) => Prom
 /**
  * The real ask. The driver's git forbids the network (`GIT_ALLOW_PROTOCOL` empty, no SSH agent), so
  * this one call has its own environment: the driver's trusted PATH, the user's home and SSH agent, and
- * only the protocols a user may use. It runs in the temp folder, outside any repository, so no
+ * only the protocols a user may use (the user's own credential helper stays). It runs in the temp folder, outside any repository, so no
  * configuration of the worktree applies, and it names the URL, never the remote. Nothing is fetched or written.
  */
 export const askRemote: RemoteAsk = (worktreePath, url, ref) =>
@@ -31,14 +32,16 @@ export const askRemote: RemoteAsk = (worktreePath, url, ref) =>
     const extra: Record<string, string | undefined> = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK }
     const merged: Record<string, string> = { GIT_ALLOW_PROTOCOL: 'file:https:ssh:git' }
     for (const [k, v] of Object.entries({ ...env, ...extra })) if (typeof v === 'string' && k !== 'GIT_ALLOW_PROTOCOL') merged[k] = v
-    execFile('git', ['-c', 'core.sshCommand=ssh', '-c', 'credential.helper=', 'ls-remote', '--exit-code', '--refs', '--', url, ref], { cwd: os.tmpdir(), env: merged, timeout: 30_000, maxBuffer: 1024 * 1024, encoding: 'utf8', windowsHide: true }, (err, stdout) => resolve(err ? null : stdout))
+    execFile('git', ['-c', 'core.sshCommand=ssh', 'ls-remote', '--exit-code', '--refs', '--', url, ref], { cwd: os.tmpdir(), env: merged, timeout: 30_000, maxBuffer: 1024 * 1024, encoding: 'utf8', windowsHide: true }, (err, stdout) => resolve(err ? null : stdout))
   })
 
 /** The base tip on origin; null when it cannot be asked or does not answer with one clear tip. */
 export async function liveTip(git: GitRunner, ask: RemoteAsk, cwd: string, base: string): Promise<string | null> {
   const url = ((await out(git, cwd, ['remote', 'get-url', 'origin'])) ?? '').trim()
   if (url === '' || url.startsWith('-') || /^ext:/i.test(url)) return null
-  const lines = ((await ask(cwd, url, `refs/heads/${base}`)) ?? '').split('\n').filter(Boolean)
+  // A relative path is relative to the checkout, and the ask runs elsewhere.
+  const where = url.startsWith('.') ? path.resolve(cwd, url) : url
+  const lines = ((await ask(cwd, where, `refs/heads/${base}`)) ?? '').split('\n').filter(Boolean)
   if (lines.length !== 1) return null
   const [sha, ref] = lines[0].split('\t')
   return SHA_RE.test(sha) && ref === `refs/heads/${base}` ? sha : null
@@ -49,9 +52,26 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
   if (found === null) return { error: 'the worktree could not be read (not a work tree, no commit, or a git filter that cannot be switched off)' }
   const f = found.fact
   const base = f.base
-  const refTip = base === null ? null : (await out(git, worktreePath, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base}`]))?.trim() ?? null
+  const refTip = async (): Promise<string | null> => {
+    if (base === null) return null
+    const sha = ((await out(git, worktreePath, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base}`])) ?? '').trim()
+    return SHA_RE.test(sha) ? sha : null
+  }
+  // The tracking ref is read before and after; if a fetch moved it in between, nothing below is trusted.
+  const before = await refTip()
   const ignored = await out(git, worktreePath, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'])
   if (ignored === null) return { error: 'the ignored files could not be listed' }
+  // Merge evidence is computed here against that one commit, never taken from a name that can move.
+  let merged: boolean | null = null
+  let ahead: number | null = null
+  if (before !== null) {
+    const anc = await git(worktreePath, ['merge-base', '--is-ancestor', f.tip, before])
+    merged = anc.code === 0 ? true : anc.code === 1 ? false : null
+    const count = Number((await out(git, worktreePath, ['rev-list', '--count', `${before}..${f.tip}`]))?.trim())
+    ahead = Number.isInteger(count) && count >= 0 ? count : null
+  }
+  const live = base === null ? null : await liveTip(git, ask, worktreePath, base)
+  const after = await refTip()
   return {
     tip: f.tip,
     branch: f.branch,
@@ -59,12 +79,11 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
     dirty: f.dirty,
     untracked: f.untracked,
     ...(f.treeUnknown !== undefined ? { treeUnknown: f.treeUnknown } : {}),
-    // The comparison is made with origin/<base>; it counts only while that is the live tip (see `base-unverified`).
-    mergedIntoBase: f.mergedIntoBase,
-    aheadOfBase: f.aheadOfBase,
+    mergedIntoBase: merged,
+    aheadOfBase: ahead,
     mainCheckout: f.mainCheckout,
-    liveBaseTip: base === null ? null : await liveTip(git, ask, worktreePath, base),
-    baseRefTip: refTip && SHA_RE.test(refTip) ? refTip : null,
+    liveBaseTip: live,
+    baseRefTip: before !== null && before === after ? before : null,
     ignoredEntries: ignored.split('\0').filter(Boolean)
   }
 }

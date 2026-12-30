@@ -6,6 +6,7 @@
  * A worktree is retired only when nothing blocks it. Every blocker is reported with a code, never
  * only the first, and a fact that was not read blocks (`git-unread`, `base-unverified`, `asks-unread`).
  */
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 
 /** Repositories never retired without an explicit override (Jody's list). Compared without regard to case. */
@@ -69,9 +70,9 @@ export interface RetireFacts {
   pendingAskHandles: ReadonlySet<string>
   /** False when the open asks could not be read. */
   asksRead: boolean
-  /** `repo/name`, an absolute path, or a repo name. A bare worktree name never matches. */
+  /** `repo/name`, an absolute path, or a repository (a name or paused-project slug). A bare worktree name never matches. */
   holds: ReadonlySet<string>
-  /** Worktrees (`repo/name` or path) whose connected agents are finished by design. */
+  /** Worktrees, by `repo/name` or path only (never a repository), whose connected agents are finished by design. */
   finished: ReadonlySet<string>
   /** Protected repos the caller named on purpose. */
   allowProtected: ReadonlySet<string>
@@ -105,26 +106,49 @@ export interface Plan {
 const lower = (s: string): string => s.toLowerCase()
 const keyOf = (w: WorktreeRow): string => `${w.repo}/${w.name}`
 const sameFolder = (a: string, b: string): boolean => path.resolve(a) === path.resolve(b)
+const slug = (s: string): string => lower(s).replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
 
-function matchesList(list: ReadonlySet<string>, w: WorktreeRow): boolean {
-  const keys = [lower(keyOf(w)), lower(w.repo), path.resolve(w.path)]
-  return [...list].some((entry) => keys.includes(path.isAbsolute(entry) ? path.resolve(entry) : lower(entry)))
+/** `repo/name` or an absolute path: the only spellings that name one worktree. */
+export const namesOneWorktree = (entry: string): boolean => path.isAbsolute(entry) || /^[^/]+\/[^/]+$/.test(entry)
+
+/** Whether `entry` names this worktree exactly: `repo/name`, or its path. */
+function namesWorktree(entry: string, w: WorktreeRow): boolean {
+  return path.isAbsolute(entry) ? path.resolve(entry) === path.resolve(w.path) : lower(entry) === lower(keyOf(w))
 }
 
-const isLiveAgent = (a: AgentRow): boolean => a.live && (a.state === 'working' || a.state === 'waiting')
+/** Holds also take a whole repository, by its name or by the slug a paused project has. */
+function holdsWorktree(entry: string, w: WorktreeRow): boolean {
+  if (namesWorktree(entry, w)) return true
+  return !entry.includes('/') && !path.isAbsolute(entry) && (lower(entry) === lower(w.repo) || slug(entry) === slug(w.repo))
+}
 
-function gitReasons(w: WorktreeRow, g: GitView): Reason[] {
+/** Whether `entry` of the request matches anything at all; an entry that matches nothing is refused, never ignored. */
+export const entryMatches = (kind: 'holds' | 'finished', entry: string, worktrees: readonly WorktreeRow[]): boolean =>
+  worktrees.some((w) => (kind === 'holds' ? holdsWorktree(entry, w) : namesWorktree(entry, w)))
+
+/** Any state but `done` may be a worker at work or at a prompt: blocked, working, waiting or one not known yet. */
+const isLiveAgent = (a: AgentRow): boolean => a.state !== 'done'
+
+function lastSegment(entry: string): string {
+  const parts = entry.split('/').filter(Boolean)
+  return parts[parts.length - 1] ?? ''
+}
+
+function gitReasons(w: WorktreeRow, g: GitView, finished: boolean): Reason[] {
   const out: Reason[] = []
   if (g.mainCheckout) out.push({ code: 'main-checkout', text: 'git says this is the main checkout' })
   if (g.branch === '') out.push({ code: 'no-branch', text: 'HEAD is detached' })
   else if (g.base !== null && g.branch === g.base) out.push({ code: 'base-branch', text: `the branch is the base branch ${g.base}` })
+  if (g.branch !== w.branch) out.push({ code: 'branch-mismatch', text: `Orca says branch "${w.branch}", git says "${g.branch}"` })
   if (g.liveBaseTip === null) out.push({ code: 'base-unverified', text: 'the live tip of the base branch on origin could not be read' })
   else if (g.baseRefTip !== g.liveBaseTip) out.push({ code: 'base-unverified', text: 'origin has a newer base than this checkout last fetched; fetch first' })
   if (g.mergedIntoBase !== true || g.aheadOfBase !== 0) out.push({ code: 'not-merged', text: `HEAD ${g.tip.slice(0, 8)} is not proven to be in ${g.base ?? 'the base branch'}` })
+  if (!finished && g.liveBaseTip !== null && g.tip === g.liveBaseTip) out.push({ code: 'no-own-work', text: 'HEAD is the base tip itself: a new worktree looks the same; name it in finished to retire it' })
   if (g.treeUnknown !== undefined) out.push({ code: 'tree-unknown', text: `whether the tree is clean is unknown: ${g.treeUnknown}` })
   if (g.dirty > 0) out.push({ code: 'dirty', text: `${g.dirty} tracked file(s) changed` })
   if (g.untracked > 0) out.push({ code: 'untracked', text: `${g.untracked} untracked file(s)` })
-  const kept = g.ignoredEntries.filter((e) => !DISPOSABLE_IGNORED.has(e.replace(/\/+$/, '')))
+  // Only a directory (git prints it with a trailing slash) of a known build-output name is disposable; a file called `build` is not.
+  const kept = g.ignoredEntries.filter((e) => !(e.endsWith('/') && DISPOSABLE_IGNORED.has(lastSegment(e))))
   if (kept.length > 0) out.push({ code: 'ignored-files', text: `ignored files that removal would discard: ${kept.slice(0, 5).join(', ')}` })
   return out
 }
@@ -141,31 +165,33 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow): Verdict {
   if (caller === here || caller.startsWith(here + path.sep)) add('caller', 'the worktree of the session that asked')
   const allowed = new Set([...facts.allowProtected].map(lower))
   if (PROTECTED_REPOS.some((p) => lower(p) === lower(w.repo)) && !allowed.has(lower(w.repo))) add('protected-repo', `${w.repo} is protected; name it explicitly to override`)
-  if (matchesList(facts.holds, w)) add('hold', 'under a documented hold')
+  if ([...facts.holds].some((h) => holdsWorktree(h, w))) add('hold', 'under a documented hold')
   if (w.kind !== 'git') add('not-git', `a ${w.kind}, not a git worktree`)
   if (w.isArchived) add('archived', 'already archived')
 
+  const finished = [...facts.finished].some((f) => namesWorktree(f, w))
   const g = facts.git.get(w.path)
   if (w.kind !== 'git') {
     // nothing to read: not-git already says it
   } else if (g === undefined || 'error' in g) add('git-unread', g === undefined ? 'git was not read' : `git could not be read: ${g.error}`)
-  else for (const r of gitReasons(w, g)) add(r.code, r.text)
+  else for (const r of gitReasons(w, g, finished)) add(r.code, r.text)
 
   const mine = facts.terminals.filter((t) => sameFolder(t.worktreePath || '/\0', w.path))
-  const agentLive = w.agents.some(isLiveAgent)
-  if (agentLive) add('live-agent', 'an agent is working or waiting')
-  const finished = matchesList(facts.finished, w)
+  if (w.agents.some(isLiveAgent)) add('live-agent', 'an agent that is not done (working, waiting, blocked or unknown)')
   const close: string[] = []
   const connected: string[] = []
   for (const t of mine) {
-    if (!t.connected || t.orphaned) close.push(t.handle)
-    else if (t.title === SETUP_TITLE && !agentLive) close.push(t.handle)
-    else {
-      connected.push(t.handle)
-      if (!finished) add('live-agent', `connected terminal ${t.handle} (name the worktree as finished to retire it)`)
-      else if (!facts.asksRead) add('asks-unread', 'open asks could not be read')
-      else if (facts.pendingAskHandles.has(t.handle)) add('open-ask', `terminal ${t.handle} has an open ask`)
+    if (!t.connected) {
+      close.push(t.handle)
+      continue
     }
+    // A connected terminal, whatever its title or its orphan flag: only a worktree named finished may lose it.
+    if (!finished) add('live-agent', `connected terminal ${t.handle} (name the worktree in finished to retire it)`)
+    else if (!facts.asksRead) add('asks-unread', 'open asks could not be read')
+    else if (facts.pendingAskHandles.has(t.handle)) add('open-ask', `terminal ${t.handle} has an open ask`)
+    // A finished Setup shell is closed here; a connected agent is only reported, and Orca stops it with the worktree.
+    if (t.title === SETUP_TITLE && finished && !w.agents.some(isLiveAgent)) close.push(t.handle)
+    else connected.push(t.handle)
   }
   const keep = reasons.length > 0
   return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close, connected }
@@ -176,11 +202,25 @@ export function planRetirement(facts: RetireFacts): Plan {
   const verdicts = facts.worktrees.map((w) => judgeWorktree(facts, w))
   const orphans = facts.terminals.filter((t) => {
     if (!t.orphaned || t.connected || t.worktreePath !== '') return false
-    const m = /:~?[^:]*?([^/]+\/[^/]+)$/.exec(t.title)
+    const m = /:~?([^:]*)$/.exec(t.title)
     if (!m) return false
-    return !facts.worktrees.some((w) => w.path.endsWith('/' + m[1]))
+    const where = m[1].replace(/\/+$/, '')
+    // The title names a folder: it belongs to a live worktree when that is the folder or lies inside it.
+    return !facts.worktrees.some((w) => {
+      const tail = `/${path.basename(path.dirname(w.path))}/${path.basename(w.path)}`
+      return where.endsWith(tail) || where.includes(`${tail}/`)
+    })
   })
   return { verdicts, orphans }
+}
+
+/** A short fingerprint of what a plan would do, so that an apply acts only on the plan the owner saw. */
+export function planFingerprint(plan: Plan, tips: ReadonlyMap<string, string>): string {
+  const lines = [
+    ...plan.verdicts.filter((v) => v.verdict === 'retire').map((v) => `retire ${v.path} ${tips.get(v.path) ?? ''} ${[...v.closeTerminals].sort().join(',')}|${[...v.connected].sort().join(',')}`),
+    ...plan.orphans.map((o) => `orphan ${o.handle}`)
+  ].sort()
+  return createHash('sha256').update(lines.join('\n')).digest('hex').slice(0, 16)
 }
 
 // ---------------------------------------------------------------------------
@@ -190,30 +230,36 @@ export function planRetirement(facts: RetireFacts): Plan {
 const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x)
 const text = (v: unknown): string => (typeof v === 'string' ? v : '')
 
-/** Rows of `orca worktree ps --json` (its `result`). Throws on a shape it does not know. */
+/** Rows of `orca worktree ps --json` (its `result`). Throws on a shape it does not know or a list it did not get whole. */
 export function parseWorktrees(raw: unknown): WorktreeRow[] {
   const list = isRecord(raw) ? raw.worktrees : undefined
   if (!Array.isArray(list)) throw new Error('worktree list has no worktrees array')
-  return list.filter(isRecord).map((w) => ({
-    id: text(w.worktreeId),
-    path: text(w.path),
-    repo: text(w.repo),
-    name: text(w.displayName),
-    branch: text(w.branch).replace(/^refs\/heads\//, ''),
-    isMain: w.isMainWorktree === true,
-    isArchived: w.isArchived === true,
-    kind: text(w.workspaceKind),
-    agents: Array.isArray(w.agents) ? w.agents.filter(isRecord).map((a) => ({ state: text(a.state), live: a.hasLivePty === true })) : []
-  }))
+  if (isRecord(raw) && raw.truncated === true) throw new Error('the worktree list is truncated: nothing is judged on part of it')
+  return list.map((w, i) => {
+    if (!isRecord(w) || typeof w.path !== 'string' || w.path === '' || typeof w.worktreeId !== 'string' || w.worktreeId === '') throw new Error(`worktree ${i + 1} has no path or id`)
+    if (!Array.isArray(w.agents) || w.agents.some((a) => !isRecord(a) || typeof a.state !== 'string')) throw new Error(`worktree ${w.path}: agents are missing or have no state`)
+    return {
+      id: w.worktreeId,
+      path: w.path,
+      repo: text(w.repo),
+      name: text(w.displayName),
+      branch: text(w.branch).replace(/^refs\/heads\//, ''),
+      isMain: w.isMainWorktree === true,
+      isArchived: w.isArchived === true,
+      kind: text(w.workspaceKind),
+      agents: (w.agents as Record<string, unknown>[]).map((a) => ({ state: a.state as string, live: a.hasLivePty === true }))
+    }
+  })
 }
 
-/** Rows of `orca terminal list --json` (its `result`). Throws on a shape it does not know. */
+/** Rows of `orca terminal list --json` (its `result`). Throws on a shape it does not know; a missing flag is no evidence of anything. */
 export function parseTerminals(raw: unknown): TerminalRow[] {
   const list = isRecord(raw) ? raw.terminals : undefined
   if (!Array.isArray(list)) throw new Error('terminal list has no terminals array')
-  return list.filter(isRecord).map((t) => {
-    if (typeof t.handle !== 'string' || t.handle === '') throw new Error('terminal without a handle')
-    return { handle: t.handle, worktreePath: text(t.worktreePath), title: text(t.title), connected: t.connected === true, orphaned: t.orphaned === true }
+  return list.map((t, i) => {
+    if (!isRecord(t) || typeof t.handle !== 'string' || t.handle === '') throw new Error(`terminal ${i + 1} has no handle`)
+    if (typeof t.connected !== 'boolean' || typeof t.orphaned !== 'boolean') throw new Error(`terminal ${t.handle} has no connected or orphaned flag`)
+    return { handle: t.handle, worktreePath: text(t.worktreePath), title: text(t.title), connected: t.connected, orphaned: t.orphaned }
   })
 }
 

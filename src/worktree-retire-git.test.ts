@@ -90,6 +90,32 @@ describe('readGitView on real repositories', () => {
     assert.notEqual(v.liveBaseTip, v.baseRefTip, 'the plan must see that origin moved')
   })
 
+  it('proves a merged branch against the one commit of the tracking ref, and a tracking ref that moved is not trusted', async () => {
+    const v = await readGitView(nodeGitRunner, wt('merged'))
+    assert.ok(!('error' in v))
+    assert.equal(v.mergedIntoBase, true)
+    assert.equal(v.aheadOfBase, 0)
+    assert.equal(v.baseRefTip, g(main, 'rev-parse', 'refs/remotes/origin/main'))
+    // a fetch that lands while the view is read moves the ref between the two reads
+    let calls = 0
+    const moving: typeof nodeGitRunner = async (cwd, args, opts) => {
+      if (args[0] === 'rev-parse' && args.includes('--quiet') && ++calls === 2) g(main, 'fetch', 'origin')
+      return nodeGitRunner(cwd, args, opts)
+    }
+    const w = await readGitView(moving, wt('stale'))
+    assert.ok(!('error' in w))
+    assert.equal(w.baseRefTip, null, 'the tracking ref changed during the read')
+  })
+
+  it('asks a relative origin from the checkout, not from where the ask runs', async () => {
+    const rel = path.join(root, 'relclone')
+    g(root, 'clone', path.join(root, 'origin.git'), rel)
+    g(rel, 'remote', 'set-url', 'origin', '../origin.git')
+    const v = await readGitView(nodeGitRunner, rel)
+    assert.ok(!('error' in v))
+    assert.match(v.liveBaseTip ?? '', /^[0-9a-f]{40}$/)
+  })
+
   it('has no live tip when origin cannot be reached', async () => {
     g(wt('merged'), 'remote', 'set-url', 'origin', path.join(root, 'nowhere.git'))
     const v = await readGitView(nodeGitRunner, wt('merged'))

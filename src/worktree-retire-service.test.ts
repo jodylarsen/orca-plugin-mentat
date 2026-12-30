@@ -31,39 +31,55 @@ function service(opts: { holds?: unknown; paused?: unknown; fail?: boolean } = {
     cli: async (args) => {
       calls.push(args)
       if (opts.fail) throw new Error('Orca is not running')
-      if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [{ worktreeId: 'r::/w/p/a', path: '/w/p/a', repo: 'p', displayName: 'a', branch: 'refs/heads/a', workspaceKind: 'git', agents: [] }] }
+      if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [{ worktreeId: 'r::/w/p/a', path: '/w/p/a', repo: 'p', displayName: 'a', branch: 'refs/heads/a', workspaceKind: 'git', agents: [] }, { worktreeId: 'r::/w/me', path: '/w/me', repo: 'p', displayName: 'me', branch: 'refs/heads/me', workspaceKind: 'git', agents: [] }] }
       if (args[0] === 'terminal') return { terminals: [] }
       return { messages: [] }
     },
     paths,
     home,
-    gitView: async () => ({ tip: TIP, branch: 'a', base: 'main', dirty: 0, untracked: 0, mergedIntoBase: true, aheadOfBase: 0, mainCheckout: false, liveBaseTip: MAIN, baseRefTip: MAIN, ignoredEntries: [] }),
+    realPath: (p) => p,
+    gitView: async (_g, p) => ({ tip: TIP, branch: p.split('/').pop() ?? '', base: 'main', dirty: 0, untracked: 0, mergedIntoBase: true, aheadOfBase: 0, mainCheckout: false, liveBaseTip: MAIN, baseRefTip: MAIN, ignoredEntries: [] }),
     now: () => new Date('2026-12-30T02:00:00Z'),
     logError: (_s, e) => void errors.push(e)
   })
   return { handler, calls, home, paths, errors }
 }
 
+/** A dry run's plan hash: what an owner reads before an apply. */
+async function hashOf(handler: ReturnType<typeof service>['handler']): Promise<string> {
+  const seen = await handler({ callerPath: '/w/me' }, CLI_CONTEXT)
+  assert.ok(seen.ok, JSON.stringify(seen))
+  return seen.planHash
+}
+
 describe('mentat.retireWorktrees', () => {
   it('refuses any caller but the command line and reads nothing', async () => {
     const { handler, calls } = service()
     for (const ctx of [undefined, { panel: { id: 'panel-1', surface: 'panel' } }, { panel: 'orca-cli' }]) {
-      const r = await handler({ callerPath: '/x' }, ctx)
+      const r = await handler({ callerPath: '/w/me' }, ctx)
       assert.equal(r.ok, false)
     }
     assert.deepEqual(calls, [])
   })
 
+  it('refuses an apply without a plan hash', async () => {
+    const { handler, calls } = service()
+    const r = await handler({ callerPath: '/w/me', apply: true }, CLI_CONTEXT)
+    assert.equal(r.ok, false)
+    assert.match((r as { error: string }).error, /planHash/)
+    assert.deepEqual(calls, [])
+  })
+
   it('refuses a bad request with the reason', async () => {
     const { handler } = service()
-    const r = await handler({ callerPath: '/x', force: true }, CLI_CONTEXT)
+    const r = await handler({ callerPath: '/w/me', force: true }, CLI_CONTEXT)
     assert.equal(r.ok, false)
     assert.match((r as { error: string }).error, /force/)
   })
 
   it('plans without changing anything by default', async () => {
     const { handler, calls, home } = service()
-    const r = await handler({ callerPath: '/x' }, CLI_CONTEXT)
+    const r = await handler({ callerPath: '/w/me' }, CLI_CONTEXT)
     assert.ok(r.ok)
     assert.match(r.report, /RETIRE p\/a/)
     assert.ok(!calls.some((c) => c[1] === 'rm'))
@@ -72,22 +88,23 @@ describe('mentat.retireWorktrees', () => {
 
   it('applies, and appends the retirement to the backlog', async () => {
     const { handler, calls, home } = service()
-    const r = await handler({ callerPath: '/x', apply: true }, CLI_CONTEXT)
-    assert.ok(r.ok && r.applied[0].ok)
+    const planHash = await hashOf(handler)
+    const r = await handler({ callerPath: '/w/me', apply: true, planHash }, CLI_CONTEXT)
+    assert.ok(r.ok && r.applied[0].ok, JSON.stringify(r))
     assert.ok(calls.some((c) => c.join(' ') === 'worktree rm --worktree id:r::/w/p/a --delete-branch'))
     assert.match(fs.readFileSync(path.join(home, 'reports', 'orca-backlog.md'), 'utf8'), /^- 2026-12-30T02:00Z worktree-retire: RETIRED p\/a/)
   })
 
   it('keeps worktrees held in the stored holds file or by a paused project', async () => {
     const a = service({ holds: { holds: ['p/a'] } })
-    assert.match(((await a.handler({ callerPath: '/x' }, CLI_CONTEXT)) as any).report, /KEEP\s+p\/a .*hold/)
+    assert.match(((await a.handler({ callerPath: '/w/me' }, CLI_CONTEXT)) as any).report, /KEEP\s+p\/a .*hold/)
     const b = service({ paused: { projects: ['p'], agents: [] } })
-    assert.match(((await b.handler({ callerPath: '/x' }, CLI_CONTEXT)) as any).report, /KEEP\s+p\/a .*hold/)
+    assert.match(((await b.handler({ callerPath: '/w/me' }, CLI_CONTEXT)) as any).report, /KEEP\s+p\/a .*hold/)
   })
 
   it('judges nothing when the holds file cannot be read', async () => {
     const { handler, calls } = service({ holds: '{not json' })
-    const r = await handler({ callerPath: '/x', apply: true }, CLI_CONTEXT)
+    const r = await handler({ callerPath: '/w/me', apply: true, planHash: '0123456789abcdef' }, CLI_CONTEXT)
     assert.equal(r.ok, false)
     assert.match((r as { error: string }).error, /retire-holds/)
     assert.ok(!calls.some((c) => c[1] === 'rm'))
@@ -95,14 +112,14 @@ describe('mentat.retireWorktrees', () => {
 
   it('answers an error, logged, when Orca cannot be read', async () => {
     const { handler, errors } = service({ fail: true })
-    const r = await handler({ callerPath: '/x', apply: true }, CLI_CONTEXT)
+    const r = await handler({ callerPath: '/w/me', apply: true, planHash: '0123456789abcdef' }, CLI_CONTEXT)
     assert.equal(r.ok, false)
     assert.equal(errors.length, 1)
   })
 
   it('refuses a second run while one is in progress', async () => {
     const { handler } = service()
-    const [a, b] = await Promise.all([handler({ callerPath: '/x' }, CLI_CONTEXT), handler({ callerPath: '/x' }, CLI_CONTEXT)])
+    const [a, b] = await Promise.all([handler({ callerPath: '/w/me' }, CLI_CONTEXT), handler({ callerPath: '/w/me' }, CLI_CONTEXT)])
     assert.deepEqual([a.ok, b.ok].sort(), [false, true])
   })
 })

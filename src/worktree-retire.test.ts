@@ -6,6 +6,9 @@ import {
   judgeWorktree,
   parseTerminals,
   parseWorktrees,
+  entryMatches,
+  namesOneWorktree,
+  planFingerprint,
   planRetirement,
   renderPlan,
   type GitView,
@@ -154,8 +157,12 @@ describe('judgeWorktree', () => {
     assert.ok(reasonsOf(f).includes('untracked'))
     f.git.set('/w/agentic-dev/done-one', git({ ignoredEntries: ['notes.local.md'] }))
     assert.ok(reasonsOf(f).includes('ignored-files'))
-    f.git.set('/w/agentic-dev/done-one', git({ ignoredEntries: ['node_modules/', 'target/'] }))
-    assert.equal(reasonsOf(f).length, 0, 'disposable build output does not block')
+    f.git.set('/w/agentic-dev/done-one', git({ ignoredEntries: ['node_modules/', 'target/', 'packages/x/node_modules/'] }))
+    assert.equal(reasonsOf(f).length, 0, 'disposable build output directories do not block, nested or not')
+    f.git.set('/w/agentic-dev/done-one', git({ ignoredEntries: ['build'] }))
+    assert.ok(reasonsOf(f).includes('ignored-files'), 'a file called build is not build output')
+    f.git.set('/w/agentic-dev/done-one', git({ ignoredEntries: ['node_modules'] }))
+    assert.ok(reasonsOf(f).includes('ignored-files'), 'a file or link called node_modules is not a directory')
   })
 
   it('refuses a live agent that is working or waiting, with or without an allowlist', () => {
@@ -164,6 +171,14 @@ describe('judgeWorktree', () => {
     assert.ok(reasonsOf(f).includes('live-agent'))
     const waiting = [wt({ agents: [{ state: 'waiting', live: true }] })]
     assert.ok(reasonsOf(facts({ terminals: [term({ connected: true })], finished: new Set(['agentic-dev/done-one']) }, waiting)).includes('live-agent'))
+  })
+
+  it('treats every agent state but done as live, blocked included', () => {
+    for (const state of ['working', 'waiting', 'blocked', 'something-new']) {
+      const rows = [wt({ agents: [{ state, live: false }] })]
+      assert.ok(reasonsOf(facts({}, rows)).includes('live-agent'), state)
+    }
+    assert.ok(!reasonsOf(facts({}, [wt({ agents: [{ state: 'done', live: false }] })])).includes('live-agent'))
   })
 
   it('refuses a connected terminal unless the worktree is named finished', () => {
@@ -185,21 +200,71 @@ describe('judgeWorktree', () => {
     assert.ok(reasonsOf(facts({ ...base, asksRead: false })).includes('asks-unread'))
   })
 
-  it('treats a connected Setup shell of a worktree without a live agent as finished, but not other shells', () => {
-    const f = facts({ terminals: [term({ handle: 'setup', title: 'Setup', connected: true })] })
-    const v = judgeWorktree(f, f.worktrees[0])
+  it('closes a connected Setup shell only of a worktree named finished and without a live agent', () => {
+    const named = facts({ terminals: [term({ handle: 'setup', title: 'Setup', connected: true })], finished: new Set(['agentic-dev/done-one']) })
+    const v = judgeWorktree(named, named.worktrees[0])
     assert.equal(v.verdict, 'retire')
     assert.deepEqual(v.closeTerminals, ['setup'])
-    const g = facts({ terminals: [term({ handle: 'sh', title: 'me@host:~/x', connected: true })] })
-    assert.ok(judgeWorktree(g, g.worktrees[0]).reasons.some((r) => r.code === 'live-agent'))
+    const unnamed = facts({ terminals: [term({ handle: 'setup', title: 'Setup', connected: true })] })
+    const u = judgeWorktree(unnamed, unnamed.worktrees[0])
+    assert.equal(u.verdict, 'keep', 'a Setup title proves nothing: its script may still run')
+    assert.deepEqual(u.closeTerminals, [])
+    const beside = facts({ terminals: [term({ handle: 'setup', title: 'Setup', connected: true })], finished: new Set(['agentic-dev/done-one']) }, [wt({ agents: [{ state: 'working', live: true }] })])
+    assert.equal(judgeWorktree(beside, beside.worktrees[0]).verdict, 'keep')
   })
 
-  it('does not close a Setup shell beside a live agent, and does not retire then', () => {
-    const rows = [wt({ agents: [{ state: 'working', live: true }] })]
-    const f = facts({ terminals: [term({ handle: 'setup', title: 'Setup', connected: true })] }, rows)
+  it('gives a connected Setup shell the same ask checks as any connected terminal', () => {
+    const base = { terminals: [term({ handle: 'setup', title: 'Setup', connected: true })], finished: new Set(['agentic-dev/done-one']) }
+    assert.ok(reasonsOf(facts({ ...base, pendingAskHandles: new Set(['setup']) })).includes('open-ask'))
+    assert.ok(reasonsOf(facts({ ...base, asksRead: false })).includes('asks-unread'))
+  })
+
+  it('treats a terminal that is both connected and orphaned as connected', () => {
+    const f = facts({ terminals: [term({ connected: true, orphaned: true })] })
     const v = judgeWorktree(f, f.worktrees[0])
-    assert.equal(v.verdict, 'keep')
+    assert.ok(v.reasons.some((r) => r.code === 'live-agent'))
     assert.deepEqual(v.closeTerminals, [])
+  })
+
+  it('does not take a new worktree at the base tip for finished work unless it is named', () => {
+    const f = facts()
+    f.git.set('/w/agentic-dev/done-one', git({ tip: MAIN_TIP }))
+    assert.ok(reasonsOf(f).includes('no-own-work'))
+    const named = facts({ finished: new Set(['agentic-dev/done-one']) })
+    named.git.set('/w/agentic-dev/done-one', git({ tip: MAIN_TIP }))
+    assert.deepEqual(reasonsOf(named), [])
+  })
+
+  it('refuses when Orca and git disagree about the branch', () => {
+    const f = facts()
+    f.git.set('/w/agentic-dev/done-one', git({ branch: 'other' }))
+    assert.ok(reasonsOf(f).includes('branch-mismatch'))
+  })
+
+  it('lets a repository name finish nothing: only repo/name or a path names a finished worktree', () => {
+    const rows = [wt(), wt({ id: 'r1::/w/agentic-dev/b', path: '/w/agentic-dev/b', name: 'b', branch: 'b' })]
+    const f = facts({ terminals: [term({ connected: true }), term({ handle: 't2', worktreePath: '/w/agentic-dev/b', connected: true })], finished: new Set(['agentic-dev']) }, rows)
+    f.git.set('/w/agentic-dev/b', git({ branch: 'b' }))
+    assert.ok(reasonsOf(f).includes('live-agent'))
+    assert.ok(reasonsOf(f, '/w/agentic-dev/b').includes('live-agent'))
+    assert.equal(namesOneWorktree('agentic-dev'), false)
+    assert.equal(namesOneWorktree('done-one'), false)
+    assert.equal(namesOneWorktree('agentic-dev/done-one'), true)
+    assert.equal(namesOneWorktree('/w/agentic-dev/done-one'), true)
+  })
+
+  it('lets a hold take a repository by name or by a paused project\'s slug', () => {
+    assert.ok(reasonsOf(facts({ holds: new Set(['Agentic-Dev']) })).includes('hold'))
+    const rows = [wt({ repo: 'Book Tidal Court' })]
+    assert.ok(reasonsOf(facts({ holds: new Set(['book-tidal-court']) }, rows)).includes('hold'))
+  })
+
+  it('knows which request entries match nothing', () => {
+    const rows = [wt()]
+    assert.equal(entryMatches('holds', 'agentic-dev', rows), true)
+    assert.equal(entryMatches('holds', 'agentic-dev/typo', rows), false)
+    assert.equal(entryMatches('finished', 'agentic-dev', rows), false)
+    assert.equal(entryMatches('finished', '/w/agentic-dev/done-one', rows), true)
   })
 
   it('keeps every reason, not only the first', () => {
@@ -217,6 +282,7 @@ describe('planRetirement', () => {
         terminals: [
           term({ handle: 'orph', worktreePath: '', title: 'me@host:~/orca/workspaces/ocuio/gone', orphaned: true }),
           term({ handle: 'orph2', worktreePath: '', title: 'me@host:~/orca/workspaces/ocuio/live', orphaned: true }),
+          term({ handle: 'sub', worktreePath: '', title: 'me@host:~/orca/workspaces/ocuio/live/packages/app', orphaned: true }),
           term({ handle: 'conn', worktreePath: '', title: 'x', orphaned: true, connected: true })
         ]
       },
@@ -230,27 +296,45 @@ describe('planRetirement', () => {
 })
 
 describe('parsing orca output', () => {
-  it('reads worktree ps rows and tolerates a missing field', () => {
-    const rows = parseWorktrees({
-      worktrees: [
-        { worktreeId: 'r::/p/a', path: '/p/a', repo: 'a', displayName: 'wa', branch: 'refs/heads/feat/x', isMainWorktree: false, isArchived: false, workspaceKind: 'git', agents: [{ state: 'done', hasLivePty: true }, { state: 'working' }] },
-        { worktreeId: 'r::/p/b', path: '/p/b', repo: 'b', displayName: 'wb', branch: '', isMainWorktree: true, workspaceKind: 'git' }
-      ]
-    })
+  const row = (over: Record<string, unknown> = {}) => ({ worktreeId: 'r::/p/a', path: '/p/a', repo: 'a', displayName: 'wa', branch: 'refs/heads/feat/x', isMainWorktree: false, isArchived: false, workspaceKind: 'git', agents: [{ state: 'done', hasLivePty: true }, { state: 'working' }], ...over })
+
+  it('reads worktree ps rows', () => {
+    const rows = parseWorktrees({ worktrees: [row(), row({ worktreeId: 'r::/p/b', path: '/p/b', isMainWorktree: true, branch: '', agents: [] })] })
     assert.equal(rows[0].branch, 'feat/x')
     assert.deepEqual(rows[0].agents, [{ state: 'done', live: true }, { state: 'working', live: false }])
     assert.equal(rows[1].isMain, true)
-    assert.deepEqual(rows[1].agents, [])
   })
 
-  it('throws on a shape it does not know, so nothing is judged on a guess', () => {
+  it('throws on anything incomplete, so no missing field reads as inactive', () => {
     assert.throws(() => parseWorktrees({}), /worktrees/)
-    assert.throws(() => parseTerminals({ terminals: [{ handle: 3 }] }), /handle/)
+    assert.throws(() => parseWorktrees({ worktrees: [row({ agents: undefined })] }), /agents/)
+    assert.throws(() => parseWorktrees({ worktrees: [row({ agents: [{ hasLivePty: false }] })] }), /state/)
+    assert.throws(() => parseWorktrees({ worktrees: [row({ path: '' })] }), /path or id/)
+    assert.throws(() => parseWorktrees({ worktrees: [null] }), /path or id/)
+    assert.throws(() => parseWorktrees({ worktrees: [row()], truncated: true }), /truncated/)
   })
 
-  it('reads terminals', () => {
+  it('reads terminals and throws on a missing flag or handle', () => {
     const t = parseTerminals({ terminals: [{ handle: 'h', worktreePath: '/p', title: 'T', connected: true, orphaned: false }] })
     assert.deepEqual(t, [{ handle: 'h', worktreePath: '/p', title: 'T', connected: true, orphaned: false }])
+    assert.throws(() => parseTerminals({ terminals: [{ handle: 3 }] }), /handle/)
+    assert.throws(() => parseTerminals({ terminals: [{ handle: 'h', orphaned: false }] }), /connected/)
+    assert.throws(() => parseTerminals({ terminals: [{ handle: 'h', connected: true }] }), /orphaned/)
+    assert.throws(() => parseTerminals({ terminals: [null] }), /handle/)
+    assert.throws(() => parseTerminals({}), /terminals/)
+  })
+})
+
+describe('planFingerprint', () => {
+  it('changes with the tip, the terminals and the set of retirements, and not with order', () => {
+    const f = facts()
+    const plan = planRetirement(f)
+    const a = planFingerprint(plan, new Map([['/w/agentic-dev/done-one', TIP]]))
+    assert.match(a, /^[0-9a-f]{16}$/)
+    assert.equal(a, planFingerprint(plan, new Map([['/w/agentic-dev/done-one', TIP]])))
+    assert.notEqual(a, planFingerprint(plan, new Map([['/w/agentic-dev/done-one', 'c'.repeat(40)]])))
+    const g = facts({ terminals: [term()] })
+    assert.notEqual(a, planFingerprint(planRetirement(g), new Map([['/w/agentic-dev/done-one', TIP]])))
   })
 })
 

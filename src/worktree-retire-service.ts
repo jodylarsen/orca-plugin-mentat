@@ -2,10 +2,12 @@
  * `mentat.retireWorktrees`: the command-line request that plans, and with `apply` carries out, the
  * retirement of finished worker worktrees (src/worktree-retire-run.ts). Only the command line may ask
  * (`callerProblem`, as for `mentat.setSetting`): a panel or an agent session cannot make Mentat remove a
- * worktree. One run at a time; the handler never throws.
+ * worktree. That check tells the command line from a panel, not a person from an agent: an agent with a shell
+ * can call it too. So an apply must name the fingerprint of a dry run's plan (`planHash`), and acts only on
+ * exactly that plan. One run at a time; the handler never throws.
  *
  *   orca plugin dev request <plugin-key> mentat.retireWorktrees --data '{"callerPath":"/abs/own/worktree"}'
- *   ... --data '{"callerPath":"...","apply":true,"finished":["repo/name"]}'
+ *   ... --data '{"callerPath":"...","apply":true,"planHash":"<from the dry run>","finished":["repo/name"]}'
  */
 import fs from 'node:fs'
 import os from 'node:os'
@@ -28,6 +30,7 @@ export interface RetireServiceDeps {
   home?: string
   git?: GitRunner
   gitView?: RetireDeps['gitView']
+  realPath?: RetireDeps['realPath']
   now?: () => Date
   logError: (source: string, err: unknown) => void
 }
@@ -77,6 +80,7 @@ export function createRetireService(deps: RetireServiceDeps): (input: unknown, c
     cli: deps.cli,
     git: deps.git ?? nodeGitRunner,
     gitView: deps.gitView ?? readGitView,
+    realPath: deps.realPath ?? ((p) => fs.realpathSync.native(p)),
     readHolds: () => readStoredHolds(deps.paths),
     appendBacklog: (line) => appendBacklogLine(path.join(home, 'reports', 'orca-backlog.md'), line),
     now: deps.now ?? (() => new Date())
@@ -88,6 +92,7 @@ export function createRetireService(deps: RetireServiceDeps): (input: unknown, c
     running = true
     try {
       const outcome = await runRetirement(run, checkRequest(input))
+      for (const a of outcome.applied) if (!a.ok || a.warning) deps.logError('retireWorktrees', new Error(`${a.worktree}: ${a.error ?? a.warning}`))
       return { ok: true, ...outcome }
     } catch (err: unknown) {
       deps.logError('retireWorktrees', err)

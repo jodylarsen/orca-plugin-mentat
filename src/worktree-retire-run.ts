@@ -9,8 +9,12 @@ import path from 'node:path'
 import type { GitRunner } from './driver-git'
 import type { CliRunner } from './supervisor-state'
 import {
+  PROTECTED_REPOS,
   backlogLine,
+  entryMatches,
   judgeWorktree,
+  namesOneWorktree,
+  planFingerprint,
   parseTerminals,
   parseWorktrees,
   planRetirement,
@@ -18,6 +22,7 @@ import {
   type GitView,
   type Plan,
   type RetireFacts,
+  type Verdict,
   type TerminalRow,
   type WorktreeRow
 } from './worktree-retire'
@@ -25,6 +30,8 @@ import {
 export interface RetireRequest {
   callerPath: string
   apply: boolean
+  /** The fingerprint a dry run printed. An apply acts only on exactly that plan. */
+  planHash: string
   finished: string[]
   holds: string[]
   allowProtected: string[]
@@ -40,13 +47,19 @@ export interface RetireDeps {
   /** Appends one line to the backlog file. */
   appendBacklog: (line: string) => void
   now: () => Date
+  /** The folder a path really is, links resolved; throws when it cannot be. Default: the path as given. */
+  realPath?: (p: string) => string
 }
 
 export interface Applied {
   worktree: string
   ok: boolean
   closed: string[]
+  /** The worktree was removed (also when a later step failed). */
+  removed?: boolean
   error?: string
+  /** Something after the act went wrong, e.g. the backlog line could not be written. */
+  warning?: string
 }
 
 export interface RetireOutcome {
@@ -54,14 +67,22 @@ export interface RetireOutcome {
   report: string
   plan: Plan
   applied: Applied[]
+  /** Fingerprint of this plan; pass it as `planHash` with `apply` to act on exactly it. */
+  planHash: string
+  /** Entries of the stored holds that match no worktree (a stale hold is harmless, but worth knowing). */
+  staleHolds: string[]
+  failures: number
 }
 
-const REQUEST_KEYS = ['callerPath', 'apply', 'finished', 'holds', 'allowProtected']
+const REQUEST_KEYS = ['callerPath', 'apply', 'planHash', 'finished', 'holds', 'allowProtected']
+const LIST_LIMIT = 2000
+const INBOX_LIMIT = 500
+const GIT_PARALLEL = 4
 const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x)
 
 function stringList(value: unknown, key: string): string[] {
   if (value === undefined) return []
-  if (!Array.isArray(value) || value.length > 200 || value.some((v) => typeof v !== 'string' || v === '' || v.length > 500)) throw new Error(`${key} must be a list of at most 200 non-empty strings`)
+  if (!Array.isArray(value) || value.length > 200 || value.some((v) => typeof v !== 'string' || v === '' || v.length > 500 || v !== v.trim())) throw new Error(`${key} must be a list of at most 200 non-empty strings without surrounding spaces`)
   return value as string[]
 }
 
@@ -70,103 +91,169 @@ export function checkRequest(input: unknown): RetireRequest {
   if (!isRecord(input)) throw new Error('the request must be an object')
   const extra = Object.keys(input).find((k) => !REQUEST_KEYS.includes(k))
   if (extra !== undefined) throw new Error(`no argument ${JSON.stringify(extra.slice(0, 40))}; it takes ${REQUEST_KEYS.join(', ')}`)
-  const { callerPath, apply } = input
+  const { callerPath, apply, planHash } = input
   if (typeof callerPath !== 'string' || callerPath === '') throw new Error('callerPath is required: the absolute path of your own worktree, which is never retired')
   if (!path.isAbsolute(callerPath)) throw new Error('callerPath must be absolute')
   if (apply !== undefined && typeof apply !== 'boolean') throw new Error('apply must be true or false')
-  return { callerPath, apply: apply === true, finished: stringList(input.finished, 'finished'), holds: stringList(input.holds, 'holds'), allowProtected: stringList(input.allowProtected, 'allowProtected') }
-}
-
-/** Handles named in any open owner question; over-matching only keeps more worktrees. */
-function pendingHandles(inbox: unknown, known: readonly TerminalRow[]): Set<string> {
-  const text = JSON.stringify(inbox)
-  return new Set(known.map((t) => t.handle).filter((h) => text.includes(h)))
+  if (planHash !== undefined && (typeof planHash !== 'string' || !/^[0-9a-f]{16}$/.test(planHash))) throw new Error('planHash must be the 16 hex characters a dry run printed')
+  if (apply === true && planHash === undefined) throw new Error('apply needs the planHash of a dry run: run without apply first and read its plan')
+  const finished = stringList(input.finished, 'finished')
+  const bad = finished.find((f) => !namesOneWorktree(f))
+  if (bad !== undefined) throw new Error(`finished entry ${JSON.stringify(bad.slice(0, 60))} must be repo/name or an absolute path; a repository or a bare name does not name one worktree`)
+  const allowProtected = stringList(input.allowProtected, 'allowProtected')
+  const notProtected = allowProtected.find((r) => !PROTECTED_REPOS.some((p) => p.toLowerCase() === r.toLowerCase()))
+  if (notProtected !== undefined) throw new Error(`allowProtected entry ${JSON.stringify(notProtected.slice(0, 60))} is not a protected repository (${PROTECTED_REPOS.join(', ')})`)
+  return { callerPath, apply: apply === true, planHash: typeof planHash === 'string' ? planHash : '', finished, holds: stringList(input.holds, 'holds'), allowProtected }
 }
 
 async function readAsks(deps: RetireDeps, terminals: readonly TerminalRow[]): Promise<{ read: boolean; handles: Set<string> }> {
   try {
-    const inbox = await deps.cli(['orchestration', 'inbox', '--pending-questions', '--limit', '500'])
-    return { read: true, handles: pendingHandles(inbox, terminals) }
+    const inbox = await deps.cli(['orchestration', 'inbox', '--pending-questions', '--limit', String(INBOX_LIMIT)])
+    // A list that is not an array, or is as long as the limit, may be cut: then it is not read.
+    if (!isRecord(inbox) || !Array.isArray(inbox.messages) || inbox.messages.length >= INBOX_LIMIT) return { read: false, handles: new Set() }
+    // Handles named in any open owner question; over-matching only keeps more worktrees.
+    const text = JSON.stringify(inbox)
+    return { read: true, handles: new Set(terminals.map((t) => t.handle).filter((h) => text.includes(h))) }
   } catch {
     return { read: false, handles: new Set() }
   }
 }
 
-function readHolds(deps: RetireDeps, request: RetireRequest): string[] {
-  // A stored hold list that cannot be read is no list: nothing may be retired.
-  return [...deps.readHolds(), ...request.holds]
+/** At most `n` of `jobs` at a time. */
+async function inPool<T, R>(items: readonly T[], n: number, job: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length)
+  let next = 0
+  await Promise.all(
+    Array.from({ length: Math.min(n, items.length) }, async () => {
+      while (next < items.length) {
+        const i = next++
+        out[i] = await job(items[i])
+      }
+    })
+  )
+  return out
 }
 
 /** Reads every fact; `only` limits the git reads to one worktree (the re-read before an act). Throws when Orca's lists cannot be read. */
 async function collect(deps: RetireDeps, request: RetireRequest, only?: string): Promise<RetireFacts> {
-  const worktrees = parseWorktrees(await deps.cli(['worktree', 'ps', '--limit', '2000']))
-  const terminals = parseTerminals(await deps.cli(['terminal', 'list', '--limit', '2000']))
+  const canon = (p: string): string => {
+    if (p === '') return p
+    try {
+      return (deps.realPath ?? ((x: string) => x))(p)
+    } catch {
+      return path.resolve(p)
+    }
+  }
+  const worktrees = parseWorktrees(await deps.cli(['worktree', 'ps', '--limit', String(LIST_LIMIT)])).map((w) => ({ ...w, path: canon(w.path) }))
+  const terminalRows = parseTerminals(await deps.cli(['terminal', 'list', '--limit', String(LIST_LIMIT)]))
+  if (terminalRows.length >= LIST_LIMIT) throw new Error('the terminal list may be cut at its limit: nothing is judged on part of it')
+  const terminals = terminalRows.map((t) => ({ ...t, worktreePath: canon(t.worktreePath) }))
   const asks = await readAsks(deps, terminals)
-  const git = new Map<string, GitView | { error: string }>()
-  const wanted = worktrees.filter((w) => w.kind === 'git' && (only === undefined || w.path === only))
-  const views = await Promise.all(wanted.map(async (w) => [w.path, await deps.gitView(deps.git, w.path).catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }))] as const))
-  for (const [p, v] of views) git.set(p, v)
+  const wanted = worktrees.filter((w) => w.kind === 'git' && (only === undefined || w.path === canon(only)))
+  const views = await inPool(wanted, GIT_PARALLEL, async (w) => [w.path, await deps.gitView(deps.git, w.path).catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }))] as const)
+  const abs = (entry: string): string => (path.isAbsolute(entry) ? canon(entry) : entry)
   return {
     worktrees,
     terminals,
-    git,
+    git: new Map(views),
     pendingAskHandles: asks.handles,
     asksRead: asks.read,
-    holds: new Set(readHolds(deps, request)),
-    finished: new Set(request.finished),
+    holds: new Set([...deps.readHolds(), ...request.holds].map(abs)),
+    finished: new Set(request.finished.map(abs)),
     allowProtected: new Set(request.allowProtected),
-    callerPath: request.callerPath
+    callerPath: canon(request.callerPath)
   }
 }
 
-const rmCommand = (row: WorktreeRow): string[] => ['worktree', 'rm', '--worktree', `id:${row.id}`, '--delete-branch']
+/** Entries of the request that match no worktree: refused, never ignored (a typo would otherwise drop a hold). */
+function unmatchedEntries(facts: RetireFacts, request: RetireRequest): string[] {
+  const known = (kind: 'holds' | 'finished', entries: readonly string[]): string[] => entries.filter((e) => !entryMatches(kind, e, facts.worktrees)).map((e) => `${kind}: ${e}`)
+  const insideListed = facts.worktrees.some((w) => facts.callerPath === w.path || facts.callerPath.startsWith(w.path + path.sep))
+  return [...known('holds', request.holds), ...known('finished', request.finished), ...(insideListed ? [] : ['callerPath: not inside any worktree Orca lists'])]
+}
 
-async function retireOne(deps: RetireDeps, request: RetireRequest, planned: { row: WorktreeRow; tip: string }): Promise<Applied> {
+const rmCommand = (row: WorktreeRow): string[] => ['worktree', 'rm', '--worktree', `id:${row.id}`, '--delete-branch']
+const tipOf = (view: GitView | { error: string } | undefined): string => (view && !('error' in view) ? view.tip : '')
+
+interface Planned {
+  row: WorktreeRow
+  tip: string
+  connected: string[]
+}
+
+/** Reads the worktree again and returns its verdict, or why it is no longer what was planned. */
+async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned): Promise<{ ok: true; verdict: Verdict; row: WorktreeRow; view: GitView } | { ok: false; error: string }> {
+  const facts = await collect(deps, request, planned.row.path)
+  const row = facts.worktrees.find((w) => w.path === planned.row.path)
+  const view = facts.git.get(planned.row.path)
+  if (!row || !view || 'error' in view) return { ok: false, error: 'changed since the plan: the worktree or its git state could not be read again' }
+  if (row.id !== planned.row.id || row.branch !== planned.row.branch) return { ok: false, error: 'changed since the plan: not the same worktree or branch' }
+  const verdict = judgeWorktree(facts, row)
+  if (verdict.verdict !== 'retire') return { ok: false, error: `changed since the plan: ${verdict.reasons.map((r) => r.code).join(', ')}` }
+  if (view.tip !== planned.tip) return { ok: false, error: 'changed since the plan: the tip moved' }
+  if ([...verdict.connected].sort().join() !== [...planned.connected].sort().join()) return { ok: false, error: 'changed since the plan: its connected terminals differ' }
+  return { ok: true, verdict, row, view }
+}
+
+async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Planned): Promise<Applied> {
   const label = planned.row.path
+  const closed: string[] = []
   try {
-    // Read again, right before acting: the plan may be minutes old.
-    const facts = await collect(deps, request, planned.row.path)
-    const row = facts.worktrees.find((w) => w.path === planned.row.path)
-    const view = facts.git.get(planned.row.path)
-    if (!row || !view || 'error' in view) return { worktree: label, ok: false, closed: [], error: 'changed since the plan: the worktree or its git state could not be read again' }
-    const verdict = judgeWorktree(facts, row)
-    if (verdict.verdict !== 'retire' || view.tip !== planned.tip) {
-      return { worktree: label, ok: false, closed: [], error: `changed since the plan: ${verdict.verdict === 'retire' ? 'the tip moved' : verdict.reasons.map((r) => r.code).join(', ')}` }
-    }
-    const closed: string[] = []
-    for (const handle of verdict.closeTerminals) {
+    // Read again right before acting, and once more after the terminals are closed and right before the removal.
+    const first = await reread(deps, request, planned)
+    if (!first.ok) return { worktree: label, ok: false, closed, error: first.error }
+    for (const handle of first.verdict.closeTerminals) {
       await deps.cli(['terminal', 'close', '--terminal', handle])
       closed.push(handle)
     }
-    await deps.cli(rmCommand(row))
-    deps.appendBacklog(backlogLine({ at: deps.now(), verdict, row, git: view, closed, command: `orca ${rmCommand(row).join(' ')}` }))
-    return { worktree: label, ok: true, closed }
+    const last = await reread(deps, request, planned)
+    if (!last.ok) return { worktree: label, ok: false, closed, error: last.error }
+    await deps.cli(rmCommand(last.row))
+    try {
+      deps.appendBacklog(backlogLine({ at: deps.now(), verdict: last.verdict, row: last.row, git: last.view, closed, command: `orca ${rmCommand(last.row).join(' ')}` }))
+    } catch (err: unknown) {
+      return { worktree: label, ok: true, removed: true, closed, warning: `removed, but the backlog line could not be written: ${err instanceof Error ? err.message : String(err)}` }
+    }
+    return { worktree: label, ok: true, removed: true, closed }
+  } catch (err: unknown) {
+    return { worktree: label, ok: false, closed, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+async function closeOrphan(deps: RetireDeps, handle: string): Promise<Applied> {
+  const label = `orphan ${handle}`
+  try {
+    // Look again: it may have reconnected while the worktrees were being retired.
+    const now = parseTerminals(await deps.cli(['terminal', 'list', '--limit', String(LIST_LIMIT)])).find((t) => t.handle === handle)
+    if (!now || now.connected || !now.orphaned || now.worktreePath !== '') return { worktree: label, ok: false, closed: [], error: 'changed since the plan: no longer an orphaned, disconnected terminal' }
+    await deps.cli(['terminal', 'close', '--terminal', handle])
+    return { worktree: label, ok: true, closed: [handle] }
   } catch (err: unknown) {
     return { worktree: label, ok: false, closed: [], error: err instanceof Error ? err.message : String(err) }
   }
 }
 
-/** Plans, and with `request.apply` retires. Throws only when the facts could not be read at all. */
+/** Plans, and with `request.apply` retires exactly the plan whose fingerprint was given. Throws when the facts or the request are not sound. */
 export async function runRetirement(deps: RetireDeps, request: RetireRequest): Promise<RetireOutcome> {
   const facts = await collect(deps, request)
+  const unmatched = unmatchedEntries(facts, request)
+  if (unmatched.length > 0) throw new Error(`these entries match no worktree, so nothing is done: ${unmatched.join('; ')}`)
   const plan = planRetirement(facts)
+  const planHash = planFingerprint(plan, new Map(facts.worktrees.map((w) => [w.path, tipOf(facts.git.get(w.path))])))
+  const staleHolds = deps.readHolds().filter((h) => !entryMatches('holds', h, facts.worktrees))
   const applied: Applied[] = []
   if (request.apply) {
+    if (request.planHash !== planHash) throw new Error(`the plan is not the one you were shown (now ${planHash}, you gave ${request.planHash}): run a dry run again and read it`)
     for (const v of plan.verdicts) {
       if (v.verdict !== 'retire') continue
       const row = facts.worktrees.find((w) => w.path === v.path)!
-      const view = facts.git.get(v.path)
-      applied.push(await retireOne(deps, request, { row, tip: view && !('error' in view) ? view.tip : '' }))
+      applied.push(await retireOne(deps, request, { row, tip: tipOf(facts.git.get(v.path)), connected: v.connected }))
     }
-    for (const o of plan.orphans) {
-      try {
-        await deps.cli(['terminal', 'close', '--terminal', o.handle])
-        applied.push({ worktree: `orphan ${o.handle}`, ok: true, closed: [o.handle] })
-      } catch (err: unknown) {
-        applied.push({ worktree: `orphan ${o.handle}`, ok: false, closed: [], error: err instanceof Error ? err.message : String(err) })
-      }
-    }
+    for (const o of plan.orphans) applied.push(await closeOrphan(deps, o.handle))
   }
-  const results = applied.map((a) => `${a.ok ? 'DONE  ' : 'FAILED'} ${a.worktree}${a.error ? ` — ${a.error}` : ''}`)
-  return { apply: request.apply, plan, applied, report: [renderPlan(plan, { apply: request.apply }), ...results].join('\n') }
+  const results = applied.map((a) => `${a.ok ? 'DONE  ' : 'FAILED'} ${a.worktree}${a.error ? ` — ${a.error}` : ''}${a.warning ? ` — WARNING ${a.warning}` : ''}${!a.ok && a.closed.length ? ` (already closed: ${a.closed.join(', ')})` : ''}`)
+  const header = renderPlan(plan, { apply: request.apply })
+  const stale = staleHolds.length ? [`Note: stored holds that match no worktree: ${staleHolds.join(', ')}`] : []
+  const hash = request.apply ? [] : [`planHash: ${planHash}  (pass it with "apply": true to act on exactly this plan)`]
+  return { apply: request.apply, plan, applied, planHash, staleHolds, failures: applied.filter((a) => !a.ok).length, report: [header, ...hash, ...results, ...stale].join('\n') }
 }
