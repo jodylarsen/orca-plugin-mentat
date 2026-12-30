@@ -18,8 +18,9 @@ function tasksOf(...made: Array<[string, string, string?]>): Task[] {
   return file.tasks
 }
 
+/** The record of the work with this key, in the worktree `/w/app`. */
 const record = (key: string, state: WorkState, extra: Partial<DriverRecord> = {}): DriverRecord =>
-  ({ schema: 1, key: `local:${key}`, host: 'local', sessionId: key, kind: 'terminal', work: { key } as DriverRecord['work'], state, stateSince: 10, rule: 'none', reason: `state is ${state}`, next: null, criteria: [], failedGateTips: [], failedCiHeads: [], ...extra }) as DriverRecord
+  ({ schema: 1, key: `local:${key}`, host: 'local', sessionId: key, kind: 'terminal', work: { key, host: 'local', worktreePath: '/w/app', branch: key.replace('local:/w/app#', '') } as DriverRecord['work'], state, stateSince: 10, rule: 'none', reason: `state is ${state}`, next: null, criteria: [], failedGateTips: [], failedCiHeads: [], ...extra }) as DriverRecord
 
 describe('joining tasks to the session driver', () => {
   it("takes a task's session facts from the driver record with the same work key, never from the task", () => {
@@ -45,6 +46,22 @@ describe('joining tasks to the session driver', () => {
     assert.deepEqual(joinTasks(open, [record(KEY_A, 'done')])[0].flags, ['work-landed'])
     assert.deepEqual(joinTasks(open, [record(KEY_A, 'session_lost')])[0].flags, ['session-lost'])
     assert.deepEqual(joinTasks(open, [record(KEY_A, 'needs_owner')])[0].flags, ['needs-owner'])
+  })
+
+  it('joins no session to a work key that means two pieces of work, and says so', () => {
+    const one: TaskScope = { ...scope('a#b'), worktreePath: '/w/app' }
+    const two: TaskScope = { ...scope('b'), worktreePath: '/w/app#a' }
+    const first = createTask(emptyTaskFile('acme/app'), one, { subject: 'one' }, 'claude', 1).file
+    const { tasks } = createTask(first, two, { subject: 'two' }, 'claude', 1).file
+    const work = record('local:/w/app#a#b', 'merged')
+    const rows = joinTasks(tasks, [work])
+    assert.deepEqual(rows.map((r) => [r.session, r.flags]), [[null, ['ambiguous-key']], [null, ['ambiguous-key']]])
+    const text = taskDigest(rows)
+    assert.match(text, /^a#b: not joined, .*\n {2}1 \[pending\] one <ambiguous-key>$/m, 'each has a heading of its own')
+    assert.match(text, /^b: not joined, .*\n {2}2 \[pending\] two <ambiguous-key>$/m)
+    // Also when only one of them has tasks: the record says whose it is.
+    assert.equal(joinTasks([tasks[0]], [work])[0].session?.state, 'merged')
+    assert.deepEqual(joinTasks([tasks[1]], [work])[0].flags, ['ambiguous-key'])
   })
 
   it('ignores a driver record that has no work item, and deleted tasks', () => {

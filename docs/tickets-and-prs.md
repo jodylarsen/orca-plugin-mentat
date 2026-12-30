@@ -74,7 +74,7 @@ an address or a table cell, a tag is refused also when it looks like code. A dec
 one line they become. Code reads the rest:
 
 - the changed files from the merge base with `origin/<base>` to `HEAD`, by the read-only git of the review tool;
-- the tasks of this work key from the task store, shown as the session's own record;
+- the tasks of this worktree and branch from the task store, shown as the session's own record;
 - the review verdict from the run folders of `review_work` (`src/review-of-head.ts`). Only finished
   reviews of exactly this commit count. Reviews can overlap, so the time each one **finished** decides (`finishedAt` in
   its result): one that ended with anything but clean blocks, unless a clean one finished strictly later than all of

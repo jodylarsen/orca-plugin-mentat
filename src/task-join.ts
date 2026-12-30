@@ -6,10 +6,10 @@
  */
 import { cleanText } from './driver-scrub'
 import type { DriverRecord, WorkState } from './driver-types'
-import { TASK_STATUSES, type Task, type TaskStatus } from './task-store'
+import { TASK_STATUSES, isSameWork, type Task, type TaskStatus } from './task-store'
 import { WORK_STATES } from './work-states'
 
-const TASK_FLAGS = ['no-session', 'session-lost', 'work-landed', 'needs-owner'] as const
+const TASK_FLAGS = ['no-session', 'session-lost', 'work-landed', 'needs-owner', 'ambiguous-key'] as const
 export type TaskFlag = (typeof TASK_FLAGS)[number]
 
 export interface TaskRow {
@@ -19,7 +19,7 @@ export interface TaskRow {
   owner?: string
   workKey: string
   branch: string
-  /** What the driver judged of the session carrying this work, or null when no record has this work key. */
+  /** What the driver judged of the session carrying this work, or null when no record has this work key or the key is ambiguous (`ambiguous-key`). */
   session: { state: WorkState; since: number; reason: string } | null
   flags: TaskFlag[]
 }
@@ -29,15 +29,31 @@ const LANDED: readonly WorkState[] = ['merged', 'done']
 
 const isOpen = (status: TaskStatus): boolean => status === 'pending' || status === 'in_progress'
 
+/** The keys that two pieces of work in this file share: a record under one of them may be about either. */
+function sharedKeys(tasks: readonly Task[]): ReadonlySet<string> {
+  const first = new Map<string, Task>()
+  const shared = new Set<string>()
+  for (const task of tasks) {
+    const other = first.get(task.workKey)
+    if (!other) first.set(task.workKey, task)
+    else if (!isSameWork(other.scope, task.scope)) shared.add(task.workKey)
+  }
+  return shared
+}
+
 export function joinTasks(tasks: readonly Task[], records: readonly DriverRecord[]): TaskRow[] {
   const byKey = new Map<string, DriverRecord>()
   for (const record of records) if (record.work) byKey.set(record.work.key, record)
+  const shared = sharedKeys(tasks)
   return tasks
     .filter((task) => task.status !== 'deleted')
     .map((task) => {
-      const record = byKey.get(task.workKey)
+      const found = byKey.get(task.workKey)
+      const isAmbiguous = shared.has(task.workKey) || (!!found?.work && !isSameWork(found.work, task.scope))
+      const record = isAmbiguous ? undefined : found
       const flags: TaskFlag[] = []
-      if (isOpen(task.status)) {
+      if (isAmbiguous) flags.push('ambiguous-key')
+      else if (isOpen(task.status)) {
         if (!record) flags.push('no-session')
         else if (record.state === 'session_lost') flags.push('session-lost')
         else if (LANDED.includes(record.state)) flags.push('work-landed')
@@ -70,6 +86,7 @@ const headText = (work: string, state: string, reason: string): string => `${wor
 const lineText = (id: string, status: string, subject: string, flags: string): string => `  ${id} [${status}] ${subject}${flags ? ` <${flags}>` : ''}`
 const headOf = ([first]: readonly TaskRow[]): string => {
   const work = oneLine(first.branch || first.workKey, MAX_TEXT_CHARS)
+  if (first.flags.includes('ambiguous-key')) return `${work}: not joined, its work key names two pieces of work`
   return first.session ? headText(work, first.session.state, oneLine(first.session.reason, MAX_TEXT_CHARS)) : `${work}: no session`
 }
 const lineOf = (r: TaskRow): string => lineText(r.id, r.status, oneLine(r.subject, MAX_TEXT_CHARS), r.flags.join(', '))
@@ -116,7 +133,11 @@ function shares(lists: readonly TaskRow[][], total: number): Map<TaskRow[], numb
 export function taskDigest(rows: readonly TaskRow[]): string {
   if (rows.length === 0) return ''
   const groups = new Map<string, TaskRow[]>()
-  for (const row of rows) groups.set(row.workKey, [...(groups.get(row.workKey) ?? []), row])
+  for (const row of rows) {
+    // Two pieces of work with one key differ in the branch.
+    const id = JSON.stringify([row.workKey, row.branch])
+    groups.set(id, [...(groups.get(id) ?? []), row])
+  }
   const attention = (list: TaskRow[]): number => (list.some((r) => r.flags.length > 0) ? 0 : 1)
   const ordered = [...groups.values()].sort((a, b) => attention(a) - attention(b))
   const blocks: string[] = []

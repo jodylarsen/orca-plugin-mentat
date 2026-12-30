@@ -49,15 +49,15 @@ Antigravity use and Claude's `TodoWrite` also is: the whole list is sent and rep
 | Statuses | `pending`, `in_progress`, `completed`, `deleted` | `pending`, `in_progress`, `completed` | `pending`, `in_progress`, `done` | `pending`, `in_progress`, `completed`, `deleted`; `done` is read as `completed` |
 | Unblock dependents when a task completes | automatic | | | automatic in `task_list` and `task_get` (a blocker is open or not) |
 | Hooks on create and complete (`TaskCreated`, `TaskCompleted`) | yes | | | none; the store is the single place, a hook can be added later |
-| Share a list between sessions (`CLAUDE_CODE_TASK_LIST_ID`) | yes | | | every session in a project shares the project's list; a session's own tasks are those with its work key |
+| Share a list between sessions (`CLAUDE_CODE_TASK_LIST_ID`) | yes | | | every session in a project shares the project's list; a session's own tasks are those of its host, worktree and branch |
 
 `task_plan` mapping: a step has `subject`, `status` and an optional `description` (its check) and
 `activeForm`; `explanation` is stored on the list. A description or `activeForm` left out keeps what the
 task has. The tasks are stored in the order of the steps, and lists show that order; a step keeps its
 number when it moves. The agent tools' own names for the subject (`content`, `step`, `title`) are not accepted:
 the tools they belonged to are switched off, and a name the model has to guess is refused with the list
-of what the tool takes. A plan call only touches the calling session's own tasks (its work
-key, below), never another session's. Tasks the plan no longer lists are marked `deleted`, as the old
+of what the tool takes. A plan call only touches the calling session's own tasks (its host,
+worktree and branch, below), never another session's. Tasks the plan no longer lists are marked `deleted`, as the old
 list was replaced.
 
 ## What a task holds
@@ -74,6 +74,12 @@ One record per task, in `<state folder>/tasks/<project>.json`:
   branch (`src/driver-types.ts`, `WorkItem.key`). This is the join. A leader reads the tasks of a
   project, groups them by `workKey` and looks each up in `<state folder>/driver/sessions/` through
   `listRecords`: the session's state, PR and checks come from the driver, never from the task.
+  **Known limitation of the key format, which the driver shares:** a `#` may stand in a path and in a branch name, so
+  the worktree `/w/app` on `a#b` and the worktree `/w/app#a` on `b` have one key, `local:/w/app#a#b`. The driver's own
+  records are keyed the same way and have the same ambiguity. The key is therefore used for the join and for nothing
+  else: whose a task is, is decided by host, worktree and branch one by one (`isSameWork`). Where two pieces of work in
+  the file share a key, or the record under it is about another worktree or branch than the task, the join gives no session and flags the task
+  `ambiguous-key`.
 - `createdBy`: the agent tool that made it (`claude`, `codex`, `agy`), for the owner's audit.
 
 A task's status says what the agent *claims*; the driver's state for its `workKey` says what the facts
@@ -120,7 +126,7 @@ case the register alone could not detect.
   characters with the keys the task has already.
 - A project may have 500 open tasks (`pending` or `in_progress`). Completed and deleted ones do not count.
 - The whole file is checked at every read and before every write (`src/task-file-check.ts`): the form of each task,
-  each number there once, `nextId` above all of them, each dependency on both of its tasks and none in a circle or
+  its scope (a host, a worktree and this project) with the work key made from it, each number there once, `nextId` above all of them, each dependency on both of its tasks and none in a circle or
   on a deleted task. With one of these broken, a plan could take the place of another session's tasks.
 - A file that cannot be read or is damaged by these rules is never replaced by an empty list. It stays where it is, and
   **every task call of that project is refused**, with the path and what is wrong in the refusal, until the owner acts:

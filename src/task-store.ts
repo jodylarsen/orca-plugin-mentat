@@ -33,7 +33,7 @@ export interface Task {
   blocks: string[]
   blockedBy: string[]
   scope: TaskScope
-  /** `${host}:${worktreePath}#${branch}`: the key of the session driver's work item for this branch. */
+  /** `${host}:${worktreePath}#${branch}`: the key of the session driver's work item for this branch, and only that: two scopes can have one key, so whose a task is, is told by `scope` (`isSameWork`). */
   workKey: string
   /** The agent tool that made it. */
   createdBy: string
@@ -45,9 +45,9 @@ export interface TaskFile {
   schema: 1
   project: string
   nextId: number
-  /** The last explanation sent with a whole-list replacement, by work key. */
+  /** The last explanation sent with a whole-list replacement, by the piece of work (`ownerId`). */
   explanations: Record<string, string>
-  /** The tasks of one work key stand in the order of its plan. */
+  /** The tasks of one piece of work stand in the order of its plan. */
   tasks: Task[]
 }
 
@@ -80,7 +80,15 @@ const LOCK_WAIT_MS = 5_000
 const FILE_MODE = 0o600
 const DIR_MODE = 0o700
 
-export const workKeyOf = (scope: Pick<TaskScope, 'host' | 'worktreePath' | 'branch'>): string => `${scope.host}:${scope.worktreePath}#${scope.branch}`
+export const workKeyOf = (scope: WorkScope): string => `${scope.host}:${scope.worktreePath}#${scope.branch}`
+
+type WorkScope = Pick<TaskScope, 'host' | 'worktreePath' | 'branch'>
+
+/** Whether two scopes are one piece of work. Never compare work keys for that: a `#` in a path or a branch gives two of them the same key. */
+export const isSameWork = (a: WorkScope, b: WorkScope): boolean => a.host === b.host && a.worktreePath === b.worktreePath && a.branch === b.branch
+
+/** One text per piece of work, which no other has. */
+const ownerId = ({ host, worktreePath, branch }: WorkScope): string => JSON.stringify([host, worktreePath, branch])
 
 export const emptyTaskFile = (project: string): TaskFile => ({ schema: 1, project, nextId: 1, explanations: {}, tasks: [] })
 
@@ -183,10 +191,11 @@ export function getTask(file: TaskFile, id: unknown): Task {
   return find(file, idOf(id))
 }
 
-export function listTasks(file: TaskFile, filter: { workKey?: string }): TaskSummary[] {
+/** The tasks that are not deleted; with `owner`, only those of that piece of work. */
+export function listTasks(file: TaskFile, { owner }: { owner?: TaskScope }): TaskSummary[] {
   const open = new Set(file.tasks.filter(isOpen).map((t) => t.id))
   return file.tasks
-    .filter((t) => t.status !== 'deleted' && (filter.workKey === undefined || t.workKey === filter.workKey))
+    .filter((t) => t.status !== 'deleted' && (owner === undefined || isSameWork(t.scope, owner)))
     .map((t) => ({
       id: t.id,
       subject: t.subject,
@@ -308,10 +317,9 @@ export function replacePlan(file: TaskFile, scope: TaskScope, input: unknown, cr
   if (input.steps.length > MAX_PLAN_STEPS) throw new TaskRefused(`a plan may have at most ${MAX_PLAN_STEPS} steps`)
   const explanation = text(input.explanation, 'explanation', MAX_EXPLANATION_CHARS, false)
   const steps = input.steps.map((raw, index) => planStep(raw, `step ${index + 1}`))
-  const key = workKeyOf(scope)
   // Tasks are told apart by number from here on.
   if (new Set(file.tasks.map((t) => t.id)).size < file.tasks.length) throw new TaskRefused('no plan was stored: two tasks have the same number')
-  const mine = file.tasks.filter((t) => t.workKey === key && t.status !== 'deleted')
+  const mine = file.tasks.filter((t) => isSameWork(t.scope, scope) && t.status !== 'deleted')
   const taken = new Set<string>()
   const kept = steps.map((step) => {
     const same = mine.find((t) => !taken.has(t.id) && sameSubject(t.subject, step.subject))
@@ -335,8 +343,8 @@ export function replacePlan(file: TaskFile, scope: TaskScope, input: unknown, cr
   const ids = new Set(planned.map((t) => t.id))
   next = { ...next, tasks: [...next.tasks.filter((t) => !ids.has(t.id)), ...planned] }
   checkCapacity(file, next)
-  if (explanation !== undefined) next = { ...next, explanations: { ...next.explanations, [key]: explanation } }
-  return { file: next, tasks: listTasks(next, { workKey: key }) }
+  if (explanation !== undefined) next = { ...next, explanations: { ...next.explanations, [ownerId(scope)]: explanation } }
+  return { file: next, tasks: listTasks(next, { owner: scope }) }
 }
 
 // ---------------------------------------------------------------------------

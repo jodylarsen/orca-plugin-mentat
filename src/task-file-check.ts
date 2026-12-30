@@ -12,10 +12,11 @@ const isText = (x: unknown): x is string => typeof x === 'string'
 const isOptional = (x: unknown, is: (x: unknown) => boolean): boolean => x === undefined || is(x)
 const isIdList = (x: unknown): boolean => Array.isArray(x) && x.every((id) => isText(id) && ID_RE.test(id)) && new Set(x).size === x.length
 
-const isScope = (x: unknown): x is TaskScope => isRecord(x) && [x.host, x.project, x.worktreePath, x.branch].every(isText)
+/** A scope that says whose the task is: a plan takes over and deletes by these fields. The branch is empty for a detached head. */
+const isScope = (x: unknown, project: string): x is TaskScope => isRecord(x) && [x.host, x.worktreePath].every((v) => isText(v) && v !== '') && isText(x.branch) && x.project === project
 
 /** The first field of a task that has not the form this module's writer gives it, or null. */
-function wrongField(t: Record<string, unknown>): string | null {
+function wrongField(t: Record<string, unknown>, project: string): string | null {
   const checks: Record<string, boolean> = {
     subject: isText(t.subject) && t.subject.trim() !== '',
     description: isText(t.description),
@@ -25,8 +26,8 @@ function wrongField(t: Record<string, unknown>): string | null {
     metadata: isOptional(t.metadata, isRecord),
     blocks: isIdList(t.blocks),
     blockedBy: isIdList(t.blockedBy),
-    scope: isScope(t.scope),
-    workKey: isScope(t.scope) && t.workKey === workKeyOf(t.scope),
+    scope: isScope(t.scope, project),
+    workKey: isScope(t.scope, project) && t.workKey === workKeyOf(t.scope),
     createdBy: isText(t.createdBy),
     createdAt: Number.isFinite(t.createdAt),
     updatedAt: Number.isFinite(t.updatedAt)
@@ -34,13 +35,13 @@ function wrongField(t: Record<string, unknown>): string | null {
   return Object.keys(checks).find((name) => !checks[name]) ?? null
 }
 
-function shapeProblem(tasks: readonly unknown[]): string | null {
+function shapeProblem(tasks: readonly unknown[], project: string): string | null {
   const seen = new Set<string>()
   for (const [i, t] of tasks.entries()) {
     if (!isRecord(t) || !isText(t.id) || !ID_RE.test(t.id)) return `entry ${i + 1} of its tasks has no task number`
     if (seen.has(t.id)) return `task number ${t.id} is there twice`
     seen.add(t.id)
-    const field = wrongField(t)
+    const field = wrongField(t, project)
     if (field) return `task ${t.id} has no valid ${field}`
   }
   return null
@@ -73,7 +74,7 @@ export function taskFileProblem(raw: unknown, project: string): string | null {
   if (!isRecord(raw) || raw.schema !== 1 || !Array.isArray(raw.tasks)) return 'it has an unknown shape'
   if (raw.project !== project) return 'it names another project'
   if (!isRecord(raw.explanations) || !Object.values(raw.explanations).every(isText)) return 'its explanations have an unknown shape'
-  const problem = shapeProblem(raw.tasks)
+  const problem = shapeProblem(raw.tasks, project)
   if (problem) return problem
   const tasks = raw.tasks as Task[]
   const { nextId } = raw

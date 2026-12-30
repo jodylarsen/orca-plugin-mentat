@@ -12,7 +12,7 @@ import { WorkError, isAncestor, mergeBaseOf, readWorkHead, resolveWorkBase, type
 import { WORK_DETACHED_BRANCH, workBaseProblem } from './pr-review.ts'
 import { publicText, refuseSecrets } from './public-text.ts'
 import { reviewOfHead } from './review-of-head.ts'
-import { TaskRefused, listTasks, readTaskFile, taskFilePath, workKeyOf, type TaskScope } from './task-store.ts'
+import { TaskRefused, listTasks, readTaskFile, taskFilePath, type TaskScope } from './task-store.ts'
 import { textProblem } from './ticket-graph.ts'
 import type { ToolDefinition, ToolGroup } from './tool-group.ts'
 
@@ -172,7 +172,7 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
     const changes = await changesOf(work)
     if (changes.length === 0) throw new TaskRefused(`HEAD changes nothing that ${work.base} lacks: commit the work first`)
     const now = io.now()
-    const tasks = listTasks(readTaskFile(taskFilePath(io.stateDir, scope.project), scope.project), { workKey: workKeyOf(scope) })
+    const tasks = listTasks(readTaskFile(taskFilePath(io.stateDir, scope.project), scope.project), { owner: scope })
     const review = await reviewOf(work)
     const body = renderPrBody(check.input, { ...work, changes, tasks: tasks.map(({ subject, status }) => ({ subject: publicText(subject), status })), review })
     refuseSecrets(body, 'The body', io.knownSecrets())

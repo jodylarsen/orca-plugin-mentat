@@ -66,7 +66,7 @@ describe('task store: creating and reading', () => {
   it('lists the tasks of one work key by default and hides deleted ones', () => {
     let file = made(made(made(emptyTaskFile('acme/app'), 'mine'), 'theirs', other), 'gone')
     file = updateTask(file, { taskId: '3', status: 'deleted' }, now).file
-    assert.deepEqual(listTasks(file, { workKey: workKeyOf(scope) }).map((t) => t.subject), ['mine'])
+    assert.deepEqual(listTasks(file, { owner: scope }).map((t) => t.subject), ['mine'])
     assert.deepEqual(listTasks(file, {}).map((t) => t.subject), ['mine', 'theirs'])
   })
 
@@ -148,14 +148,39 @@ describe('task store: the size of metadata', () => {
   })
 })
 
+describe('task store: two pieces of work with one work key', () => {
+  const one: TaskScope = { ...scope, worktreePath: '/w/app', branch: 'a#b' }
+  const two: TaskScope = { ...scope, worktreePath: '/w/app#a', branch: 'b' }
+  const step = (subject: string) => ({ subject, status: 'pending' })
+  const planOf = (file: TaskFile, who: TaskScope, subjects: string[], explanation = who.branch): TaskFile => replacePlan(file, who, { steps: subjects.map(step), explanation }, 'codex', now).file
+
+  it('tells them apart by worktree and branch, so a plan of one neither lists, takes over nor deletes tasks of the other', () => {
+    assert.equal(workKeyOf(one), 'local:/w/app#a#b')
+    assert.equal(workKeyOf(one), workKeyOf(two))
+    const both = planOf(planOf(emptyTaskFile('acme/app'), one, ['same', 'mine']), two, ['same'])
+    assert.deepEqual(listTasks(both, { owner: one }).map((t) => t.id), ['1', '2'])
+    assert.deepEqual(listTasks(both, { owner: two }).map((t) => t.id), ['3'])
+    assert.deepEqual(Object.values(both.explanations).sort(), ['a#b', 'b'], 'nor its explanation')
+    const emptied = replacePlan(both, two, { steps: [] }, 'codex', now)
+    assert.deepEqual(emptied.tasks, [])
+    assert.deepEqual(listTasks(emptied.file, {}).map((t) => t.id), ['1', '2'])
+  })
+
+  it('tells hosts apart too', () => {
+    const far: TaskScope = { ...one, host: 'far' }
+    const file = planOf(planOf(emptyTaskFile('acme/app'), one, ['a']), far, [])
+    assert.deepEqual(listTasks(file, { owner: one }).map((t) => t.id), ['1'])
+  })
+})
+
 describe('task store: replacing the whole list', () => {
   const plan = (file: TaskFile, steps: Array<{ subject: string; status: string; activeForm?: string }>, who: TaskScope = scope): TaskFile =>
     replacePlan(file, who, { steps, explanation: 'why' }, 'codex', now).file
 
   it('creates the steps in order and reads done as completed', () => {
     const file = plan(emptyTaskFile('acme/app'), [{ subject: 'a', status: 'done' }, { subject: 'b', status: 'in_progress' }])
-    assert.deepEqual(listTasks(file, { workKey: workKeyOf(scope) }).map((t) => [t.subject, t.status]), [['a', 'completed'], ['b', 'in_progress']])
-    assert.equal(file.explanations[workKeyOf(scope)], 'why')
+    assert.deepEqual(listTasks(file, { owner: scope }).map((t) => [t.subject, t.status]), [['a', 'completed'], ['b', 'in_progress']])
+    assert.deepEqual(Object.values(file.explanations), ['why'])
   })
 
   it('keeps the id of a step that is still listed and marks the ones left out as deleted', () => {
@@ -173,7 +198,7 @@ describe('task store: replacing the whole list', () => {
     assert.equal(getTask(file, '1').subject, 'theirs')
   })
 
-  const subjects = (file: TaskFile): string[] => listTasks(file, { workKey: workKeyOf(scope) }).map((t) => t.subject)
+  const subjects = (file: TaskFile): string[] => listTasks(file, { owner: scope }).map((t) => t.subject)
   const steps = (...names: string[]) => names.map((subject) => ({ subject, status: 'pending' }))
 
   it('keeps the order of the newest plan and the numbers of the tasks, and the tasks of other sessions as they were', () => {
@@ -277,6 +302,8 @@ describe('task store: the file', () => {
     ['a deleted task with a dependency', (f) => (f.tasks[0].status = 'deleted'), /task 1 is deleted and still has dependencies/],
     ['another project', (f) => (f.project = 'acme/other'), /names another project/],
     ['explanations that are no text', (f) => (f.explanations = { a: 1 }), /explanations/],
+    ['a scope that names no worktree', (f) => ((f.tasks[1].scope.worktreePath = ''), (f.tasks[1].workKey = `local:#${f.tasks[1].scope.branch}`)), /task 2 has no valid scope/],
+    ['a scope of another project', (f) => (f.tasks[1].scope.project = 'acme/other'), /task 2 has no valid scope/],
     ['another branch than the work key', (f) => (f.tasks[1].scope.branch = 'x'), /task 2 has no valid workKey/],
     ...(['subject', 'description', 'status', 'blocks', 'blockedBy', 'scope', 'workKey', 'createdBy', 'createdAt', 'updatedAt'] as const).map((name): [string, (file: any) => void, RegExp] => [`no ${name}`, (f) => delete f.tasks[1][name], new RegExp(`task 2 has no valid ${name}`)]),
     ...(['activeForm', 'owner', 'metadata'] as const).map((name): [string, (file: any) => void, RegExp] => [`${name} of another type`, (f) => (f.tasks[1][name] = null), new RegExp(`task 2 has no valid ${name}`)])

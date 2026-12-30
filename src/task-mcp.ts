@@ -16,7 +16,6 @@ import {
   replacePlan,
   taskFilePath,
   updateTask,
-  workKeyOf,
   type Task,
   type TaskScope
 } from './task-store.ts'
@@ -138,7 +137,6 @@ function shown(task: Task, blocked: boolean): Record<string, unknown> {
 export function createTaskTools(io: TaskToolsIo): ToolGroup {
   async function call(name: string, args: Record<string, unknown>): Promise<unknown> {
     const scope = await io.scope()
-    const key = workKeyOf(scope)
     const now = io.now()
     const change = <T>(fn: Parameters<typeof changeTaskFile<T>>[2]): T => changeTaskFile(io.stateDir, scope.project, fn)
     switch (name) {
@@ -169,7 +167,7 @@ export function createTaskTools(io: TaskToolsIo): ToolGroup {
         if (extra !== undefined) throw new TaskRefused(`task_list has no argument ${JSON.stringify(extra.slice(0, 60))}; it takes scope`)
         if (args.scope !== undefined && args.scope !== 'mine' && args.scope !== 'project') throw new TaskRefused('scope must be "mine" or "project"')
         const file = readTaskFile(taskFilePath(io.stateDir, scope.project), scope.project)
-        return { tasks: listTasks(file, args.scope === 'project' ? {} : { workKey: key }) }
+        return { tasks: listTasks(file, args.scope === 'project' ? {} : { owner: scope }) }
       }
       default:
         throw new TaskRefused(`there is no task tool ${name.slice(0, 60)}`)
