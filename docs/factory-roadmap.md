@@ -1,6 +1,6 @@
 # Mentat factory roadmap
 
-Status: draft, 2026-12-15. Baseline: Mentat v0.1.4. Current release: v0.1.6 (2026-12-28).
+Status: draft, 2026-12-15. Baseline: Mentat v0.1.4. Current release: v0.1.7 (2026-12-30).
 
 This document merges two inputs into one roadmap:
 
