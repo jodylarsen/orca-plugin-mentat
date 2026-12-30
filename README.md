@@ -476,6 +476,10 @@ credentials, permissions, deleting, closing, restarting and similar) is
 own rules, not in a file any agent on the machine can write. The supervisor is
 told never to write or edit defaults itself, only to propose them in a brief.
 
+## Settings tab
+
+The **Settings** tab lists every setting in groups (supervisor session, clock, questions, prompts, scope, driver, pull request review), with its text and limits from `orca-plugin.json`. Edit a value and press **Save**; a value the setting's rules refuse is not stored and the reason is shown. A change that names a program to run, a file to read, a host to contact, or what the session driver may do waits for a second press of Save. The session picker settings (`supervisorTarget`, `supervisorTerminal`, `automationId`) are shown but changed where Mentat sets them.
+
 ## Settings from the command line
 
 Mentat's settings can be read and changed without Orca's settings screen:
