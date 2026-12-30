@@ -26,6 +26,9 @@ worker's `worker_done`, are hints: a dispatch ends only when code reads the fact
 | 4 | Who may dispatch | A **lifecycle record only**. The session driver may not hand the dispatcher a request of its own. Its rule never to launch or close a session (`docs/session-driver.md`, non-goals) is unchanged. |
 | 5 | Worker agent and model | The **same launch selection** as the supervisor (`src/launch.ts`, `mentat-launch.json`). |
 | 6 | Run lifetime | **No close.** Orca has no `run-close`; the only related command is `reset` (`--all`, `--tasks` or `--messages`), which Mentat does not use. A Run ends when its tasks settle and stays in Orca's list. |
+| 7 | The goal link | A **goal field in the task store** of `feat/mentat-tasks`: typed, set by the owner, never taken from an agent's `metadata`. The link from a work key to its goal is read from there. The dispatcher therefore depends on that branch landing. |
+| 8 | The Run's coordinator | The **supervisor session** (`findSupervisor`). Mentat passes its handle as `--from` on every orchestration call, so it is the coordinator of every Run Mentat creates. |
+| 9 | Dispatches of one goal | **Any number**, ordered with `--deps` between their tasks. There is no per-goal cap. The overall and per-repository caps of section 6 still apply (both default 1 today). |
 
 ## 3. What Orca provides, and what Mentat does with it
 
@@ -53,13 +56,26 @@ coordinator: `run-create` binds the caller and `run-use` binds the named Run and
 other, so the dispatcher inspects with `run-show --id`, never `run-use`. Only the coordinating chat can send a
 follow-up to a finished worker of the Run; any other chat is refused with `consumer_fenced`.
 
+Verified on the owner's Orca, 2026-12-30, with one throwaway Run (`run_3912a680e31f`, "Mentat design test",
+left in the list because Orca cannot remove a Run):
+- Every orchestration call needs a live terminal handle: without `--from` or `ORCA_TERMINAL_HANDLE` it fails
+  with `no_active_sender_terminal`. The plugin worker has no terminal, so Mentat always passes `--from` with
+  the supervisor session's handle (decision 8). With no resolved supervisor, it makes no call.
+- `run-create` binds the calling terminal: `run-show --full` shows `coordinator_handle` and
+  `consumer_generation`; the concise view shows neither.
+- `task-create`, `task-list` and `task-update` accept `--run <id>`, and `task-update --status completed`
+  settles a task.
+
 ## 4. Naming and the join to Mentat's records
 
 - **Goal**: the ticket or backlog goal a dispatch serves. Its key is the ticket's id in the tracker that
   holds it (OpenProject, Jira or Linear, as `src/supervisor-state.ts` already indexes them). A dispatch with
   no goal is not made (section 5, step 1). No record holds the link from a work key to its goal today: the
-  lifecycle engine accepts a ticket URL only as unchecked evidence (`docs/pr-lifecycle-engine.md` §3.2). The
-  link is new data, a fact written by the owner or read from the tracker, never inferred by a model.
+  lifecycle record has no ticket field, the lifecycle engine accepts a ticket URL only as unchecked evidence
+  (`docs/pr-lifecycle-engine.md` §3.2), and a task in the store of `feat/mentat-tasks` has only `workKey` and
+  free-form `metadata` that an agent can write. Decision 7 adds a typed `goal` field to that store's `Task`
+  (record schema, MCP tool and tests), set by the owner. It is read as a stored fact and never inferred by a
+  model; `metadata` is never read for it.
 - **Run**: one per goal, objective `Mentat <goal key> <goal title>`, id stored in `orca.storage`
   (`orchestration.runs`, keyed by the goal key). A Run found by objective text alone is never trusted. A stored
   id that `run-show` cannot find is replaced only after the owner is told once. Several PRs of one goal share
@@ -79,7 +95,7 @@ follow-up to a finished worker of the Run; any other chat is refused with `consu
    the caps in section 6 and the pauses allow a dispatch. The decision names goal, kind, head, key and attempt.
 2. Write the intent under the record lock: `{ kind, head, requestKey, startedAt, attempts }`.
 3. Outside the lock: ensure the goal's Run (`run-show --id`, else `run-create --objective`), write the brief
-   file, `task-create --run <id>`, then `worker-start --task <task_id> --worktree <selector> ...` with the
+   file, `task-create --run <id>` (every call with `--from <supervisor handle>`, decision 8), then `worker-start --task <task_id> --worktree <selector> ...` with the
    launch selection (decision 5), or `send` to a live idle owner session when `prLifecycleReuseOwner` is on.
    Reuse works only while the sending process is the Run's coordinator (section 3); a `consumer_fenced`
    refusal is not retried, and the dispatcher starts a new worker instead.
@@ -100,6 +116,10 @@ to decide anything.
 - Running dispatches overall: `prLifecycleMaxDispatches`, default 1. Per repository:
   `prLifecycleMaxDispatchesPerRepo`, default 1. The engine and the driver share one count, read from
   Mentat's own dispatch records, never from `worker-list`.
+- No cap per goal (decision 9). Dispatches of one goal are ordered by `--deps` on their tasks: a task depends
+  on the open task for the same goal that was created before it. Orca unblocks a dependent when its
+  dependency succeeds even when the report lists problems, so the dispatcher starts nothing on the strength
+  of a task's status; it reads the forge (section 5, step 5).
 - The machine's load limit and the owner's heavy-build rule, as in the lifecycle engine.
 - The global pause and per-project pauses stop new dispatches; observe mode and `driverActProjects` apply
   (`isObserved`). A session of the supervisor, a question session or a briefing session is never a target.
@@ -150,21 +170,26 @@ write code; that is the work, not a Mentat decision. Code validates the outcome 
   the owner links it.
 - Worker sprawl: the caps of section 6 are the only limit, so they must be checked in code on every call.
 - The task store branch is unmerged and its agent-tool behaviour is unverified (`docs/tasks.md` there).
-  This design depends on it only through `workKeyOf`.
+  This design depends on it through `workKeyOf` and, by decision 7, through a new `goal` field. Until that
+  branch lands with the field, no dispatch can name a goal.
+- The supervisor session is every Run's coordinator (decision 8). When it is restarted or replaced, finished
+  workers of the earlier Runs refuse follow-ups (`consumer_fenced`). The way back is `run-use`, which binds
+  the named Run and unbinds the caller from every other, so it would give up the other Runs the supervisor
+  coordinates. Unverified; the dispatcher starts a new worker instead and rebinds nothing.
 
 ## 11. Questions
 
-Answered by the owner on 2026-12-30 and written into section 2: who may dispatch (decision 4), the Run's
-lifetime and its scope (decisions 1 and 6), and the worker's agent and model (decision 5).
+Every question that stood open on 2026-12-30 is answered and written into section 2: who may dispatch
+(decision 4), the Run's scope and lifetime (decisions 1 and 6), the worker's agent and model (decision 5),
+the goal link (decision 7), the coordinator (decision 8) and dispatches per goal (decision 9).
 
-Open, because the answers need new data or a choice the owner has not made:
+Open, because the answers need a choice or a check the owner has not asked for:
 
-1. **The goal link.** Where the work key's ticket is read from or written: a field the owner sets on the
-   lifecycle record, a ticket id parsed from the branch or PR title (a fact only if the tracker confirms it),
-   or the task store of `feat/mentat-tasks`. Until this is chosen, no dispatch can name a goal.
-2. **The Run's coordinator.** Which process runs `run-create` and so is bound to each Run. The plugin worker
-   has no terminal of its own, and `--from` takes a handle. The choice decides whether `prLifecycleReuseOwner`
-   can work and what `consumer_fenced` means for it. Check with `orca orchestration run-create --help` and
-   one throwaway Run before building.
-3. **A goal with several PRs.** Whether two dispatches of one goal may run at once. Section 6 caps per
-   repository, not per goal, and the Run's task graph (`--deps`) could order them.
+1. **Rebinding a Run.** Whether `run-use` after a supervisor restart really unbinds the other Runs the
+   supervisor coordinates, and whether `--takeover-legacy` or another way moves one Run's coordinator alone.
+   Needs a test with two throwaway Runs, which cannot be removed afterwards, so ask first.
+2. **Who sets the goal.** How the owner sets a task's `goal` (a panel field, the `tasks` skill, or the CLI),
+   and whether work with no goal waits for the owner or is shown as unlinked. Decided with the task store's
+   own design on `feat/mentat-tasks`.
+3. **The goal's key.** The tracker id format the `goal` field holds when the three trackers differ
+   (OpenProject numbers, Jira keys, Linear identifiers), and whether the Run objective carries the title.
