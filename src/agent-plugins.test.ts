@@ -15,7 +15,6 @@ import {
   AGENT_PLUGIN_STATE_FILE,
   AGENT_PLUGIN_TIMEOUT_MS,
   MAX_DETAIL_CHARS,
-  agentPluginsView,
   installAgentPlugin,
   installSteps,
   isAgentPluginAgentId,
@@ -32,7 +31,9 @@ import {
   type AgentPluginSetup,
   type RunResult
 } from './agent-plugins'
+import { ANTIGRAVITY_RULE, CODEX_RULE_LINE, CODEX_RULE_TABLE, SettingsReplaceError, nodeSettingsFiles } from './agent-plugin-allow-rule'
 import type { ToolRecord } from './agent-plugin-records'
+import { agentPluginsView } from './agent-plugins-view'
 import { MAX_OUTPUT_BYTES, findExecutable, nodeAgentPluginIo, runProcess, spawnPlan } from './agent-plugins-node'
 
 const tempDirs: string[] = []
@@ -1303,8 +1304,564 @@ describe('agent plugins: the PATH the agent tools are found on and run with', ()
     fs.writeFileSync(path.join(codexHome, 'config.toml'), '[plugins."mentat@mentat"]\nenabled = true\n')
     const io = nodeAgentPluginIo({ PATH: home, HOME: home, USERPROFILE: home, CODEX_HOME: codexHome, CLAUDE_CONFIG_DIR: path.join(home, 'none') })
     assert.deepEqual(io.pluginRecord('codex'), { state: 'present', path: path.join(codexHome, 'config.toml') })
+    // The allow rule is looked for in the same configuration the tools will read.
+    assert.deepEqual(io.allowRule?.place, { env: { PATH: home, HOME: home, USERPROFILE: home, CODEX_HOME: codexHome, CLAUDE_CONFIG_DIR: path.join(home, 'none') }, home })
+    assert.equal(io.allowRule?.files, nodeSettingsFiles)
     assert.deepEqual(io.pluginRecord('claude'), { state: 'absent', path: path.join(home, 'none', 'plugins', 'installed_plugins.json') })
     // Antigravity has no variable of its own: it follows the home folder of the environment it runs in.
     assert.deepEqual(io.pluginRecord('antigravity'), { state: 'absent', path: path.join(home, '.gemini', 'config', 'plugins', 'mentat') })
+  })
+})
+
+describe('agent plugins: the allow rule for headless reviews', () => {
+  const CODEX_CONFIG = '[marketplaces.mentat]\nsource_type = "local"\n\n[plugins."mentat@mentat"]\nenabled = true\n'
+  const CODEX_RULE = `\n${CODEX_RULE_TABLE}\n${CODEX_RULE_LINE}\n`
+  const AGY_SETTINGS = '{\n  "model": "Gemini (Medium)"\n}\n'
+  const codexFile = (w: World): string => path.join(w.home, '.codex', 'config.toml')
+  const agyFile = (w: World): string => path.join(w.home, '.gemini', 'antigravity-cli', 'settings.json')
+  const claudeFile = (w: World): string => path.join(w.home, '.claude', 'settings.json')
+  const write = (file: string, text: string): void => {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, text)
+  }
+  const readText = (file: string): string => fs.readFileSync(file, 'utf8')
+  /** A world whose tools have settings files, as after their own install commands, and a real file view on them. */
+  const ruleWorld = (options: { mcp?: boolean } = {}): World => {
+    const w = world({ mcp: options.mcp ?? true })
+    write(codexFile(w), CODEX_CONFIG)
+    write(agyFile(w), AGY_SETTINGS)
+    write(claudeFile(w), '{}\n')
+    w.setup.io.allowRule = { files: nodeSettingsFiles, place: { env: {}, home: w.home } }
+    return w
+  }
+  const agyAllows = (w: World): boolean => (JSON.parse(readText(agyFile(w))).permissions?.allow ?? []).includes(ANTIGRAVITY_RULE)
+
+  it('is written for Codex and Antigravity after their install, and never for Claude Code', async () => {
+    const w = ruleWorld()
+    const out = await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.equal(readText(codexFile(w)), CODEX_CONFIG + CODEX_RULE)
+    assert.equal(agyAllows(w), true)
+    assert.equal(readText(claudeFile(w)), '{}\n')
+    assert.deepEqual(out.state.codex?.headless, { allowed: true, detail: '', wrote: [{ file: codexFile(w) }] })
+    assert.deepEqual(out.state.antigravity?.headless, { allowed: true, detail: '', wrote: [{ file: agyFile(w), made: ['permissions', 'allow'] }] })
+    assert.equal(out.state.claude?.headless, undefined)
+    assert.deepEqual(stored(w).codex?.headless, { allowed: true, detail: '', wrote: [{ file: codexFile(w) }] })
+    const view = agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true })
+    assert.deepEqual(view.agents.map((a) => [a.id, a.headless, a.headlessDetail]), [['claude', '', ''], ['codex', 'allowed', ''], ['antigravity', 'allowed', '']])
+  })
+
+  it('is written by the owner\'s Install, and not when the install failed', async () => {
+    const w = ruleWorld()
+    w.answer.fn = (executable) => (executable === BIN.codex ? fail('no') : undefined)
+    assert.equal((await installAgentPlugin(w.setup, 'codex')).state.codex?.status, 'failed')
+    assert.equal(readText(codexFile(w)), CODEX_CONFIG)
+    w.answer.fn = () => undefined
+    const out = await installAgentPlugin(w.setup, 'codex')
+    assert.deepEqual(out.state.codex?.headless, { allowed: true, detail: '', wrote: [{ file: codexFile(w) }] })
+    assert.equal(readText(codexFile(w)), CODEX_CONFIG + CODEX_RULE)
+    assert.equal(agyAllows(w), false)
+  })
+
+  it('a start that has no command to run writes nothing while the rule is there, and puts it back when it was deleted', async () => {
+    const w = ruleWorld()
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    const before = fs.statSync(codexFile(w)).ino
+    w.calls.length = 0
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [])
+    assert.equal(fs.statSync(codexFile(w)).ino, before)
+    write(codexFile(w), CODEX_CONFIG)
+    write(agyFile(w), AGY_SETTINGS)
+    // With the setting off nothing is kept current, the rule included.
+    await syncAgentPlugins(w.setup, { autoInstall: false })
+    assert.equal(readText(codexFile(w)), CODEX_CONFIG)
+    const out = await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(w.calls, [])
+    assert.equal(readText(codexFile(w)), CODEX_CONFIG + CODEX_RULE)
+    assert.equal(agyAllows(w), true)
+    assert.deepEqual(out.state.codex?.headless, { allowed: true, detail: '', wrote: [{ file: codexFile(w) }] })
+  })
+
+  it('is taken out by the owner\'s Remove, and stays out', async () => {
+    const w = ruleWorld()
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    const codex = await removeAgentPlugin(w.setup, 'codex')
+    const agy = await removeAgentPlugin(w.setup, 'antigravity')
+    assert.equal(readText(codexFile(w)), CODEX_CONFIG)
+    assert.equal(readText(agyFile(w)), AGY_SETTINGS)
+    assert.deepEqual(codex.state.codex?.headless, { allowed: false, detail: '' })
+    assert.deepEqual(agy.state.antigravity?.headless, { allowed: false, detail: '' })
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.equal(readText(codexFile(w)), CODEX_CONFIG)
+    assert.equal(agyAllows(w), false)
+  })
+
+  it('a settings file that cannot be understood is left as it is, is a problem on that tool only, and stops no other', async () => {
+    const w = ruleWorld()
+    write(agyFile(w), '{ not json')
+    write(codexFile(w), `${CODEX_CONFIG}\n${CODEX_RULE_TABLE}\napproval_mode = "prompt"\n`)
+    const out = await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.equal(readText(agyFile(w)), '{ not json')
+    assert.equal(readText(codexFile(w)), `${CODEX_CONFIG}\n${CODEX_RULE_TABLE}\napproval_mode = "prompt"\n`)
+    for (const id of ['claude', 'codex', 'antigravity'] as const) assert.equal(out.state[id]?.status, 'installed', id)
+    assert.equal(out.state.antigravity?.headless?.allowed, 'unknown')
+    assert.match(out.state.antigravity?.headless?.detail ?? '', /^Mentat cannot tell whether headless Antigravity sessions may start a review: ~\/\.gemini\/antigravity-cli\/settings\.json is not JSON/)
+    assert.ok(!out.state.antigravity?.headless?.detail.includes(w.home))
+    assert.match(out.state.codex?.headless?.detail ?? '', /another setting for review_work/)
+    assert.equal(out.state.antigravity?.detail, '')
+    const view = agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true })
+    assert.equal(view.agents[2].headless, 'unknown')
+    assert.match(view.agents[2].headlessDetail, /is not JSON/)
+  })
+
+  it('is not written for a plugin without the review tools, for a tool whose record does not show the plugin, or by a worker that is stopping', async () => {
+    const skills = ruleWorld({ mcp: false })
+    const out = await syncAgentPlugins(skills.setup, { autoInstall: true })
+    assert.equal(readText(codexFile(skills)), CODEX_CONFIG)
+    assert.equal(out.state.codex?.headless, undefined)
+
+    const gone = ruleWorld()
+    gone.records.antigravity = { state: 'absent', path: recordPath(gone.home, 'antigravity') }
+    const seen = await syncAgentPlugins(gone.setup, { autoInstall: true })
+    assert.equal(readText(agyFile(gone)), AGY_SETTINGS)
+    assert.deepEqual(seen.state.antigravity?.headless, { allowed: false, detail: '' })
+
+    const stopping = ruleWorld()
+    await syncAgentPlugins(stopping.setup, { autoInstall: true })
+    write(codexFile(stopping), CODEX_CONFIG)
+    stopping.stop.now = true
+    await syncAgentPlugins(stopping.setup, { autoInstall: true })
+    await removeAgentPlugin(stopping.setup, 'antigravity')
+    assert.equal(readText(codexFile(stopping)), CODEX_CONFIG)
+    assert.equal(agyAllows(stopping), true)
+  })
+
+  it('is not put back for a tool the owner removed while the run was under way', async () => {
+    const w = ruleWorld()
+    // Claude Code's install fails, so it is due again at the next start; the other two have this tree and no command due.
+    w.answer.fn = (executable) => (executable === BIN.claude ? fail('no') : undefined)
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.equal(agyAllows(w), true)
+    write(agyFile(w), AGY_SETTINGS)
+    // While Claude Code's commands run, the owner presses Remove for Antigravity.
+    w.answer.fn = () => {
+      noteRemoveWish(w.setup, 'antigravity')
+      return undefined
+    }
+    w.calls.length = 0
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.ok(w.calls.length > 0 && w.calls.every((call) => call.startsWith('claude ')), w.calls.join('; '))
+    assert.equal(readText(agyFile(w)), AGY_SETTINGS)
+    assert.equal(stored(w).antigravity?.removedByOwner, true)
+  })
+
+  it('keeps what it recorded through the state file', async () => {
+    const w = ruleWorld()
+    write(agyFile(w), 'nope')
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    const read = loadAgentPluginState(w.stateDir, nodeTreeFs)
+    assert.equal(read.problem, '')
+    assert.deepEqual(read.state.codex?.headless, { allowed: true, detail: '', wrote: [{ file: codexFile(w) }] })
+    assert.equal(read.state.antigravity?.headless?.allowed, 'unknown')
+    assert.match(read.state.antigravity?.headless?.detail ?? '', /is not JSON/)
+    assert.equal(read.state.claude?.headless, undefined)
+  })
+})
+
+describe('agent plugins, review round 1: the allow rule and who removed what', () => {
+  const CODEX_CONFIG = '[marketplaces.mentat]\nsource_type = "local"\n\n[plugins."mentat@mentat"]\nenabled = true\n'
+  const CODEX_RULE = `\n${CODEX_RULE_TABLE}\n${CODEX_RULE_LINE}\n`
+  const AGY_SETTINGS = '{\n  "model": "Gemini (Medium)"\n}\n'
+  const codexFile = (w: World): string => path.join(w.home, '.codex', 'config.toml')
+  const agyFile = (w: World): string => path.join(w.home, '.gemini', 'antigravity-cli', 'settings.json')
+  const write = (file: string, text: string): void => {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, text)
+  }
+  const readText = (file: string): string => fs.readFileSync(file, 'utf8')
+  const ruleWorld = (): World => {
+    const w = world({ mcp: true })
+    write(codexFile(w), CODEX_CONFIG)
+    write(agyFile(w), AGY_SETTINGS)
+    w.setup.io.allowRule = { files: nodeSettingsFiles, place: { env: {}, home: w.home } }
+    return w
+  }
+  const agyAllows = (w: World): boolean => (JSON.parse(readText(agyFile(w))).permissions?.allow ?? []).includes(ANTIGRAVITY_RULE)
+
+  it("the owner's Install after a Remove writes the rule, with the setting off too", async () => {
+    const w = ruleWorld()
+    await syncAgentPlugins(w.setup, { autoInstall: false })
+    await installAgentPlugin(w.setup, 'codex')
+    await removeAgentPlugin(w.setup, 'codex')
+    assert.equal(readText(codexFile(w)), CODEX_CONFIG)
+    assert.equal(stored(w).codex?.removedByOwner, true)
+    const out = await installAgentPlugin(w.setup, 'codex')
+    assert.equal(out.state.codex?.status, 'installed')
+    assert.equal(out.state.codex?.removedByOwner, undefined)
+    assert.equal(readText(codexFile(w)), CODEX_CONFIG + CODEX_RULE)
+    assert.deepEqual(out.state.codex?.headless, { allowed: true, detail: '', wrote: [{ file: codexFile(w) }] })
+  })
+
+  it('a Remove pressed while that Install runs still wins: no rule is written', async () => {
+    const w = ruleWorld()
+    await installAgentPlugin(w.setup, 'antigravity')
+    await removeAgentPlugin(w.setup, 'antigravity')
+    assert.equal(readText(agyFile(w)), AGY_SETTINGS)
+    w.answer.fn = () => {
+      noteRemoveWish(w.setup, 'antigravity')
+      return undefined
+    }
+    await installAgentPlugin(w.setup, 'antigravity')
+    assert.equal(readText(agyFile(w)), AGY_SETTINGS)
+  })
+
+  it('a plugin taken out in the tool itself takes the rule with it, when a refresh is due and when none is', async () => {
+    for (const refreshDue of [true, false]) {
+      const w = ruleWorld()
+      await syncAgentPlugins(w.setup, { autoInstall: true })
+      assert.equal(agyAllows(w), true)
+      // agy plugin uninstall: the plugin is gone from the record it was seen in, the settings are as they were.
+      w.records.antigravity = { state: 'absent', path: recordPath(w.home, 'antigravity') }
+      if (refreshDue) put(w.sourceDir, 'mentat/skills/tdd/SKILL.md', '# tdd, changed\n')
+      const out = await syncAgentPlugins(w.setup, { autoInstall: true })
+      assert.equal(readText(agyFile(w)), AGY_SETTINGS, `refresh due: ${refreshDue}`)
+      assert.deepEqual(out.state.antigravity?.headless, { allowed: false, detail: '' })
+      if (refreshDue) assert.equal(out.state.antigravity?.removedByOwner, true)
+      // Codex still has the plugin and keeps its rule.
+      assert.equal(readText(codexFile(w)), CODEX_CONFIG + CODEX_RULE)
+    }
+  })
+
+  it('Remove takes the rule out when the tool is gone from PATH', async () => {
+    const w = ruleWorld()
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    w.found.agy = null
+    w.calls.length = 0
+    const out = await removeAgentPlugin(w.setup, 'antigravity')
+    assert.deepEqual(w.calls, [])
+    assert.equal(readText(agyFile(w)), AGY_SETTINGS)
+    assert.deepEqual(out.state.antigravity?.headless, { allowed: false, detail: '' })
+    assert.equal(out.state.antigravity?.removedByOwner, true)
+  })
+
+  it("a rule the owner had before Mentat stays through Remove, and Mentat's goes although an install failed in between", async () => {
+    // Antigravity's uninstall leaves its settings alone, so here the guarantee is Mentat's to keep.
+    const own = ruleWorld()
+    const ownSettings = `{\n  "permissions": {\n    "allow": [\n      "${ANTIGRAVITY_RULE}"\n    ]\n  }\n}\n`
+    write(agyFile(own), ownSettings)
+    const installed = await installAgentPlugin(own.setup, 'antigravity')
+    assert.deepEqual(installed.state.antigravity?.headless, { allowed: true, detail: '' })
+    await removeAgentPlugin(own.setup, 'antigravity')
+    assert.equal(readText(agyFile(own)), ownSettings)
+
+    const w = ruleWorld()
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    put(w.sourceDir, 'mentat/skills/tdd/SKILL.md', '# tdd, changed\n')
+    w.answer.fn = (executable) => (executable === BIN.codex ? fail('no') : undefined)
+    const failedRun = await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.equal(failedRun.state.codex?.status, 'failed')
+    // What Mentat wrote is still known as Mentat's.
+    assert.deepEqual(stored(w).codex?.headless?.wrote, [{ file: codexFile(w) }])
+    w.answer.fn = () => undefined
+    await removeAgentPlugin(w.setup, 'codex')
+    assert.equal(readText(codexFile(w)), CODEX_CONFIG)
+  })
+
+  it("a tool's record that cannot be read is said, scrubbed, and nothing is written or called allowed", async () => {
+    const w = ruleWorld()
+    w.records.codex = { state: 'unreadable', path: path.join(w.home, 'tool-config', 'codex'), reason: `EACCES: ${w.home}/secret` }
+    const out = await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.equal(readText(codexFile(w)), CODEX_CONFIG)
+    assert.equal(out.state.codex?.headless?.allowed, 'unknown')
+    assert.match(out.state.codex?.headless?.detail ?? '', /Mentat cannot tell whether headless Codex sessions may start a review/)
+    assert.ok(!out.state.codex?.headless?.detail.includes(w.home))
+  })
+})
+
+describe('agent plugins, review round 2: Mentat does not lose track of the rule it wrote', () => {
+  const CODEX_CONFIG = '[marketplaces.mentat]\nsource_type = "local"\n\n[plugins."mentat@mentat"]\nenabled = true\n'
+  const CODEX_RULE = `\n${CODEX_RULE_TABLE}\n${CODEX_RULE_LINE}\n`
+  const AGY_SETTINGS = '{\n  "model": "Gemini (Medium)"\n}\n'
+  const codexFile = (w: World): string => path.join(w.home, '.codex', 'config.toml')
+  const agyFile = (w: World): string => path.join(w.home, '.gemini', 'antigravity-cli', 'settings.json')
+  const write = (file: string, text: string): void => {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, text)
+  }
+  const readText = (file: string): string => fs.readFileSync(file, 'utf8')
+  const ruleWorld = (): World => {
+    const w = world({ mcp: true })
+    write(codexFile(w), CODEX_CONFIG)
+    write(agyFile(w), AGY_SETTINGS)
+    w.setup.io.allowRule = { files: { ...nodeSettingsFiles }, place: { env: {}, home: w.home } }
+    return w
+  }
+  const agyAllows = (w: World): boolean => (JSON.parse(readText(agyFile(w))).permissions?.allow ?? []).includes(ANTIGRAVITY_RULE)
+  const AGY_MADE = ['permissions', 'allow']
+  /** What `codex plugin remove` does to config.toml (Codex 0.180.0): the plugin's table goes, with every table under it. */
+  const codexRemovesPlugin = (w: World) => (executable: string, args: string[]): undefined => {
+    if (executable !== BIN.codex || args[0] !== 'plugin' || args[1] !== 'remove') return undefined
+    const kept: string[] = []
+    let inPlugin = false
+    for (const line of readText(codexFile(w)).split('\n')) {
+      if (line.startsWith('[')) inPlugin = line.startsWith('[plugins."mentat@mentat"')
+      if (!inPlugin) kept.push(line)
+    }
+    write(codexFile(w), kept.join('\n').replace(/\n+$/, '\n'))
+    return undefined
+  }
+
+  it('a stop before the settings file is written leaves an intent, which the next start drops', async () => {
+    const w = ruleWorld()
+    const realWrite = w.setup.io.fs.write
+    w.setup.io.fs = { ...w.setup.io.fs }
+    w.setup.io.allowRule!.files.replace = () => {
+      // The worker dies here: nothing after this is read or stored.
+      w.stop.now = true
+      w.setup.io.fs.write = w.setup.io.allowRule!.files.read = () => {
+        throw new Error('killed')
+      }
+      throw new Error('killed')
+    }
+    await installAgentPlugin(w.setup, 'antigravity')
+    assert.equal(readText(agyFile(w)), AGY_SETTINGS)
+    assert.deepEqual(stored(w).antigravity?.headless?.wrote, [{ file: agyFile(w), made: AGY_MADE, pending: true }])
+    // The next start, with nothing to keep current: the intent is settled against the file and goes.
+    w.stop.now = false
+    w.setup.io.fs.write = realWrite
+    w.setup.io.allowRule!.files = { ...nodeSettingsFiles }
+    await syncAgentPlugins(w.setup, { autoInstall: false })
+    assert.equal(stored(w).antigravity?.headless?.wrote, undefined)
+    assert.equal(readText(agyFile(w)), AGY_SETTINGS)
+  })
+
+  it('a write that failed is no intent: the rule the owner then adds by hand stays through a restart and Remove', async () => {
+    const w = ruleWorld()
+    w.setup.io.allowRule!.files.replace = () => {
+      throw new Error('EACCES: permission denied, open the temporary file')
+    }
+    const failed = await installAgentPlugin(w.setup, 'antigravity')
+    assert.match(failed.state.antigravity?.headless?.detail ?? '', /EACCES/)
+    assert.equal(stored(w).antigravity?.headless?.wrote, undefined)
+    // The owner adds the rule as the row says.
+    const byHand = `{\n  "model": "Gemini (Medium)",\n  "permissions": {\n    "allow": [\n      "${ANTIGRAVITY_RULE}"\n    ]\n  }\n}\n`
+    write(agyFile(w), byHand)
+    w.setup.io.allowRule!.files.replace = nodeSettingsFiles.replace
+    const seen = await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(seen.state.antigravity?.headless, { allowed: true, detail: '' })
+    await removeAgentPlugin(w.setup, 'antigravity')
+    assert.equal(readText(agyFile(w)), byHand)
+  })
+
+  it('an intent that could not be taken back is stored as unsure: the rule the owner adds stays through a restart and Remove', async () => {
+    const w = ruleWorld()
+    const realWrite = w.setup.io.fs.write
+    w.setup.io.fs = { ...w.setup.io.fs }
+    w.setup.io.allowRule!.files.replace = () => {
+      // The settings write fails, and so does the next write of Mentat's record: the one that takes the intent back.
+      w.setup.io.fs.write = () => {
+        w.setup.io.fs.write = realWrite
+        throw new Error('ENOSPC: no space left on device')
+      }
+      throw new Error('EACCES: permission denied')
+    }
+    const failed = await installAgentPlugin(w.setup, 'antigravity')
+    assert.doesNotMatch(failed.state.antigravity?.headless?.detail ?? '', /To allow it yourself/)
+    assert.deepEqual(stored(w).antigravity?.headless?.wrote, [{ file: agyFile(w), made: AGY_MADE, pending: true, unsure: true }])
+    const byHand = `{\n  "model": "Gemini (Medium)",\n  "permissions": {\n    "allow": [\n      "${ANTIGRAVITY_RULE}"\n    ]\n  }\n}\n`
+    write(agyFile(w), byHand)
+    w.setup.io.allowRule = { files: { ...nodeSettingsFiles }, place: { env: {}, home: w.home } }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    await removeAgentPlugin(w.setup, 'antigravity')
+    assert.equal(readText(agyFile(w)), byHand)
+  })
+
+  it('an intent neither taken back nor stored as unsure is stored so by the next settle of the same worker, and holds through a restart', async () => {
+    const w = ruleWorld()
+    const realWrite = w.setup.io.fs.write
+    w.setup.io.fs = { ...w.setup.io.fs }
+    w.setup.io.allowRule!.files.replace = () => {
+      // The settings write fails, and from here no write of Mentat's record goes through: not the take-back, not the last one.
+      w.setup.io.fs.write = () => {
+        throw new Error('ENOSPC: no space left on device')
+      }
+      throw new Error('EACCES: permission denied')
+    }
+    await installAgentPlugin(w.setup, 'antigravity')
+    assert.deepEqual(stored(w).antigravity?.headless?.wrote, [{ file: agyFile(w), made: AGY_MADE, pending: true }])
+    // Writes work again, and the owner adds the rule by hand.
+    w.setup.io.fs.write = realWrite
+    w.setup.io.allowRule!.files.replace = nodeSettingsFiles.replace
+    const byHand = `{\n  "model": "Gemini (Medium)",\n  "permissions": {\n    "allow": [\n      "${ANTIGRAVITY_RULE}"\n    ]\n  }\n}\n`
+    write(agyFile(w), byHand)
+    await syncAgentPlugins(w.setup, { autoInstall: false })
+    assert.deepEqual(stored(w).antigravity?.headless?.wrote, [{ file: agyFile(w), made: AGY_MADE, pending: true, unsure: true }])
+    // A new worker knows only what is stored.
+    w.setup.io.allowRule = { files: { ...nodeSettingsFiles }, place: { env: {}, home: w.home } }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    await removeAgentPlugin(w.setup, 'antigravity')
+    assert.equal(readText(agyFile(w)), byHand)
+  })
+
+  it('the row names a file kept beside the settings so that it can be found', async () => {
+    const w = ruleWorld()
+    const kept = path.join(path.dirname(agyFile(w)), '.settings.json.mentat-0b1c2d3e-0000-4000-8000-123456789abc.bak')
+    w.setup.io.allowRule!.files.replace = (file, data, how) => {
+      nodeSettingsFiles.replace(file, data, how)
+      throw new SettingsReplaceError(`the look at what was replaced failed (${'EIO '.repeat(200)})`, kept)
+    }
+    const out = await installAgentPlugin(w.setup, 'antigravity')
+    const headless = stored(w).antigravity?.headless
+    assert.equal(headless?.allowed, true)
+    assert.deepEqual(headless?.wrote, [{ file: agyFile(w), made: AGY_MADE }])
+    assert.ok(headless?.detail.includes('~/.gemini/antigravity-cli/.settings.json.mentat-0b1c2d3e-0000-4000-8000-123456789abc.bak'), headless?.detail)
+    assert.equal(out.state.antigravity?.headless?.detail, headless?.detail)
+  })
+
+  it('a stop between the settings write and the state write still leaves the rule known as Mentat\'s', async () => {
+    const w = ruleWorld()
+    const realWrite = w.setup.io.fs.write
+    w.setup.io.fs = { ...w.setup.io.fs }
+    w.setup.io.allowRule!.files.replace = (file, data, how) => {
+      nodeSettingsFiles.replace(file, data, how)
+      // The worker dies here: no state write succeeds any more.
+      w.stop.now = true
+      w.setup.io.fs.write = () => {
+        throw new Error('killed')
+      }
+    }
+    await installAgentPlugin(w.setup, 'antigravity')
+    assert.equal(agyAllows(w), true)
+    assert.deepEqual(stored(w).antigravity?.headless?.wrote, [{ file: agyFile(w), made: AGY_MADE, pending: true }])
+    // The next start: the rule is in the file, so it is Mentat's, and Remove takes it out.
+    w.stop.now = false
+    w.setup.io.fs.write = realWrite
+    w.setup.io.allowRule!.files.replace = nodeSettingsFiles.replace
+    await syncAgentPlugins(w.setup, { autoInstall: false })
+    assert.deepEqual(stored(w).antigravity?.headless?.wrote, [{ file: agyFile(w), made: AGY_MADE }])
+    await removeAgentPlugin(w.setup, 'antigravity')
+    assert.equal(readText(agyFile(w)), AGY_SETTINGS)
+    assert.equal(stored(w).antigravity?.headless?.wrote, undefined)
+  })
+
+  it('a run that is not interrupted confirms what it wrote', async () => {
+    const w = ruleWorld()
+    await installAgentPlugin(w.setup, 'antigravity')
+    assert.deepEqual(stored(w).antigravity?.headless, { allowed: true, detail: '', wrote: [{ file: agyFile(w), made: AGY_MADE }] })
+  })
+
+  it('a Remove pressed later in the run that wrote the rule does not make the rule the owner\'s', async () => {
+    const w = ruleWorld()
+    // Codex gets the plugin and the rule; while Antigravity's command runs, the owner presses Remove for Codex.
+    w.answer.fn = (executable) => {
+      if (executable === BIN.agy) noteRemoveWish(w.setup, 'codex')
+      return undefined
+    }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.equal(readText(codexFile(w)), CODEX_CONFIG + CODEX_RULE)
+    assert.equal(stored(w).codex?.removedByOwner, true)
+    assert.deepEqual(stored(w).codex?.headless?.wrote, [{ file: codexFile(w) }])
+    w.answer.fn = () => undefined
+    await removeAgentPlugin(w.setup, 'codex')
+    assert.equal(readText(codexFile(w)), CODEX_CONFIG)
+  })
+
+  it('with another configuration folder, Remove leaves that account\'s own rule and says where Mentat\'s may remain', async () => {
+    const w = ruleWorld()
+    await installAgentPlugin(w.setup, 'codex')
+    const first = codexFile(w)
+    assert.equal(readText(first), CODEX_CONFIG + CODEX_RULE)
+    // The same state folder, another account: its config.toml has the same rule, written by its owner.
+    const other = path.join(w.home, 'accounts', 'b')
+    write(path.join(other, 'config.toml'), CODEX_CONFIG + CODEX_RULE)
+    w.setup.io.allowRule!.place = { env: { CODEX_HOME: other }, home: w.home }
+    const seen = await syncAgentPlugins(w.setup, { autoInstall: true })
+    assert.deepEqual(seen.state.codex?.headless?.wrote, [{ file: first }])
+    w.found.codex = null
+    const out = await removeAgentPlugin(w.setup, 'codex')
+    assert.equal(readText(path.join(other, 'config.toml')), CODEX_CONFIG + CODEX_RULE)
+    assert.equal(readText(first), CODEX_CONFIG + CODEX_RULE)
+    assert.deepEqual(out.state.codex?.headless?.wrote, [{ file: first }])
+    assert.match(out.state.codex?.headless?.detail ?? '', /A rule Mentat wrote may remain in ~\/\.codex\/config\.toml/)
+  })
+
+  it('a Remove pressed during the owner\'s Install is still stored when the Install ends, and the next start honours it', async () => {
+    for (const fails of [false, true]) {
+      const w = ruleWorld()
+      w.answer.fn = (executable) => {
+        noteRemoveWish(w.setup, 'antigravity')
+        return fails && executable === BIN.agy ? fail('no') : undefined
+      }
+      const out = await installAgentPlugin(w.setup, 'antigravity')
+      assert.equal(out.state.antigravity?.removedByOwner, true, `install failed: ${fails}`)
+      assert.equal(stored(w).antigravity?.removedByOwner, true)
+      // The worker ends before the queued Remove runs. The next start leaves the tool alone and writes no rule.
+      w.answer.fn = () => undefined
+      w.calls.length = 0
+      await syncAgentPlugins(w.setup, { autoInstall: true })
+      assert.deepEqual(w.calls.filter((call) => call.startsWith('agy ')), [])
+      assert.equal(readText(agyFile(w)), AGY_SETTINGS)
+      assert.equal(stored(w).antigravity?.removedByOwner, true)
+    }
+  })
+
+  it('writes no rule when Mentat\'s own record cannot be read at that moment', async () => {
+    const w = ruleWorld()
+    await syncAgentPlugins(w.setup, { autoInstall: false })
+    const stateFile = path.join(w.stateDir, AGENT_PLUGIN_STATE_FILE)
+    w.answer.fn = () => {
+      fs.writeFileSync(stateFile, '{ not the record')
+      return undefined
+    }
+    await installAgentPlugin(w.setup, 'codex')
+    assert.equal(readText(codexFile(w)), CODEX_CONFIG)
+  })
+
+  it('a refresh held back for a switched-off or unreadable plugin no longer says headless sessions may start a review', async () => {
+    const cases: Array<[ToolRecord, boolean | 'unknown']> = [
+      [{ state: 'disabled', path: 'x' }, false],
+      [{ state: 'unreadable', path: 'x', reason: 'EACCES' }, 'unknown']
+    ]
+    for (const [record, allowed] of cases) {
+      const w = ruleWorld()
+      await syncAgentPlugins(w.setup, { autoInstall: true })
+      assert.equal(stored(w).codex?.headless?.allowed, true)
+      w.records.codex = { ...record, path: recordPath(w.home, 'codex') }
+      put(w.sourceDir, 'mentat/skills/tdd/SKILL.md', '# tdd, changed\n')
+      w.calls.length = 0
+      const out = await syncAgentPlugins(w.setup, { autoInstall: true })
+      assert.deepEqual(w.calls.filter((call) => call.startsWith('codex ')), [])
+      assert.equal(out.state.codex?.headless?.allowed, allowed, record.state)
+      assert.deepEqual(out.state.codex?.headless?.wrote, [{ file: codexFile(w) }])
+      assert.equal(readText(codexFile(w)), CODEX_CONFIG + CODEX_RULE)
+      const view = agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true })
+      assert.equal(view.agents[1].headless, allowed === 'unknown' ? 'unknown' : 'not-allowed')
+    }
+  })
+
+  it('Codex takes its plugin\'s whole table out on Remove: Mentat\'s rule and an approval the owner set go with it', async () => {
+    const mine = ruleWorld()
+    await installAgentPlugin(mine.setup, 'codex')
+    mine.answer.fn = codexRemovesPlugin(mine)
+    const out = await removeAgentPlugin(mine.setup, 'codex')
+    assert.equal(readText(codexFile(mine)), '[marketplaces.mentat]\nsource_type = "local"\n')
+    assert.deepEqual(out.state.codex?.headless, { allowed: false, detail: '' })
+
+    const own = ruleWorld()
+    write(codexFile(own), CODEX_CONFIG + CODEX_RULE)
+    await installAgentPlugin(own.setup, 'codex')
+    assert.equal(stored(own).codex?.headless?.wrote, undefined)
+    own.answer.fn = codexRemovesPlugin(own)
+    await removeAgentPlugin(own.setup, 'codex')
+    // Codex's own doing, not Mentat's: the card says so before the second press.
+    assert.equal(readText(codexFile(own)), '[marketplaces.mentat]\nsource_type = "local"\n')
+
+    // With Codex gone from PATH no command runs, and the owner's rule stays.
+    const offPath = ruleWorld()
+    write(codexFile(offPath), CODEX_CONFIG + CODEX_RULE)
+    await installAgentPlugin(offPath.setup, 'codex')
+    offPath.found.codex = null
+    await removeAgentPlugin(offPath.setup, 'codex')
+    assert.equal(readText(codexFile(offPath)), CODEX_CONFIG + CODEX_RULE)
   })
 })

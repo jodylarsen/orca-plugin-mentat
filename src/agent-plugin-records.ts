@@ -51,6 +51,12 @@ const KEY = `(?:"${PLUGIN_ID}"|'${PLUGIN_ID}')`
 const PLUGINS = word('plugins')
 const ENABLED = word('enabled')
 const TABLE = new RegExp(`^\\[\\s*${PLUGINS}\\s*\\.\\s*${KEY}\\s*\\]$`)
+/**
+ * A table under the plugin's own, such as the one Mentat writes for a tool of the plugin's MCP server
+ * (`agent-plugin-allow-rule.ts`). A known form that says nothing of the plugin itself: Codex does
+ * not load a plugin for it, and `codex plugin remove` takes it out with the plugin's table.
+ */
+const UNDER_TABLE = new RegExp(`^\\[\\s*${PLUGINS}\\s*\\.\\s*${KEY}\\s*\\.[^\\]]+\\]$`)
 const PLUGINS_TABLE = new RegExp(`^\\[\\s*${PLUGINS}\\s*\\]$`)
 const IN_PLUGINS = new RegExp(`^${KEY}\\s*[.=]`)
 const AT_ROOT = new RegExp(`^${PLUGINS}\\s*\\.\\s*${KEY}\\s*[.=]`)
@@ -61,7 +67,8 @@ const NAMED = new RegExp(`(?<![\\w@-])${PLUGIN_ID}(?![\\w@.-])`)
 
 /**
  * Codex's `config.toml`, read by line: the table `[plugins."mentat@mentat"]` (as Codex writes it),
- * or the same as a dotted key or an inline table. `enabled = false` in it means disabled. A file
+ * or the same as a dotted key or an inline table. `enabled = false` in it means disabled; a table
+ * under it (`[plugins."mentat@mentat".mcp_servers…]`) says nothing either way. A file
  * that names the plugin outside a comment line in any other form is `unreadable`, never `absent`:
  * this is no TOML parser, and what it does not understand must not read as "the owner removed it".
  */
@@ -77,7 +84,7 @@ export function codexRecordState(text: string): 'present' | 'absent' | 'disabled
       // The header ends at its bracket; a comment may follow at once.
       table = line.replace(/\]\s*#.*$/, ']').trim()
       if (TABLE.test(table)) present = true
-      else if (NAMED.test(line)) unknownForm = true
+      else if (!UNDER_TABLE.test(table) && NAMED.test(line)) unknownForm = true
       continue
     }
     const mine = TABLE.test(table)

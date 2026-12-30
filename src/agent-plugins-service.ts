@@ -8,7 +8,6 @@ import { fileURLToPath } from 'node:url'
 import { nodeTreeFs } from './agent-plugin-copy'
 import {
   AGENT_PLUGIN_AGENTS,
-  agentPluginsView,
   currentTree,
   installAgentPlugin,
   isAgentPluginAgentId,
@@ -20,10 +19,10 @@ import {
   type AgentPluginIo,
   type AgentPluginOutcome,
   type AgentPluginSetup,
-  type AgentPluginsView,
   type CurrentTree
 } from './agent-plugins'
 import { nodeAgentPluginIo } from './agent-plugins-node'
+import { agentPluginsView, type AgentPluginsView } from './agent-plugins-view'
 import { createSerialQueue } from './supervisor-home'
 
 /** What the installer runs with. Tests give their own; the worker's real ones come from `realAgentPluginDeps`. */
