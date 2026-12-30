@@ -148,6 +148,14 @@ describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3
     assert.match(result.stderr, /overwrite ignored files/)
   })
 
+  it('makes a preserved file owner-only', () => {
+    const { main, wt } = setup()
+    writeFileSync(join(wt, 'conf.txt'), 'c', { mode: 0o644 })
+    chmodSync(join(wt, 'conf.txt'), 0o644)
+    assert.equal(run(wt, '--move', 'conf.txt').status, 0)
+    assert.equal(statSync(join(main, 'conf.txt')).mode & 0o777, 0o600)
+  })
+
   it('says the live main commit must be fetched when it is not in the repository', () => {
     const { wt } = setup()
     const result = run(wt, '--main-tip', 'f'.repeat(40))

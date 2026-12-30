@@ -163,6 +163,13 @@ def move(info, names):
         try:
             # 1. Link first: a refusal (no hard links, another device, a taken name) moves nothing.
             os.link(leaf, leaf, src_dir_fd=sfd, dst_dir_fd=dfd, follow_symlinks=False)
+            # The file now has two names and the source is about to go: make it owner-only, so no
+            # folder, group or ACL on the way to it can expose a file that was private before.
+            dfile = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+            try:
+                os.fchmod(dfile, stat.S_IMODE(os.fstat(dfile).st_mode) & 0o700)
+            finally:
+                os.close(dfile)
             linked = os.stat(leaf, dir_fd=dfd, follow_symlinks=False)
             require(stat.S_ISREG(linked.st_mode) and os.path.samestat(before, linked)
                     and before.st_mtime_ns == linked.st_mtime_ns and before.st_size == linked.st_size,
@@ -182,10 +189,10 @@ def move(info, names):
                     undo_link(sfd, dfd, leaf, linked)
                     raise
                 held = os.stat("f", dir_fd=sdir, follow_symlinks=False)
-                if os.path.samestat(linked, held) and held.st_nlink >= 2 and exists_at(dfd, leaf):
+                if os.path.samestat(linked, held) and held.st_nlink >= 2 and same_at(dfd, leaf, held):
                     os.unlink("f", dir_fd=sdir)
                 elif os.path.samestat(linked, held):
-                    raise SystemExit(f"Stopped. The preserved copy {str(dst)!r} disappeared: the file is kept at "
+                    raise SystemExit(f"Stopped. The preserved copy {str(dst)!r} disappeared or was replaced: the file is kept at "
                                      f"{str(src.parent / stage / 'f')!r}.")
                 else:  # something replaced the source: put it back, never over a name that was taken
                     try:
@@ -214,6 +221,13 @@ def undo_link(sfd, dfd, leaf, linked):
             os.unlink(leaf, dir_fd=dfd)
     except OSError:
         pass
+
+def same_at(dir_fd, name, other):
+    """Is `name` still the very file `other` describes?"""
+    try:
+        return os.path.samestat(other, os.stat(name, dir_fd=dir_fd, follow_symlinks=False))
+    except FileNotFoundError:
+        return False
 
 def exists_at(dir_fd, name):
     try:
