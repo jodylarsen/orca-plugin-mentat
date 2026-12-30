@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import type { DriverRecord, WorkState } from './driver-types'
+import { MAX_TASK_DIGEST_CHARS, joinTasks, taskDigest } from './task-join'
+import { createTask, emptyTaskFile, updateTask, type Task, type TaskFile, type TaskScope } from './task-store'
+
+const scope = (branch: string): TaskScope => ({ host: 'local', project: 'acme/app', worktreePath: '/w/app', branch })
+const KEY_A = 'local:/w/app#feat/a'
+
+function tasksOf(...made: Array<[string, string, string?]>): Task[] {
+  let file: TaskFile = emptyTaskFile('acme/app')
+  for (const [branch, subject, status] of made) {
+    const created = createTask(file, scope(branch), { subject }, 'claude', 1)
+    file = created.file
+    if (status) file = updateTask(file, { taskId: created.task.id, status }, 2).file
+  }
+  return file.tasks
+}
+
+const record = (key: string, state: WorkState, extra: Partial<DriverRecord> = {}): DriverRecord =>
+  ({ schema: 1, key: `local:${key}`, host: 'local', sessionId: key, kind: 'terminal', work: { key } as DriverRecord['work'], state, stateSince: 10, rule: 'none', reason: `state is ${state}`, next: null, criteria: [], failedGateTips: [], failedCiHeads: [], ...extra }) as DriverRecord
+
+describe('joining tasks to the session driver', () => {
+  it("takes a task's session facts from the driver record with the same work key, never from the task", () => {
+    const rows = joinTasks(tasksOf(['feat/a', 'one', 'completed']), [record(KEY_A, 'working')])
+    assert.equal(rows[0].status, 'completed')
+    assert.deepEqual(rows[0].session, { state: 'working', since: 10, reason: 'state is working' })
+    assert.deepEqual(rows[0].flags, [], 'a task that is done on a branch still being worked on is normal')
+  })
+
+  it('flags an open task whose work key has no driver record as without a session', () => {
+    const rows = joinTasks(tasksOf(['feat/a', 'one']), [])
+    assert.equal(rows[0].session, null)
+    assert.deepEqual(rows[0].flags, ['no-session'])
+  })
+
+  it('does not flag a completed task without a session, since the work may be over', () => {
+    assert.deepEqual(joinTasks(tasksOf(['feat/a', 'one', 'completed']), [])[0].flags, [])
+  })
+
+  it('flags an open task on work that landed, a lost session and a session waiting on the owner', () => {
+    const open = tasksOf(['feat/a', 'one'])
+    assert.deepEqual(joinTasks(open, [record(KEY_A, 'merged')])[0].flags, ['work-landed'])
+    assert.deepEqual(joinTasks(open, [record(KEY_A, 'done')])[0].flags, ['work-landed'])
+    assert.deepEqual(joinTasks(open, [record(KEY_A, 'session_lost')])[0].flags, ['session-lost'])
+    assert.deepEqual(joinTasks(open, [record(KEY_A, 'needs_owner')])[0].flags, ['needs-owner'])
+  })
+
+  it('ignores a driver record that has no work item, and deleted tasks', () => {
+    const tasks = tasksOf(['feat/a', 'one'], ['feat/a', 'two', 'deleted'])
+    const rows = joinTasks(tasks, [record(KEY_A, 'working', { work: null })])
+    assert.deepEqual(rows.map((r) => r.id), ['1'])
+    assert.equal(rows[0].session, null)
+  })
+})
+
+describe('the digest of tasks for a leader', () => {
+  it('groups tasks by work and puts what needs attention first', () => {
+    const tasks = tasksOf(['feat/a', 'build it', 'in_progress'], ['feat/b', 'orphan'])
+    const text = taskDigest(joinTasks(tasks, [record(KEY_A, 'working')]))
+    assert.ok(text.indexOf('feat/b') < text.indexOf('feat/a'), 'the work without a session comes first')
+    assert.match(text, /no session/)
+    assert.match(text, /1 \[in_progress\] build it/)
+  })
+
+  it('is empty when there are no tasks and never longer than its limit', () => {
+    assert.equal(taskDigest([]), '')
+    const many: Array<[string, string]> = Array.from({ length: 400 }, (_, i) => [`feat/${i}`, `task number ${i} with a long subject`])
+    const text = taskDigest(joinTasks(tasksOf(...many), []))
+    assert.ok(text.length <= MAX_TASK_DIGEST_CHARS)
+    assert.match(text, /more not shown/)
+  })
+
+  it('redacts a secret in a task subject before it reaches the leader', () => {
+    const secret = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'
+    const tasks = tasksOf(['feat/a', `use token ${secret} to push`])
+    assert.doesNotMatch(taskDigest(joinTasks(tasks, [])), new RegExp(secret))
+  })
+
+  it('shows no text a session wrote beyond the task subject and the driver reason', () => {
+    const tasks = tasksOf(['feat/a', 'x'])
+    const withBody = createTask(emptyTaskFile('acme/app'), scope('feat/a'), { subject: 'x', description: 'SECRET-BODY' }, 'claude', 1).task
+    assert.doesNotMatch(taskDigest(joinTasks([withBody, ...tasks], [])), /SECRET-BODY/)
+  })
+})
