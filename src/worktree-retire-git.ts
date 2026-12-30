@@ -105,11 +105,36 @@ const PRIVATE_REF_NAMESPACES: readonly string[] = ['refs/worktree/', 'refs/bisec
 
 const MAX_REFLOG_BYTES = 4 * 1024 * 1024
 
-/** Whether refs and their reflogs are plain files here (the `files` backend); anything else is read by no code of ours. */
+/**
+ * Whether refs and their reflogs are plain files here (the `files` backend); anything else is read by no code of ours. Git is asked
+ * what it uses (`rev-parse --show-ref-format`), not what a configuration file says: a worktree's own configuration can say anything.
+ * A git too old to know the question has no other backend, and then the extension must not be set at all.
+ */
 async function filesBackend(git: GitRunner, cwd: string): Promise<boolean> {
+  const asked = await git(cwd, ['rev-parse', '--show-ref-format'], { timeoutMs: 30_000 })
+  if (asked.code === 0) return asked.stdout.trim() === 'files'
   const r = await git(cwd, ['config', '--get', 'extensions.refStorage'], { timeoutMs: 30_000 })
-  // Unset (exit 1, no output) is the files backend; any other value or any other failure is not known to be.
-  return (r.code === 1 && r.stdout.trim() === '') || (r.code === 0 && r.stdout.trim() === 'files')
+  return r.code === 1 && r.stdout.trim() === ''
+}
+
+/** The text of a reflog file, or null when it is not a regular file, is too large, or cannot be read; `''` when there is none. Never blocks on a pipe. */
+function readLogFile(file: string): string | null {
+  let fd: number
+  try {
+    // O_NONBLOCK: opening a pipe nobody writes to must not wait for ever.
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0))
+  } catch (err: any) {
+    return err?.code === 'ENOENT' ? '' : null
+  }
+  try {
+    const st = fs.fstatSync(fd)
+    if (!st.isFile() || st.size > MAX_REFLOG_BYTES) return null
+    return fs.readFileSync(fd, 'utf8')
+  } catch {
+    return null
+  } finally {
+    fs.closeSync(fd)
+  }
 }
 
 /**
@@ -123,18 +148,14 @@ async function refLogCommits(git: GitRunner, cwd: string, ref: string): Promise<
   const rel = printed.replace(/\r?\n$/, '')
   if (rel === '') return null
   const found = new Set<string>()
-  try {
-    const file = path.resolve(cwd, rel)
-    if (fs.statSync(file).size > MAX_REFLOG_BYTES) return null
-    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-      if (line === '') continue
-      const [oldSha, newSha] = line.split(' ')
-      if (!SHA_RE.test(oldSha ?? '') || !SHA_RE.test(newSha ?? '')) return null
-      for (const sha of [oldSha, newSha]) if (!/^0+$/.test(sha)) found.add(sha)
-      if (found.size > MAX_REFLOG) return null
-    }
-  } catch (err: any) {
-    return err?.code === 'ENOENT' ? found : null
+  const text = readLogFile(path.resolve(cwd, rel))
+  if (text === null) return null
+  for (const line of text.split('\n')) {
+    if (line === '') continue
+    const [oldSha, newSha] = line.split(' ')
+    if (!SHA_RE.test(oldSha ?? '') || !SHA_RE.test(newSha ?? '')) return null
+    for (const sha of [oldSha, newSha]) if (!/^0+$/.test(sha)) found.add(sha)
+    if (found.size > MAX_REFLOG) return null
   }
   return found
 }

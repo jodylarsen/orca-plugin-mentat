@@ -206,15 +206,50 @@ describe('readGitView of a detached review worktree', () => {
     assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
   })
 
+  it('does not wait for a reflog that is a pipe with no writer', async function () {
+    if (process.platform === 'win32') return
+    const fresh = wt('d-fresh')
+    const tip = tipOf('d-fresh')
+    const gitDir = g(fresh, 'rev-parse', '--absolute-git-dir')
+    const file = path.join(gitDir, 'logs', 'HEAD')
+    const original = fs.readFileSync(file, 'utf8')
+    fs.rmSync(file)
+    execFileSync('mkfifo', [file])
+    try {
+      assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), null)
+    } finally {
+      fs.rmSync(file)
+      fs.writeFileSync(file, original)
+    }
+  })
+
+  it('asks git for the ref format, not a configuration file: a worktree\'s own setting cannot make a reftable repository look like files', async () => {
+    const repo = path.join(root, 'reftable2')
+    try {
+      execFileSync('git', ['init', '-q', '--ref-format=reftable', repo], { stdio: 'pipe' })
+    } catch (err: any) {
+      if (!/ref-format|reftable|unknown option|unknown ref storage/i.test(String(err?.stderr))) throw err
+      return
+    }
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'a\n')
+    g(repo, 'add', '.')
+    g(repo, 'commit', '-m', 'a')
+    g(repo, 'config', 'extensions.worktreeConfig', 'true')
+    g(repo, 'config', '--worktree', 'extensions.refStorage', 'files')
+    assert.equal(await unpreservedWork(nodeGitRunner, repo, g(repo, 'rev-parse', 'HEAD')), null)
+  })
+
   it('does not trim the end of a ref name that ends in a space character', async () => {
     const fresh = wt('d-fresh')
     const tip = tipOf('d-fresh')
     const name = 'refs/worktree/late\u00a0'
     const made = g(fresh, 'commit-tree', g(fresh, 'rev-parse', 'HEAD^{tree}'), '-p', tip, '-m', 'nbsp')
     try {
-      execFileSync('git', ['-c', 'core.logAllRefUpdates=false', ...ID, 'update-ref', name, made], { cwd: fresh })
-    } catch {
-      return // this git refuses such a name: nothing to read
+      execFileSync('git', ['-c', 'core.logAllRefUpdates=false', ...ID, 'update-ref', name, made], { cwd: fresh, stdio: 'pipe' })
+    } catch (err: any) {
+      // only a git that refuses the name skips this; any other failure is a failure
+      if (!/not a valid ref name|invalid ref|cannot lock ref/i.test(String(err?.stderr))) throw err
+      return
     }
     g(fresh, 'update-ref', '--create-reflog', name, tip)
     assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), true)
@@ -238,9 +273,11 @@ describe('readGitView of a detached review worktree', () => {
   it('cannot tell in a repository that does not keep its refs in files', async () => {
     const repo = path.join(root, 'reftable')
     try {
-      execFileSync('git', ['init', '-q', '--ref-format=reftable', repo])
-    } catch {
-      return // this git has no reftable
+      execFileSync('git', ['init', '-q', '--ref-format=reftable', repo], { stdio: 'pipe' })
+    } catch (err: any) {
+      // only a git that does not know reftable skips this; any other failure is a failure
+      if (!/ref-format|reftable|unknown option|unknown ref storage/i.test(String(err?.stderr))) throw err
+      return
     }
     fs.writeFileSync(path.join(repo, 'a.txt'), 'a\n')
     g(repo, 'add', '.')
