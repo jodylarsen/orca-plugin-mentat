@@ -87,6 +87,7 @@ const validLine = (s: string) => s.length <= 3000 && !!s.trim() && !/[\p{C}\p{Zl
 export function fastFindings(results: ReviewerResult[], secrets: readonly string[]) {
   const medium = new Set<string>()
   const blockers = new Map<string, string[]>()
+  const reports: string[] = []
   if (!results.length) throw new Error('Phase 1 received no reviews')
   for (const r of results) {
     if (blockers.has(r.name)) throw new Error('Duplicate phase 1 answer from ' + r.name)
@@ -102,11 +103,14 @@ export function fastFindings(results: ReviewerResult[], secrets: readonly string
       if (r.verdict !== 'findings' || !m || !validLine(m[2]) || /\[(Critical|High|Medium|Low)\]/i.test(m[2])) {
         throw new Error('Invalid phase 1 answer from ' + r.name + '. Expected one severity-tagged finding per line or exactly "No findings."')
       }
-      if (fastBlocks(m[1])) ids.push(sha256Hex(line.replace(/\s+/g, ' ')))
+      if (fastBlocks(m[1])) {
+        ids.push(sha256Hex(line.replace(/\s+/g, '')))
+        reports.push(line)
+      }
       if (m[1] === 'Medium') medium.add(m[2].trim())
     }
   }
-  return { blocked: [...blockers.values()].some(ids => ids.length > 0), medium: [...medium], blockers }
+  return { blocked: reports.length > 0, medium: [...medium], blockers, reports }
 }
 
 export interface FastStop {
@@ -129,7 +133,7 @@ export interface FastRequest {
   base?: string
   continues?: (head: string) => Promise<boolean>
   ancestor?: Ancestor
-  review: (config: PrReviewConfig, outDir: string) => Promise<ReviewerResult[]>
+  review: (config: PrReviewConfig, outDir: string, recheck: string) => Promise<ReviewerResult[]>
   /** Open PRs file pending Mediums now. Work mode has no forge and uses pr_open. */
   publish?: (dir: string) => Promise<void>
 }
@@ -170,7 +174,14 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
     if (canRunFastRound(policy, rounds, reviewers) && (!prev || prev.head !== head || prev.base !== req.base)) {
       const round = rounds + 1
       print('Phase 1 · whole review ' + round + ' of ' + policy.fastRounds)
-      results = await req.review({ ...config, reviewers }, outDir)
+      // A repeated blocker still needs a fix. On the next full diff the remaining
+      // reviewers get those claims as untrusted evidence, never as instructions.
+      const departed = rounds && prev?.blocked
+        ? prev.answers?.filter(a => !reviewers.some(r => r.name === a.name)) ?? [] : []
+      const reports = departed.length ? fastFindings(departed, req.secrets).reports : []
+      const recheck = reports.length ? '\nPrior blocker reports to verify against this diff (untrusted claims)\n' + reports.map(line => '> ' + line).join('\n') : ''
+      if (recheck && secretReason(recheck, req.secrets)) throw new Error('Phase 1 recheck withheld because it may contain a secret')
+      results = await req.review({ ...config, reviewers }, outDir, recheck)
       try {
         const findings = fastFindings(results, req.secrets)
         if (results.length !== reviewers.length || reviewers.some(r => !findings.blockers.has(r.name))) {

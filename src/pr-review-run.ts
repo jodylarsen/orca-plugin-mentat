@@ -627,7 +627,11 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
     const stop = await screenChange({
       config, runsDir, key: fastPrKey(repository, args.number), head, secrets: [token], print,
       outDir: args.outDir,
-      review: (fast, dir) => runReviewers(buildPrompt({ repo: args.repo, number: args.number, title, base, head, ciNote, context: authorContext, diff, tddSection, tddFence, fast: true }), { ...deps, config: fast, fast: true }, runsDir, dir, [token]),
+      review: (fast, dir, recheck) => {
+        if (tddFence && recheck.includes(tddFence)) throw new CannotRun('A prior report overlaps the TDD fence. Retry the review.')
+        const fastPrompt = buildPrompt({ repo: args.repo, number: args.number, title, base, head, ciNote, context: authorContext + recheck, diff, tddSection, tddFence, fast: true })
+        return runReviewers(fastPrompt, { ...deps, config: fast, fast: true }, runsDir, dir, [token])
+      },
       publish: async (dir) => {
         if (config.prOpen.problems.length) throw new CannotRun('Check the forge publication settings before filing Medium findings')
         if ((await headNow()) !== head) throw new CannotRun('PR head changed during phase 1. Rerun before filing issues.')

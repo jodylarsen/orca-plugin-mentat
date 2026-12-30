@@ -242,7 +242,10 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
       config, runsDir, key: fastWorkKey(repository, branch), head, base, secrets, print,
       ancestor: (earlier, later) => isAncestor(run, root, earlier, later),
       outDir: args.outDir, continues: earlier => continuesReview(run, root, earlier, head),
-      review: (fast, dir) => deps.review(buildWorkPrompt({ repo, branch, base, baseRef: baseRef.ref, head, context, diff: built.diff, fence, fast: true }), runsDir, dir, fast, true)
+      review: (fast, dir, recheck) => deps.review(buildWorkPrompt({
+        repo, branch, base, baseRef: baseRef.ref, head, context: context + recheck, diff: built.diff,
+        fence: recheck ? drawFence([input, context + recheck, branch, repo]) : fence, fast: true
+      }), runsDir, dir, fast, true)
     })
     if (stop) return { ...stop, head, base, baseRef: baseRef.ref, fromHead }
   }

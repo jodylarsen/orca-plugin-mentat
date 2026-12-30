@@ -153,11 +153,13 @@ function rotationFixture() {
     prReviewCodexCommand: 'codex', prReviewClaudeCommand: 'claude', prReviewGoogleCommand: 'agy'
   }).config, defaultReviewProcess())
   const calls: string[][] = []
+  const rechecks: string[] = []
   const run = (round: number, answers: Partial<Record<ReviewerResult['name'], string>>, base = 'main') =>
     screenChange({
       config, runsDir, key: 'rotation', head: round.toString(16).padStart(40, '0'), base,
       secrets: [], print: () => {}, continues: async () => true,
-      review: async fast => {
+      review: async (fast, _dir, recheck) => {
+        rechecks.push(recheck)
         calls.push(fast.reviewers.map(r => r.name))
         return fast.reviewers.map(({ name }) => {
           const text = answers[name] ?? 'No findings.'
@@ -165,7 +167,7 @@ function rotationFixture() {
         })
       }
     })
-  return { run, calls, config, cleanup: () => fs.rmSync(runsDir, { recursive: true, force: true }) }
+  return { run, calls, config, rechecks, file: path.join(fastFolder(runsDir, 'rotation'), 'screen.json'), cleanup: () => fs.rmSync(runsDir, { recursive: true, force: true }) }
 }
 
 it('drops individual fast models after two successful quiet rounds and resets each streak on a new blocker', async t => {
@@ -198,8 +200,8 @@ it('still blocks on repeats but they do not restart a streak, even when every mo
   const { run, calls, cleanup } = rotationFixture()
   t.after(cleanup)
   await run(1, { claude: '[High] bad update' })
-  await run(2, { claude: '[High] bad  update' })
-  const stop = await run(3, { claude: '[High] bad update' })
+  await run(2, { claude: '[High] bad  update  \r' })
+  const stop = await run(3, { claude: '[High] badupdate' })
   assert.equal(stop?.verdict, 'findings')
   assert.match(stop!.next!, /next commit starts phase 2/)
   assert.equal((await run(3, {}))?.verdict, 'findings')
@@ -243,4 +245,34 @@ it('never counts a partial or duplicate set of replies as a completed rotation',
     assert.equal(stop?.verdict, 'error')
     assert.equal(fs.existsSync(path.join(fastFolder(runsDir, 'rotation'), 'screen.json')), false)
   }
+})
+
+it('requires a new commit and gives surviving models the repeated blocker to recheck', async t => {
+  const { run, calls, rechecks, cleanup } = rotationFixture()
+  t.after(cleanup)
+  for (const i of [1, 2, 3]) {
+    const stop = await run(i, { claude: '[High] crash in f(x)\n[Medium] detail', google: '[High] defect ' + i })
+    assert.equal(stop?.verdict, 'findings')
+  }
+  assert.equal((await run(3, {}))?.verdict, 'findings')
+  assert.equal(calls.length, 3)
+  assert.equal(await run(4, {}), null)
+  assert.deepEqual(calls[3], ['google'])
+  assert.match(rechecks[3], /> \[High\] crash in f\(x\)/)
+  assert.doesNotMatch(rechecks[3], /detail|defect/)
+})
+
+it('keeps legacy budgets and Mediums but starts counting only identifiable models', async t => {
+  const { run, file, calls, cleanup } = rotationFixture()
+  t.after(cleanup)
+  await run(1, { google: '[High] one', claude: '[Medium] keep' })
+  await run(2, { google: '[High] two' })
+  const legacy = JSON.parse(fs.readFileSync(file, 'utf8'))
+  delete legacy.streaks
+  fs.writeFileSync(file, JSON.stringify(legacy))
+  assert.equal((await run(3, { google: '[High] three' }))?.round, 3)
+  await run(4, { google: '[High] four' })
+  await run(5, {})
+  assert.deepEqual(calls.slice(2), [['codex', 'claude', 'google'], ['codex', 'claude', 'google'], ['google']])
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).medium, ['keep'])
 })
