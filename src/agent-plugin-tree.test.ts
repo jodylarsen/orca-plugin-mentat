@@ -104,9 +104,10 @@ describe('agent plugin tree: rules for unattended work', () => {
     assert.match(notice, /affaan-m\/ECC/)
     assert.match(notice, /Copyright \(c\) 2026 Affaan Mustafa/)
     // ECC is made of agents, hooks, commands and rules beside its skills: none of those folders is here.
+    // The one `hooks` folder is Mentat's own and is held to its two files in the test on manifests below.
     const top = readdirSync(PLUGIN).filter((name) => !name.startsWith('.')).sort()
-    assert.deepEqual(top.filter((name) => ['agents', 'hooks', 'commands', 'rules', 'contexts', 'scripts'].includes(name)), [])
-    assert.deepEqual(filesUnder(PLUGIN).filter((path) => /hooks?\.json$/.test(path)).map(shown), [])
+    assert.deepEqual(top.filter((name) => ['agents', 'commands', 'rules', 'contexts', 'scripts'].includes(name)), [])
+    assert.deepEqual(filesUnder(PLUGIN).filter((path) => /hooks?\.json$/.test(path)).map(shown), ['mentat/hooks/hooks.json'])
     // Every skill is one the notice accounts for, by name in backticks.
     assert.deepEqual(skillNames().filter((name) => !notice.includes(`\`${name}\``)), [])
   })
@@ -143,9 +144,16 @@ describe('agent plugin tree: manifests and marketplaces', () => {
     assert.deepEqual(plugin?.source, { source: 'local', path: './mentat' })
   })
 
-  it('ships no MCP entry, bin folder or hooks: the installer generates the MCP entry', () => {
-    const extra = readdirSync(PLUGIN).filter((name) => ['.mcp.json', 'bin', 'hooks'].includes(name))
+  it('ships no MCP entry or bin folder: the installer generates the MCP entry', () => {
+    const extra = readdirSync(PLUGIN).filter((name) => ['.mcp.json', 'bin'].includes(name))
     assert.deepEqual(extra, [])
+  })
+
+  it('ships one hook and nothing else of the kind: the one that switches off the built-in task tools (docs/tasks.md)', () => {
+    assert.deepEqual(readdirSync(join(PLUGIN, 'hooks')).sort(), ['block-builtin-tasks.mjs', 'hooks.json'])
+    const registered = json(join(PLUGIN, 'hooks', 'hooks.json')).hooks
+    assert.deepEqual(Object.keys(registered), ['PreToolUse'])
+    assert.equal(registered.PreToolUse.length, 1)
   })
 })
 
