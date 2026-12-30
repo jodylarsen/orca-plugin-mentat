@@ -81,7 +81,7 @@ describe('callerProblem', () => {
 describe('setting definitions', () => {
   it('has every setting of the manifest', () => {
     assert.deepEqual([...definitions.keys()], declared.map((d) => d.key))
-    assert.equal(definitions.size, 47)
+    assert.equal(definitions.size, 49)
   })
 
   it('refuses a manifest it cannot judge by', () => {
@@ -176,6 +176,11 @@ describe('judgeSettingChange', () => {
       assert.match(refusal(`prReview${name}Model`, 'a b'), /unsupported/)
       assert.match(refusal(`prReview${name}Model`, 'a b', { [`prReview${name}Command`]: 'x y' }), /unsupported/)
     }
+    accepted('prOpenForgeUser', 'some-bot')
+    accepted('prOpenForgeUser', '')
+    accepted('prOpenMaxOpenPrs', 60)
+    for (const value of ['a b', 'Bot@forge.example', ' bot']) assert.match(refusal('prOpenForgeUser', value), /login of an account/)
+    assert.match(refusal('prOpenMaxOpenPrs', -1), /whole number from 0 to 1000/)
     for (const key of PR_REVIEW_SETTING_KEYS) assert.ok(definitions.has(key), key)
   })
 

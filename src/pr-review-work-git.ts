@@ -133,6 +133,68 @@ export function ownerRepoOf(url: string): string | null {
   return [owner, repo].some((p) => p === '.' || p === '..') ? null : `${owner}/${repo}`
 }
 
+/** The host a remote URL names, in small letters, or null. */
+export function hostOf(url: string): string | null {
+  if (!url.includes('://')) return /^(?:[^@/\s]+@)?([A-Za-z0-9][A-Za-z0-9.-]+):/.exec(url.trim())?.[1].toLowerCase() ?? null
+  try {
+    return new URL(url.trim()).hostname.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+/** Hosts that are another name of one forge. */
+const HOST_ALIASES: Readonly<Record<string, string>> = { 'ssh.github.com': 'github.com' }
+
+const GITHUB = 'github.com'
+const WEB_PORTS: Readonly<Record<string, string>> = { 'http:': '80', 'https:': '443' }
+
+/** `host:port` of a web address, in small letters, with the port also where the address leaves it out; null for any other address. */
+export function webHostOf(address: string): string | null {
+  if (!URL.canParse(address)) return null
+  const { protocol, hostname, port } = new URL(address)
+  const usual = WEB_PORTS[protocol]
+  return usual ? `${hostname}:${port || usual}`.toLowerCase() : null
+}
+
+/**
+ * The host of a remote URL with the port of the forge's pages and API, because two forges can share a host. An
+ * SSH address does not name that port, so it is the one of `apiUrl` when that is on the same host. Without a
+ * port the text is one that no forge has (`forgeRepositoryId`).
+ */
+function forgeHostOf(url: string, host: string, apiUrl: () => string): string {
+  const isWebOrGit = url.includes('://') && new URL(url.trim()).protocol !== 'ssh:'
+  if (isWebOrGit) return webHostOf(url.trim()) ?? host
+  const api = webHostOf(apiUrl())
+  return api?.replace(/:\d+$/, '') === host ? api : host
+}
+
+/**
+ * One text for every spelling of a repository's URL, in small letters, or null when the URL has no such shape:
+ * `github.com/owner/repo`, and `host:port/owner/repo` for every other forge. `apiUrl` gives the API address in the
+ * owner's settings, '' when there is none; it is asked only for an SSH address that is not on GitHub.
+ */
+export function repositoryIdOf(url: string, apiUrl: () => string): string | null {
+  const [named, name] = [hostOf(url), ownerRepoOf(url)]
+  if (!named || !name) return null
+  const host = HOST_ALIASES[named] ?? named
+  return `${host === GITHUB ? host : forgeHostOf(url, host, apiUrl)}/${name}`.toLowerCase()
+}
+
+/** Where the API of a forge starts below its host (Forgejo, Gitea, GitHub Enterprise). */
+const API_PATH_RE = /^\/api\/v\d+\/$/
+
+/**
+ * The repository `OWNER/REPO` a forge's API answers for, in the words of `repositoryIdOf`. For an API address
+ * that does not say which forge it serves, that whole address: a text no `origin` gives.
+ */
+export function forgeRepositoryId(apiUrl: string, repo: string): string {
+  const { hostname, pathname } = new URL(apiUrl)
+  const isGithub = (hostname === 'api.github.com' && pathname === '/') || (hostname === GITHUB && API_PATH_RE.test(pathname))
+  const host = isGithub ? GITHUB : API_PATH_RE.test(pathname) ? webHostOf(apiUrl) : null
+  return `${host === null ? apiUrl : `${host}/`}${repo}`.toLowerCase()
+}
+
 /** The `url` of `[remote "origin"]` in the text of a git config file, or null. Reads no include. */
 export function originUrlIn(configText: string): string | null {
   let inOrigin = false
@@ -157,18 +219,28 @@ export function localKey(folder: string): string {
 }
 
 /**
- * `OWNER/REPO` from the URL of `origin`, when it has that shape, else null. The configuration
- * file is read as text, so nothing in it is followed or run.
+ * The URL of `origin` as the configuration of the repository gives it, or null. The file is read as
+ * text, so nothing in it is followed or run. The URL may carry a password: never show it.
  */
-export async function originKey(run: GitRunner, root: string): Promise<string | null> {
+export async function originUrl(run: GitRunner, root: string): Promise<string | null> {
   try {
     const r = await run(root, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
     const file = path.join(r.stdout.trim(), 'config')
-    if (r.code === 0 && r.stdout.trim() && fs.statSync(file).size <= MAX_CONFIG_BYTES) return ownerRepoOf(originUrlIn(fs.readFileSync(file, 'utf8')) ?? '')
+    if (r.code === 0 && r.stdout.trim() && fs.statSync(file).size <= MAX_CONFIG_BYTES) return originUrlIn(fs.readFileSync(file, 'utf8'))
   } catch {
     // No readable configuration.
   }
   return null
+}
+
+/** `OWNER/REPO` from the URL of `origin`, when it has that shape, else null. */
+export async function originKey(run: GitRunner, root: string): Promise<string | null> {
+  return ownerRepoOf((await originUrl(run, root)) ?? '')
+}
+
+/** The repository `origin` names, as `repositoryIdOf` writes it, or null. */
+export async function originRepository(run: GitRunner, root: string, apiUrl: () => string): Promise<string | null> {
+  return repositoryIdOf((await originUrl(run, root)) ?? '', apiUrl)
 }
 
 /** The key a work review's rounds are counted under: `originKey`, else `local/<folder name>`. */

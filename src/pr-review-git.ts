@@ -197,7 +197,7 @@ function subcommandOf(args: readonly string[]): string | undefined {
 }
 
 /** End a process and everything it started, so a grandchild holding the pipes cannot stop the run from ending. */
-function killTree(child: ChildProcess): void {
+export function killTree(child: ChildProcess): void {
   const pid = child.pid
   if (!pid) return
   try {

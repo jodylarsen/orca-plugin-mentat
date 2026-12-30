@@ -27,6 +27,7 @@ import type { FactSource, ForgeFailure } from './driver-forge-types'
 import { MAX_FAILING_NAMES } from './driver-limits'
 import { cleanText } from './driver-scrub'
 import type { CiState, PrFact, ReviewFact } from './driver-types'
+import { deltaCounts, type ReviewedRun } from './pr-review-process'
 import { GITHUB_API_URL, collectGithubPrFacts, githubClient, type CiFacts, type CiRollup, type PrFacts } from './pr-lifecycle-forge'
 import {
   VERDICT_FILE,
@@ -526,31 +527,14 @@ function decidingRun(runs: readonly FoundVerdict[]): FoundVerdict | undefined {
  */
 export const DEFAULT_MIN_WHOLE_ROUNDS = 3
 
-const isWholeReview = (run: FoundVerdict): boolean => run.verdict.kind === 'whole' && run.verdict.verdict !== 'error'
-const notAfter = (run: FoundVerdict): ((other: FoundVerdict) => boolean) => (other) => finishedMs(other) <= finishedMs(run)
+/** Only whole and delta runs get here: `reviewFactFor` takes no other kind, and `VerdictFile` has no other. */
+const asReviewedRun = ({ verdict }: FoundVerdict): ReviewedRun => ({ head: verdict.head, fromHead: verdict.kind === 'delta' ? verdict.fromHead : null, finishedAt: Date.parse(verdict.finishedAt) })
 
-/**
- * Whether `run` covers everything since the run on `anchor`: it starts there, or at the head of an
- * earlier delta run that does. A run that ended in an error reviewed nothing and is no link.
- */
-function reachesAnchor(run: FoundVerdict, anchor: string, all: readonly FoundVerdict[], visited: ReadonlySet<FoundVerdict> = new Set()): boolean {
-  if (run.verdict.kind !== 'delta') return false
-  const { fromHead } = run.verdict
-  if (fromHead === anchor) return true
-  const seen = new Set([...visited, run])
-  const links = all.filter((r) => r.verdict.head === fromHead && r.verdict.kind === 'delta' && r.verdict.verdict !== 'error' && notAfter(run)(r) && !seen.has(r))
-  return links.some((link) => reachesAnchor(link, anchor, all, seen))
-}
-
-/**
- * What a verdict rests on (`ReviewFact.basis`). A delta run counts with `minWhole` whole-PR rounds before
- * it and an unbroken chain of delta runs back to the head of the last of them.
- */
+/** What a verdict rests on (`ReviewFact.basis`). A run that ended in an error reviewed nothing and counts for no other. */
 function basisOf(run: FoundVerdict, all: readonly FoundVerdict[], minWhole: number): NonNullable<ReviewFact['basis']> {
   if (run.verdict.kind === 'whole') return 'whole'
-  const wholes = all.filter(isWholeReview).filter(notAfter(run)).sort((a, b) => finishedMs(b) - finishedMs(a))
-  const enough = new Set(wholes.map((w) => w.verdict.head)).size >= minWhole
-  return enough && reachesAnchor(run, wholes[0].verdict.head, all) ? 'delta-chain' : 'delta-unanchored'
+  const reviewed = all.filter((r) => r.verdict.verdict !== 'error').map(asReviewedRun)
+  return deltaCounts(asReviewedRun(run), reviewed, minWhole) ? 'delta-chain' : 'delta-unanchored'
 }
 
 const BASIS_ORDER: ReadonlyArray<ReviewFact['basis']> = ['whole', 'delta-chain']

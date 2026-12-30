@@ -102,8 +102,8 @@ the pull-request flow is as described above.
 ## The session driver
 
 The driver lets a clean delta review stand for a whole one only after enough whole-PR
-rounds and an unbroken chain of delta reviews back to the last of them (`basisOf` in
-`src/driver-forge.ts`). "Enough" is the process's round cap, passed in by
+rounds and an unbroken chain of delta reviews back to the last of them (`deltaCounts` in
+`src/pr-review-process.ts`; the tool `pr_open` asks the same function). "Enough" is the process's round cap, passed in by
 `src/driver-wiring.ts`, and both sides count the same rounds. So the tool never sends a
 pull request to delta reviews that the driver would then not accept.
 

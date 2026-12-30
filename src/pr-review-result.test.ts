@@ -4,14 +4,14 @@
  */
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import * as fs from 'node:fs'
+import nodeFs, * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import * as prReview from './pr-review'
 import type { FetchFn, ProcessOutcome } from './pr-review'
 import { applyReviewProcess, defaultReviewProcess } from './pr-review-process'
-import { HEARTBEAT_SUFFIX, cannotRunResult, RESULT_ANSWER_MAX_CHARS, answersOf, lastHeartbeat, readResultFile, resultFileArg, resultOf, startHeartbeat, validateResult, writeResultFile, type RunResultFile } from './pr-review-result'
+import { clearResultFile, markState, HEAD_SUFFIX, DONE_SUFFIX, HEARTBEAT_MS, HEARTBEAT_SUFFIX, finishResult, readEnd, readReviewedHead, writeReviewedHead, cannotRunResult, RESULT_ANSWER_MAX_CHARS, answersOf, lastHeartbeat, readResultFile, resultFileArg, resultOf, startHeartbeat, validateResult, writeResultFile, type RunResultFile } from './pr-review-result'
 import { EXIT, runPrReview, type RunDeps } from './pr-review-run'
 
 const tempDirs: string[] = []
@@ -26,11 +26,27 @@ afterEach(() => {
 
 const SHA = (c: string) => c.repeat(40)
 const NOTHING = { head: null, base: null, baseRef: null, fromHead: null, scope: null, answers: [] }
-const RANGE = { head: SHA('a'), base: SHA('b'), baseRef: 'origin/main', fromHead: null, scope: 'whole' as const }
+const RANGE = { head: SHA('a'), base: SHA('b'), baseRef: 'origin/main', fromHead: null, scope: 'whole' as const, mode: 'work' as const }
 const ANSWER = { reviewer: 'claude', verdict: 'clean' as const, text: 'No findings.', withheld: null }
 const clean: RunResultFile = { exitCode: 0, verdict: 'clean', outDir: '/runs/x', round: 2, next: 'A new commit needs a new review.', detail: null, ...RANGE, answers: [ANSWER] }
 
 describe('result file: what a run leaves', () => {
+  it('carries when the run finished, and refuses a time that is none', () => {
+    assert.deepEqual(validateResult({ ...clean, finishedAt: 5 }), { ok: true, result: { ...clean, finishedAt: 5 } })
+    for (const finishedAt of [null, '5', 0, 1.5]) assert.equal(validateResult({ ...clean, finishedAt }).ok, false, String(finishedAt))
+  })
+
+  it('carries the repository a pull request was read from, and refuses one that is no text', () => {
+    const repository = 'github.com/acme/app'
+    assert.deepEqual(validateResult({ ...clean, repository }), { ok: true, result: { ...clean, repository } })
+    for (const bad of [null, '', 5]) assert.equal(validateResult({ ...clean, repository: bad }).ok, false, String(bad))
+  })
+
+  it('carries whether committed work or a pull request was reviewed, and refuses anything else', () => {
+    for (const mode of ['work', 'pr'] as const) assert.deepEqual(validateResult({ ...clean, mode }), { ok: true, result: { ...clean, mode } })
+    for (const bad of [null, '', 'branch', 5]) assert.equal(validateResult({ ...clean, mode: bad }).ok, false, String(bad))
+  })
+
   it('takes the verdict from the exit code, and a detail only for a run that gave no review', () => {
     assert.deepEqual(resultOf({ exitCode: 0, verdict: 'clean', outDir: '/runs/x', round: 2, next: 'A new commit needs a new review.', detail: 'ignored', reviewed: RANGE, answers: [ANSWER] }), clean)
     assert.deepEqual(resultOf({ exitCode: 1, verdict: 'findings', outDir: '/o', round: 1, next: 'Fix.' }), { exitCode: 1, verdict: 'findings', outDir: '/o', round: 1, next: 'Fix.', detail: null, ...NOTHING })
@@ -145,15 +161,38 @@ describe('result file: what a run leaves', () => {
     assert.equal(resultFileArg(['--result-file', '--work']), undefined)
   })
 
-  it('says it is alive beside the result file, with the time it said so', () => {
+  it('says it is alive beside the result file, with the time it said so', (t) => {
+    t.mock.timers.enable({ apis: ['setInterval'] })
     const file = path.join(tempDir(), 'result.json')
     assert.equal(lastHeartbeat(file), null)
     const stop = startHeartbeat(file, () => 1_700_000_000_000)
     stop()
     assert.equal(lastHeartbeat(file), 1_700_000_000_000)
     assert.match(fs.readFileSync(file + HEARTBEAT_SUFFIX, 'utf8'), new RegExp(`^${process.pid} 1700000000000\n$`))
+    let now = 1_700_000_004_000
+    const stopAgain = startHeartbeat(file, () => now++)
+    t.mock.timers.tick(HEARTBEAT_MS)
+    assert.equal(lastHeartbeat(file), 1_700_000_004_001)
+    stopAgain()
+    t.mock.timers.tick(HEARTBEAT_MS)
+    assert.equal(lastHeartbeat(file), 1_700_000_004_001, 'a sign of life says nothing about the end')
     fs.writeFileSync(file + HEARTBEAT_SUFFIX, 'garbage')
     assert.equal(lastHeartbeat(file), null)
+  })
+
+  it('marks its end beside the result, with the time the result has, and before it', (t) => {
+    const file = path.join(tempDir(), 'result.json')
+    assert.equal(readEnd(file), null)
+    const rename = nodeFs.renameSync
+    const written: string[] = []
+    t.mock.method(nodeFs, 'renameSync', ((from: string, to: string) => {
+      written.push(path.basename(to))
+      rename(from, to)
+    }) as typeof rename)
+    finishResult(file, clean, 1_700_000_000_000, assert.fail)
+    assert.deepEqual(written, ['result.json.done', 'result.json'], 'each by a rename, so that neither is ever there in part')
+    assert.equal(readEnd(file), 1_700_000_000_000)
+    assert.deepEqual(readResultFile(file), { ok: true, result: { ...clean, finishedAt: 1_700_000_000_000 } })
   })
 })
 
@@ -167,9 +206,11 @@ describe('result file: the shell entry', () => {
     assert.equal(r.status, EXIT.cannotRun, r.stderr)
     const read = readResultFile(file)
     assert.equal(read.ok, true)
-    assert.deepEqual({ ...(read as { result: RunResultFile }).result, detail: '' }, { exitCode: 4, verdict: 'cannot-run', outDir: null, round: null, next: null, detail: '', ...NOTHING })
+    const { finishedAt = 0, ...rest } = (read as { result: RunResultFile }).result
+    assert.ok(Math.abs(Date.now() - finishedAt) < 60_000, 'it says when it finished')
+    assert.deepEqual({ ...rest, detail: '' }, { exitCode: 4, verdict: 'cannot-run', outDir: null, round: null, next: null, detail: '', ...NOTHING })
     assert.match((read as { result: RunResultFile }).result.detail ?? '', /--base "--output=\/tmp\/x": the base must be a branch, tag or commit id/)
-    assert.equal(fs.existsSync(file + HEARTBEAT_SUFFIX), false, 'the alive file goes when the result is there')
+    assert.equal(readEnd(file), finishedAt, 'the mark of its end says when that was, for a result that is lost later')
   })
 
   it('leaves a result when the settings cannot be read, and none when no result file is asked for', () => {
@@ -180,7 +221,7 @@ describe('result file: the shell entry', () => {
     assert.match((readResultFile(file) as { result: RunResultFile }).result.detail ?? '', /cannot read .*missing\.json/)
     const plain = runCli(['--work', '--repo-dir', dir, '--config', path.join(dir, 'missing.json')])
     assert.equal(plain.status, EXIT.cannotRun)
-    assert.deepEqual(fs.readdirSync(dir), ['result.json'])
+    assert.deepEqual(fs.readdirSync(dir), ['result.json', 'result.json.alive', 'result.json.done'])
   })
 
   it('removes the result of an earlier run before it starts, so that a run that is killed leaves none', { skip: process.platform === 'win32' ? 'needs a named pipe' : false, timeout: 60_000 }, async () => {
@@ -188,6 +229,8 @@ describe('result file: the shell entry', () => {
     const file = path.join(dir, 'result.json')
     writeResultFile(file, resultOf({ exitCode: 0, verdict: 'clean', outDir: '/earlier', round: 1 }))
     fs.writeFileSync(file + HEARTBEAT_SUFFIX, `1 1\n`)
+    fs.writeFileSync(file + DONE_SUFFIX, `1 1\n`)
+    writeReviewedHead(file, 'a'.repeat(40))
     // Settings that are never read to the end: the run hangs before it reviews anything.
     const config = path.join(dir, 'pr-review.json')
     execFileSync('mkfifo', [config])
@@ -197,6 +240,8 @@ describe('result file: the shell entry', () => {
       for (let i = 0; i < 300 && alive() < 1_000_000; i++) await new Promise((r) => setTimeout(r, 100))
       assert.ok(alive() > 1_000_000, 'the run said that it is alive')
       assert.equal(readResultFile(file).ok, false, 'the earlier result is gone while the run goes on')
+      assert.deepEqual(readReviewedHead(file), { ok: false, missing: true }, 'and so is the commit it was for')
+      assert.equal(fs.existsSync(file + DONE_SUFFIX), false, 'and the mark of its end')
     } finally {
       child.kill('SIGKILL')
       await new Promise((r) => child.once('exit', r))
@@ -215,6 +260,131 @@ describe('result file: the shell entry', () => {
     assert.match(r.stderr, /cannot remove the earlier --result-file/)
     assert.equal(/missing\.json/.test(r.stderr), false, 'the run did not start')
     assert.deepEqual(fs.readdirSync(file), ['kept'])
+  })
+
+  it("refuses before removing anything when a file at the completion mark's name is not a mark: the earlier result, its head and heartbeat and the configuration file all stay", () => {
+    const dir = tempDir()
+    const file = path.join(dir, 'review')
+    fs.writeFileSync(file, 'earlier result')
+    fs.writeFileSync(file + HEAD_SUFFIX, 'abcdef1\n')
+    fs.writeFileSync(file + HEARTBEAT_SUFFIX, '1 1000\n')
+    fs.writeFileSync(file + DONE_SUFFIX, '{"reviewers":["keep me"]}\n')
+    assert.throws(() => clearResultFile(file), /not a completion mark of a review, so nothing was removed/)
+    assert.deepEqual(
+      [file, file + HEAD_SUFFIX, file + HEARTBEAT_SUFFIX, file + DONE_SUFFIX].map((f) => fs.readFileSync(f, 'utf8')),
+      ['earlier result', 'abcdef1\n', '1 1000\n', '{"reviewers":["keep me"]}\n']
+    )
+    // and through the command line: the configuration is not deleted, the run does not start
+    const r = runCli(['--work', '--repo-dir', dir, '--config', file + DONE_SUFFIX, '--result-file', file])
+    assert.equal(r.status, EXIT.cannotRun)
+    assert.match(r.stderr, /not a completion mark of a review/)
+    assert.equal(fs.readFileSync(file + DONE_SUFFIX, 'utf8'), '{"reviewers":["keep me"]}\n')
+  })
+
+  it('removes the mark of an earlier review, but never one that is a link, even to a file shaped like a mark', () => {
+    const dir = tempDir()
+    const file = path.join(dir, 'review')
+    fs.writeFileSync(file + DONE_SUFFIX, `${process.pid} 12345\n`)
+    clearResultFile(file)
+    assert.equal(fs.existsSync(file + DONE_SUFFIX), false, 'a mark of an earlier review is removed')
+    const target = path.join(dir, 'target')
+    fs.writeFileSync(target, `${process.pid} 12345\n`)
+    const other = path.join(dir, 'other')
+    fs.symlinkSync(target, other + DONE_SUFFIX)
+    assert.throws(() => clearResultFile(other), /not a completion mark of a review/)
+    assert.equal(fs.lstatSync(other + DONE_SUFFIX).isSymbolicLink(), true, 'the link is still there')
+    assert.equal(fs.readFileSync(target, 'utf8'), `${process.pid} 12345\n`)
+  })
+
+  it('when the mark turns out not to be ours at the second look, nothing else has been removed yet: the earlier result, head and heartbeat stay', () => {
+    const dir = tempDir()
+    const file = path.join(dir, 'review')
+    fs.writeFileSync(file, 'earlier result')
+    fs.writeFileSync(file + HEAD_SUFFIX, 'abcdef1\n')
+    fs.writeFileSync(file + HEARTBEAT_SUFFIX, '1 1000\n')
+    fs.writeFileSync(file + DONE_SUFFIX, `${process.pid} 12345\n`)
+    const real = nodeFs.lstatSync
+    let looks = 0
+    ;(nodeFs as any).lstatSync = (f: string, ...rest: unknown[]) => {
+      if (String(f) === file + DONE_SUFFIX && ++looks === 2) throw Object.assign(new Error('injected'), { code: 'EIO' })
+      return (real as any)(f, ...rest)
+    }
+    try {
+      assert.throws(() => clearResultFile(file), /cannot check .*review\.done \(EIO\), so nothing was removed/)
+    } finally {
+      ;(nodeFs as any).lstatSync = real
+    }
+    assert.deepEqual(
+      [file, file + HEAD_SUFFIX, file + HEARTBEAT_SUFFIX, file + DONE_SUFFIX].map((f) => fs.readFileSync(f, 'utf8')),
+      ['earlier result', 'abcdef1\n', '1 1000\n', `${process.pid} 12345\n`]
+    )
+    clearResultFile(file)
+    assert.deepEqual([file, file + HEAD_SUFFIX, file + HEARTBEAT_SUFFIX, file + DONE_SUFFIX].map((f) => fs.existsSync(f)), [false, false, false, false])
+  })
+
+  it('does not throw from markState when closing the file fails after a good read', () => {
+    const dir = tempDir()
+    const f = path.join(dir, 'x.done')
+    fs.writeFileSync(f, `${process.pid} 12345\n`)
+    const real = nodeFs.closeSync
+    ;(nodeFs as any).closeSync = (fd: number) => {
+      real(fd)
+      throw Object.assign(new Error('injected'), { code: 'EIO' })
+    }
+    try {
+      assert.equal(markState(f).kind, 'ours')
+    } finally {
+      ;(nodeFs as any).closeSync = real
+    }
+  })
+
+  it('judges the whole of a mark: a valid-looking first line followed by more data is foreign, and a short read is read on', () => {
+    const dir = tempDir()
+    const f = path.join(dir, 'x.done')
+    fs.writeFileSync(f, `${process.pid} 12345\n{"more":"configuration"}\n`)
+    assert.equal(markState(f).kind, 'foreign')
+    fs.writeFileSync(f, `${process.pid} 12345\n`)
+    assert.equal(markState(f).kind, 'ours')
+    // a read that returns one byte at a time still sees the whole file
+    const real = nodeFs.readSync
+    const spy = (fd: number, buf: NodeJS.ArrayBufferView, off: number, len: number, pos: number | null) => real(fd, buf as Buffer, off, Math.min(1, len), pos)
+    ;(nodeFs as any).readSync = spy
+    try {
+      assert.equal(markState(f).kind, 'ours')
+      fs.writeFileSync(f, `${process.pid} 12345\nextra`)
+      assert.equal(markState(f).kind, 'foreign', 'a short first read does not hide what follows')
+    } finally {
+      ;(nodeFs as any).readSync = real
+    }
+    assert.equal(markState(path.join(dir, 'nothing.done')).kind, 'absent')
+    assert.equal(markState(dir).kind, 'foreign', 'a folder is not a mark')
+  })
+
+  it('says it could not look, and not that a foreign file is there, when the mark cannot be looked at', () => {
+    const dir = tempDir()
+    const sub = path.join(dir, 'sub')
+    fs.mkdirSync(sub)
+    fs.chmodSync(sub, 0o000)
+    try {
+      if (process.getuid?.() === 0) return
+      assert.throws(() => clearResultFile(path.join(sub, 'review')), /cannot check .*review\.done \((EACCES|EPERM)\), so nothing was removed/)
+    } finally {
+      fs.chmodSync(sub, 0o700)
+    }
+  })
+
+  it('refuses when the completion mark cannot be looked at, instead of taking that for absence', () => {
+    const dir = tempDir()
+    const sub = path.join(dir, 'sub')
+    fs.mkdirSync(sub)
+    fs.writeFileSync(path.join(sub, 'review.done'), 'not a mark')
+    fs.chmodSync(sub, 0o000)
+    try {
+      if (process.getuid?.() === 0) return // root can look anyway
+      assert.throws(() => clearResultFile(path.join(sub, 'review')), /cannot check|not a completion mark|still there/)
+    } finally {
+      fs.chmodSync(sub, 0o700)
+    }
   })
 
   it('exits 4 when the result cannot be written', () => {
@@ -303,6 +473,8 @@ describe('pull request flow: what a run reports for the result file', () => {
       baseRef: 'main',
       fromHead: null,
       scope: 'whole',
+      mode: 'pr',
+      repository: 'forge.example:443/o/r',
       answers: [{ reviewer: 'claude', verdict: 'findings', text: '[High] a.ts: wrong. Reproducer: x. Fix: y.', withheld: null }]
     })
   })

@@ -376,7 +376,7 @@ describe('agent plugin copy: the MCP entry', () => {
     const res = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: ENTRY }, nodeTreeFs)
     assert.equal(res.hasTools, true)
     assert.deepEqual(MCP_FILES, ['mentat/.mcp.json', 'mentat/mcp_config.json'])
-    for (const rel of MCP_FILES) assert.deepEqual(JSON.parse(get(stable, rel)), { mcpServers: { mentat: ENTRY } })
+    for (const rel of MCP_FILES) assert.deepEqual(JSON.parse(get(stable, rel)), { mcpServers: { mentat: { ...ENTRY, env_vars: ['ORCA_CLI_COMMAND', 'ORCA_USER_DATA_PATH', 'ORCA_WORKTREE_ID'] } } })
   })
 
   it('writes no entry without one, and removes an entry written before', () => {
