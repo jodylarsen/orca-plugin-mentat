@@ -527,6 +527,7 @@ function decidingRun(runs: readonly FoundVerdict[]): FoundVerdict | undefined {
  */
 export const DEFAULT_MIN_WHOLE_ROUNDS = 3
 
+/** Only whole and delta runs get here: `reviewFactFor` takes no other kind, and `VerdictFile` has no other. */
 const asReviewedRun = ({ verdict }: FoundVerdict): ReviewedRun => ({ head: verdict.head, fromHead: verdict.kind === 'delta' ? verdict.fromHead : null, finishedAt: Date.parse(verdict.finishedAt) })
 
 /** What a verdict rests on (`ReviewFact.basis`). A run that ended in an error reviewed nothing and counts for no other. */
