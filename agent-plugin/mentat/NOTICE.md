@@ -94,7 +94,7 @@ The review tool's severity definitions and its "Silent failure" and "The other p
 (`skills/issue-review`, `agents/code-reviewer.md`, `agents/silent-failure-hunter.md`,
 `skills/ai-regression-testing`).
 
-The command guard in `hooks/` (`command-guard.mjs`, `command-guard-rules.mjs`) takes its idea, a hook
+The command guard in `hooks/` (`command-guard.mjs`, `command-guard-rules.mjs`, `command-guard-shell.mjs`) takes its idea, a hook
 that refuses commands which skip a repository's hooks or destroy work, from ECC's hooks as that
 reading listed them. ECC's hook was not read when the guard was written, and nothing of it is here:
 the rules and the code are this plugin's own.
