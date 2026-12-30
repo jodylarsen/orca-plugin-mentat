@@ -152,8 +152,8 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
       // A recorded worktree that could not be judged is not "not due": it is told, once for each distinct trouble.
       const recorded = readReviewRecords(recordDir).records
       const unjudged = seen.plan.verdicts
-        .filter((v) => recorded.has(path.resolve(v.path)) && v.reasons.some((r) => ['git-unread', 'origin-unknown', 'tree-unknown', 'unmovable'].includes(r.code)))
-        .map((v) => `${v.repo}/${v.name}: ${v.reasons.filter((r) => ['git-unread', 'origin-unknown', 'tree-unknown', 'unmovable'].includes(r.code)).map((r) => r.text).join('; ')}`)
+        .filter((v) => recorded.has(path.resolve(v.path)) && v.reasons.some((r) => UNJUDGED_CODES.includes(r.code)))
+        .map((v) => `${v.repo}/${v.name}: ${v.reasons.filter((r) => UNJUDGED_CODES.includes(r.code)).map((r) => r.text).join('; ')}`)
       const trouble = unjudged.join(' | ')
       if (trouble !== lastUnjudged) {
         lastUnjudged = trouble
@@ -184,6 +184,8 @@ export type RecordAnswer = { ok: true; file: string } | { ok: false; error: stri
  * is the commit named; the command line only. A record is a claim, not a permission: every check of the
  * retirement still applies when it is judged.
  */
+const UNJUDGED_CODES: readonly string[] = ['git-unread', 'origin-unknown', 'tree-unknown', 'unmovable', 'unpreserved-unknown', 'quiet-unknown']
+
 export function createRecordService(deps: Pick<RetireServiceDeps, 'cli' | 'paths' | 'git' | 'realPath' | 'now' | 'logError'>): (input: unknown, context: unknown) => Promise<RecordAnswer> {
   const recordDir = path.join(deps.paths.stateDir, REVIEW_RECORD_DIR)
   const git = deps.git ?? nodeGitRunner

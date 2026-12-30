@@ -126,6 +126,28 @@ async function filesBackend(git: GitRunner, cwd: string): Promise<boolean> {
  * and an entry made when logging started late has an old value no other entry shows). Read from the log file, so only for the
  * files backend. Null when it cannot be read whole, is too large, or names more than `MAX_REFLOG` commits.
  */
+const PSEUDO_REFS = ['ORIG_HEAD', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'AUTO_MERGE', 'FETCH_HEAD']
+const MAX_PSEUDO_REF_BYTES = 64 * 1024
+
+/** The objects the worktree's own pseudorefs (ORIG_HEAD and the like, one set for each worktree) name; null when one cannot be read. */
+async function pseudoRefObjects(git: GitRunner, cwd: string): Promise<Set<string> | null> {
+  const found = new Set<string>()
+  for (const name of PSEUDO_REFS) {
+    const printed = await out(git, cwd, ['rev-parse', '--git-path', name])
+    if (printed === null || printed.replace(/\r?\n$/, '') === '') return null
+    const text = readRegularText(path.resolve(cwd, printed.replace(/\r?\n$/, '')), MAX_PSEUDO_REF_BYTES)
+    if (text === null) return null
+    for (const line of text.split('\n')) {
+      if (line.trim() === '') continue
+      const sha = /^[0-9a-f]{40,64}(?=$|[\s\t])/.exec(line)?.[0]
+      if (sha === undefined) return null
+      found.add(sha)
+      if (found.size > MAX_REFLOG) return null
+    }
+  }
+  return found
+}
+
 async function refLogCommits(git: GitRunner, cwd: string, ref: string): Promise<Set<string> | null> {
   const printed = (await out(git, cwd, ['rev-parse', '--git-path', `logs/${ref}`])) ?? ''
   // Only git's line end comes off: a ref name may end in a space.
@@ -162,6 +184,12 @@ export async function unpreservedWork(git: GitRunner, cwd: string, tip: string):
   if (privateRefs.some(([, , kind]) => kind !== 'commit')) return true
   const all = new Set<string>(head)
   const fromPrivateLogs = new Set<string>()
+  const pseudo = await pseudoRefObjects(git, cwd)
+  if (pseudo === null) return null
+  for (const sha of pseudo) {
+    all.add(sha)
+    fromPrivateLogs.add(sha)
+  }
   for (const [, sha] of privateRefs) all.add(sha)
   for (const [name] of privateRefs) {
     const rl = await refLogCommits(git, cwd, name)
@@ -198,7 +226,7 @@ async function reviewFacts(git: GitRunner, list: RemoteListAsk, worktreePath: st
   const gitDir = ((await out(git, worktreePath, ['rev-parse', '--absolute-git-dir'])) ?? '').trim()
   let marker: string | null = null
   // Never recorded, or not a plain file: no marker.
-  if (gitDir !== '') marker = readRegularText(path.join(gitDir, MARKER_FILE), 200)?.trim() || null
+  if (gitDir !== '') marker = readRegularText(path.join(gitDir, MARKER_FILE), 200, { singleLink: true })?.trim() || null
   return {
     gitDir: gitDir === '' ? null : gitDir,
     marker,

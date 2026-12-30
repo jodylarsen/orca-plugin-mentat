@@ -228,7 +228,8 @@ function reviewReasons(facts: RetireFacts, w: WorktreeRow, g: GitView, record: R
   if (g.mainCheckout) out.push({ code: 'main-checkout', text: 'git says this is the main checkout' })
   if (g.headOnOrigin === false) out.push({ code: 'not-on-origin', text: `HEAD ${g.tip.slice(0, 8)} is not on any branch or pull request head of origin` })
   else if (g.headOnOrigin !== true) out.push({ code: 'origin-unknown', text: `whether HEAD ${g.tip.slice(0, 8)} is on origin could not be told (origin did not answer, or no commit of it is known here)` })
-  if (g.unpreservedWork !== false) out.push({ code: 'unpreserved-work', text: g.unpreservedWork === true ? 'its HEAD reflog holds a commit that no branch, tag or HEAD reaches; removal would lose it' : 'whether its HEAD reflog holds work nothing else keeps could not be told' })
+  if (g.unpreservedWork === true) out.push({ code: 'unpreserved-work', text: 'its HEAD reflog, private refs or pseudorefs hold work that no branch, tag or HEAD reaches; removal would lose it' })
+  else if (g.unpreservedWork !== false) out.push({ code: 'unpreserved-unknown', text: 'whether the worktree holds work nothing else keeps could not be told' })
   if (g.treeUnknown !== undefined) out.push({ code: 'tree-unknown', text: `whether the tree is clean is unknown: ${g.treeUnknown}` })
   if (g.dirty > 0) out.push({ code: 'dirty', text: `${g.dirty} tracked file(s) changed` })
   if (g.untracked > 0 && (g.untrackedEntries === undefined || g.untrackedEntries.length === 0)) out.push({ code: 'unmovable', text: 'untracked files could not be listed, so they cannot be moved out' })
@@ -236,7 +237,7 @@ function reviewReasons(facts: RetireFacts, w: WorktreeRow, g: GitView, record: R
   if (record !== undefined) {
     const quietMs = facts.quietMs ?? DEFAULT_QUIET_MS
     const last = g.lastChangeMs === undefined || g.lastChangeMs === null ? null : Math.max(g.lastChangeMs, record.recordedAtMs)
-    if (last === null || facts.nowMs === undefined) out.push({ code: 'not-quiet', text: 'when the worktree last changed could not be read' })
+    if (last === null || facts.nowMs === undefined) out.push({ code: 'quiet-unknown', text: 'when the worktree last changed could not be read' })
     else if (facts.nowMs - last < quietMs) out.push({ code: 'not-quiet', text: `changed ${Math.round((facts.nowMs - last) / 60000)} minute(s) ago; it must be quiet for ${Math.round(quietMs / 3600000)} hour(s)` })
   }
   return out

@@ -6,7 +6,7 @@ import { describe, it } from 'node:test'
 import { moveProblem, moveToQueue } from './worktree-review-move'
 
 const tmp = (): string => fs.mkdtempSync(path.join(os.tmpdir(), 'review-move-'))
-function tree(): { root: string; queue: string } {
+function tree(): { root: string; queue: string; admin: string } {
   const base = tmp()
   const root = path.join(base, 'wt')
   fs.mkdirSync(path.join(root, 'out', 'deep'), { recursive: true })
@@ -17,9 +17,11 @@ function tree(): { root: string; queue: string } {
   fs.writeFileSync(path.join(root, 'cache.bin'), 'c')
   const queue = path.join(base, 'queue')
   fs.mkdirSync(queue, { mode: 0o700 })
-  return { root, queue }
+  const admin = path.join(base, 'admin')
+  fs.mkdirSync(admin)
+  return { root, queue, admin }
 }
-const opts = (t: { root: string; queue: string }, entries: string[]) => ({ root: t.root, queueRoot: t.queue, repo: 'ocuio', name: 'review-1', entries, note: 'test' })
+const opts = (t: { root: string; queue: string; admin: string }, entries: string[]) => ({ root: t.root, queueRoot: t.queue, repo: 'ocuio', name: 'review-1', entries, note: 'test', adminDir: t.admin })
 
 describe('moveToQueue', () => {
   it('moves files and folders into a new owner-only folder with a manifest', () => {
@@ -119,6 +121,25 @@ describe('moveToQueue', () => {
     assert.throws(() => moveToQueue({ ...opts(t, ['notes.md']), queueRoot: path.join(home, 'reports', 'orca-review-queue') }), /lies inside the worktree/)
     assert.equal(fs.existsSync(path.join(t.root, 'notes.md')), true)
     assert.deepEqual(fs.readdirSync(path.join(t.root, 'build')), [], 'nothing was made in it')
+  })
+
+  it('refuses a queue inside the private git folder of the worktree, which goes with it', () => {
+    const t = tree()
+    const queue = path.join(t.admin, 'queue')
+    fs.mkdirSync(queue, { mode: 0o700 })
+    assert.throws(() => moveToQueue({ ...opts(t, ['notes.md']), queueRoot: queue }), /lies inside the worktree/)
+    assert.equal(fs.existsSync(path.join(t.root, 'notes.md')), true)
+    assert.throws(() => moveToQueue({ ...opts(t, ['notes.md']), adminDir: '' }), /git folder of the worktree is not known/)
+  })
+
+  it('does not replace a dangling link made in the old place when it puts files back', () => {
+    const t = tree()
+    const r = moveToQueue(opts(t, ['notes.md']))
+    fs.symlinkSync(path.join(t.root, 'nowhere'), path.join(t.root, 'notes.md'))
+    const u = r.undo()
+    assert.equal(u.ok, false)
+    assert.equal(fs.lstatSync(path.join(t.root, 'notes.md')).isSymbolicLink(), true, 'the link is still there')
+    assert.equal(fs.readFileSync(path.join(r.queueDir, 'files', 'notes.md'), 'utf8'), 'n', 'the file is still in the queue')
   })
 
   it('hands back an undo that puts everything back and clears the queue folder', () => {

@@ -101,7 +101,7 @@ export function readReviewRecords(dir: string): { records: Map<string, ReviewRec
   }
   for (const name of names.filter((n) => n.endsWith('.json'))) {
     try {
-      const text = readRegularText(path.join(dir, name), MAX_RECORD_BYTES)
+      const text = readRegularText(path.join(dir, name), MAX_RECORD_BYTES, { singleLink: true })
       if (text === null || text === '') throw new Error('not a plain file of a usable size')
       const raw: unknown = JSON.parse(text)
       if (!isRecord(raw) || raw.version !== 1 || raw.purpose !== 'review') throw new Error('not a review record of this version')
@@ -123,15 +123,20 @@ export function readReviewRecords(dir: string): { records: Map<string, ReviewRec
 export function ensureMarker(gitDir: string): string {
   const file = path.join(gitDir, MARKER_FILE)
   // An id that is there and a plain file is kept; a file that is something else is not read, and writing over it fails.
-  const have = readRegularText(file, 200)?.trim() ?? ''
+  const have = readRegularText(file, 200, { singleLink: true })?.trim() ?? ''
   if (/^[0-9a-f]{32}$/.test(have)) return have
   const id = randomBytes(16).toString('hex')
-  // Created exclusively: a file that is there (a link to another file, a pipe, text of someone's) is never written into.
+  // Written whole to a file of its own, then given its name without ever replacing anything: a file that is there (a link, a pipe,
+  // someone's text) is left as it is, and a write that failed leaves no half-written marker behind to block the next try.
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
   try {
-    fs.writeFileSync(file, `${id}\n`, { mode: 0o600, flag: 'wx' })
+    fs.writeFileSync(tmp, `${id}\n`, { mode: 0o600, flag: 'wx' })
+    fs.linkSync(tmp, file)
   } catch (err: any) {
     if (err?.code === 'EEXIST') throw new Error(`${file} is there and is not an id of ours; it is not overwritten`)
     throw err
+  } finally {
+    fs.rmSync(tmp, { force: true })
   }
   return id
 }

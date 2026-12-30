@@ -126,6 +126,34 @@ describe('review records on disk', () => {
     assert.throws(() => ensureMarker(gitDir2), /not an id of ours/)
   })
 
+  it('does not accept a marker that has a second name, even with a valid id', () => {
+    const gitDir = tmp()
+    const elsewhere = path.join(tmp(), 'id')
+    fs.writeFileSync(elsewhere, `${'c'.repeat(32)}\n`)
+    fs.linkSync(elsewhere, path.join(gitDir, 'mentat-review-id'))
+    assert.throws(() => ensureMarker(gitDir), /not an id of ours/)
+    assert.equal(fs.readFileSync(elsewhere, 'utf8'), `${'c'.repeat(32)}\n`)
+  })
+
+  it('leaves no half-written marker when the write fails, so the next try works', () => {
+    const gitDir = tmp()
+    const real = fs.writeFileSync
+    ;(fs as any).writeFileSync = (f: string, ...rest: any[]) => {
+      if (String(f).includes('mentat-review-id')) {
+        ;(real as any)(f, 'x')
+        throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })
+      }
+      return (real as any)(f, ...rest)
+    }
+    try {
+      assert.throws(() => ensureMarker(gitDir), /ENOSPC/)
+    } finally {
+      ;(fs as any).writeFileSync = real
+    }
+    assert.deepEqual(fs.readdirSync(gitDir), [])
+    assert.match(ensureMarker(gitDir), /^[0-9a-f]{32}$/)
+  })
+
   it('keeps the id of a marker that is there, and makes one when there is none', () => {
     const gitDir = tmp()
     const id = ensureMarker(gitDir)

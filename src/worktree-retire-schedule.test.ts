@@ -26,12 +26,14 @@ function setup(opts: { record?: boolean; quietHours?: () => number; recordedHour
   const paths = defaultPaths(home)
   fs.mkdirSync(paths.stateDir, { recursive: true })
   const wtPath = path.join(home, 'workspaces', 'ocuio', 'review-1')
+  const adminDir = path.join(home, 'admin', 'review-1')
+  fs.mkdirSync(adminDir, { recursive: true })
   fs.mkdirSync(path.join(wtPath, 'out'), { recursive: true })
   fs.writeFileSync(path.join(wtPath, 'out', 'r.json'), '{}')
   fs.mkdirSync(path.join(home, 'workspaces', 'p', 'me'), { recursive: true })
   const me = path.join(home, 'workspaces', 'p', 'me')
   const recordDir = path.join(paths.stateDir, REVIEW_RECORD_DIR)
-  if (opts.record !== false) writeReviewRecord(recordDir, { worktreePath: wtPath, repo: 'ocuio', pr: '1', head: TIP, outDir: '/out', gitDir: '/g/review-1', marker: 'a1'.repeat(16) }, NOW.getTime() - (opts.recordedHoursAgo ?? 40) * HOUR)
+  if (opts.record !== false) writeReviewRecord(recordDir, { worktreePath: wtPath, repo: 'ocuio', pr: '1', head: TIP, outDir: '/out', gitDir: adminDir, marker: 'a1'.repeat(16) }, NOW.getTime() - (opts.recordedHoursAgo ?? 40) * HOUR)
   const calls: string[][] = []
   const errors: unknown[] = []
   const row = (p: string, name: string, branch: string) => ({ worktreeId: `r::${p}`, path: p, repo: p === wtPath ? 'ocuio' : 'p', displayName: name, branch, workspaceKind: 'git', isArchived: false, isMainWorktree: false, agents: [] })
@@ -47,7 +49,7 @@ function setup(opts: { record?: boolean; quietHours?: () => number; recordedHour
     home,
     realPath: (p) => p,
     gitView: async (_g, p) => (p === wtPath && opts.unreadable ? { error: 'permission denied' } as any : p === wtPath
-      ? { tip: TIP, branch: '', base: 'main', dirty: 0, untracked: fs.existsSync(path.join(wtPath, 'out')) ? 1 : 0, mergedIntoBase: false, aheadOfBase: 2, mainCheckout: false, liveBaseTip: 'b'.repeat(40), baseRefTip: 'b'.repeat(40), ignoredEntries: [], hasOwnWork: false, headOnOrigin: true, gitDir: '/g/review-1', marker: 'a1'.repeat(16), unpreservedWork: false, untrackedEntries: fs.existsSync(path.join(wtPath, 'out')) ? ['out/'] : [], lastChangeMs: NOW.getTime() - 30 * HOUR, moveProblem: null }
+      ? { tip: TIP, branch: '', base: 'main', dirty: 0, untracked: fs.existsSync(path.join(wtPath, 'out')) ? 1 : 0, mergedIntoBase: false, aheadOfBase: 2, mainCheckout: false, liveBaseTip: 'b'.repeat(40), baseRefTip: 'b'.repeat(40), ignoredEntries: [], hasOwnWork: false, headOnOrigin: true, gitDir: adminDir, marker: 'a1'.repeat(16), unpreservedWork: false, untrackedEntries: fs.existsSync(path.join(wtPath, 'out')) ? ['out/'] : [], lastChangeMs: NOW.getTime() - 30 * HOUR, moveProblem: null }
       : { tip: 'd'.repeat(40), branch: 'me', base: 'main', dirty: 0, untracked: 0, mergedIntoBase: false, aheadOfBase: 1, mainCheckout: false, liveBaseTip: 'b'.repeat(40), baseRefTip: 'b'.repeat(40), ignoredEntries: [], hasOwnWork: true }),
     now: () => NOW,
     ...(opts.quietHours ? { quietHours: opts.quietHours } : {}),

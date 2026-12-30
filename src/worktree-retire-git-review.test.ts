@@ -240,6 +240,22 @@ describe('readGitView of a detached review worktree', () => {
     }
   })
 
+  it('counts a commit that only a pseudoref of the worktree names, ORIG_HEAD for one', async () => {
+    const fresh = wt('d-fresh')
+    const tip = tipOf('d-fresh')
+    const made = g(fresh, 'commit-tree', g(fresh, 'rev-parse', 'HEAD^{tree}'), '-p', tip, '-m', 'only in ORIG_HEAD')
+    const file = path.join(g(fresh, 'rev-parse', '--absolute-git-dir'), 'ORIG_HEAD')
+    fs.writeFileSync(file, `${made}\n`)
+    try {
+      assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), true)
+      fs.writeFileSync(file, 'not a hash\n')
+      assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), null, 'a pseudoref that cannot be read is no answer')
+    } finally {
+      fs.rmSync(file)
+    }
+    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
+  })
+
   it('reads no marker from a link', async () => {
     if (process.platform === 'win32') return
     const fresh = wt('d-fresh')

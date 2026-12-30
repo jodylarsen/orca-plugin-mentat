@@ -14,7 +14,7 @@ const record = (over: Partial<ReviewRecord> = {}): ReviewRecord => ({ purpose: '
 
 interface Calls { undone: number; order: string[]; cli: string[][]; backlog: string[]; moves: Array<{ root: string; entries: readonly string[] }>; removed: string[] }
 
-function deps(over: { view?: Partial<GitView>; records?: Map<string, ReviewRecord>; move?: 'ok' | 'fail' | 'none'; undo?: 'ok' | 'stuck'; viewAfter?: () => Partial<GitView> } = {}): { d: RetireDeps; calls: Calls } {
+function deps(over: { view?: Partial<GitView>; records?: Map<string, ReviewRecord>; move?: 'ok' | 'fail' | 'none' | 'strand'; undo?: 'ok' | 'stuck'; viewAfter?: () => Partial<GitView> } = {}): { d: RetireDeps; calls: Calls } {
   const calls: Calls = { undone: 0, order: [], cli: [], backlog: [], moves: [], removed: [] }
   let reads = 0
   let moved = false
@@ -44,6 +44,7 @@ function deps(over: { view?: Partial<GitView>; records?: Map<string, ReviewRecor
     readReviewRecords: () => over.records ?? new Map([[REV.path, record()]]),
     ...(over.move === 'none' ? {} : { moveOut: (m) => {
       if (over.move === 'fail') throw new Error('a link is in the way')
+      if (over.move === 'strand') throw Object.assign(new Error('stopped (EACCES); these could not be put back and are in /q/stranded: notes.md'), { strandedIn: '/q/stranded' })
       calls.moves.push({ root: m.root, entries: m.entries })
       calls.order.push('move')
       moved = true
@@ -148,29 +149,40 @@ describe('retiring a review worktree', () => {
     assert.equal(rms(calls).length, 0)
   })
 
-  it('says where the files are when the removal fails after they were moved', async () => {
+  it('leaves the files in the queue when the removal call fails, since Orca may still be removing, and names them', async () => {
     const { d, calls } = deps()
     const cli = d.cli
     d.cli = async (args) => {
-      if (args[0] === 'worktree' && args[1] === 'rm') throw new Error('refused by Orca')
+      if (args[0] === 'worktree' && args[1] === 'rm') throw new Error('timed out')
       return cli(args)
     }
     const out = await apply(d)
-    assert.match(out.applied[0].error ?? '', /refused by Orca.*put back/)
-    assert.equal(calls.undone, 1)
+    assert.match(out.applied[0].error ?? '', /timed out.*moved to \/q\/ocuio-review-1 and stay there/)
+    assert.equal(calls.undone, 0, 'nothing is put back into a folder that may be going')
+    assert.match(calls.backlog[0], /NOT CONFIRMED .*\/q\/ocuio-review-1/)
     assert.equal(calls.removed.length, 0)
   })
 
-  it('names the queue folder and writes a backlog line when its files cannot be put back', async () => {
-    const { d, calls } = deps({ undo: 'stuck' })
-    const cli = d.cli
-    d.cli = async (args) => {
-      if (args[0] === 'worktree' && args[1] === 'rm') throw new Error('refused by Orca')
-      return cli(args)
+  it('names the queue folder and writes a backlog line when its files cannot be put back after a refused re-read', async () => {
+    let late = false
+    const { d, calls } = deps({ undo: 'stuck', viewAfter: () => (late ? { untrackedEntries: ['late.txt'], untracked: 1 } : {}) })
+    const inner = d.moveOut!
+    d.moveOut = (m) => {
+      const r = inner(m)
+      late = true
+      return r
     }
-    const out = await apply(d)
-    assert.match(out.applied[0].error ?? '', /refused by Orca.*moved to \/q\/ocuio-review-1; notes.md could not be put back/)
+    const seen = await dry(d)
+    const out = await runRetirement(d, checkRequest({ ...base, apply: true, planHash: seen.planHash }))
+    assert.match(out.applied[0].error ?? '', /moved to \/q\/ocuio-review-1; notes.md could not be put back/)
     assert.match(calls.backlog[0], /NOT RETIRED .*moved to \/q\/ocuio-review-1/)
+  })
+
+  it('writes a backlog line when a move fails halfway and part of it cannot be put back', async () => {
+    const { d, calls } = deps({ move: 'strand' })
+    const out = await apply(d)
+    assert.match(out.applied[0].error ?? '', /could not be put back/)
+    assert.match(calls.backlog[0], /NOT RETIRED .*some of its files are in \/q\/stranded/)
   })
 
   it('is kept when it has no record, and retired when the request names it', async () => {

@@ -49,8 +49,8 @@ describe('a detached review worktree', () => {
 
   it('keeps a worktree whose reflog holds work that nothing else keeps, or where that is unknown', () => {
     assert.ok(codes(facts({}, git({ unpreservedWork: true }))).includes('unpreserved-work'))
-    assert.ok(codes(facts({}, git({ unpreservedWork: null }))).includes('unpreserved-work'))
-    assert.ok(codes(facts({}, git({ unpreservedWork: undefined }))).includes('unpreserved-work'))
+    assert.ok(codes(facts({}, git({ unpreservedWork: null }))).includes('unpreserved-unknown'))
+    assert.ok(codes(facts({}, git({ unpreservedWork: undefined }))).includes('unpreserved-unknown'))
   })
 
   it('does not trust a record whose head is not the worktree\'s HEAD', () => {
@@ -87,8 +87,8 @@ describe('a detached review worktree', () => {
   it('waits for the quiet time, counted from the later of the last change and the record', () => {
     assert.ok(codes(facts({}, git({ lastChangeMs: NOW - 2 * HOUR }))).includes('not-quiet'))
     assert.ok(codes(facts({}, git(), record({ recordedAtMs: NOW - 2 * HOUR }))).includes('not-quiet'))
-    assert.ok(codes(facts({}, git({ lastChangeMs: null }))).includes('not-quiet'))
-    assert.ok(codes(facts({ nowMs: undefined })).includes('not-quiet'))
+    assert.ok(codes(facts({}, git({ lastChangeMs: null }))).includes('quiet-unknown'))
+    assert.ok(codes(facts({ nowMs: undefined })).includes('quiet-unknown'))
     assert.equal(judgeWorktree(facts({ quietMs: 1 * HOUR }, git({ lastChangeMs: NOW - 2 * HOUR })), wt()).verdict, 'retire')
     assert.equal(judgeWorktree(facts({ quietMs: 24 * HOUR }, git({ lastChangeMs: NOW - 24 * HOUR })), wt()).verdict, 'retire')
   })

@@ -60,7 +60,7 @@ export interface RetireDeps {
   /** How long a review worktree must be unchanged. Default: `DEFAULT_QUIET_MS`. */
   quietMs?: number
   /** Moves a review worktree's untracked and ignored files into the review queue; throws, with nothing overwritten, on any doubt. Without it such a worktree is not removed. */
-  moveOut?: (move: { root: string; repo: string; name: string; entries: readonly string[]; note: string }) => { queueDir: string; moved: number; undo: () => { ok: boolean; detail: string } }
+  moveOut?: (move: { root: string; repo: string; name: string; entries: readonly string[]; note: string; adminDir: string }) => { queueDir: string; moved: number; undo: () => { ok: boolean; detail: string } }
   /** Where review worktrees' files are moved to (the real path when it exists). Without it no review worktree is retired. */
   queueRoot?: string
   /** Drops the record of a worktree that is gone. A failure is only a warning. */
@@ -285,8 +285,10 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
     if (last.verdict.moveEntries.length > 0) {
       if (deps.moveOut === undefined) return { worktree: label, ok: false, closed, error: 'not removed: there is nowhere to move its files to' }
       try {
-        moved = deps.moveOut({ root: last.row.path, repo: last.row.repo, name: last.row.name, entries: last.verdict.moveEntries, note: `moved out of ${last.row.path} by mentat.retireWorktrees at ${deps.now().toISOString()}` })
+        moved = deps.moveOut({ root: last.row.path, repo: last.row.repo, name: last.row.name, entries: last.verdict.moveEntries, adminDir: last.view?.gitDir ?? '', note: `moved out of ${last.row.path} by mentat.retireWorktrees at ${deps.now().toISOString()}` })
       } catch (err: unknown) {
+        const stranded = err instanceof Error ? (err as Error & { strandedIn?: string }).strandedIn : undefined
+        if (stranded !== undefined) backlogNote(deps, `- ${deps.now().toISOString().slice(0, 16)}Z worktree-retire: NOT RETIRED ${label}; some of its files are in ${stranded}: ${err instanceof Error ? err.message : String(err)}`)
         return { worktree: label, ok: false, closed, error: `not removed: ${err instanceof Error ? err.message : String(err)}` }
       }
     }
@@ -297,7 +299,11 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
     try {
       await deps.cli(rmCommand(last.row))
     } catch (err: unknown) {
-      return { worktree: label, ok: false, closed, error: `${err instanceof Error ? err.message : String(err)}${putBackNote(deps, label, moved)}` }
+      // A failed call is not a refusal: Orca may still be removing the worktree (a timeout, a lost connection), so the files stay in the
+      // queue, where nothing can take them, and are named.
+      const where = moved ? `; its files were moved to ${moved.queueDir} and stay there, since the removal may still go on` : ''
+      if (moved) backlogNote(deps, `- ${deps.now().toISOString().slice(0, 16)}Z worktree-retire: NOT CONFIRMED ${label}; the removal failed (${err instanceof Error ? err.message : String(err)}) and its files are in ${moved.queueDir}`)
+      return { worktree: label, ok: false, closed, error: `${err instanceof Error ? err.message : String(err)}${where}` }
     }
     const warnings: string[] = []
     try {
@@ -318,6 +324,15 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
   }
 }
 
+/** A line in the backlog that must not fail the run: the answer says it too. */
+function backlogNote(deps: RetireDeps, line: string): void {
+  try {
+    deps.appendBacklog(line)
+  } catch {
+    // the answer carries it as well
+  }
+}
+
 /** The worktree stays: its files go back. What cannot go back is named, in the answer and in the backlog. Never throws. */
 function putBackNote(deps: RetireDeps, label: string, moved: { queueDir: string; undo: () => { ok: boolean; detail: string } } | undefined): string {
   if (moved === undefined) return ''
@@ -328,11 +343,7 @@ function putBackNote(deps: RetireDeps, label: string, moved: { queueDir: string;
     result = { ok: false, detail: `putting them back failed: ${err instanceof Error ? err.message : String(err)}` }
   }
   if (result.ok) return ' (its files were moved out and have been put back)'
-  try {
-    deps.appendBacklog(`- ${deps.now().toISOString().slice(0, 16)}Z worktree-retire: NOT RETIRED ${label}; its files were moved to ${moved.queueDir} and ${result.detail}`)
-  } catch {
-    // the answer says it too
-  }
+  backlogNote(deps, `- ${deps.now().toISOString().slice(0, 16)}Z worktree-retire: NOT RETIRED ${label}; its files were moved to ${moved.queueDir} and ${result.detail}`)
   return ` (its files were moved to ${moved.queueDir}; ${result.detail})`
 }
 

@@ -146,19 +146,23 @@ function writeWhole(file: string, text: string): void {
  * that changes the worktree during the move: the plan is re-read after the move for new files, and Orca's own
  * removal refuses a worktree it cannot prove idle.
  */
-export function moveToQueue(options: { root: string; queueRoot: string; repo: string; name: string; entries: readonly string[]; note: string }): MoveResult {
+export function moveToQueue(options: { root: string; queueRoot: string; repo: string; name: string; entries: readonly string[]; note: string; adminDir: string }): MoveResult {
   const { root } = options
   const entries = outermost(options.entries)
   const problem = moveProblem(root, entries)
   if (problem !== null) throw new Error(`not moved: ${problem}`)
+  // The worktree's private git folder goes with it when Orca removes the worktree, so a queue there is as lost as one inside it.
+  if (options.adminDir === '') throw new Error('not moved: the git folder of the worktree is not known')
+  const realAdmin = fs.realpathSync.native(options.adminDir)
   // Where the queue really is, also when it is not made yet and a link lies on the way to it.
   const realRoot = fs.realpathSync.native(root)
   const queueRoot = resolveThroughExisting(options.queueRoot)
-  if (isInside(realRoot, queueRoot) || isInside(path.resolve(root), path.resolve(options.queueRoot))) throw new Error('not moved: the review queue lies inside the worktree')
+  if (isInside(realRoot, queueRoot) || isInside(realAdmin, queueRoot) || isInside(path.resolve(root), path.resolve(options.queueRoot))) throw new Error('not moved: the review queue lies inside the worktree')
   fs.mkdirSync(queueRoot, { recursive: true, mode: 0o700 })
   const rootStat = fs.lstatSync(queueRoot)
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('not moved: the review queue is not a plain folder')
-  if (isInside(realRoot, fs.realpathSync.native(queueRoot))) throw new Error('not moved: the review queue lies inside the worktree')
+  const madeAt = fs.realpathSync.native(queueRoot)
+  if (isInside(realRoot, madeAt) || isInside(realAdmin, madeAt)) throw new Error('not moved: the review queue lies inside the worktree')
   if (process.platform !== 'win32') {
     if (typeof process.getuid === 'function' && rootStat.uid !== process.getuid()) throw new Error('not moved: the review queue belongs to another user')
     if ((rootStat.mode & 0o077) !== 0) throw new Error('not moved: the review queue can be opened by other users')
@@ -175,7 +179,13 @@ export function moveToQueue(options: { root: string; queueRoot: string; repo: st
     const stuck: string[] = []
     for (const rel of [...done].reverse()) {
       try {
-        if (fs.existsSync(path.join(root, rel))) throw new Error('the place is taken')
+        // lstat: a dangling link in the place is an entry too, and a rename would replace it.
+        try {
+          fs.lstatSync(path.join(root, rel))
+          throw new Error('the place is taken')
+        } catch (err: any) {
+          if (err?.code !== 'ENOENT') throw err
+        }
         fs.renameSync(path.join(files, rel), path.join(root, rel))
         done.splice(done.indexOf(rel), 1)
       } catch {
@@ -230,7 +240,8 @@ export function moveToQueue(options: { root: string; queueRoot: string; repo: st
     write({ complete: true })
   } catch (err: any) {
     const back = putBack(String(err?.message ?? err))
-    throw new Error(back.ok ? `not moved, and put back: ${err?.message ?? err}` : `stopped (${err?.message ?? err}); ${back.detail}`)
+    if (back.ok) throw new Error(`not moved, and put back: ${err?.message ?? err}`)
+    throw Object.assign(new Error(`stopped (${err?.message ?? err}); ${back.detail}`), { strandedIn: queueDir })
   }
   return { queueDir, moved: done.length, undo: () => putBack('the removal of the worktree was refused') }
 }
