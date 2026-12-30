@@ -20,15 +20,28 @@ export type HandleResolution =
   | { kind: 'live'; handle: string }
   /** Found again under another handle; `by` says which mark matched. */
   | { kind: 'moved'; handle: string; by: 'session' | 'pane' | 'worktree-title' }
+  /** Identified, and listed, but not connected and writable now: it is not replaced by a weaker match. */
+  | { kind: 'unavailable'; handle: string }
   | { kind: 'ambiguous'; candidates: number }
   | { kind: 'gone' }
 
+/** What a pass keeps of the picked session: `target` is the handle as picked, `identity` the session as last seen live. */
+export interface StoredSupervisorIdentity {
+  target: string
+  identity: SessionIdentityRecord
+}
+
+export interface SupervisorIdentityStore {
+  read: () => StoredSupervisorIdentity | undefined
+  write: (value: StoredSupervisorIdentity) => void
+}
+
 const isRow = (value: unknown): value is Row => typeof value === 'object' && value !== null && !Array.isArray(value)
 const rowsOf = (list: readonly unknown[]): Row[] => list.filter(isRow)
-const isUsable = (t: Row): boolean => t.connected === true && t.writable === true && typeof t.handle === 'string' && t.handle !== ''
+const isUsable = (t: Row): boolean => t.connected === true && t.writable === true
 const paneOf = (t: Row): string => `${t.tabId}:${t.leafId}`
 
-/** The identity of a live terminal session, to keep; undefined while it has no agent row. */
+/** The identity of a live terminal session; the session ID is absent while it has no agent row. */
 export function identityOf(handle: string, agents: readonly unknown[], terminals: readonly unknown[]): SessionIdentityRecord {
   const terminal = rowsOf(terminals).find((t) => t.handle === handle)
   const agent = rowsOf(agents).find((a) => a.terminalHandle === handle)
@@ -43,23 +56,52 @@ export function identityOf(handle: string, agents: readonly unknown[], terminals
 
 /**
  * Where the recorded session is now. The handle itself first; then the session ID, the pane, and last the
- * worktree with the title. Each step answers only with exactly one session: two candidates are never
- * chosen between, and a step that finds none leaves the next one to try.
+ * worktree with the title. A step answers only with exactly one listed terminal: with two it stops as
+ * `ambiguous` and no weaker step may pick one of them, and with none the next step is tried. A terminal that a
+ * stronger mark identifies but that is not connected and writable is `unavailable`, never replaced by a
+ * lookalike. A terminal whose agent is another session than the recorded one is no candidate of the pane or
+ * title step. `taken`: handles with another role, which are never it.
  */
-export function resolveSessionHandle(record: SessionIdentityRecord, agents: readonly unknown[], terminals: readonly unknown[]): HandleResolution {
-  const usable = rowsOf(terminals).filter(isUsable)
-  if (usable.some((t) => t.handle === record.handle)) return { kind: 'live', handle: record.handle }
+export function resolveSessionHandle(record: SessionIdentityRecord, agents: readonly unknown[], terminals: readonly unknown[], taken: ReadonlySet<string> = new Set()): HandleResolution {
+  const listed = rowsOf(terminals).filter((t) => typeof t.handle === 'string' && t.handle !== '' && !taken.has(t.handle))
+  const own = listed.find((t) => t.handle === record.handle)
+  if (own) return isUsable(own) ? { kind: 'live', handle: record.handle } : { kind: 'unavailable', handle: record.handle }
+  const sessionOf = new Map(rowsOf(agents).map((a) => [String(a.terminalHandle ?? ''), String(a.orcaSessionId ?? '')]))
+  const isOther = (t: Row): boolean => Boolean(record.sessionId) && Boolean(sessionOf.get(String(t.handle))) && sessionOf.get(String(t.handle)) !== record.sessionId
   const steps: Array<['session' | 'pane' | 'worktree-title', Row[]]> = []
-  if (record.sessionId) {
-    const handles = new Set(rowsOf(agents).filter((a) => a.orcaSessionId === record.sessionId).map((a) => String(a.terminalHandle ?? '')))
-    steps.push(['session', usable.filter((t) => handles.has(String(t.handle)))])
-  }
-  if (record.paneKey) steps.push(['pane', usable.filter((t) => paneOf(t) === record.paneKey)])
-  if (record.worktreePath && record.title) steps.push(['worktree-title', usable.filter((t) => t.worktreePath === record.worktreePath && t.title === record.title)])
-  let ambiguous = 0
+  if (record.sessionId) steps.push(['session', listed.filter((t) => sessionOf.get(String(t.handle)) === record.sessionId)])
+  if (record.paneKey) steps.push(['pane', listed.filter((t) => paneOf(t) === record.paneKey && !isOther(t))])
+  if (record.worktreePath && record.title) steps.push(['worktree-title', listed.filter((t) => t.worktreePath === record.worktreePath && t.title === record.title && !isOther(t))])
   for (const [by, found] of steps) {
-    if (found.length === 1) return { kind: 'moved', handle: String(found[0].handle), by }
-    ambiguous = Math.max(ambiguous, found.length)
+    if (found.length > 1) return { kind: 'ambiguous', candidates: found.length }
+    if (found.length === 1) return isUsable(found[0]) ? { kind: 'moved', handle: String(found[0].handle), by } : { kind: 'unavailable', handle: String(found[0].handle) }
   }
-  return ambiguous > 1 ? { kind: 'ambiguous', candidates: ambiguous } : { kind: 'gone' }
+  return { kind: 'gone' }
+}
+
+export interface FollowedSession {
+  /** The terminal to send as; '' when none can be. */
+  handle: string
+  /** Why there is none, for the owner. */
+  why?: string
+}
+
+/**
+ * The picked session `target` as it is now, with the record of it kept up to date. The picked handle counts
+ * first while it is live; what is stored is not replaced by a match made by worktree and title alone, and a
+ * mark the listing lacks for a moment (a missing agent row) is kept from the earlier record.
+ */
+export function followSession(target: string, store: SupervisorIdentityStore | undefined, agents: readonly unknown[], terminals: readonly unknown[], taken: ReadonlySet<string> = new Set()): FollowedSession {
+  const stored = store?.read()
+  const bound = stored?.target === target ? stored.identity : undefined
+  const direct = resolveSessionHandle({ handle: target }, agents, terminals, taken)
+  const resolution = direct.kind === 'live' ? direct : resolveSessionHandle(bound ?? { handle: target }, agents, terminals, taken)
+  if (resolution.kind === 'ambiguous') return { handle: '', why: `${resolution.candidates} live sessions match the picked session ${target}, which Orca no longer lists under that handle` }
+  if (resolution.kind === 'gone') return { handle: '', why: `the picked session ${target} is not listed any more and nothing identifies it again` }
+  if (resolution.kind === 'unavailable') return { handle: '', why: `the picked session ${target} is listed as ${resolution.handle} but is not connected and writable` }
+  if (resolution.kind === 'moved' && resolution.by === 'worktree-title') return { handle: resolution.handle }
+  const seen = identityOf(resolution.handle, agents, terminals)
+  const merged = bound?.handle === seen.handle ? { ...bound, ...seen } : seen
+  if (stored?.target !== target || JSON.stringify(merged) !== JSON.stringify(stored.identity)) store?.write({ target, identity: merged })
+  return { handle: resolution.handle }
 }

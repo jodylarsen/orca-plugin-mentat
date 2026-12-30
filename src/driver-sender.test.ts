@@ -107,7 +107,7 @@ describe('without a session to send as', () => {
     world.noSender = NOBODY
     const first = await pass()
     const since = world.now - 2 * MINUTE
-    assert.match(first.view.noSender ?? '', new RegExp(`2 messages wait: .* 2 withheld since ${new Date(since).toISOString()}\\.$`))
+    assert.match(first.view.noSender ?? '', new RegExp(`2 messages wait: .* 2 delivery attempts withheld since ${new Date(since).toISOString()}\\.$`))
     for (let i = 0; i < 5; i++) await pass()
     assert.deepEqual([beat()?.noSender?.since, beat()?.noSender?.total], [since, 12])
     assert.equal(world.logged.length, 1)
@@ -117,6 +117,17 @@ describe('without a session to send as', () => {
     assert.equal((await pass()).sent, 2)
     assert.equal(beat()?.noSender, undefined)
     assert.equal(world.logged.length, 1)
+  })
+
+  it('a stored time that is no date does not stop the report', async () => {
+    const { world, pass, dir } = setup()
+    world.noSender = NOBODY
+    await pass()
+    const file = driverPaths(dir).heartbeatPath
+    const beat = JSON.parse(fs.readFileSync(file, 'utf8'))
+    beat.noSender.since = 1e20
+    fs.writeFileSync(file, JSON.stringify(beat))
+    assert.match((await pass()).view.noSender ?? '', /delivery attempts withheld since/)
   })
 
   it('observe mode says nothing about it but the held line', async () => {

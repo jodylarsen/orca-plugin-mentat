@@ -65,7 +65,7 @@ export function storedSender(value: unknown): SenderHealth | undefined {
   const stretch = storedStretch(value)
   if (!stretch) return undefined
   const { since, total } = value as Record<string, unknown>
-  return { held: 0, ...stretch, ...(typeof since === 'number' && Number.isFinite(since) ? { since } : {}), ...(isCount(total) ? { total } : {}) }
+  return { held: 0, ...stretch, ...(typeof since === 'number' && Number.isFinite(new Date(since).getTime()) ? { since } : {}), ...(isCount(total) ? { total } : {}) }
 }
 
 /** The stretch after a pass in `act` mode. `problem`: why there is no sender, or null; `held`: the messages that waited for one; `now`: the pass's time. */
@@ -76,7 +76,7 @@ export function trackSender(stored: unknown, { problem, held, now }: { problem: 
   const { stretch, isDue } = onePassMore(before)
   const since = before?.since ?? now
   const total = (before?.total ?? 0) + held
-  const text = `${held === 1 ? '1 message waits' : `${held} messages wait`}: ${problem}. ${total} withheld since ${new Date(since).toISOString()}.`
+  const text = `${held === 1 ? '1 message waits' : `${held} messages wait`}: ${problem}. ${total} delivery attempts withheld since ${new Date(since).toISOString()}.`
   const health = { held, ...stretch, since, total, text }
   return {
     health,

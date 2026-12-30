@@ -184,18 +184,20 @@ describe('a restart that gives the picked session another handle', () => {
     assert.deepEqual([watch.sender(), world.sent.map((n) => n.identity.sessionId), res.view.noSender], ['term_after_restart', ['s1'], undefined])
   })
 
-  it('with the session ID changed too, finds it by worktree and title when exactly one session has both', async () => {
+  it('another session with the same worktree and title is never adopted', async () => {
     const { world, watch, pass } = setup(PICK, null, [there('sup', { title: 'Supervisor' }), DIRTY])
     await pass()
-    world.sessions.splice(world.sessions.findIndex((s) => s.id === 'sup'), 1, there('sup2', { title: 'Supervisor', handle: 'term_new' }))
+    world.sessions.splice(world.sessions.findIndex((s) => s.id === 'sup'), 1, there('other', { title: 'Supervisor', handle: 'term_new' }))
     await pass()
-    assert.equal(watch.sender(), 'term_new')
+    assert.equal(watch.sender(), '')
   })
 
   it('with two matches does not guess: no sender, a fault that says why', async () => {
     const { world, watch, pass } = setup(PICK, null, [there('sup', { title: 'Supervisor' }), DIRTY])
     await pass()
-    world.sessions.splice(world.sessions.findIndex((s) => s.id === 'sup'), 1, there('a', { title: 'Supervisor', handle: 'term_a' }), there('b', { title: 'Supervisor', handle: 'term_b' }))
+    world.sessions.splice(world.sessions.findIndex((s) => s.id === 'sup'), 1)
+    const bare = (handle: string, leafId: string) => ({ handle, tabId: 'x', leafId, title: 'Supervisor', worktreePath: '/work/mentat', connected: true, writable: true })
+    world.extraTerminals.push(bare('term_a', 'a'), bare('term_b', 'b'))
     world.add(NEW('s1'))
     const res = await pass()
     assert.equal(watch.sender(), '')

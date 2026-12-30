@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { identityOf, resolveSessionHandle } from './supervisor-handle'
+import { followSession, identityOf, resolveSessionHandle, type StoredSupervisorIdentity } from './supervisor-handle'
 
 const term = (handle: string, over: Record<string, unknown> = {}) => ({ handle, tabId: 't1', leafId: 'l1', worktreePath: '/w/sup', title: 'sup', connected: true, writable: true, ...over })
 const agent = (handle: string, id = 'sess-1') => ({ orcaSessionId: id, terminalHandle: handle })
@@ -16,6 +16,42 @@ describe('resolveSessionHandle', () => {
     assert.deepEqual(resolveSessionHandle(KEPT, [], [term('term_new', { tabId: 'x' })]), { kind: 'moved', handle: 'term_new', by: 'worktree-title' }))
   it('two matches are not chosen between', () =>
     assert.deepEqual(resolveSessionHandle({ handle: 'term_old', worktreePath: '/w/sup', title: 'sup' }, [], [term('a', { tabId: 'x' }), term('b', { tabId: 'y' })]), { kind: 'ambiguous', candidates: 2 }))
-  it('a disconnected terminal is no match', () => assert.deepEqual(resolveSessionHandle(KEPT, [agent('n')], [term('n', { connected: false })]), { kind: 'gone' }))
+  it('a disconnected terminal that a mark identifies is unavailable, not replaced', () =>
+    assert.deepEqual(resolveSessionHandle(KEPT, [agent('n')], [term('n', { connected: false })]), { kind: 'unavailable', handle: 'n' }))
   it('none is gone', () => assert.deepEqual(resolveSessionHandle(KEPT, [], []), { kind: 'gone' }))
+  it('an ambiguous stronger step is not overridden by a weaker unique one', () =>
+    assert.deepEqual(resolveSessionHandle(KEPT, [agent('a'), agent('b')], [term('a', { tabId: 'x' }), term('b', { tabId: 'y' }), term('c')]), { kind: 'ambiguous', candidates: 2 }))
+  it('a terminal with another role is never a candidate', () => assert.deepEqual(resolveSessionHandle(KEPT, [], [term('q')], new Set(['q'])), { kind: 'gone' }))
+  it('a lookalike of another session is no candidate of the title step', () =>
+    assert.deepEqual(resolveSessionHandle(KEPT, [agent('w', 'other')], [term('w', { tabId: 'x' })]), { kind: 'gone' }))
+})
+
+describe('followSession', () => {
+  const memory = () => {
+    const box: { value?: StoredSupervisorIdentity; writes: number } = { writes: 0 }
+    return { box, store: { read: () => box.value, write: (v: StoredSupervisorIdentity) => { box.value = v; box.writes++ } } }
+  }
+  it('keeps the session ID through a pass that lacks its agent row, and survives the target being re-picked', () => {
+    const { box, store } = memory()
+    followSession('t1', store, [agent('t1')], [term('t1')])
+    followSession('t1', store, [], [term('t1')])
+    assert.equal(box.value?.identity.sessionId, 'sess-1')
+    assert.equal(followSession('t1', store, [agent('t2')], [term('t2', { tabId: 'x' })]).handle, 't2')
+    followSession('t2', store, [agent('t2')], [term('t2', { tabId: 'x' })])
+    assert.equal(box.value?.target, 't2')
+    assert.equal(followSession('t2', store, [agent('t3')], [term('t3', { tabId: 'z' })]).handle, 't3')
+  })
+  it('does not store a match made by worktree and title alone', () => {
+    const { box, store } = memory()
+    followSession('t1', store, [agent('t1')], [term('t1')])
+    const w = box.writes
+    assert.equal(followSession('t1', store, [agent('w', 'other')], [term('w', { tabId: 'x' })]).handle, '')
+    assert.equal(followSession('t1', store, [], [term('w', { tabId: 'x' }), ]).handle, 'w')
+    assert.equal(box.writes, w)
+  })
+  it('says why there is none', () => {
+    const { store } = memory()
+    assert.match(followSession('t1', store, [], []).why ?? '', /not listed any more/)
+    assert.match(followSession('t1', store, [], [term('t1', { connected: false })]).why ?? '', /not connected and writable/)
+  })
 })

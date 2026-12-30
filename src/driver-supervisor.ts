@@ -7,7 +7,7 @@ import { agentWorktree, readList, terminalOf, type SessionLists } from './driver
 import { canonicalPath } from './driver-place'
 import { MENTAT_WORKTREE_NAME, findMentatWorktree, findTargetProject, parseSupervisorTarget, pickWorktreeSession } from './supervisor-target'
 import { TERMINAL_LIST_LIMIT, type CliRunner } from './supervisor-state'
-import { identityOf, resolveSessionHandle, type SessionIdentityRecord } from './supervisor-handle'
+import { followSession, type SupervisorIdentityStore } from './supervisor-handle'
 
 type Row = Record<string, unknown>
 
@@ -23,17 +23,6 @@ export interface SupervisorQuery {
   cli: CliRunner
   /** What is kept of the picked session, for finding it again after a restart gave it another handle. */
   identity?: SupervisorIdentityStore
-}
-
-/** The record of a picked `session:<handle>` target: `target` is the handle as picked, `identity` the session as last seen live. */
-export interface StoredSupervisorIdentity {
-  target: string
-  identity: SessionIdentityRecord
-}
-
-export interface SupervisorIdentityStore {
-  read: () => StoredSupervisorIdentity | undefined
-  write: (value: StoredSupervisorIdentity) => void
 }
 
 export interface SupervisorFound {
@@ -105,28 +94,17 @@ async function ofProject(key: string, query: SupervisorQuery, lists: SessionList
   return inWorktree(worktree, query, lists, taken) ?? { problem: `several sessions run in the "${MENTAT_WORKTREE_NAME}" worktree of the picked project ${JSON.stringify(key)}` }
 }
 
-/**
- * The picked session, followed across a restart that gave it another handle: by what Orca keeps of it (its
- * session ID, its pane), else by worktree and title when exactly one live session has both. Never one of two.
- */
-function ofSession(handle: string, query: SupervisorQuery, lists: SessionLists): SupervisorFound {
-  const stored = query.identity?.read()
-  const record = stored?.target === handle ? stored.identity : { handle }
-  const resolution = resolveSessionHandle(record, lists.agents, lists.terminals)
-  if (resolution.kind === 'ambiguous') {
-    return { ...byHandles([handle], [], lists, ''), why: `${resolution.candidates} live sessions match the picked session ${handle}, which Orca no longer lists under that handle` }
-  }
-  if (resolution.kind === 'gone') return { ...byHandles([handle], [], lists, ''), why: `the picked session ${handle} is not listed any more and nothing identifies it again` }
-  const seen = identityOf(resolution.handle, lists.agents, lists.terminals)
-  if (JSON.stringify(seen) !== JSON.stringify(stored?.identity)) query.identity?.write({ target: handle, identity: seen })
-  return byHandles([resolution.handle, handle], [], lists, resolution.handle)
+/** The picked session, followed across a restart (`followSession`); no sender, with the reason, when it cannot be told from others. */
+function ofSession(handle: string, query: SupervisorQuery, lists: SessionLists, taken: ReadonlySet<string>): SupervisorFound {
+  const followed = followSession(handle, query.identity, lists.agents, lists.terminals, taken)
+  return { ...byHandles([followed.handle || handle], [], lists, followed.handle), ...(followed.why ? { why: followed.why } : {}) }
 }
 
 /** The supervisor among the sessions of `lists`, a complete listing. `taken`: handles with another role, which are never it. */
 export async function findSupervisor(query: SupervisorQuery, lists: SessionLists, taken: ReadonlySet<string>): Promise<SupervisorFound | SupervisorUnknown> {
   const target = parseSupervisorTarget(query.target)
   if (target.kind === 'project') return ofProject(target.project, query, lists, taken)
-  if (target.kind === 'session') return ofSession(target.handle, query, lists)
+  if (target.kind === 'session') return ofSession(target.handle, query, lists, taken)
   if (query.resolved === null) return { problem: 'Mentat has not looked for it yet' }
   return byHandles([query.resolved, query.configured], [query.home], lists, query.resolved)
 }
