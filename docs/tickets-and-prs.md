@@ -1,0 +1,116 @@
+# Tickets and pull requests from an agent session
+
+Four tools of the `mentat` MCP server do the mechanical part of the `to-tickets` and `pr` skills. The agent
+writes the words; code checks, orders, builds, decides and publishes. The tools are listed only inside an
+Orca session, under the same condition as the task tools (`inOrca`, [tasks.md](tasks.md)).
+
+Status (2026-12-30): built and tested in this repository. **Nothing here has been run against a real GitHub
+repository**; see the last section.
+
+## The tools
+
+| Tool | What it does | Reaches outside |
+|---|---|---|
+| `tickets_check` | Checks a breakdown and returns the publishing order, or every problem. | Nothing |
+| `tickets_publish` | Checks the same way, then writes ticket files (`target: "files"`) or makes GitHub issues (`target: "github"`). | The work tree; `gh` for `github` |
+| `pr_body` | Builds the body of a pull request for the checked-out commit from the agent's prose and facts read by code, and keeps it in the state folder. | Nothing |
+| `pr_open` | Opens a pull request on github.com with the body `pr_body` built last for this commit. | `gh` |
+
+None of them commits, pushes, merges, closes or edits anything that exists. All work in the session's own
+work tree as the server finds it (`scopeFor`): an agent that works in another work tree than its session's
+cannot use them there.
+
+### `tickets_check`
+
+`checkTickets` (`src/ticket-graph.ts`, pure) refuses and never repairs: keys used twice, blockers that do not
+exist, a ticket that blocks itself, circles (it names the tickets of one), a missing title, text or acceptance
+criterion, control characters and sizes over the limits. The order is blockers first and otherwise as given.
+
+### `tickets_publish`
+
+- **Files.** One file per ticket in `.scratch/<slug>/issues/`, all or none: they are written into a draft folder
+  that is renamed. A folder that exists is never written over, and no part of the way there may be a link.
+- **GitHub.** Only when `origin` is on github.com. Any other forge is refused by its host name.
+  1. Everything that can be refused is refused before the first issue: the graph, a secret in any ticket, the size,
+     a repository that takes no issues, is archived or has another name now.
+  2. Each issue is made with `gh issue create`, the body in a private temporary file. "Blocked by" names the
+     numbers of issues that exist by then. The body ends with an invisible marker of this breakdown and ticket.
+  3. `.scratch/<slug>/published.json` gets the entry `unknown` before the call and `created` with the number after
+     it. When a call ends without a usable answer, the newest 100 issues are searched for the marker. Not found
+     proves nothing, so the entry stays `unknown`, the tool stops and says so, and never repeats the call.
+  4. GitHub's own blocked-by edges are set through `gh api` where the endpoint answers. Where it answers 404, 410
+     or, for the write, 403, the section in the body stands alone. The section is always written, so a failed edge
+     loses nothing.
+  5. A call makes no further issue after 25 seconds and answers `incomplete`; the next call with the same arguments
+     goes on. One call at a time publishes a slug (`publish.lock`).
+
+  A record that cannot be read, that names another repository, or a ticket whose text changed is refused. The
+  protection against duplicates is that file: whoever deletes it, or publishes the same breakdown from another work
+  tree, gets new issues.
+
+### `pr_body`
+
+The agent gives `summary`, `evidence`, `criteria`, `decisions` and `mergeDanger`. `src/pr-body.ts` (pure) refuses a
+missing required section, a summary without a visual, and prose that could end, hide or imitate a section (a heading
+of level 1 or 2, an open code block, an HTML comment). Code reads the rest:
+
+- the changed files from the merge base with `origin/<base>` to `HEAD`, by the read-only git of the review tool;
+- the tasks of this work key from the task store, shown as the session's own record;
+- the review verdict from the run folders of `review_work` (`src/review-of-head.ts`). The newest finished review of
+  exactly this commit decides, and it must be measured from the same merge base. Everything else is "review owed" with
+  the reason. A verdict cannot be given as an argument.
+
+The body is kept in `<state folder>/pr-bodies/` for 30 days, readable by the owner only, with its sha256.
+
+### `pr_open`
+
+It refuses unless all of this holds: `origin` is on github.com; the checked-out commit has a clean verdict now; the
+last body was built for this commit, branch and base and names that same review; and the branch on GitHub is at
+this commit. A pull request that is open for the branch and base already is returned, not changed. A call that ended
+without an answer is settled from GitHub's list of open pull requests.
+
+Forgejo is refused on purpose: opening a pull request there needs an identity check and the cap on open pull
+requests, which are not part of this tool. `pr_body` works for any `origin`.
+
+## How `gh` is run
+
+`src/github-cli.ts`: an argument list and no shell, from the temp folder, 30 seconds and 8 MiB at most, found on
+absolute folders of `PATH` outside the work tree only. Variables that point `gh` at another repository or host, or
+make it print its traffic, are dropped. Mentat reads no token for it: `gh` uses the owner's sign-in, so issues and pull
+requests are made **as the account `gh` is signed in with**. An agent tool that passes no environment to its MCP
+servers (Codex) does not pass `GH_TOKEN` either; there, only a stored sign-in can work.
+
+Text on its way out loses terminal codes and the home folder's path. Text with what looks like a secret, or with the
+configured forge token, is refused and the match is never shown. The rules know the shapes in `scanForSecrets`
+(`src/pr-review.ts`) and no others.
+
+## Which steps are an LLM's, and why
+
+| Step | Who | Why |
+|---|---|---|
+| Slicing work into tickets, their titles, texts and criteria | LLM | It is reading a plan and judging what can be delivered alone; no rule over data gives it. |
+| Which ticket gates which | LLM | It depends on what the tickets mean. Whether the edges make a usable graph is code. |
+| The visual, the decisions with their reasons, the door and the blast radius | LLM | Prose and judgement for a reviewer. Code checks shape and size. |
+| Which output shows a criterion passing | LLM | It ran the checks. The output is shown as given: code does not run them again, so it is a claim. |
+| Order, numbers, texts around the words, files, issues, edges, no duplicates | Code | |
+| Changed files, tasks, review verdict, whether a pull request may be opened, opening it | Code | |
+
+No output of the LLM is taken for a fact about the review, the commit or what has been published.
+
+## What is verified and what is not
+
+Tested in this repository: the graph, the texts, the folder and its lock, every refusal above, the record after
+calls that fail, time out or reach nobody, the body and its sections, and the conditions of `pr_open`, with real git
+in temporary repositories and a fake GitHub. One test runs the server's entry with Node and a stub in place of `gh`.
+
+**Not verified:**
+
+1. Every call to GitHub. The arguments follow `gh issue create --help` of gh 2.106.0, the manual page of `gh pr create`
+   and GitHub's REST reference for issue dependencies, read on 2026-12-30. No issue and no pull request was made
+   with these tools, in any repository.
+2. That GitHub lists an issue soon enough for the search after a call without an answer. When it does not, the tool
+   stops with `unknown`, as designed.
+3. GitHub's limits on how fast issues may be made. A refusal for that reason is treated like any failed call.
+4. `gh`'s stored sign-in inside each agent tool's MCP process (a keyring may need variables Codex does not pass).
+5. Windows and macOS: no run there. The tests with a stub `gh` are skipped on Windows.
+6. A real agent following the two skills with these tools.

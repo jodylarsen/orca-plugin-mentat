@@ -13,6 +13,9 @@ at the end. Research was done on 2026-12-30 against
 Claude Code (docs.claude.com pages named below), Codex 0.180.0 (source and a local run) and Antigravity
 `agy` 1.6.5 (docs and its own transcripts).
 
+The same server also has tools for tickets and pull requests, offered under the same condition:
+[tickets-and-prs.md](tickets-and-prs.md).
+
 ## What is replaced, and what is not
 
 Only tools that keep a **task list** are replaced. Tools that control processes or sessions stay: a task
