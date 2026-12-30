@@ -1665,7 +1665,7 @@ describe('the command guard hook as Claude Code runs it', () => {
       ],
       'not-read'
     )
-    expectAll(['case $x in a) echo hi;; esac', 'echo "unfinished', 'echo `echo \\\\n`', 'case a in a) cat .gitignore; ls git-hooks; echo confirm;; esac', './scripts/*.sh --verbose', 'echo "$x" && git status && echo `date`'], null)
+    expectAll(['case $x in a) echo hi;; esac', 'echo "unfinished', 'echo `echo \\\\n`', 'case a in a) cat .gitignore; echo confirm;; esac', './scripts/*.sh --verbose', 'echo "$x" && git status && echo `date`'], null)
   })
   it('refuses what went on, or broke another rule, before git and rm commands had to be written in literal words', () => {
     // These were refused by the rule of what they hold, or went on.
@@ -1683,5 +1683,36 @@ describe('the command guard hook as Claude Code runs it', () => {
     // A message is one only where the command takes one, and only as the value of its option.
     expectAll(['git commit -m -m "$X"', 'git commit --author -m "$X"', 'git rebase -m "$X"', 'git am -m "$X"', 'git checkout -m "$X"', 'git commit -m x -- "$FILE"', 'git "$SUB" -m "$X"', 'git --file="$X" commit -m x', 'git -C "$dir" commit -m "$X"'], 'not-read')
     expectAll(['git merge -m "$MSG" topic', 'git merge -F "$FILE" topic', 'git commit -m "$A" -m "$B"', 'git -C /work/tree commit -m "$MSG"', 'find . -name x.tmp -exec rm {} +'], null)
+  })
+  it('refuses a setting that changes what git runs: an alias or an included file', () => {
+    expectAll(
+      [
+        "git -c alias.p='push --force' p",
+        "git -c alias.x='!rm -rf /tmp/x' x",
+        'git -c include.path=/tmp/c commit -m x',
+        'git -c includeIf.gitdir:/x.path=/tmp/c status',
+        'git -c ALIAS.p=status p',
+        'git --config-env alias.p=VAR p',
+        'git --config-env=include.path=VAR status',
+        "git config alias.p 'push --force'",
+        'git config --global alias.co checkout',
+        'git config set alias.co checkout',
+        'git config include.path /tmp/c',
+        'git config --add includeIf.gitdir:/x.path /tmp/c',
+        'git-config alias.co checkout'
+      ],
+      'hooks-override'
+    )
+    assert.match(rules.judgeCommand('git -c alias.p=status p', PLACE)?.reason ?? '', /alias/)
+    expectAll(['git config --get alias.x', 'git config alias.x', 'git config -l', 'git config --unset alias.x', 'git config get include.path', 'git -c aliases.x=y status', 'git -c branch.alias.remote=origin status', 'git -c user.name=alias.x status', 'git config user.name include.path'], null)
+  })
+
+  it('judges a dashed git program as git with that subcommand', () => {
+    expectAll(['/usr/lib/git-core/git-push --force', 'git-push -f origin main', 'Git-Push.EXE --force', 'sudo git-push origin +main', 'case a in a) git-push --force;; esac'], 'force-push')
+    expectAll(['git-reset --hard', '/usr/lib/git-core/git-reset --hard HEAD~1'], 'reset-hard')
+    expectAll(['git-stash', 'git-stash pop'], 'stash')
+    expectAll(['git-commit --no-verify -m x', 'git-commit -n -m x', 'git-am -n'], 'no-verify')
+    expectAll(['git-push origin "$BRANCH"', 'git-pus? --force', 'case a in a) git-pull;; esac', 'git-pu$()sh --force', 'echo "unfinished git-status'], 'not-read')
+    expectAll(['git-lfs pull', 'git-crypt unlock', 'git-push origin main', 'git-commit -m "$MSG"', 'git-stash list', 'ls git-hooks', 'case a in a) cat .gitignore; echo confirm;; esac'], null)
   })
 })

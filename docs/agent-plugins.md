@@ -399,7 +399,7 @@ every command goes on.
 | Rule | Refused | Goes on |
 |---|---|---|
 | `no-verify` | `--no-verify` on `git commit`, `push`, `merge`, `pull`, `rebase`, `am` (also abbreviated, from `--no-veri`); `-n` on `commit` and `am`, alone or in a group such as `-anm`. | `-n` on `push`, `merge`, `pull`, `rebase`, where it means something else; what is written onto `-u` and `-S` (`git commit -uno`). |
-| `hooks-override` | `git -c core.hooksPath=...` (any case), `--config-env` for it, a `-c` or `--config-env` whose setting name holds a pattern character, and any assignment of `GIT_CONFIG` or `GIT_CONFIG_*` in the command: in front of a command, after `env`, with `export`/`declare`/`local`/`readonly`/`typeset`, or alone (after `env` and `export` also when it is quoted). Setting the hooks folder with `git config`: `git config [--local\|--global\|--worktree\|--file ...] core.hooksPath <value>`, `git config set ...`, `--add`, `--replace-all`, and a setting whose name holds a pattern character (one with a variable is `not-read`). | Every other `-c` setting and every other variable. Reading or unsetting the hooks folder (`git config core.hooksPath`, `--get`, `get`, `--unset`, `unset`). |
+| `hooks-override` | `git -c core.hooksPath=...` (any case), `--config-env` for it, a `-c` or `--config-env` whose setting name holds a pattern character, and any assignment of `GIT_CONFIG` or `GIT_CONFIG_*` in the command: in front of a command, after `env`, with `export`/`declare`/`local`/`readonly`/`typeset`, or alone (after `env` and `export` also when it is quoted). Setting the hooks folder with `git config`: `git config [--local\|--global\|--worktree\|--file ...] core.hooksPath <value>`, `git config set ...`, `--add`, `--replace-all`, and a setting whose name holds a pattern character (one with a variable is `not-read`). In all three places (`-c`, `--config-env`, `git config` that sets) also a setting whose name, in any case of letters, starts with `alias.`, `include.` or `includeIf.`: an alias makes git run something else than its words say (`git -c alias.p='push --force' p`), and an included file can set the hooks folder. | Every other `-c` setting and every other variable. Reading or unsetting the hooks folder, an alias or an include (`git config core.hooksPath`, `--get`, `get`, `-l`, `--unset`, `unset`). |
 | `force-push` | `git push` with `--force`, `-f` (also in a group), `--force-with-lease` with or without a value, their abbreviations from `--for`, or an operand that starts with `+`. | Every other push, `--delete` and `:branch` included. |
 | `reset-hard` | `git reset --hard` (from `--ha`), wherever the option stands. | Every other reset. |
 | `stash` | `git stash` alone or with options, `push` without `-m`/`--message` or whose last message (the one git takes) is written out and empty, `save`, `pop`, `drop`, `clear`, `branch`, `apply` without a commit (none, `stash@{n}` or a number). A variable anywhere in it is `not-read`. | `git stash push ... -m <tag>`, `list`, `show`, `create`, `store`, and `apply <sha>` (7 to 40 hex digits). |
@@ -513,7 +513,8 @@ be loosened into a list of spellings: a word of a git or rm command that is buil
 runs is refused, wherever it stands and whatever it would become. Four rules follow.
 
 **1. A git command** (the program is `git` in any case, with a Windows ending, behind a path or a
-wrapper). Every word of it that holds a variable, a substitution or a brace expansion is refused
+wrapper; one of git's own programs, `git-push` or `/usr/lib/git-core/git-reset`, is judged as
+`git push` and `git reset` with the same words, so that `git-lfs` is a subcommand no rule refuses). Every word of it that holds a variable, a substitution or a brace expansion is refused
 as `not-read`: `git push origin "$BRANCH"`, `git -C "$dir" status`, `git checkout "$b"`,
 `git commit -m"$MSG"`, `git add {a,b}.ts`. One exception, the message: in `git commit`, `git merge`
 and `git tag`, the word of its own directly after `-m`, `--message`, `-F` or `--file`, when it is
@@ -540,7 +541,7 @@ does not read that, and nobody needs it in an agent's command.
 
 **4. A text the reader did not read as a shell does** is refused as `not-read` when it mentions
 `git` or `rm` as a word at all (in any case of letters, with a Windows ending, also across a joined
-line; `.gitignore` and `git-hooks` are no such word), or names anything of the search below. These
+line; `git-<name>` counts as git, `.gitignore` is no such word), or names anything of the search below. These
 count as "the reader did not read":
 
 - what the reader itself reports: a quote, a bracket, a `${` or a here-document without its end, a
@@ -614,12 +615,9 @@ is at most 60 characters of the refused part of the command, with everything unp
   (`git push origin ?f` beside a file called `-f`, `git push *` beside one called `--force`). A
   pattern in a git subcommand, in a word that starts with `-` or `+`, and in an option of `rm` is
   refused.
-- Git told in literal words to do something else than its words say: an alias given on the
-  command line or set before (`git -c alias.p='push --force' p`, `git config alias.*`), a
-  configuration file that sets the hooks folder (`git -c include.path=<file>`,
-  `git config include.path`), and git's own programs called by their file
-  (`/usr/lib/git-core/git-push --force`: the program is not `git`). Editing `.git/config` or
-  `.git/hooks` with another tool, `HUSKY=0` and other switches of hook managers.
+- An alias or an included file that the configuration already has (the guard refuses setting one,
+  it does not read the configuration), editing `.git/config` or `.git/hooks` with another tool,
+  `HUSKY=0` and other switches of hook managers.
 - A command that a shell reads from a file or from its input (`bash script.sh`, `bash <<EOF`,
   `... | sh`), and a program that is told what to run by other means (the input of `xargs`).
 - A shell function or alias that was defined before this command and changes folder, and `CDPATH`,

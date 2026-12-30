@@ -65,6 +65,8 @@ const CONFIG_OPTIONS = { short: 'ft', long: ['file', 'blob', 'type', 'default', 
 const CONFIG_READS = ['get', 'unset', 'list', 'rename-section', 'remove-section', 'edit']
 const CONFIG_READ_OPTIONS = ['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--get-color', '--get-colorbool', '--unset', '--unset-all', '--list', '--edit', '--rename-section', '--remove-section']
 const HOOKS_SETTING = 'core.hookspath'
+/** The sections whose settings change what git runs: an alias, and a file of further settings. */
+const RUNS_OTHER = ['alias.', 'include.', 'includeif.']
 
 /** The commands that take a message, and the options of each that take a value. */
 const MESSAGE_COMMANDS = {
@@ -74,12 +76,12 @@ const MESSAGE_COMMANDS = {
 }
 const MESSAGE_OPTIONS = ['-m', '--message', '-F', '--file']
 
-/** Whether a `-c` or `--config-env` setting is one of the hooks folder, or one whose name holds a pattern. */
+/** Whether a setting is that of the hooks folder, an alias or an included file, or one whose name holds a pattern. */
 function overridesHooks(setting) {
   if (!setting) return false
-  const name = setting.text.split('=')[0]
+  const name = setting.text.split('=')[0].toLowerCase()
   // A name with a pattern in it may become that of the hooks folder when a file has the name.
-  return name.toLowerCase() === HOOKS_SETTING || (setting.globs ?? []).some((at) => at >= 0 && at < name.length)
+  return name === HOOKS_SETTING || RUNS_OTHER.some((section) => name.startsWith(section)) || (setting.globs ?? []).some((at) => at >= 0 && at < name.length)
 }
 
 /**

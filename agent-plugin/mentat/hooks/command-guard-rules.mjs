@@ -19,7 +19,7 @@ const REASONS = {
   'no-verify':
     '`--no-verify` (`-n` for commit and am) skips the hooks of the repository. Run the command without it and fix what the hook reports. If the hook itself is wrong, say so and ask the owner.',
   'hooks-override':
-    "the command changes where git looks for its hooks, or passes git configuration through the environment (`-c core.hooksPath=`, `--config-env`, `git config core.hooksPath <folder>`, `GIT_CONFIG_*`). Run git with the repository's own hooks and fix what they report. If a hook itself is wrong, say so and ask the owner.",
+    "the command changes where git looks for its hooks, or passes git configuration through the environment (`-c core.hooksPath=`, `--config-env`, `git config core.hooksPath <folder>`, `GIT_CONFIG_*`), or sets an alias or an included file (`alias.*`, `include.*`, `includeIf.*`), which changes what git runs. Run git with the repository's own hooks and fix what they report. If a hook itself is wrong, say so and ask the owner.",
   'force-push':
     'a forced push (`--force`, `-f`, `--force-with-lease`, a `+refspec`) replaces what the remote branch holds. Push normally; when the remote branch has moved, fetch it and merge it into yours first. If the branch really has to be replaced, ask the owner.',
   'reset-hard':
@@ -69,10 +69,10 @@ const searched = (source) => bare(source).replace(/`/g, JOIN)
 const WINDOWS_ENDING = `(${['.exe', '.cmd', '.bat', '.com'].map(spelled).join('|')})?`
 /** Whether a searched text has the name as a word, in any case of letters; a wrong match only refuses. */
 const hasWord = (text, name, ending = '') => new RegExp(`(^|[^\\w.-])${spelled(name)}${ending}($|[^\\w.-])`, 'i').test(text)
-/** Whether a text mentions git or rm as a word at all. */
+/** Whether a text mentions git, one of its own programs (`git-push`) or rm as a word at all. */
 function mentionsGitOrRm(source) {
   const text = searched(source)
-  return hasWord(text, 'git', WINDOWS_ENDING) || hasWord(text, 'rm', WINDOWS_ENDING)
+  return hasWord(text, 'git', `(${WINDOWS_ENDING}|${JOIN}*-.*)`) || hasWord(text, 'rm', WINDOWS_ENDING)
 }
 
 /**
@@ -242,6 +242,8 @@ function judgeSimple(words, shell, depth, fromInput = false) {
       for (const variable of args.map(namedVariable)) noteVariable(variable, place)
       return refused(args.some((word) => isGitConfigName(namedVariable(word)) || hasBuiltName(word)) ? 'hooks-override' : null)
     } else if (name === 'git') return refused(judgeGit(args))
+    // One of git's own programs (`git-push`) is git with that subcommand.
+    else if (name.startsWith('git-')) return refused(judgeGit([{ ...rest[0], text: name.slice('git-'.length) }, ...args]))
     else if (name === 'rm') {
       const found = judgeRm(args, place, fromInput)
       if (found.rule === null && found.relative) {
