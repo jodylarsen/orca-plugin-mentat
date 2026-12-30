@@ -388,6 +388,10 @@ export interface PluginSettings {
   checkTimeoutMinutes?: number
   /** Minutes the supervisor may be busy at every wake before the owner is warned (10-1440, default 60). */
   supervisorBusyWarnMinutes?: number
+  /** Whether Mentat retires finished review worktrees by itself, every hour (off by default). */
+  retireReviewEnabled?: boolean
+  /** Hours a review worktree must be unchanged before it is retired (1-720, default 24). */
+  retireReviewQuietHours?: number
   includePairedHosts: boolean
   refreshSeconds: number
   excludedProjects: string

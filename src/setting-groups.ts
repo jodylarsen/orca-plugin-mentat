@@ -34,6 +34,8 @@ const READS_PATH = 'Mentat will read from this place.'
 // The text does not say "more": the lookup sees only the key, so it cannot tell a change that narrows what the driver does from one that widens it.
 const CHANGES_DRIVER = 'This changes what the driver may do.'
 
+const REMOVES_WORKTREES = 'Mentat will remove finished review worktrees by itself, every hour.'
+
 const plain = (...keys: string[]): SettingEntry[] => keys.map((key) => ({ key }))
 
 export const SETTING_GROUPS: readonly SettingGroup[] = [
@@ -52,6 +54,12 @@ export const SETTING_GROUPS: readonly SettingGroup[] = [
     title: 'Clock and checks',
     about: 'When Mentat wakes, how often the supervisor reviews itself, and when a stuck check is raised again.',
     entries: plain('clockEnabled', 'intervalSeconds', 'selfReviewEveryWakes', 'checkTimeoutMinutes', 'supervisorBusyWarnMinutes')
+  },
+  {
+    id: 'worktrees',
+    title: 'Review worktrees',
+    about: 'Retiring the detached worktrees that finished reviews leave behind.',
+    entries: [{ key: 'retireReviewEnabled', guard: REMOVES_WORKTREES, control: { kind: 'toggle' } }, { key: 'retireReviewQuietHours' }]
   },
   {
     id: 'questions',
@@ -152,6 +160,6 @@ export const guardFor = (key: string): string | null => entries.get(key)?.guard 
 
 // Types of the toggles and numbers, so that `controlFor` needs no type from the caller. Checked against each setting's manifest type by the test.
 const BY_NAME_TYPE: ReadonlyMap<string, Control> = new Map<string, Control>([
-  ...['clockEnabled', 'askDigestEnabled', 'askPolicyForCustomPrompts', 'agentPluginsAutoInstall', 'includePairedHosts', 'driverRunGates', 'driverAnswerNextStep', 'driverDriveChats', 'driverNudgeMerge'].map((key): [string, Control] => [key, { kind: 'toggle' }]),
-  ...['intervalSeconds', 'selfReviewEveryWakes', 'checkTimeoutMinutes', 'supervisorBusyWarnMinutes', 'askDigestIntervalMinutes', 'promptMaxChars', 'briefingEveryHours', 'refreshSeconds', 'driverIntervalSeconds', 'driverIdleMinutes', 'driverMaxNudgesPerDay', 'prReviewSlots', 'prReviewCiWaitMinutes', 'prReviewNoCiGraceMinutes', 'prReviewCiPollSeconds', 'prReviewReviewerTimeoutMinutes', 'prReviewMaxDiffKb'].map((key): [string, Control] => [key, { kind: 'number' }])
+  ...['clockEnabled', 'askDigestEnabled', 'askPolicyForCustomPrompts', 'agentPluginsAutoInstall', 'includePairedHosts', 'driverRunGates', 'driverAnswerNextStep', 'driverDriveChats', 'driverNudgeMerge', 'retireReviewEnabled'].map((key): [string, Control] => [key, { kind: 'toggle' }]),
+  ...['intervalSeconds', 'selfReviewEveryWakes', 'checkTimeoutMinutes', 'supervisorBusyWarnMinutes', 'askDigestIntervalMinutes', 'promptMaxChars', 'briefingEveryHours', 'refreshSeconds', 'driverIntervalSeconds', 'driverIdleMinutes', 'driverMaxNudgesPerDay', 'prReviewSlots', 'prReviewCiWaitMinutes', 'prReviewNoCiGraceMinutes', 'prReviewCiPollSeconds', 'prReviewReviewerTimeoutMinutes', 'prReviewMaxDiffKb', 'retireReviewQuietHours'].map((key): [string, Control] => [key, { kind: 'number' }])
 ])

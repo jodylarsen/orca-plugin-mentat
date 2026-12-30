@@ -205,6 +205,22 @@
         "maximum": 200000
       },
       {
+        "key": "retireReviewEnabled",
+        "title": "Retire finished review worktrees by itself",
+        "description": "Every hour, retire detached worktrees that a review launcher recorded as review worktrees, once HEAD is on origin, nothing tracked changed, no agent or open question is on them and they were quiet for the hours set below. Their untracked and ignored files are moved to ~/reports/orca-review-queue first. Off by default. Never touches a worktree without a record.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "retireReviewQuietHours",
+        "title": "Review worktrees: quiet for N hours",
+        "description": "Hours a review worktree must be unchanged before the scheduled retirement may take it.",
+        "type": "integer",
+        "default": 24,
+        "minimum": 1,
+        "maximum": 720
+      },
+      {
         "key": "briefingEveryHours",
         "title": "Owner briefing every N hours",
         "description": "Hours between scheduled briefing runs of the briefing agent (24 is daily). 0 is off. The built-in clock starts them, so it must be enabled; the Briefings tab also has Run now.",

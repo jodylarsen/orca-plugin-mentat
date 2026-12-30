@@ -16,8 +16,11 @@ import { nodeGitRunner, type GitRunner } from './driver-git'
 import { errorText } from './driver-scrub'
 import { callerProblem } from './setting-change'
 import { readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
+import { DEFAULT_QUIET_MS, parseWorktrees } from './worktree-retire'
 import { readGitView } from './worktree-retire-git'
-import { checkRequest, runRetirement, type RetireDeps, type RetireOutcome } from './worktree-retire-run'
+import { checkRequest, runRetirement, type RetireDeps, type RetireOutcome, type RetireRequest } from './worktree-retire-run'
+import { moveToQueue } from './worktree-review-move'
+import { REVIEW_RECORD_DIR, checkRecordInput, readReviewRecords, removeReviewRecord, writeReviewRecord } from './worktree-review-record'
 
 export const RETIRE_HOLDS_FILE = 'retire-holds.json'
 
@@ -33,6 +36,8 @@ export interface RetireServiceDeps {
   gitView?: RetireDeps['gitView']
   realPath?: RetireDeps['realPath']
   now?: () => Date
+  /** Hours a review worktree must be unchanged (the `retireReviewQuietHours` setting, read at each run). */
+  quietHours?: () => number
   logError: (source: string, err: unknown) => void
 }
 
@@ -74,9 +79,26 @@ export function appendBacklogLine(file: string, line: string): void {
   fs.appendFileSync(file, `${prefix}${line}\n`)
 }
 
-export function createRetireService(deps: RetireServiceDeps): (input: unknown, context: unknown) => Promise<RetireAnswer> {
+/** The folder a review worktree's untracked and ignored files go to before it is removed. */
+export const reviewQueueDir = (home: string): string => path.join(home, 'reports', 'orca-review-queue')
+
+export interface ScheduledRun {
+  /** False when another run was in progress, or the plan could not be made. */
+  ran: boolean
+  retired: number
+  failures: number
+  message: string
+}
+
+export type RetireHandler = ((input: unknown, context: unknown) => Promise<RetireAnswer>) & {
+  /** One run of the schedule: plans review worktrees only and applies exactly that plan. No caller and no owner's list. */
+  runScheduled: () => Promise<ScheduledRun>
+}
+
+export function createRetireService(deps: RetireServiceDeps): RetireHandler {
   let running = false
   const home = deps.home ?? os.homedir()
+  const recordDir = path.join(deps.paths.stateDir, REVIEW_RECORD_DIR)
   const run: RetireDeps = {
     cli: deps.cli,
     git: deps.git ?? nodeGitRunner,
@@ -84,9 +106,16 @@ export function createRetireService(deps: RetireServiceDeps): (input: unknown, c
     realPath: deps.realPath ?? ((p) => fs.realpathSync.native(p)),
     readHolds: () => readStoredHolds(deps.paths),
     appendBacklog: (line) => appendBacklogLine(path.join(home, 'reports', 'orca-backlog.md'), line),
-    now: deps.now ?? (() => new Date())
+    now: deps.now ?? (() => new Date()),
+    readReviewRecords: () => readReviewRecords(recordDir).records,
+    get quietMs() {
+      const hours = deps.quietHours?.()
+      return typeof hours === 'number' && Number.isFinite(hours) && hours >= 1 ? hours * 3600 * 1000 : DEFAULT_QUIET_MS
+    },
+    moveOut: (move) => moveToQueue({ ...move, queueRoot: reviewQueueDir(home) }),
+    removeRecord: (p) => removeReviewRecord(recordDir, p)
   }
-  return async (input, context) => {
+  const handler = async (input: unknown, context: unknown): Promise<RetireAnswer> => {
     const refusal = callerProblem(context)
     if (refusal !== null) return { ok: false, error: refusal }
     if (running) return { ok: false, error: 'another retirement run is in progress; try again when it has finished' }
@@ -100,6 +129,59 @@ export function createRetireService(deps: RetireServiceDeps): (input: unknown, c
       return { ok: false, error: errorText(err) }
     } finally {
       running = false
+    }
+  }
+  const scheduled: Omit<RetireRequest, 'apply' | 'planHash'> = { callerPath: '', finished: [], holds: [], allowProtected: [], reviewOnly: true }
+  const runScheduled = async (): Promise<ScheduledRun> => {
+    if (running) return { ran: false, retired: 0, failures: 0, message: 'another retirement run is in progress' }
+    running = true
+    try {
+      const seen = await runRetirement(run, { ...scheduled, apply: false, planHash: '' })
+      if (!seen.plan.verdicts.some((v) => v.verdict === 'retire')) return { ran: true, retired: 0, failures: 0, message: 'no review worktree is due' }
+      // Only its own dry run's plan: anything that changed since makes the hash differ and the apply is refused.
+      const outcome = await runRetirement(run, { ...scheduled, apply: true, planHash: seen.planHash })
+      for (const a of outcome.applied) if (!a.ok || a.warning) deps.logError('retireWorktrees', new Error(`${a.worktree}: ${a.error ?? a.warning}`))
+      const retired = outcome.applied.filter((a) => a.removed === true && !a.worktree.startsWith('orphan ')).length
+      return { ran: true, retired, failures: outcome.failures, message: outcome.report }
+    } catch (err: unknown) {
+      deps.logError('retireWorktrees', err)
+      return { ran: false, retired: 0, failures: 0, message: errorText(err) }
+    } finally {
+      running = false
+    }
+  }
+  return Object.assign(handler, { runScheduled })
+}
+
+export type RecordAnswer = { ok: true; file: string } | { ok: false; error: string }
+
+/**
+ * `mentat.recordReviewWorktree`: what a launcher calls right after it made a worktree for a review. The
+ * record is the only thing that makes a detached worktree a review worktree for `mentat.retireWorktrees`.
+ * It is written only for a worktree Orca lists, that is detached (no branch of work to lose), whose HEAD
+ * is the commit named; the command line only. A record is a claim, not a permission: every check of the
+ * retirement still applies when it is judged.
+ */
+export function createRecordService(deps: Pick<RetireServiceDeps, 'cli' | 'paths' | 'git' | 'realPath' | 'now' | 'logError'>): (input: unknown, context: unknown) => Promise<RecordAnswer> {
+  const recordDir = path.join(deps.paths.stateDir, REVIEW_RECORD_DIR)
+  const git = deps.git ?? nodeGitRunner
+  const canon = deps.realPath ?? ((p: string) => fs.realpathSync.native(p))
+  return async (input, context) => {
+    const refusal = callerProblem(context)
+    if (refusal !== null) return { ok: false, error: refusal }
+    try {
+      const req = checkRecordInput(input)
+      const real = canon(req.worktreePath)
+      const listed = parseWorktrees(await deps.cli(['worktree', 'ps', '--limit', '2000'])).find((w) => canon(w.path) === real)
+      if (listed === undefined) return { ok: false, error: 'Orca lists no worktree at that path' }
+      if (listed.kind !== 'git' || listed.isMain || listed.branch !== '') return { ok: false, error: 'only a detached worktree that is not a main checkout can be a review worktree' }
+      const head = await git(real, ['rev-parse', '--verify', 'HEAD'], { timeoutMs: 30_000 })
+      if (head.code !== 0 || head.stdout.trim() !== req.head) return { ok: false, error: 'HEAD of that worktree is not the commit named in head' }
+      const file = writeReviewRecord(recordDir, { ...req, worktreePath: real }, (deps.now ?? (() => new Date()))().getTime())
+      return { ok: true, file }
+    } catch (err: unknown) {
+      deps.logError('recordReviewWorktree', err)
+      return { ok: false, error: errorText(err) }
     }
   }
 }
