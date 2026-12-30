@@ -30,7 +30,7 @@ tool.
    Without the entry file the plugin is installed with its skills only, and the card says so. The
    source tree never ships an MCP file: the entry names a path on this machine.
    **The stamped version.** The copy's three manifests carry the Orca plugin's version and a suffix
-   from the hash of the tree (`0.1.6-t.0123456789ab`). Claude Code keeps a versioned copy and
+   from the hash of the tree (`0.1.6-t0123456789ab`). Claude Code keeps a versioned copy and
    updates only to a new version, so without the suffix an edit or a moved entry file that leaves
    the source version alone would never reach it. Codex and Antigravity accept the suffix too
    (tried 2026-12-30). The source manifests must equal `orca-plugin.json` (a test), so a release
@@ -72,7 +72,7 @@ the user's home stay: an account wrapper there (`claude`, `codex`) is found as b
 
 | | Claude Code (`claude`) | Codex (`codex`) | Antigravity (`agy`) |
 | --- | --- | --- | --- |
-| Install | `plugin marketplace add <copy> --json`, then `plugin install mentat@mentat --scope user --json` | `plugin marketplace add <copy>`, then `plugin add mentat@mentat --json` | `plugin install <copy>/mentat` |
+| Install | `plugin marketplace add <copy> --json`, `plugin marketplace update mentat --json`, `plugin install mentat@mentat --scope user --json`, then `plugin update mentat@mentat --scope user` (an install over an older install changes nothing; the update takes the new version) | `plugin marketplace add <copy>`, then `plugin add mentat@mentat --json` | `plugin install <copy>/mentat` |
 | Refresh after the tree changed | `plugin marketplace update mentat --json`, then `plugin update mentat@mentat --scope user` (Claude Code keeps a versioned copy in its own cache; the update fetches the new version) | `plugin add mentat@mentat --json` (replaces its cached copy) | `plugin install <copy>/mentat` (replaces its copy) |
 | Remove | `plugin uninstall mentat@mentat --scope user --json`, then `plugin marketplace remove mentat --json` | `plugin remove mentat@mentat --json`, then `plugin marketplace remove mentat --json` | `plugin uninstall mentat` |
 | Where it lands | `enabledPlugins` and `extraKnownMarketplaces` in the user `settings.json`, and `plugins/` in the Claude configuration folder | `[marketplaces.mentat]` and `[plugins."mentat@mentat"]` in `config.toml`, and `plugins/cache/mentat/` | `~/.gemini/config/plugins/mentat` and `~/.gemini/config/import_manifest.json` |
@@ -118,9 +118,11 @@ What follows from the read:
   `CLAUDE_CONFIG_DIR` or `CODEX_HOME`): no command runs and the card shows the reason.
 
 Claude Code is refreshed by `plugin marketplace update` and `plugin update` (found out 2026-12-30: without them its cache stayed at the old version, although the copy was current). Like Codex, it is not refreshed, and the card says so, when its record cannot show the plugin.
-So when no command is due, a record that is unreadable or never showed the plugin holds nothing
-back and gets no note; the new tree hash is stored. A plugin gone from the record it was seen in
-is still recorded as removed by the owner.
+A changed tree always has a command due for every tool, so a record that is unreadable or never
+showed the plugin holds the refresh back: the old tree hash stays stored, the card says so, and
+the next start tries again. When the tool already has this tree no command is due and nothing is
+held back or noted. A plugin gone from the record it was seen in is still recorded as removed by
+the owner.
 
 The path where the plugin was seen is kept in the tool's record as `toolRecord`, also through a
 run that fails.

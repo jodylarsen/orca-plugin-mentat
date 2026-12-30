@@ -106,7 +106,7 @@ export interface WantedTree {
   files: Map<string, Buffer>
   /** sha256 over the sorted paths and their contents. */
   treeHash: string
-  /** The plugin's version from its manifest, with the stamp of this tree (`0.1.6-t.0123456789ab`); '' when it has none. */
+  /** The plugin's version from its manifest, with the stamp of this tree (`0.1.6-t0123456789ab`); '' when it has none. */
   version: string
   /** The tree carries the MCP entry of the review tool. */
   hasTools: boolean
@@ -188,19 +188,19 @@ export function wantedTree(sourceDir: string, mcp: McpEntry | null, tfs: TreeFs)
 
 /**
  * Gives the copy a version that changes with its content: the source version and a suffix from the
- * hash of the tree as it is without the stamp (`0.1.6-t.0123456789ab`). An agent tool that keeps a
+ * hash of the tree as it is without the stamp (`0.1.6-t0123456789ab`, a letter first so that no all-digit identifier can have a leading zero). An agent tool that keeps a
  * versioned copy (Claude Code) takes a new one only for a new version, so a change that leaves the
  * source version alone (a moved entry file, an edit before a release) would otherwise never reach it.
  * A manifest that is not JSON or has no version is left as it is.
  */
 function stampVersions(files: Map<string, Buffer>): void {
-  const suffix = `t.${hashTree(files).slice(0, STAMP_DIGITS)}`
+  const suffix = `t${hashTree(files).slice(0, STAMP_DIGITS)}`
   for (const rel of MANIFESTS) {
     const raw = files.get(rel)
     if (!raw) continue
     try {
       const manifest = JSON.parse(raw.toString('utf8'))
-      if (typeof manifest?.version !== 'string' || !/^[\w.+-]{1,20}$/.test(manifest.version)) continue
+      if (typeof manifest?.version !== 'string' || !/^[\w.+-]{1,24}$/.test(manifest.version)) continue
       files.set(rel, Buffer.from(`${JSON.stringify({ ...manifest, version: `${manifest.version}-${suffix}` }, null, 2)}\n`))
     } catch {
       // not JSON: the agent tool will say what is wrong with it

@@ -131,7 +131,9 @@ describe('agent plugins: the command plan', () => {
   it('installs into Claude Code through the marketplace of the copy, at user scope', () => {
     assert.deepEqual(installSteps('claude', stable).map((s) => s.args), [
       ['plugin', 'marketplace', 'add', stable, '--json'],
-      ['plugin', 'install', 'mentat@mentat', '--scope', 'user', '--json']
+      ['plugin', 'marketplace', 'update', 'mentat', '--json'],
+      ['plugin', 'install', 'mentat@mentat', '--scope', 'user', '--json'],
+      ['plugin', 'update', 'mentat@mentat', '--scope', 'user']
     ])
   })
 
@@ -177,7 +179,9 @@ describe('agent plugins: start-up', () => {
     const out = await syncAgentPlugins(w.setup, { autoInstall: true })
     assert.deepEqual(w.calls, [
       `claude plugin marketplace add ${stable} --json`,
+      'claude plugin marketplace update mentat --json',
       'claude plugin install mentat@mentat --scope user --json',
+      'claude plugin update mentat@mentat --scope user',
       `codex plugin marketplace add ${stable}`,
       'codex plugin add mentat@mentat --json',
       `agy plugin install ${path.join(stable, 'mentat')}`
@@ -189,7 +193,7 @@ describe('agent plugins: start-up', () => {
       assert.equal(state[id]?.status, 'installed', id)
       assert.equal(state[id]?.found, true)
       assert.equal(state[id]?.treeHash, out.tree?.treeHash)
-      assert.match(state[id]?.pluginVersion ?? '', /^0\.1\.0-t\.[0-9a-f]{12}$/)
+      assert.match(state[id]?.pluginVersion ?? '', /^0\.1\.0-t[0-9a-f]{12}$/)
       assert.equal(state[id]?.hasTools, true)
       assert.equal(state[id]?.detail, '')
       assert.equal(state[id]?.at, '2026-12-29T12:00:00.000Z')
@@ -384,8 +388,8 @@ describe('agent plugins: start-up', () => {
     const view = agentPluginsView({ state: out.state, tree: out.tree, problem: out.problem, autoInstall: false, stateDir: w.stateDir, available: true })
     const codex = view.agents.find((a) => a.id === 'codex')
     assert.equal(codex?.stale, true)
-    assert.match(codex?.pluginVersion ?? '', /^0\.1\.0-t\.[0-9a-f]{12}$/)
-    assert.match(view.pluginVersion, /^0\.2\.0-t\.[0-9a-f]{12}$/)
+    assert.match(codex?.pluginVersion ?? '', /^0\.1\.0-t[0-9a-f]{12}$/)
+    assert.match(view.pluginVersion, /^0\.2\.0-t[0-9a-f]{12}$/)
   })
 
   it('records the reason on every agent tool when the plugin tree cannot be read, and runs nothing', async () => {
@@ -714,7 +718,7 @@ describe('agent plugins: the owner installs and removes', () => {
     await syncAgentPlugins(w.setup, { autoInstall: true })
     w.calls.length = 0
     const out = await installAgentPlugin(w.setup, 'claude')
-    assert.equal(w.calls.length, 2)
+    assert.equal(w.calls.length, 4)
     assert.deepEqual(out.ran, w.calls)
   })
 
@@ -1099,7 +1103,7 @@ describe('agent plugins: the view', () => {
     const out = await syncAgentPlugins(w.setup, { autoInstall: true })
     const view = agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true })
     assert.deepEqual([view.hasTools, view.autoInstall, view.available], [true, true, true])
-    assert.match(view.pluginVersion, /^0\.1\.0-t\.[0-9a-f]{12}$/)
+    assert.match(view.pluginVersion, /^0\.1\.0-t[0-9a-f]{12}$/)
     const claude = view.agents[0]
     assert.deepEqual([claude.status, claude.stale, claude.hasTools, claude.executable, claude.at], ['installed', false, true, BIN.claude, '2026-12-29T12:00:00.000Z'])
   })

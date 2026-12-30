@@ -80,7 +80,7 @@ describe('agent plugin copy: the tree', () => {
     assert.deepEqual(res.written, ['.claude-plugin/marketplace.json', 'mentat/plugin.json', 'mentat/skills/tdd/SKILL.md', 'mentat/skills/tdd/agents/openai.yaml'])
     assert.deepEqual(res.removed, [])
     assert.equal(get(stable, 'mentat/skills/tdd/SKILL.md'), '# tdd\n')
-    assert.match(res.version, /^0\.1\.0-t\.[0-9a-f]{12}$/)
+    assert.match(res.version, /^0\.1\.0-t[0-9a-f]{12}$/)
     assert.equal(res.hasTools, false)
   })
 
@@ -117,13 +117,20 @@ describe('agent plugin copy: the tree', () => {
     const manifests = ['mentat/plugin.json', 'mentat/.claude-plugin/plugin.json', 'mentat/.codex-plugin/plugin.json']
     assert.deepEqual(new Set(manifests.map(stamped)).size, 1)
     assert.equal(stamped('mentat/plugin.json'), a.version)
-    assert.match(a.version, /^0\.1\.0-t\.[0-9a-f]{12}$/)
+    assert.match(a.version, /^0\.1\.0-t[0-9a-f]{12}$/)
     assert.equal(get(source, 'mentat/plugin.json'), '{"name":"mentat","version":"0.1.0"}')
     assert.equal(wantedTree(source, null, nodeTreeFs).version, a.version, 'the same tree, the same version')
     put(source, 'mentat/skills/tdd/SKILL.md', '# tdd, edited\n')
     const b = wantedTree(source, null, nodeTreeFs)
     assert.notEqual(b.version, a.version, 'a change that leaves the source version alone is a new version in the copy')
-    assert.match(b.version, /^0\.1\.0-t\./)
+    assert.match(b.version, /^0\.1\.0-t/)
+  })
+
+  it('stamps a version with more digits, within the version length the copy reads back', () => {
+    const source = sourceTree()
+    put(source, 'mentat/plugin.json', '{"name":"mentat","version":"0.10.123"}')
+    const res = wantedTree(source, null, nodeTreeFs)
+    assert.match(res.version, /^0\.10\.123-t[0-9a-f]{12}$/)
   })
 
   it('removes a file and a folder that are gone from the source', () => {
@@ -374,7 +381,7 @@ describe('agent plugin copy: the repository tree', () => {
     const source = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'agent-plugin')
     const stable = path.join(tempDir(), 'agent-plugin')
     const res = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
-    assert.match(res.version, /^\d+\.\d+\.\d+-t\.[0-9a-f]{12}$/)
+    assert.match(res.version, /^\d+\.\d+\.\d+-t[0-9a-f]{12}$/)
     assert.ok(res.written.includes('mentat/skills/review-work/SKILL.md'))
     assert.ok(res.written.includes('.agents/plugins/marketplace.json'))
   })

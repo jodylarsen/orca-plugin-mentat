@@ -74,7 +74,10 @@ export function installSteps(id: AgentPluginAgentId, stableDir: string, pathApi:
   if (id === 'claude') {
     return [
       { args: ['plugin', 'marketplace', 'add', stableDir, '--json'], answer: 'claude-json' },
-      { args: ['plugin', 'install', PLUGIN_ID, '--scope', 'user', '--json'], answer: 'claude-json' }
+      { args: ['plugin', 'marketplace', 'update', MARKETPLACE, '--json'], answer: 'claude-json' },
+      { args: ['plugin', 'install', PLUGIN_ID, '--scope', 'user', '--json'], answer: 'claude-json' },
+      // An install over an install that is older changes nothing; the update takes the new version.
+      { args: ['plugin', 'update', PLUGIN_ID, '--scope', 'user'] }
     ]
   }
   if (id === 'codex') {
