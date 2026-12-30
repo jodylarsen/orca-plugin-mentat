@@ -245,6 +245,23 @@
         "maxLength": 400
       },
       {
+        "key": "prOpenForgeUser",
+        "title": "Pull requests and issues: forge account",
+        "description": "The login pr_open and tickets_publish must be signed in as on the Forgejo/Gitea forge of the forge API URL. They ask the forge whose token it is before they send anything, and refuse when the login is not exactly this one or cannot be read. Empty: no check. Does not apply to github.com, where gh uses its own sign-in.",
+        "type": "string",
+        "default": "",
+        "maxLength": 100
+      },
+      {
+        "key": "prOpenMaxOpenPrs",
+        "title": "Pull requests: most open ones",
+        "description": "pr_open opens no pull request on the Forgejo/Gitea forge when the account of the token has this many open ones in the repository, drafts included, or when they cannot be counted. 0: no limit. Does not apply to github.com.",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 1000
+      },
+      {
         "key": "prReviewCodexCommand",
         "title": "PR review: Codex command",
         "description": "Codex CLI executable (bare name or absolute path). Empty disables the Codex reviewer.",

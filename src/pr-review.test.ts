@@ -223,6 +223,17 @@ describe('pr-review settings', () => {
     assert.equal(r.errors.length, 3)
   })
 
+  it('keeps a limit on opening pull requests that cannot be used as a problem, never as "off", also through the config file', () => {
+    assert.deepEqual(parsePrReviewSettings({}).config.prOpen, { forgeUser: '', maxOpenPrs: 0, problems: [] })
+    assert.deepEqual(parsePrReviewSettings({ prOpenForgeUser: 'some-bot', prOpenMaxOpenPrs: 60 }).config.prOpen, { forgeUser: 'some-bot', maxOpenPrs: 60, problems: [] })
+    for (const bad of [{ prOpenForgeUser: 'a b' }, { prOpenForgeUser: ' ' }, { prOpenForgeUser: 5 }, { prOpenForgeUser: false }, { prOpenMaxOpenPrs: '60' }, { prOpenMaxOpenPrs: 1.5 }, { prOpenMaxOpenPrs: -1 }, { prOpenMaxOpenPrs: 1001 }, { prOpenMaxOpenPrs: true }]) {
+      const { configPath, errors } = writePrReviewConfig(tempDir(), bad, null)
+      const { config } = readPrReviewConfig(configPath)
+      assert.equal(config.prOpen.problems.length, 1, JSON.stringify(bad))
+      assert.deepEqual(errors, config.prOpen.problems)
+    }
+  })
+
   it('writes a secret-free 0600 config and an executable shim that round-trip', () => {
     const dir = tempDir()
     const tokenFile = path.join(dir, 'token')
