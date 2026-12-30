@@ -277,8 +277,12 @@ async function runInstall(setup: AgentPluginSetup, agent: AgentDef, executable: 
   const wasThere = before.state === 'present' || before.state === 'disabled'
   const removed = done.removed || (done.removalFailed && wasThere && toolRecordOf(setup, agent.id).state === 'absent')
   if (before.state !== 'absent') return { problem: done.problem, ran: done.ran, removed }
-  const undone = await takeBack(host, agent, executable, done)
-  const problem = undone.problem ? scrubDetail(`What this attempt made could not be taken back (${undone.problem.slice(0, 120)}). ${done.problem}`, setup.io.home) : done.problem
+  // Another session of the tool may have put its own server there meanwhile: only an entry that is what this attempt wrote is taken back.
+  const now = done.serverTouched ? toolRecordOf(setup, agent.id) : null
+  const foreignNow = now ? foreignProblem(setup, agent.id, now, undefined) : ''
+  const undone = await takeBack(host, agent, executable, { ...done, serverTouched: now !== null && now.state !== 'absent' && !foreignNow })
+  const left = [foreignNow, undone.problem].filter(Boolean).join('; ')
+  const problem = left ? scrubDetail(`What this attempt made could not be taken back (${left.slice(0, 200)}). ${done.problem}`, setup.io.home) : done.problem
   return { problem, ran: [...done.ran, ...undone.ran], removed }
 }
 
@@ -317,6 +321,23 @@ function ruleLedger(setup: AgentPluginSetup, id: AgentPluginAgentId, inFlight: A
 }
 
 /**
+ * Headless reviews while what is named `mentat` in the tool is not Mentat's: a rule Mentat wrote
+ * for its own server goes, none is written, and the row says why. While the tool's record cannot
+ * be read nothing is changed and nothing is known.
+ */
+function notOurs(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentPluginRecord, seen: ToolRecord, why: string): AgentPluginRecord {
+  const label = agentDef(id).label
+  if (seen.state === 'unreadable') {
+    const detail = say(setup, `Mentat cannot tell whether headless ${label} sessions may start a review: ${why}`)
+    return { ...record, headless: { ...record.headless, allowed: 'unknown', detail } }
+  }
+  const out = withoutHeadless(setup, id, record)
+  const failed = out.headless?.detail ? ` ${out.headless.detail}` : ''
+  const detail = scrubDetail(`Headless ${label} sessions cannot start a review with Mentat's tools: ${why}.${failed}`, setup.io.home)
+  return { ...out, headless: { ...out.headless, allowed: false, detail } }
+}
+
+/**
  * The allow rule for headless reviews, for a tool that has the plugin with its review tools: looked
  * at, written when it is missing, and what was found put into the record. A problem with it is the
  * record's `headless.detail` and never a failed install. Nothing for a tool the owner removed, also
@@ -328,9 +349,15 @@ function withHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record: A
   const stored = load(setup)
   const live = stored.state[id]
   if (stored.problem || live?.removedByOwner) return record
+  // What is named mentat there may no longer be Mentat's, also at a start that runs no command: then no rule is written for it and nothing is said to be allowed.
+  const seen = ownedRecord(setup, id)
+  const foreign = foreignProblem(setup, id, seen, record.identity)
+  // An entry the reader cannot decode has no identity to compare: whose it is and what it allows are both unknown, which `headlessWithoutRule` says.
+  const undecoded = HEADLESS_BY_DEFAULT.includes(id) && seen.state === 'present' && !seen.entry?.plain
+  if (foreign && !undecoded) return notOurs(setup, id, record, seen, foreign)
   if (HEADLESS_BY_DEFAULT.includes(id)) {
     // No rule to write: what the tool's own record says of the server is all there is to tell.
-    const said = headlessWithoutRule(agentDef(id).label, toolRecordOf(setup, id))
+    const said = headlessWithoutRule(agentDef(id).label, seen)
     return { ...record, headless: { ...said, detail: scrubDetail(said.detail, setup.io.home) } }
   }
   return { ...record, ...headlessAfterInstall(setup.io, id, scrubDetail, live?.headless, ruleLedger(setup, id, record)) }

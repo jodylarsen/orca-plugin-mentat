@@ -352,3 +352,40 @@ describe('agent tool records, review round 2', () => {
     assert.deepEqual(readToolRecord('qwen-code', { env: {}, home }), { state: 'present', path: record, source: 'https://github.com/x/mentat', kind: 'git' })
   })
 })
+
+describe('agent tool records, review round 3', () => {
+  it('Hermes: a key with a tag, an anchor, an alias or the explicit-key form is unreadable at both levels, never absent', () => {
+    const entry = '    command: python\n    args:\n      - my-server.py\n'
+    const texts = [
+      `!!str mcp_servers:\n  mentat:\n${entry}`,
+      `&servers mcp_servers:\n  mentat:\n${entry}`,
+      `? mcp_servers\n: mentat:\n${entry}`,
+      `mcp_servers:\n  !!str mentat:\n${entry}`,
+      `mcp_servers:\n  &a mentat:\n${entry}`,
+      `mcp_servers:\n  *a :\n${entry}`,
+      `mcp_servers:\n  ? mentat\n  :\n${entry}`,
+      `mcp_servers:\n  ! mentat:\n${entry}`
+    ]
+    for (const text of texts) assert.equal(hermesRecordState(text), 'unreadable', text)
+  })
+
+  it('Qwen Code: an extension folder, link or file named mentat without the install record is unreadable, never absent', () => {
+    const home = tempDir()
+    const folder = path.join(home, '.qwen', 'extensions', 'mentat')
+    const record = path.join(folder, '.qwen-extension-install.json')
+    const place = { env: {}, home }
+    assert.deepEqual(readToolRecord('qwen-code', place), { state: 'absent', path: record })
+    put(path.join(folder, 'qwen-extension.json'), '{"name":"mentat"}')
+    const byHand = readToolRecord('qwen-code', place)
+    assert.equal(byHand.state, 'unreadable')
+    assert.match(byHand.reason ?? '', /extensions.mentat is there without the install record Qwen Code writes/)
+    fs.rmSync(folder, { recursive: true })
+    fs.symlinkSync(path.join(home, 'nowhere'), folder)
+    assert.equal(readToolRecord('qwen-code', place).state, 'unreadable')
+    fs.rmSync(folder)
+    fs.writeFileSync(folder, 'x')
+    assert.equal(readToolRecord('qwen-code', place).state, 'unreadable')
+    fs.rmSync(folder)
+    assert.equal(readToolRecord('qwen-code', place).state, 'absent')
+  })
+})

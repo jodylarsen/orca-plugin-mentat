@@ -97,6 +97,7 @@ describe('headless reviews without a rule', () => {
     assert.equal(headlessWithoutRule('Hermes', { state: 'absent', path: HERMES }).allowed, false)
     assert.match(headlessWithoutRule('Hermes', server(plain(undefined, ARGS))).detail, /cannot start a review: .* has no command/)
     assert.match(headlessWithoutRule('Hermes', server(plain('node', undefined))).detail, /cannot start a review: .* has no arguments/)
+    assert.deepEqual([headlessWithoutRule('Hermes', server(plain('node', []))).allowed, /has no arguments/.test(headlessWithoutRule('Hermes', server(plain('node', []))).detail)], [false, true])
   })
 
   it('is unknown, never allowed, for what Mentat cannot follow', () => {

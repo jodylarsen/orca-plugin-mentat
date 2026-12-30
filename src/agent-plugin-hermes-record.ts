@@ -47,8 +47,8 @@ const SERVERS = new RegExp(`^${key('mcp_servers')}\\s*:(?:\\s+(.*))?$`)
 const SERVER = new RegExp(`^${key(NAME)}\\s*:(?:\\s+(.*))?$`)
 /** The server's name with a colon in any other spelling: `"mentat":{…}`, `mentat:x`. */
 const SERVER_LIKE = new RegExp(`^["']?${NAME}["']?\\s*:`)
-/** What a line of a block mapping may start with that is not followed: a merge, a complex key, an alias, a list, a flow collection. */
-const ODD = /^(?:<<|[?*\-{[])/
+/** What a line of a block mapping may start with that is not followed: a merge, a complex key, an alias, a list, a flow collection, a tag or an anchor before the key (which may then be any name). */
+const ODD = /^(?:<<|[?*\-{[!&])/
 /** A quoted key with an escape in it may spell any name. */
 const ESCAPED_KEY = /^(?:"[^"]*\\|'[^']*'')/
 const ENTRY_KEY = /^([A-Za-z_][\w-]*)\s*:(?:\s+(.*))?$/

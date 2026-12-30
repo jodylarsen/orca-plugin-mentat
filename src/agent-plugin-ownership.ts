@@ -92,6 +92,6 @@ export function headlessWithoutRule(label: string, seen: ToolRecord): HeadlessRe
   const entry = seen.entry
   if (!entry?.plain) return { allowed: 'unknown', detail: `Mentat cannot tell whether headless ${label} sessions may start a review: the server mentat is in ${label}'s configuration${where} in a form Mentat does not follow.` }
   if (entry.off) return cannot(`the server mentat is switched off in ${label}'s configuration${where} (enabled: false).`)
-  if (!entry.command || !entry.args) return cannot(`the server mentat in ${label}'s configuration${where} has no ${entry.command ? 'arguments' : 'command'}. Press Reinstall to set it again.`)
+  if (!entry.command || !entry.args?.length) return cannot(`the server mentat in ${label}'s configuration${where} has no ${entry.command ? 'arguments' : 'command'}. Press Reinstall to set it again.`)
   return { allowed: true, detail: '' }
 }

@@ -215,6 +215,23 @@ function stateOf(id: Exclude<ToolRecordAgent, 'antigravity'>, file: string, text
   return { state, path: file, reason: `it names ${PLUGIN_ID} in a form Mentat does not know` }
 }
 
+/**
+ * Qwen Code loads whatever is named `extensions/mentat`, and its uninstall deletes it, with or
+ * without an install record (seen by hand, 0.35.0): a folder, a link or a file there that has no
+ * record is not an install Mentat made, and is not "no extension" either.
+ */
+const QWEN_NO_RECORD = 'extensions/mentat is there without the install record Qwen Code writes, so it is not an install Mentat made'
+/** Whether anything has this name, a link that leads nowhere included. Throws when that cannot be told. */
+function isThere(target: string): boolean {
+  try {
+    fs.lstatSync(target)
+    return true
+  } catch (err: unknown) {
+    if (isMissing(err)) return false
+    throw err
+  }
+}
+
 /** Reads the record on this machine. Never throws: what cannot be read is `unreadable`, never `absent`. */
 export function readToolRecord(id: ToolRecordAgent, place: ToolRecordPlace): ToolRecord {
   const file = toolRecordPath(id, place)
@@ -222,6 +239,7 @@ export function readToolRecord(id: ToolRecordAgent, place: ToolRecordPlace): Too
   try {
     if (id === 'antigravity') return fs.statSync(file).isDirectory() ? { state: 'present', path: file } : { state: 'unreadable', path: file, reason: 'it is not a folder' }
     const text = boundedText(file)
+    if (text === null && id === 'qwen-code' && isThere(path.dirname(file))) return { state: 'unreadable', path: file, reason: QWEN_NO_RECORD }
     // No record at all: the tool has no plugin. Anything else says nothing about the plugin.
     return text === null ? { state: 'absent', path: file } : stateOf(id, file, text)
   } catch (err: unknown) {
