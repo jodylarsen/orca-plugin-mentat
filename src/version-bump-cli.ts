@@ -1,0 +1,22 @@
+/** Shell entry of the version bump: `node src/version-bump-cli.ts --part minor [--root <dir>]` prints the new version. */
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { applyBump, BumpError, isBumpPart } from './version-bump.ts'
+
+function argument(name: string, fallback: string): string {
+  const index = process.argv.indexOf(name)
+  return index >= 0 && process.argv[index + 1] !== undefined ? process.argv[index + 1] : fallback
+}
+
+const part = argument('--part', 'minor')
+if (!isBumpPart(part)) {
+  console.error(`--part must be major, minor or patch, not ${JSON.stringify(part)}`)
+  process.exit(2)
+}
+const root = resolve(argument('--root', join(dirname(fileURLToPath(import.meta.url)), '..')))
+try {
+  console.log(applyBump(root, part).to)
+} catch (error) {
+  console.error(error instanceof BumpError ? error.message : `bump failed: ${error instanceof Error ? error.message : String(error)}`)
+  process.exit(1)
+}
