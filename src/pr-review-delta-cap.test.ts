@@ -47,8 +47,8 @@ const heads = (record: readonly RecordedHead[]) => record.map((e) => e.head[0]).
 const done = (runs: string, c: string, kind: 'whole' | 'delta', minute: number, verdict: 'clean' | 'findings' = 'findings') =>
   settleReview(runs, KEY, { head: sha(c), kind, verdict, now: at(minute) })
 const LIMITS = { cap: 2, wholeCap: 1 }
-const admit = (runs: string, c: string, kind: 'whole' | 'delta', minute: number, more: { allowed?: boolean; token?: string; reserved?: () => void } = {}) =>
-  admitReview(runs, KEY, { head: sha(c), kind, limits: LIMITS, allowed: more.allowed ?? false, now: at(minute), maxAgeMs: AGE, token: more.token ?? `token-${c}`, ...(more.reserved ? { reserved: more.reserved } : {}) })
+const admit = (runs: string, c: string, kind: 'whole' | 'delta', minute: number, more: { allowed?: boolean; token?: string; reserved?: () => void; looked?: () => void } = {}) =>
+  admitReview(runs, KEY, { head: sha(c), kind, limits: LIMITS, allowed: more.allowed ?? false, now: at(minute), maxAgeMs: AGE, token: more.token ?? `token-${c}`, ...(more.reserved ? { reserved: more.reserved } : {}), ...(more.looked ? { looked: more.looked } : {}) })
 
 describe('delta cap: the record of reviews', () => {
   it('keeps one entry for each head, with its kind, its result and when it was first reviewed', () => {
@@ -239,10 +239,40 @@ describe('delta cap: taking a place before the reviewers are asked', () => {
     admit(runs, '2', 'delta', 2)
     releaseReview(runs, KEY, sha('2'), 'another-token')
     assert.equal(heads(read(runs, 3)), '12')
-    // A second run on a head whose first run is still going shares its place and owns none.
-    const second = admit(runs, '2', 'delta', 3, { token: 'second' })
-    assert.deepEqual([second.admitted, second.admitted && second.token], [true, null])
     releaseReview(runs, KEY, sha('9'), 'token-9')
+  })
+
+  it('gives every run on a head a place of its own, so that the head stays counted while any of them is still going', () => {
+    const runs = tempDir()
+    done(runs, '1', 'whole', 1)
+    done(runs, '2', 'delta', 2)
+    const a = admit(runs, '3', 'delta', 3, { token: 'run-a' })
+    const b = admit(runs, '3', 'delta', 3, { token: 'run-b' })
+    assert.deepEqual([a.admitted && a.token, b.admitted && b.token], ['run-a', 'run-b'])
+    assert.equal(read(runs, 4).filter((e) => e.head === sha('3')).length, 1, 'two runs on one head are one head')
+    // The first run ends without a review while the second is still reviewing: the head keeps its place.
+    releaseReview(runs, KEY, sha('3'), 'run-a')
+    const c = admit(runs, '4', 'delta', 4)
+    assert.deepEqual([c.admitted, !c.admitted && c.busy], [false, true])
+    releaseReview(runs, KEY, sha('3'), 'run-b')
+    assert.equal(admit(runs, '4', 'delta', 5).admitted, true)
+  })
+
+  it('never writes over an entry or another run\'s place, so that a run that fails takes nothing but its own place away', () => {
+    const runs = tempDir()
+    done(runs, '1', 'whole', 1)
+    // Another run settles the head after this run read the record and before it wrote its place; this run then fails.
+    const a = admit(runs, '2', 'delta', 2, { token: 'run-a', looked: () => done(runs, '2', 'delta', 2) })
+    assert.equal(a.admitted, true)
+    releaseReview(runs, KEY, sha('2'), 'run-a')
+    assert.deepEqual(read(runs).find((e) => e.head === sha('2')), { head: sha('2'), kind: 'delta', findings: true, firstAt: at(2), finishedAt: at(2), pending: false })
+    // Two runs on a head whose earlier run never ended: the one that fails does not take the other's place with it.
+    admit(runs, '3', 'delta', 3, { token: 'dead' })
+    const late = at(3) + AGE + 1
+    assert.equal(readRecord(runs, KEY, late, AGE).some((e) => e.head === sha('3')), false)
+    for (const token of ['run-x', 'run-y']) assert.equal(admitReview(runs, KEY, { head: sha('3'), kind: 'delta', limits: LIMITS, allowed: false, now: late, maxAgeMs: AGE, token }).admitted, true)
+    releaseReview(runs, KEY, sha('3'), 'run-x')
+    assert.equal(readRecord(runs, KEY, late + 1, AGE).some((e) => e.head === sha('3')), true)
   })
 
   it('stops counting the place of a run that never ended, after the longest a run can take', () => {

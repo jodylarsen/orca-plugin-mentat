@@ -11,10 +11,12 @@
  * whatever kind its review was: a history that is rewritten after every review gets whole reviews
  * only, and those must use the delta reviews up as well.
  *
- * A run writes a pending entry for its head before the reviewers are asked (`admitReview`) and
- * looks at the record again after that, so two runs that overlap cannot both take the last place,
- * and a record that cannot be written stops the run before anything is reviewed. No file is ever
- * read, changed and written back by two runs: an entry is created exclusively or replaced whole.
+ * A run writes a place of its own for its head, `<head>.<run>.pending`, before the reviewers are
+ * asked (`admitReview`) and looks at the record again after that, so two runs that overlap cannot
+ * both take the last place, and a record that cannot be written stops the run before anything is
+ * reviewed. A head counts while it has an entry or the place of any run that may still be going.
+ * No run writes over or removes what another wrote, but for the entry of a review that was given,
+ * which is replaced whole by the next review of that head.
  *
  * Like the other `pr-review-*.ts` files this one is run by Node directly: `node:` builtins and
  * sibling `pr-review-*.ts` imports only, erasable TypeScript only. `pr-review-process.ts` imports
@@ -32,6 +34,8 @@ const KEY_CHARS = 32
 const HEAD_CHARS = 12
 const HEAD_RE = /^[0-9a-f]{7,64}$/
 const ENTRY_RE = /^([0-9a-f]{7,64})\.json$/
+const TOKEN_RE = /^[A-Za-z0-9-]{1,64}$/
+const CLAIM_RE = /^([0-9a-f]{7,64})\.([A-Za-z0-9-]{1,64})\.pending$/
 const MINUTE_MS = 60_000
 /** Reviewers a run can have, each asked at most twice, and time for the forge, git and a wait for a free slot. */
 const MAX_REVIEWERS = 3
@@ -74,6 +78,8 @@ export const pendingMaxAgeMs = (config: Pick<PrReviewConfig, 'ciWaitMinutes' | '
 
 const folderOf = (runsDir: string, key: string): string => path.join(runsDir, DELTA_CAP_FOLDER, key)
 const fileOf = (runsDir: string, key: string, head: string): string => path.join(folderOf(runsDir, key), `${head}.json`)
+/** The place of one run on a head: a file of its own, so that no run writes over, or removes, what another wrote. */
+const claimOf = (runsDir: string, key: string, head: string, token: string): string => path.join(folderOf(runsDir, key), `${head}.${token}.pending`)
 const codeOf = (err: unknown): string => (err as NodeJS.ErrnoException | null)?.code ?? 'error'
 const cannotWrite = (runsDir: string, key: string, err: unknown): Error =>
   new Error(`cannot write the record of reviews in ${folderOf(runsDir, key)} (${codeOf(err)}), so the cap on delta reviews cannot be kept`)
@@ -117,23 +123,77 @@ function readEntry(file: string, head: string): StoredEntry | null {
   }
 }
 
-function readStored(runsDir: string, key: string, now: number, maxAgeMs: number): StoredEntry[] {
-  const folder = folderOf(runsDir, key)
-  let names: string[]
+/**
+ * The place of a run that has not ended, or null when it is gone. One that cannot be understood
+ * is taken for a delta review's, as old as its file.
+ */
+function readClaim(file: string, head: string, now: number): StoredEntry | null {
+  const pending = { head, findings: null, finishedAt: 0, pending: true, token: null }
   try {
-    names = fs.readdirSync(folder)
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown> | null
+    const startedAt = timeOf(raw?.startedAt)
+    if (raw?.head === head && (raw.kind === 'whole' || raw.kind === 'delta') && Number.isFinite(startedAt)) return { ...pending, kind: raw.kind, firstAt: startedAt, startedAt }
+  } catch (err) {
+    if (codeOf(err) === 'ENOENT') return null
+  }
+  let written = now
+  try {
+    written = fs.statSync(file).mtimeMs
+  } catch (err) {
+    if (codeOf(err) === 'ENOENT') return null
+  }
+  return { ...pending, kind: null, firstAt: written, startedAt: written }
+}
+
+/** Two places on one head are one head: a delta review if either is one, taken when the first was. */
+const joined = (a: StoredEntry, b: StoredEntry): StoredEntry => ({
+  ...a,
+  kind: a.kind === b.kind ? a.kind : a.kind === null || b.kind === null ? null : 'delta',
+  firstAt: Math.min(a.firstAt, b.firstAt),
+  startedAt: Math.max(a.startedAt, b.startedAt)
+})
+
+/** The files of a record. No folder is an empty record; one that cannot be listed throws. */
+function namesIn(folder: string): string[] {
+  try {
+    return fs.readdirSync(folder)
   } catch (err: unknown) {
     if (codeOf(err) === 'ENOENT') return []
     throw new Error(`cannot read the record of reviews in ${folder} (${codeOf(err)}), so the cap on delta reviews cannot be checked`)
   }
-  const entries: StoredEntry[] = []
+}
+
+/** Every place under `key`, of any age. No folder is no place. */
+function readClaims(runsDir: string, key: string, now: number): StoredEntry[] {
+  const folder = folderOf(runsDir, key)
+  const names = namesIn(folder)
+  const claims: StoredEntry[] = []
+  for (const name of names) {
+    const match = CLAIM_RE.exec(name)
+    const claim = match ? readClaim(path.join(folder, name), match[1], now) : null
+    if (claim) claims.push(claim)
+  }
+  return claims
+}
+
+function readStored(runsDir: string, key: string, now: number, maxAgeMs: number): StoredEntry[] {
+  const folder = folderOf(runsDir, key)
+  const names = namesIn(folder)
+  const entries = new Map<string, StoredEntry>()
   for (const name of names) {
     const match = ENTRY_RE.exec(name)
     const entry = match ? readEntry(path.join(folder, name), match[1]) : null
     // The place of a run that never ended is not counted for ever.
-    if (entry && !(entry.pending && now - entry.startedAt > maxAgeMs)) entries.push(entry)
+    if (entry && !(entry.pending && now - entry.startedAt > maxAgeMs)) entries.set(entry.head, entry)
   }
-  return entries
+  // A head counts while it has an entry or the place of any run that may still be going.
+  const places = new Map<string, StoredEntry>()
+  for (const claim of readClaims(runsDir, key, now)) {
+    if (entries.has(claim.head) || now - claim.startedAt > maxAgeMs) continue
+    const other = places.get(claim.head)
+    places.set(claim.head, other ? joined(other, claim) : claim)
+  }
+  return [...entries.values(), ...places.values()]
 }
 
 const shown = ({ head, kind, findings, firstAt, finishedAt, pending }: StoredEntry): RecordedHead => ({ head, kind, findings, firstAt, finishedAt, pending })
@@ -268,10 +328,12 @@ export interface AdmitRequest {
   token: string
   /** Called after this run's place is written and before it looks again (tests). */
   reserved?: () => void
+  /** Called after this run read the record and before it writes its place (tests). */
+  looked?: () => void
 }
 
 export type Admission =
-  | { admitted: true; /** Set when this run wrote the pending entry and so must settle or release it. */ token: string | null; state: CapState }
+  | { admitted: true; /** Set when this run wrote a place of its own and so must give it up when it ends. */ token: string | null; state: CapState }
   | { admitted: false; /** A run that has not ended holds the last place: wait, do not ask the owner. */ busy: boolean; state: CapState }
 
 /** Why a head was refused: for the cap, or only because a run that is still going holds the last place. */
@@ -281,30 +343,33 @@ function refusedFor(others: readonly RecordedHead[], head: string, limits: CapLi
 }
 
 /**
- * Take the place of a review of `head` before the reviewers are asked. A head on record is the
- * same review again and is always let in. A new head is refused once the cap is reached, whatever
- * kind of review it would be, unless the owner allowed it. Otherwise a pending entry is written
- * and the record is read again: the run goes on only when the other heads still leave it room.
- * Of two runs that do this at the same moment each sees the other's entry, since each writes
- * before it looks, so at most one of them goes on. Throws when the record cannot be read or
+ * Take the place of a review of `head` before the reviewers are asked. A head whose review was
+ * given is the same review again and is always let in. Any other head is refused once the cap is
+ * reached, whatever kind of review it would be, unless the owner allowed it. Otherwise the run
+ * writes a place of its own, a file no other run writes or removes, and the record is read again:
+ * the run goes on only when the other heads still leave it room. Of two runs that do this at the
+ * same moment each sees the other's place, since each writes before it looks, so at most one of
+ * them goes on. Nothing that is there is ever written over: a head stays counted while it has an
+ * entry or the place of any run that may still be going. Throws when the record cannot be read or
  * written: nothing is then reviewed.
  */
 export function admitReview(runsDir: string, key: string, req: AdmitRequest): Admission {
   const { head, kind, limits } = req
   checkHead(head)
-  const othersNow = (): StoredEntry[] => readStored(runsDir, key, req.now, req.maxAgeMs).filter((e) => e.head !== head)
+  if (!TOKEN_RE.test(req.token)) throw new Error('the name of this run cannot name its place in the record of reviews')
   const known = readStored(runsDir, key, req.now, req.maxAgeMs)
-  const mine = known.find((e) => e.head === head)
-  if (mine) return { admitted: true, token: null, state: capState(known.map(shown), head, limits) }
-  const before = known.map(shown)
+  if (known.some((e) => e.head === head && !e.pending)) return { admitted: true, token: null, state: capState(known.map(shown), head, limits) }
+  const before = known.filter((e) => e.head !== head).map(shown)
   if (!req.allowed && overCap(before, kind, limits)) return refusedFor(before, head, limits)
-  // The place of a run that never ended may still lie there, too old to count: this run takes it over.
-  const stale = readEntry(fileOf(runsDir, key, head), head)
-  const body = { kind, pending: true, token: req.token, firstAt: iso(stale && stale.firstAt > 0 ? stale.firstAt : req.now), startedAt: iso(req.now) }
-  if (stale) replaceEntry(runsDir, key, head, body)
-  else if (!createEntry(runsDir, key, head, body)) return { admitted: true, token: null, state: capState(before, head, limits) }
+  req.looked?.()
+  try {
+    fs.mkdirSync(folderOf(runsDir, key), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(claimOf(runsDir, key, head, req.token), JSON.stringify({ schema: 1, head, kind, startedAt: iso(req.now) }) + '\n', { mode: 0o600, flag: 'wx' })
+  } catch (err) {
+    throw cannotWrite(runsDir, key, err)
+  }
   req.reserved?.()
-  const others = othersNow().map(shown)
+  const others = readStored(runsDir, key, req.now, req.maxAgeMs).filter((e) => e.head !== head).map(shown)
   if (!req.allowed && overCap(others, kind, limits)) {
     releaseReview(runsDir, key, head, req.token)
     return refusedFor(others, head, limits)
@@ -312,29 +377,33 @@ export function admitReview(runsDir: string, key: string, req: AdmitRequest): Ad
   return { admitted: true, token: req.token, state: capState(others, head, limits) }
 }
 
-/** Give up the place this run took, when it ends without a review. Only its own pending entry is removed; never throws. */
+/** Give up the place this run took, when it ends without a review or its review is on record. Only its own place is removed; never throws. */
 export function releaseReview(runsDir: string, key: string, head: string, token: string): void {
   try {
-    if (!HEAD_RE.test(head)) return
-    const file = fileOf(runsDir, key, head)
-    const entry = readEntry(file, head)
-    if (entry?.pending && entry.token === token) fs.rmSync(file, { force: true })
+    if (HEAD_RE.test(head) && TOKEN_RE.test(token)) fs.rmSync(claimOf(runsDir, key, head, token), { force: true })
   } catch {
-    // The entry then stays until it is too old to count.
+    // The place then stays until it is too old to count.
   }
 }
 
 /**
- * Put a review that was given on record, in place of the pending entry or of the entry of an
- * earlier review of the head. The head keeps the time it was first on record, and a head that had
- * a delta review stays one. Throws when the entry cannot be written: the review then does not count
+ * Put a review that was given on record, in place of the entry of an earlier review of the head if
+ * there is one. The head keeps the time it was first on record, which is that of the first place a
+ * run took on it, and a head that had a delta review stays one. Throws when the entry cannot be written: the review then does not count
  * and the run must not end with a verdict.
  */
 export function settleReview(runsDir: string, key: string, review: { head: string; kind: ReviewKind; verdict: 'clean' | 'findings'; now: number }): void {
   checkHead(review.head)
   const earlier = readEntry(fileOf(runsDir, key, review.head), review.head)
   const kind: ReviewKind = review.kind === 'delta' || (earlier !== null && earlier.kind !== 'whole') ? 'delta' : 'whole'
-  replaceEntry(runsDir, key, review.head, { kind, verdict: review.verdict, firstAt: iso(earlier && earlier.firstAt > 0 ? earlier.firstAt : review.now), finishedAt: iso(review.now) })
+  let places: StoredEntry[] = []
+  try {
+    places = readClaims(runsDir, key, review.now).filter((claim) => claim.head === review.head)
+  } catch {
+    // A folder that cannot be listed cannot be written either: the write below says so.
+  }
+  const firstAt = earlier && earlier.firstAt > 0 ? earlier.firstAt : Math.min(review.now, ...places.map((claim) => claim.firstAt))
+  replaceEntry(runsDir, key, review.head, { kind, verdict: review.verdict, firstAt: iso(firstAt), finishedAt: iso(review.now) })
 }
 
 export interface PlaceRequest {
@@ -369,9 +438,11 @@ export function takePlace(runsDir: string, key: string, found: readonly FoundRev
     refusal: null,
     place: {
       settle: (verdict, now) => {
-        // Settled or not, the place is no longer given up: a review that was given and could not be written stays counted while its place is fresh.
+        // A review that was given and could not be written keeps its place, and so stays counted while that is fresh.
+        const mine = token
         token = null
         settleReview(runsDir, key, { head: req.head, kind: req.kind, verdict, now })
+        if (mine) releaseReview(runsDir, key, req.head, mine)
         return capState(readRecord(runsDir, key, now, req.maxAgeMs), req.head, req.limits).counted
       },
       release: () => {
