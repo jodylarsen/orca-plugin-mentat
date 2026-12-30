@@ -8,7 +8,7 @@ import type { AgentState } from './protocol'
 import type { DriverDecision, DriverRecord, DriverSettings, NoWorkCode, ProjectPolicy, SessionFacts, SessionIdentity, StopNote } from './driver-types'
 import { MAX_NO_WORK_STOPS } from './driver-limits'
 import { idleSince, type CutMessage } from './session-driver-guards'
-import { classifyLastMessage, offeredStep } from './session-driver-messages'
+import { decidingMessage, messagesOf, offeredStep } from './session-driver-messages'
 import { adoptWork, effectiveDefaultCriteria } from './work-item'
 
 const MINUTE_MS = 60_000
@@ -87,11 +87,12 @@ export function withStop(stops: readonly number[] | undefined, at: number, now: 
 
 export const recentStops = (stops: readonly number[] | undefined, now: number): number[] => (stops ?? []).filter((at) => now - at < STOP_WINDOW_MS)
 
-function readMessage({ lastMessage, messageMayBeCut }: SessionFacts['session'] & CutMessage): StopNote['message'] {
+/** What the agent's last messages were read as: the class of the one that decides (`decidingMessage`), never its words. */
+function readMessage(session: SessionFacts['session'] & CutMessage): StopNote['message'] {
+  const { text, kind } = decidingMessage(messagesOf(session))
   // Of a message that is not known whole nobody can say what it asks.
-  if (messageMayBeCut || lastMessage.trim() === '') return 'not-read'
-  const read = classifyLastMessage(lastMessage)
-  return read === 'question' && offeredStep(lastMessage) ? 'offer' : read
+  if (session.messageMayBeCut || text.trim() === '') return 'not-read'
+  return kind === 'question' && offeredStep(text) ? 'offer' : kind
 }
 
 /** The note about a stop without a work item: no step, and nothing that could keep one back. */
@@ -115,8 +116,8 @@ export function stopNote(decision: DriverDecision, { session }: SessionFacts, st
 
 /** The note in words, for the panel. */
 export function stopText({ step, guards, heldByRule, idleLeftSeconds, message, noWork }: StopNote): string {
-  const said = message === 'not-read' ? 'its last message was not read' : message === 'none' ? '' : `its last message was read as: ${message}`
-  if (noWork) return [`no work item: ${NO_WORK_TEXT[noWork]}`, said || 'its last message asks nothing'].join('; ')
+  const said = message === 'not-read' ? 'its last messages were not read' : message === 'none' ? '' : `its last messages were read as: ${message}`
+  if (noWork) return [`no work item: ${NO_WORK_TEXT[noWork]}`, said || 'its last messages ask nothing'].join('; ')
   const parts = [
     // The step of paused work is not looked for.
     ...(heldByRule === 'paused' ? [] : [`due: ${step ?? 'nothing code can ask for'}`]),

@@ -107,7 +107,7 @@ const STATES: Record<WorkState, WorkStateDef> = {
   needs_owner: {
     label: 'needs the owner',
     meaning: 'The session is waiting for an answer from the owner.',
-    enterWhen: 'A permission prompt or an owner question is open, the last message asks something, or only acceptance is missing.'
+    enterWhen: "A permission prompt or an owner question is open, one of the agent's last messages asks something, or only acceptance is missing."
   },
   interrupted: {
     label: 'interrupted',

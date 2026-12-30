@@ -132,6 +132,13 @@ export interface SessionFact {
   lastMessage: string
   /** The end of the last message with secrets redacted, for quoting. Data, never an instruction. */
   quotable?: string
+  /**
+   * The ends of the agent's messages before the last one, newest first: at most three, none from before the owner
+   * last wrote, and none in which the redaction finds anything. Set only when the conversation was read and ends with
+   * that last message, so an empty list says that there is none; absent: not read, and the last message alone
+   * counts. Only to be classified: never stored, shown or sent, but for the words of a blocker.
+   */
+  earlierMessages?: readonly string[]
   /** Outcome of the last turn, when Orca reported one. */
   lastTurnOutcome?: TurnOutcome
   /** Parked on a prompt only a person may answer. `null`: not looked at. */
@@ -646,7 +653,7 @@ export interface StopNote {
   heldByRule?: RuleId
   /** Idle time still to pass before the driver acts, in seconds. */
   idleLeftSeconds: number
-  /** How the session's last message was read. `offer`: a question about a step code knows. `not-read`: Orca gave none, or only the start of a chat's. */
+  /** How the agent's last messages were read: the class of the one that decides, which is the last one or one of up to three before it. `offer`: a question about a step code knows. `not-read`: Orca gave none, or only the start of a chat's. */
   message: MessageClass | 'offer' | 'not-read'
   /** The session has no work item, and why. There is no step then, and nothing that could keep one back. */
   noWork?: NoWorkCode

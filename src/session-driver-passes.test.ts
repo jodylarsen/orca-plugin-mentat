@@ -191,8 +191,9 @@ describe('many passes over changing facts', () => {
 
 describe('a chat whose whole message is no longer known', () => {
   const ROW = 'a'.repeat(64)
-  const chat = (lastMessage: string, over: Partial<SessionFact> & CutMessage = {}): SessionFact => session({ kind: 'chat', lastMessage, ...({ messageId: ROW, ...over } as Partial<SessionFact>) })
-  const cut = (over: CutMessage = {}): SessionFact => chat('The change is in.', { messageMayBeCut: true, ...over })
+  // A conversation that gave the whole message also gave what the agent said before it: here nothing.
+  const chat = (lastMessage: string, over: Partial<SessionFact> & CutMessage = {}): SessionFact => session({ kind: 'chat', lastMessage, ...({ messageId: ROW, earlierMessages: [], ...over } as Partial<SessionFact>) })
+  const cut = (over: CutMessage = {}): SessionFact => chat('The change is in.', { messageMayBeCut: true, earlierMessages: undefined, ...over })
   const QUESTION = 'Which of the two names do you prefer?'
   const lost = git({ baseRef: null, mergedIntoBase: null })
   const main: ProjectPolicy = { ...POLICY, base: 'main' }

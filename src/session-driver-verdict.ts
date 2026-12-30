@@ -32,6 +32,8 @@ export interface Verdict {
   wait?: 'head' | 'ci' | 'blocked' | 'mergeable' | 'whole-review' | 'merge-base'
   /** The state is `unknown` because this was not read from the forge. */
   unread?: ForgePart
+  /** The words that give this verdict stand in a message of the agent before its last one. */
+  earlier?: true
 }
 
 /** The key of news about one tip of one work item. `read`: the facts the verdict rests on besides these two. */

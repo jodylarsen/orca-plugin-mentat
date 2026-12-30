@@ -42,7 +42,7 @@ export interface OwnStatus {
 /** Part of a session's facts: only the start of its last message may be listed, so what the agent asks at its end is not known. */
 export interface CutMessage {
   messageMayBeCut?: true
-  /** sha256 of what says in Orca's list which message this is, for a chat whose message may be listed only in part; also when it was read whole. */
+  /** sha256 of what says in Orca's list which message this is, for a session whose conversation was looked for in this pass, whatever that gave: a chat whose message may be listed only in part, and any session for the messages before its last one. */
   messageId?: string
   /** Why its conversation did not give the whole message; absent when that was not looked for. */
   messageProblem?: ChatProblem

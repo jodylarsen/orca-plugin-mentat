@@ -11,6 +11,7 @@ import type { UnreadStretch } from './driver-forge-types'
 import type { ChatReading, DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
 import { siblingNote } from './driver-listed-twice'
 import { MERGE_NOT_ASKED, afterTree, heldGuards, nudgeBudget, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
+import { decidingMessage, messagesOf } from './session-driver-messages'
 import { nudgeText } from './session-driver-nudges'
 import { mergeNews, openMergesOf, shownUnverified, withKnownMerge, withMergesOfOthers, withMergeMarks, withMergeRead } from './session-driver-merge'
 import { applyRules, capIsPast, newsAbout, offersDueStep, waitsOnMergeOfOthers, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
@@ -177,7 +178,7 @@ function applyGuards(ctx: Context, ruled: Verdict, factsKey: string): Guarded {
     reason: verdict.reason,
     criteria: ctx.criteria,
     step: due.step,
-    answersOffer: offersDueStep(ctx.input.facts.session.lastMessage, verdict.then ?? verdict.rule, ctx.input.facts),
+    answersOffer: offersDueStep(decidingMessage(messagesOf(ctx.input.facts.session), { onlyBlockedLine: verdict.rule === 'exit-routine' }).text, verdict.then ?? verdict.rule, ctx.input.facts),
     count: budget.sent + 1,
     max: budget.max
   })
