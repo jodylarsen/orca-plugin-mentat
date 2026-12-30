@@ -580,7 +580,11 @@ newest assistant message is taken for the listed one only when all of this holds
 
 - the answer is for the same session ID;
 - its `state` is `done`, or there is none, no prompt is pending, and every entry has a kind and a role the driver knows;
-- the newest message of the conversation is one of the agent, and nothing but tools that ended comes after it;
+- the newest message of the conversation is one of the agent, and nothing but tools that ended comes after it. An entry
+  of the owner that is exactly `/compact`, `/context`, `/cost`, `/usage`, `/status` or `/help` (`QUIET_COMMANDS`) is passed
+  over: such a command tells the agent nothing and starts no turn. This is the owner's decision of 2026-12-30, when
+  `/compact` alone followed the last message of 8 of 36 idle chats. A command with words after it, any other command,
+  `/clear` and `/resume` among them, and the same text in an entry that is not the owner's hold the chat as before;
 - it has text, Orca did not mark it `shortened`, and it has at most 200,000 characters;
 - the redaction (§6) changes nothing in its last 2,000 characters: what it takes away may be the question;
 - what the list makes of a message, made of this one, is exactly the listed text (`listedForm`): each run of white space
