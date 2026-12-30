@@ -82,7 +82,7 @@ def open_dir(parent_fd, name, create, mode):
     made = False
     if create:
         try:
-            os.mkdir(name, mode | 0o700, dir_fd=parent_fd)
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
             made = True
         except FileExistsError:
             pass
@@ -94,6 +94,9 @@ def walk(base, parts, create, source_fds=None):
     access than the folder it mirrors, since the file keeps its own mode."""
     fds, made = [os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)], []
     try:
+        if source_fds:
+            extra = stat.S_IMODE(os.fstat(fds[0]).st_mode) & ~stat.S_IMODE(os.fstat(source_fds[0]).st_mode) & 0o077
+            require(not extra, "The main checkout gives group or others more access than this checkout")
         for index, part in enumerate(parts):
             wanted = stat.S_IMODE(os.fstat(source_fds[index + 1]).st_mode) if source_fds else 0o700
             fd, new = open_dir(fds[-1], part, create, wanted)
@@ -107,12 +110,6 @@ def walk(base, parts, create, source_fds=None):
             os.close(fd)
         raise
     return fds, made
-
-def finish_modes(dst_fds, made, src_fds):
-    """Give each folder this run made the mode of the folder it mirrors, innermost first."""
-    for index in range(len(made) - 1, -1, -1):
-        if made[index]:
-            os.fchmod(dst_fds[index + 1], stat.S_IMODE(os.fstat(src_fds[index + 1]).st_mode))
 
 def move(info, names):
     require(hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.link in os.supports_dir_fd
@@ -136,6 +133,7 @@ def move(info, names):
                         not os.path.lexists(main / parent / ".git"), "Nested repository")
         for parent in (main / p for p in reversed(src.parents) if p != Path(".")):
             require(not os.path.lexists(parent) or parent.is_dir(), f"Destination parent is not a folder: {name!r}")
+        require(os.access(src.parent, os.W_OK | os.X_OK), f"Source folder is not writable: {str(src.parent)!r}")
         require(src.is_file() and not src.is_symlink() and src.stat().st_nlink == 1,
                 f"Unsupported file: {name!r}")
         require(not os.path.lexists(dst) and not any(str(p) in tracked for p in (src,*src.parents))
@@ -170,8 +168,12 @@ def move(info, names):
             sdir = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=sfd)
             try:
                 os.rename(leaf, "f", src_dir_fd=sfd, dst_dir_fd=sdir)
-                if os.path.samestat(linked, os.stat("f", dir_fd=sdir, follow_symlinks=False)):
+                held = os.stat("f", dir_fd=sdir, follow_symlinks=False)
+                if os.path.samestat(linked, held) and held.st_nlink >= 2 and exists_at(dfd, leaf):
                     os.unlink("f", dir_fd=sdir)
+                elif os.path.samestat(linked, held):
+                    raise SystemExit(f"Stopped. The preserved copy {str(dst)!r} disappeared: the file is kept at "
+                                     f"{str(src.parent / stage / 'f')!r}.")
                 else:  # something replaced the source: put it back, never over a name that was taken
                     try:
                         os.link("f", leaf, src_dir_fd=sdir, dst_dir_fd=sfd, follow_symlinks=False)
@@ -183,7 +185,6 @@ def move(info, names):
                                      f"the preserved copy of the old one is {str(dst)!r}.")
             finally:
                 os.close(sdir)
-            finish_modes(dst_fds, made, src_fds)
             print(json.dumps({"preserved": str(dst)}), flush=True)
             try:
                 os.rmdir(stage, dir_fd=sfd)

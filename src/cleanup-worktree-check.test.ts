@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', 'agent-plugin', 'mentat', 'skills', 'cleanup-merged-worktree', 'scripts', 'check.py')
 const hasTools = ['python3', 'git'].every((tool) => spawnSync(tool, ['--version']).status === 0)
-const ENV = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' }
+const ENV: NodeJS.ProcessEnv = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' }
 for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete ENV[key]
 
 const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, env: ENV, encoding: 'utf8' }).trim()
@@ -170,20 +170,46 @@ describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3
     assert.equal(existsSync(join(wt, 'private', 'key.txt')), true)
   })
 
-  it('creates folders under a read-only parent and gives them the source modes at the end', () => {
+  it('moves several files under a read-only parent, creating private folders', () => {
     const { main, wt } = setup()
-    mkdirSync(join(wt, 'ro', 'sub'), { recursive: true })
-    writeFileSync(join(wt, 'ro', 'sub', 'f.txt'), 'f')
+    for (const name of ['a', 'b']) {
+      mkdirSync(join(wt, 'ro', name), { recursive: true })
+      writeFileSync(join(wt, 'ro', name, 'f.txt'), name)
+    }
     chmodSync(join(wt, 'ro'), 0o500)
     try {
-      const result = run(wt, '--move', 'ro/sub/f.txt')
+      const result = run(wt, '--move', 'ro/a/f.txt', 'ro/b/f.txt')
       assert.equal(result.status, 0, result.stderr)
-      assert.equal(statSync(join(main, 'ro')).mode & 0o777, 0o500)
-      assert.equal(readFileSync(join(main, 'ro', 'sub', 'f.txt'), 'utf8'), 'f')
+      assert.equal(readFileSync(join(main, 'ro', 'b', 'f.txt'), 'utf8'), 'b')
+      assert.equal(statSync(join(main, 'ro')).mode & 0o077, 0)
     } finally {
-      chmodSync(join(main, 'ro'), 0o700)
       chmodSync(join(wt, 'ro'), 0o700)
     }
+  })
+
+  it('refuses a file in a read-only folder before linking anything', () => {
+    const { main, wt } = setup()
+    mkdirSync(join(wt, 'ro'))
+    writeFileSync(join(wt, 'ro', 'f.txt'), 'f')
+    chmodSync(join(wt, 'ro'), 0o500)
+    try {
+      const result = run(wt, '--move', 'ro/f.txt')
+      assert.notEqual(result.status, 0)
+      assert.match(result.stderr, /not writable/)
+      assert.equal(existsSync(join(main, 'ro')), false)
+    } finally {
+      chmodSync(join(wt, 'ro'), 0o700)
+    }
+  })
+
+  it('refuses when the main checkout gives others more access than this checkout', () => {
+    const { main, wt } = setup()
+    chmodSync(wt, 0o700)
+    chmodSync(main, 0o755)
+    writeFileSync(join(wt, 'top.txt'), 't')
+    const result = run(wt, '--move', 'top.txt')
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /more access than this checkout/)
   })
 
   it('names a branch exactly, also with a trailing no-break space', () => {
