@@ -227,6 +227,36 @@ describe('readGitView of a detached review worktree', () => {
     assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
   })
 
+  it('counts a blob that only a private reflog still names', async () => {
+    const fresh = wt('d-fresh')
+    const tip = tipOf('d-fresh')
+    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: fresh, input: 'only in a log\n', encoding: 'utf8' }).trim()
+    g(fresh, 'update-ref', '--create-reflog', 'refs/worktree/saved', blob)
+    g(fresh, 'update-ref', 'refs/worktree/saved', tip)
+    try {
+      assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), true)
+    } finally {
+      g(fresh, 'update-ref', '-d', 'refs/worktree/saved')
+    }
+  })
+
+  it('reads no marker from a link', async () => {
+    if (process.platform === 'win32') return
+    const fresh = wt('d-fresh')
+    const gitDir = g(fresh, 'rev-parse', '--absolute-git-dir')
+    const real = path.join(gitDir, 'elsewhere')
+    fs.writeFileSync(real, `${'b'.repeat(32)}\n`)
+    fs.symlinkSync(real, path.join(gitDir, MARKER_FILE))
+    try {
+      const v = await readGitView(nodeGitRunner, fresh)
+      assert.ok(!('error' in v))
+      assert.equal(v.marker, null)
+    } finally {
+      fs.rmSync(path.join(gitDir, MARKER_FILE))
+      fs.rmSync(real)
+    }
+  })
+
   it('reads no marker from a pipe', async () => {
     if (process.platform === 'win32') return
     const fresh = wt('d-fresh')
@@ -300,9 +330,9 @@ describe('readGitView of a detached review worktree', () => {
     const file = path.join(gitDir, 'logs', 'refs', 'worktree', 'big')
     const line = (a: string, b: string): string => `${a} ${b} t <t@example.invalid> 1 +0000\tupdate\n`
     fs.writeFileSync(file, Array.from({ length: 100_000 }, (_, i) => (i % 2 ? line(tip, commits.two) : line(commits.two, tip))).join(''))
-    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), null)
+    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), null, 'too large')
     fs.writeFileSync(file, Array.from({ length: 3_000 }, (_, i) => (i % 2 ? line(tip, commits.two) : line(commits.two, tip))).join(''))
-    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
+    assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false, 'many entries')
     g(fresh, 'update-ref', '-d', 'refs/worktree/big')
   })
 

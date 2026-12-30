@@ -21,7 +21,7 @@ const TIP = 'c'.repeat(40)
 const NOW = new Date('2026-12-30T12:00:00Z')
 const HOUR = 3600 * 1000
 
-function setup(opts: { record?: boolean; quietHours?: () => number; recordedHoursAgo?: number; cliFails?: boolean } = {}) {
+function setup(opts: { record?: boolean; quietHours?: () => number; recordedHoursAgo?: number; cliFails?: boolean; unreadable?: boolean } = {}) {
   const home = temp()
   const paths = defaultPaths(home)
   fs.mkdirSync(paths.stateDir, { recursive: true })
@@ -46,7 +46,7 @@ function setup(opts: { record?: boolean; quietHours?: () => number; recordedHour
     paths,
     home,
     realPath: (p) => p,
-    gitView: async (_g, p) => (p === wtPath
+    gitView: async (_g, p) => (p === wtPath && opts.unreadable ? { error: 'permission denied' } as any : p === wtPath
       ? { tip: TIP, branch: '', base: 'main', dirty: 0, untracked: fs.existsSync(path.join(wtPath, 'out')) ? 1 : 0, mergedIntoBase: false, aheadOfBase: 2, mainCheckout: false, liveBaseTip: 'b'.repeat(40), baseRefTip: 'b'.repeat(40), ignoredEntries: [], hasOwnWork: false, headOnOrigin: true, gitDir: '/g/review-1', marker: 'a1'.repeat(16), unpreservedWork: false, untrackedEntries: fs.existsSync(path.join(wtPath, 'out')) ? ['out/'] : [], lastChangeMs: NOW.getTime() - 30 * HOUR, moveProblem: null }
       : { tip: 'd'.repeat(40), branch: 'me', base: 'main', dirty: 0, untracked: 0, mergedIntoBase: false, aheadOfBase: 1, mainCheckout: false, liveBaseTip: 'b'.repeat(40), baseRefTip: 'b'.repeat(40), ignoredEntries: [], hasOwnWork: true }),
     now: () => NOW,
@@ -76,6 +76,18 @@ describe('the scheduled run', () => {
     const r = await s.handler.runScheduled()
     assert.equal(r.retired, 0)
     assert.match(r.message, /no review worktree is due/)
+    assert.equal(rms(s.calls).length, 0)
+  })
+
+  it('tells, once, of a recorded worktree it could not judge, and does not call it not due', async () => {
+    const s = setup({ unreadable: true })
+    const r = await s.handler.runScheduled()
+    assert.equal(r.retired, 0)
+    assert.match(r.message, /1 could not be judged/)
+    assert.equal(s.errors.length, 1)
+    assert.match(String(s.errors[0]), /ocuio\/review-1.*permission denied/)
+    await s.handler.runScheduled()
+    assert.equal(s.errors.length, 1, 'the same trouble is not told every hour')
     assert.equal(rms(s.calls).length, 0)
   })
 
@@ -116,7 +128,7 @@ describe('the scheduled run', () => {
 })
 
 describe('mentat.recordReviewWorktree', () => {
-  function recorder(over: { branch?: string; head?: string; main?: boolean } = {}) {
+  function recorder(over: { branch?: string; head?: string; main?: boolean; gitAttached?: boolean } = {}) {
     const home = temp()
     const paths = defaultPaths(home)
     fs.mkdirSync(paths.stateDir, { recursive: true })
@@ -128,7 +140,7 @@ describe('mentat.recordReviewWorktree', () => {
       cli: async () => ({ worktrees: [{ worktreeId: `r::${wt}`, path: wt, repo: 'ocuio', displayName: 'wt', branch: over.branch ?? '', workspaceKind: 'git', isArchived: false, isMainWorktree: over.main ?? false, agents: [] }] }),
       paths,
       realPath: (p) => p,
-      git: (async (_cwd: string, args: string[]) => ({ code: 0, stdout: args.includes('--absolute-git-dir') ? `${gitDirOf(wt)}\n` : `${over.head ?? TIP}\n`, stderr: '' })) as any,
+      git: (async (_cwd: string, args: string[]) => args[0] === 'symbolic-ref' ? { code: over.branch || over.gitAttached ? 0 : 1, stdout: over.branch || over.gitAttached ? 'refs/heads/x\n' : '', stderr: '' } : ({ code: 0, stdout: args.includes('--absolute-git-dir') ? `${gitDirOf(wt)}\n` : `${over.head ?? TIP}\n`, stderr: '' })) as any,
       now: () => NOW,
       logError: (_s, e) => void errors.push(e)
     })
@@ -163,8 +175,16 @@ describe('mentat.recordReviewWorktree', () => {
     const gd = path.join(home, 'gd')
     fs.mkdirSync(gd)
     const row = (p: string) => ({ worktreeId: `r::${p}`, path: p, repo: 'ocuio', displayName: path.basename(p), branch: '', workspaceKind: 'git', isArchived: false, isMainWorktree: false, agents: [] })
-    const h2 = createRecordService({ cli: async () => ({ worktrees: [row(path.join(home, 'gone')), row(real)] }), paths: p2, git: (async (_c: string, args: string[]) => ({ code: 0, stdout: args.includes('--absolute-git-dir') ? `${gd}\n` : `${TIP}\n`, stderr: '' })) as any, now: () => NOW, logError: () => {} })
+    const h2 = createRecordService({ cli: async () => ({ worktrees: [row(path.join(home, 'gone')), row(real)] }), paths: p2, git: (async (_c: string, args: string[]) => (args[0] === 'symbolic-ref' ? { code: 1, stdout: '', stderr: '' } : { code: 0, stdout: args.includes('--absolute-git-dir') ? `${gd}\n` : `${TIP}\n`, stderr: '' })) as any, now: () => NOW, logError: () => {} })
     assert.ok((await h2({ worktreePath: real, repo: 'ocuio', pr: '1', head: TIP, outDir: '/o' }, CLI)).ok)
+  })
+
+  it('refuses a worktree that git says is on a branch, whatever Orca listed', async () => {
+    const { handler, wt, paths } = recorder({ gitAttached: true })
+    const out = await handler(body(wt), CLI)
+    assert.equal(out.ok, false)
+    assert.match(String(out.error), /on a branch/)
+    assert.deepEqual(fs.existsSync(path.join(paths.stateDir, 'review-worktrees')) ? fs.readdirSync(path.join(paths.stateDir, 'review-worktrees')) : [], [])
   })
 
   it('answers only the command line', async () => {

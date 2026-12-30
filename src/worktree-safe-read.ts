@@ -8,8 +8,10 @@ import fs from 'node:fs'
 export function readRegularText(file: string, maxBytes: number): string | null {
   let fd: number
   try {
-    // O_NONBLOCK: opening a pipe nobody writes to must not wait for ever.
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0))
+    // A link is no file here: it could lead to another one that says what the real one should.
+    if (fs.lstatSync(file).isSymbolicLink()) return null
+    // O_NONBLOCK: opening a pipe nobody writes to must not wait for ever. O_NOFOLLOW: not a link made since the check.
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0))
   } catch (err: any) {
     return err?.code === 'ENOENT' ? '' : null
   }

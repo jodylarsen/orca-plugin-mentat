@@ -63,6 +63,33 @@ export function moveProblem(root: string, entries: readonly string[]): string | 
 export interface MoveResult {
   queueDir: string
   moved: number
+  /** Puts everything back, as far as nothing is in the way. `ok` is false when something stayed in the queue. */
+  undo: () => { ok: boolean; detail: string }
+}
+
+/**
+ * `p` with every link on the way resolved, also when its last parts do not exist yet: the nearest folder that exists is resolved and
+ * the rest appended. A queue folder that is not made yet can lie behind a link into a worktree; this finds out before it is made.
+ */
+export function resolveThroughExisting(p: string, realPath: (x: string) => string = (x) => fs.realpathSync.native(x)): string {
+  const rest: string[] = []
+  let at = path.resolve(p)
+  for (;;) {
+    try {
+      return path.join(realPath(at), ...rest.reverse())
+    } catch {
+      const up = path.dirname(at)
+      if (up === at) return path.resolve(p)
+      rest.push(path.basename(at))
+      at = up
+    }
+  }
+}
+
+/** Whether `inner` is `outer` or lies under it. */
+export const isInside = (outer: string, inner: string): boolean => {
+  const rel = path.relative(outer, inner)
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
 }
 
 /** A new queue folder for this worktree: the plain name, or the first of `-2`, `-3`, ... that does not exist; never an existing one. */
@@ -99,22 +126,39 @@ function insideRoot(root: string, file: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
 }
 
+/** Writes a file whole: to a temporary file first, then over the old one, so that a failed write leaves the old text as it was. */
+function writeWhole(file: string, text: string): void {
+  const tmp = `${file}.${process.pid}.tmp`
+  try {
+    fs.writeFileSync(tmp, text, { mode: 0o600 })
+    fs.renameSync(tmp, file)
+  } catch (err) {
+    fs.rmSync(tmp, { force: true })
+    throw err
+  }
+}
+
 /**
  * Moves `entries` of `root` into a new queue folder. On any doubt it throws with nothing overwritten, and a
  * move that fails halfway is put back (an entry whose old place is taken again stays in the queue, and the
- * manifest, written first, says which). The checks guard against links and clashes that are there, not
- * against another process of the same user that changes the worktree during the move: the plan is re-read
- * after the move for new files, and Orca's own removal refuses a worktree it cannot prove idle.
+ * manifest, written first, says which). The result carries `undo`, for the caller whose next step is refused.
+ * The checks guard against links and clashes that are there, not against another process of the same user
+ * that changes the worktree during the move: the plan is re-read after the move for new files, and Orca's own
+ * removal refuses a worktree it cannot prove idle.
  */
 export function moveToQueue(options: { root: string; queueRoot: string; repo: string; name: string; entries: readonly string[]; note: string }): MoveResult {
-  const { root, queueRoot } = options
+  const { root } = options
   const entries = outermost(options.entries)
   const problem = moveProblem(root, entries)
   if (problem !== null) throw new Error(`not moved: ${problem}`)
-  if (path.resolve(queueRoot) === path.resolve(root) || path.resolve(queueRoot).startsWith(path.resolve(root) + path.sep)) throw new Error('not moved: the review queue lies inside the worktree')
+  // Where the queue really is, also when it is not made yet and a link lies on the way to it.
+  const realRoot = fs.realpathSync.native(root)
+  const queueRoot = resolveThroughExisting(options.queueRoot)
+  if (isInside(realRoot, queueRoot) || isInside(path.resolve(root), path.resolve(options.queueRoot))) throw new Error('not moved: the review queue lies inside the worktree')
   fs.mkdirSync(queueRoot, { recursive: true, mode: 0o700 })
   const rootStat = fs.lstatSync(queueRoot)
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('not moved: the review queue is not a plain folder')
+  if (isInside(realRoot, fs.realpathSync.native(queueRoot))) throw new Error('not moved: the review queue lies inside the worktree')
   if (process.platform !== 'win32') {
     if (typeof process.getuid === 'function' && rootStat.uid !== process.getuid()) throw new Error('not moved: the review queue belongs to another user')
     if ((rootStat.mode & 0o077) !== 0) throw new Error('not moved: the review queue can be opened by other users')
@@ -123,8 +167,43 @@ export function moveToQueue(options: { root: string; queueRoot: string; repo: st
   const manifest = path.join(queueDir, 'manifest.json')
   const rels = entries.map((e) => relativeOf(e) as string)
   const done: string[] = []
-  const write = (extra: Record<string, unknown>): void => fs.writeFileSync(manifest, `${JSON.stringify({ note: options.note, from: root, planned: rels, moved: done, ...extra }, null, 2)}\n`, { mode: 0o600 })
   const files = path.join(queueDir, 'files')
+  const write = (extra: Record<string, unknown>): void => writeWhole(manifest, `${JSON.stringify({ note: options.note, from: root, planned: rels, moved: done, ...extra }, null, 2)}\n`)
+
+  /** Puts back what moved, newest first. Everything back: the folders made for it go. Anything not: it stays, and the manifest says so. */
+  const putBack = (why: string): { ok: boolean; detail: string } => {
+    const stuck: string[] = []
+    for (const rel of [...done].reverse()) {
+      try {
+        if (fs.existsSync(path.join(root, rel))) throw new Error('the place is taken')
+        fs.renameSync(path.join(files, rel), path.join(root, rel))
+        done.splice(done.indexOf(rel), 1)
+      } catch {
+        stuck.push(rel)
+      }
+    }
+    if (stuck.length === 0) {
+      // `files` is not made yet when the first write failed: nothing to clear then.
+      if (!fs.existsSync(files) || removeEmptyTree(files)) {
+        fs.rmSync(manifest, { force: true })
+        try {
+          fs.rmdirSync(queueDir)
+        } catch {
+          // another file in it: it stays
+        }
+        return { ok: true, detail: 'put back' }
+      }
+      return { ok: false, detail: `put back, but the folder ${queueDir} could not be cleared` }
+    }
+    let recorded = ''
+    try {
+      write({ complete: false, failed: why, notPutBack: stuck })
+    } catch (err: any) {
+      recorded = `; the manifest could not be updated (${err?.message ?? err})`
+    }
+    return { ok: false, detail: `these could not be put back and are in ${queueDir}: ${stuck.join(', ')}${recorded}` }
+  }
+
   try {
     // The manifest comes first: whatever happens next, the queue says where the files came from.
     write({ complete: false })
@@ -150,39 +229,10 @@ export function moveToQueue(options: { root: string; queueRoot: string; repo: st
     }
     write({ complete: true })
   } catch (err: any) {
-    // Put back what moved, newest first; what cannot go back stays, and the manifest says so.
-    const stuck: string[] = []
-    for (const rel of [...done].reverse()) {
-      try {
-        if (fs.existsSync(path.join(root, rel))) throw new Error('the place is taken')
-        fs.renameSync(path.join(files, rel), path.join(root, rel))
-        done.splice(done.indexOf(rel), 1)
-      } catch {
-        stuck.push(rel)
-      }
-    }
-    if (stuck.length === 0) {
-      // Everything is back: take away the folders made for it, deepest first. One that is not empty stays, with the manifest.
-      // `files` is not made yet when the first write failed: nothing to clear then.
-      if (!fs.existsSync(files) || removeEmptyTree(files)) {
-        fs.rmSync(manifest, { force: true })
-        try {
-          fs.rmdirSync(queueDir)
-        } catch {
-          // another file in it: it stays
-        }
-        throw new Error(`not moved, and put back: ${err?.message ?? err}`)
-      }
-      throw new Error(`not moved, and put back, but the folder ${queueDir} could not be cleared: ${err?.message ?? err}`)
-    }
-    try {
-      write({ complete: false, failed: String(err?.message ?? err), notPutBack: stuck })
-    } catch {
-      // the folder itself says what it holds
-    }
-    throw new Error(`stopped (${err?.message ?? err}); these could not be put back and are in ${queueDir}: ${stuck.join(', ')}`)
+    const back = putBack(String(err?.message ?? err))
+    throw new Error(back.ok ? `not moved, and put back: ${err?.message ?? err}` : `stopped (${err?.message ?? err}); ${back.detail}`)
   }
-  return { queueDir, moved: done.length }
+  return { queueDir, moved: done.length, undo: () => putBack('the removal of the worktree was refused') }
 }
 
 /**

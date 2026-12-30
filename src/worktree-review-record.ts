@@ -126,12 +126,12 @@ export function ensureMarker(gitDir: string): string {
   const have = readRegularText(file, 200)?.trim() ?? ''
   if (/^[0-9a-f]{32}$/.test(have)) return have
   const id = randomBytes(16).toString('hex')
-  // Opening a pipe for writing waits for a reader: only a missing file or a plain one is written.
+  // Created exclusively: a file that is there (a link to another file, a pipe, text of someone's) is never written into.
   try {
-    if (!fs.lstatSync(file).isFile()) throw new Error(`${file} is not a plain file`)
+    fs.writeFileSync(file, `${id}\n`, { mode: 0o600, flag: 'wx' })
   } catch (err: any) {
-    if (err?.code !== 'ENOENT') throw err
+    if (err?.code === 'EEXIST') throw new Error(`${file} is there and is not an id of ours; it is not overwritten`)
+    throw err
   }
-  fs.writeFileSync(file, `${id}\n`, { mode: 0o600 })
   return id
 }

@@ -29,6 +29,7 @@ import {
   type TerminalRow,
   type WorktreeRow
 } from './worktree-retire'
+import { resolveThroughExisting } from './worktree-review-move'
 
 export interface RetireRequest {
   callerPath: string
@@ -59,7 +60,7 @@ export interface RetireDeps {
   /** How long a review worktree must be unchanged. Default: `DEFAULT_QUIET_MS`. */
   quietMs?: number
   /** Moves a review worktree's untracked and ignored files into the review queue; throws, with nothing overwritten, on any doubt. Without it such a worktree is not removed. */
-  moveOut?: (move: { root: string; repo: string; name: string; entries: readonly string[]; note: string }) => { queueDir: string; moved: number }
+  moveOut?: (move: { root: string; repo: string; name: string; entries: readonly string[]; note: string }) => { queueDir: string; moved: number; undo: () => { ok: boolean; detail: string } }
   /** Where review worktrees' files are moved to (the real path when it exists). Without it no review worktree is retired. */
   queueRoot?: string
   /** Drops the record of a worktree that is gone. A failure is only a warning. */
@@ -211,7 +212,7 @@ async function collect(deps: RetireDeps, request: RetireRequest, only?: string):
     nowMs: deps.now().getTime(),
     ...(deps.quietMs !== undefined ? { quietMs: deps.quietMs } : {}),
     reviewOnly: request.reviewOnly,
-    ...(deps.queueRoot !== undefined ? { queueRoot: canon(deps.queueRoot) } : {})
+    ...(deps.queueRoot !== undefined ? { queueRoot: resolveThroughExisting(deps.queueRoot, deps.realPath) } : {})
   }
 }
 
@@ -269,7 +270,7 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
   const label = planned.row.path
   const closed: string[] = []
   // Kept outside the try: whatever fails after the move, the answer says where the files are.
-  let moved: { queueDir: string; moved: number } | undefined
+  let moved: { queueDir: string; moved: number; undo: () => { ok: boolean; detail: string } } | undefined
   try {
     // Read again right before acting, and once more after the terminals are closed and right before the removal.
     const first = await reread(deps, request, planned)
@@ -291,12 +292,12 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
     }
     if (moved) {
       const after = await reread(deps, request, planned, closed, true)
-      if (!after.ok) return { worktree: label, ok: false, closed, error: `${after.error} (its files were already moved to ${moved.queueDir})` }
+      if (!after.ok) return { worktree: label, ok: false, closed, error: `${after.error}${putBackNote(deps, label, moved)}` }
     }
     try {
       await deps.cli(rmCommand(last.row))
     } catch (err: unknown) {
-      return { worktree: label, ok: false, closed, error: `${err instanceof Error ? err.message : String(err)}${moved ? ` (its files were already moved to ${moved.queueDir})` : ''}` }
+      return { worktree: label, ok: false, closed, error: `${err instanceof Error ? err.message : String(err)}${putBackNote(deps, label, moved)}` }
     }
     const warnings: string[] = []
     try {
@@ -313,8 +314,26 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
     }
     return { worktree: label, ok: true, removed: true, closed, ...(warnings.length ? { warning: `removed, but ${warnings.join('; ')}` } : {}) }
   } catch (err: unknown) {
-    return { worktree: label, ok: false, closed, error: `${err instanceof Error ? err.message : String(err)}${moved ? ` (its files were already moved to ${moved.queueDir})` : ''}` }
+    return { worktree: label, ok: false, closed, error: `${err instanceof Error ? err.message : String(err)}${putBackNote(deps, label, moved)}` }
   }
+}
+
+/** The worktree stays: its files go back. What cannot go back is named, in the answer and in the backlog. Never throws. */
+function putBackNote(deps: RetireDeps, label: string, moved: { queueDir: string; undo: () => { ok: boolean; detail: string } } | undefined): string {
+  if (moved === undefined) return ''
+  let result: { ok: boolean; detail: string }
+  try {
+    result = moved.undo()
+  } catch (err: unknown) {
+    result = { ok: false, detail: `putting them back failed: ${err instanceof Error ? err.message : String(err)}` }
+  }
+  if (result.ok) return ' (its files were moved out and have been put back)'
+  try {
+    deps.appendBacklog(`- ${deps.now().toISOString().slice(0, 16)}Z worktree-retire: NOT RETIRED ${label}; its files were moved to ${moved.queueDir} and ${result.detail}`)
+  } catch {
+    // the answer says it too
+  }
+  return ` (its files were moved to ${moved.queueDir}; ${result.detail})`
 }
 
 async function closeOrphan(deps: RetireDeps, handle: string, skip: (folder: string) => boolean): Promise<Applied> {

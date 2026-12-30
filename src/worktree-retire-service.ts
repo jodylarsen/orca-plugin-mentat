@@ -100,6 +100,7 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
   const home = deps.home ?? os.homedir()
   const recordDir = path.join(deps.paths.stateDir, REVIEW_RECORD_DIR)
   let lastRecordTrouble = ''
+  let lastUnjudged = ''
   const run: RetireDeps = {
     cli: deps.cli,
     git: deps.git ?? nodeGitRunner,
@@ -148,7 +149,17 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
     running = true
     try {
       const seen = await runRetirement(run, { ...scheduled, apply: false, planHash: '' })
-      if (!seen.plan.verdicts.some((v) => v.verdict === 'retire')) return { ran: true, retired: 0, failures: 0, message: 'no review worktree is due' }
+      // A recorded worktree that could not be judged is not "not due": it is told, once for each distinct trouble.
+      const recorded = readReviewRecords(recordDir).records
+      const unjudged = seen.plan.verdicts
+        .filter((v) => recorded.has(path.resolve(v.path)) && v.reasons.some((r) => ['git-unread', 'origin-unknown', 'tree-unknown', 'unmovable'].includes(r.code)))
+        .map((v) => `${v.repo}/${v.name}: ${v.reasons.filter((r) => ['git-unread', 'origin-unknown', 'tree-unknown', 'unmovable'].includes(r.code)).map((r) => r.text).join('; ')}`)
+      const trouble = unjudged.join(' | ')
+      if (trouble !== lastUnjudged) {
+        lastUnjudged = trouble
+        if (trouble !== '') deps.logError('retireWorktrees', new Error(`recorded review worktrees that could not be judged: ${trouble}`))
+      }
+      if (!seen.plan.verdicts.some((v) => v.verdict === 'retire')) return { ran: true, retired: 0, failures: 0, message: unjudged.length ? `no review worktree is due; ${unjudged.length} could not be judged (see errors.jsonl)` : 'no review worktree is due' }
       // Only its own dry run's plan: anything that changed since makes the hash differ and the apply is refused.
       const outcome = await runRetirement(run, { ...scheduled, apply: true, planHash: seen.planHash })
       for (const a of outcome.applied) if (!a.ok || a.warning) deps.logError('retireWorktrees', new Error(`${a.worktree}: ${a.error ?? a.warning}`))
@@ -194,6 +205,9 @@ export function createRecordService(deps: Pick<RetireServiceDeps, 'cli' | 'paths
       const listed = parseWorktrees(await deps.cli(['worktree', 'ps', '--limit', '2000'])).find((w) => sameFolder(w.path))
       if (listed === undefined) return { ok: false, error: 'Orca lists no worktree at that path' }
       if (listed.kind !== 'git' || listed.isMain || listed.branch !== '') return { ok: false, error: 'only a detached worktree that is not a main checkout can be a review worktree' }
+      // Detached means git says so, whatever Orca listed: `symbolic-ref -q HEAD` exits 1 with no output for a detached HEAD.
+      const attached = await git(real, ['symbolic-ref', '-q', 'HEAD'], { timeoutMs: 30_000 })
+      if (!(attached.code === 1 && attached.stdout.trim() === '')) return { ok: false, error: 'git says HEAD of that worktree is on a branch, or could not be read: only a detached worktree can be a review worktree' }
       const head = await git(real, ['rev-parse', '--verify', 'HEAD'], { timeoutMs: 30_000 })
       if (head.code !== 0 || head.stdout.trim() !== req.head) return { ok: false, error: 'HEAD of that worktree is not the commit named in head' }
       const gitDir = await git(real, ['rev-parse', '--absolute-git-dir'], { timeoutMs: 30_000 })

@@ -59,6 +59,7 @@ describe('moveToQueue', () => {
     const real = fs.renameSync
     let n = 0
     ;(fs as any).renameSync = (a: string, b: string) => {
+      if (b.endsWith('manifest.json')) return real(a, b)
       if (++n === 2) throw Object.assign(new Error('EACCES: denied'), { code: 'EACCES' })
       return real(a, b)
     }
@@ -77,6 +78,7 @@ describe('moveToQueue', () => {
     const real = fs.renameSync
     let n = 0
     ;(fs as any).renameSync = (a: string, b: string) => {
+      if (b.endsWith('manifest.json')) return real(a, b)
       if (++n === 2) throw new Error('EIO')
       return real(a, b)
     }
@@ -94,7 +96,7 @@ describe('moveToQueue', () => {
     const real = fs.writeFileSync
     let first = true
     ;(fs as any).writeFileSync = (...args: any[]) => {
-      if (first && String(args[0]).endsWith('manifest.json')) {
+      if (first && String(args[0]).includes('manifest.json')) {
         first = false
         throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })
       }
@@ -109,11 +111,42 @@ describe('moveToQueue', () => {
     assert.equal(path.basename(moveToQueue(opts(t, ['notes.md'])).queueDir), 'ocuio-review-1')
   })
 
+  it('refuses a queue that does not exist yet and lies behind a link into the worktree', () => {
+    const t = tree()
+    fs.mkdirSync(path.join(t.root, 'build'))
+    const home = fs.mkdtempSync(path.join(path.dirname(t.root), 'home-'))
+    fs.symlinkSync(path.join(t.root, 'build'), path.join(home, 'reports'))
+    assert.throws(() => moveToQueue({ ...opts(t, ['notes.md']), queueRoot: path.join(home, 'reports', 'orca-review-queue') }), /lies inside the worktree/)
+    assert.equal(fs.existsSync(path.join(t.root, 'notes.md')), true)
+    assert.deepEqual(fs.readdirSync(path.join(t.root, 'build')), [], 'nothing was made in it')
+  })
+
+  it('hands back an undo that puts everything back and clears the queue folder', () => {
+    const t = tree()
+    const r = moveToQueue(opts(t, ['notes.md', 'cache.bin']))
+    assert.equal(fs.existsSync(path.join(t.root, 'notes.md')), false)
+    assert.deepEqual(r.undo(), { ok: true, detail: 'put back' })
+    assert.equal(fs.existsSync(path.join(t.root, 'notes.md')), true)
+    assert.equal(fs.existsSync(path.join(t.root, 'cache.bin')), true)
+    assert.deepEqual(fs.readdirSync(t.queue), [])
+  })
+
+  it('undo reports what it could not put back when the place is taken again', () => {
+    const t = tree()
+    const r = moveToQueue(opts(t, ['notes.md']))
+    fs.writeFileSync(path.join(t.root, 'notes.md'), 'new')
+    const u = r.undo()
+    assert.equal(u.ok, false)
+    assert.match(u.detail, /could not be put back and are in .*: notes\.md/)
+    assert.equal(fs.readFileSync(path.join(t.root, 'notes.md'), 'utf8'), 'new', 'never overwritten')
+  })
+
   it('says what it could not put back, in the queue folder\'s manifest', () => {
     const t = tree()
     const real = fs.renameSync
     let n = 0
     ;(fs as any).renameSync = (a: string, b: string) => {
+      if (b.endsWith('manifest.json')) return real(a, b)
       n++
       if (n === 2) throw Object.assign(new Error('EACCES: denied'), { code: 'EACCES' })
       if (n === 3) throw new Error('cannot go back')

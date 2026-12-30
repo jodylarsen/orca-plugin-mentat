@@ -161,14 +161,27 @@ export async function unpreservedWork(git: GitRunner, cwd: string, tip: string):
   // A private ref to a blob, a tree or a tag holds something that nothing else keeps and that no commit walk would show.
   if (privateRefs.some(([, , kind]) => kind !== 'commit')) return true
   const all = new Set<string>(head)
+  const fromPrivateLogs = new Set<string>()
   for (const [, sha] of privateRefs) all.add(sha)
   for (const [name] of privateRefs) {
     const rl = await refLogCommits(git, cwd, name)
     if (rl === null) return null
-    for (const sha of rl) all.add(sha)
+    for (const sha of rl) {
+      all.add(sha)
+      fromPrivateLogs.add(sha)
+    }
   }
   const shas = [...all]
   if (shas.some((x) => !SHA_RE.test(x)) || shas.length > MAX_REFLOG) return null
+  // What a private ref or its reflog names may be a blob or a tree: a commit walk would not show it, and the worktree's removal loses it.
+  // (HEAD's own log names commits only.) An object that is not there needs no keeping.
+  for (const sha of new Set([...privateRefs.map(([, x]) => x), ...fromPrivateLogs])) {
+    const there = await git(cwd, ['cat-file', '-e', sha], { timeoutMs: 30_000 })
+    if (there.code !== 0) continue
+    const kind = await git(cwd, ['cat-file', '-t', sha], { timeoutMs: 30_000 })
+    if (kind.code !== 0) return null
+    if (kind.stdout.trim() !== 'commit') return true
+  }
   if (shas.length === 0) return false
   // Only what outlives this worktree keeps a commit: branches, tags, remote-tracking refs, and HEAD's own commit (on origin). Not `--all`,
   // which also takes this worktree's private refs (`refs/worktree/*`, bisect) and goes away with it.

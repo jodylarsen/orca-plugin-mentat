@@ -59,8 +59,9 @@ describe('a detached review worktree', () => {
 
   it('keeps a worktree whose HEAD is not proven to be on origin, or whose answer is unknown', () => {
     assert.ok(codes(facts({}, git({ headOnOrigin: false }))).includes('not-on-origin'))
-    assert.ok(codes(facts({}, git({ headOnOrigin: null }))).includes('not-on-origin'))
-    assert.ok(codes(facts({}, git({ headOnOrigin: undefined }))).includes('not-on-origin'))
+    assert.ok(codes(facts({}, git({ headOnOrigin: null }))).includes('origin-unknown'))
+    assert.ok(codes(facts({}, git({ headOnOrigin: undefined }))).includes('origin-unknown'))
+    assert.ok(!codes(facts({}, git({ headOnOrigin: null }))).includes('not-on-origin'), 'unknown is not told as a no')
   })
 
   it('keeps tracked changes and an unknown tree, but not untracked or ignored files', () => {

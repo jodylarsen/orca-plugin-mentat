@@ -109,7 +109,21 @@ describe('review records on disk', () => {
     assert.equal(r.problems.length, 1)
     const gitDir = tmp()
     execFileSync('mkfifo', [path.join(gitDir, 'mentat-review-id')])
-    assert.throws(() => ensureMarker(gitDir), /not a plain file/)
+    assert.throws(() => ensureMarker(gitDir), /not an id of ours/)
+  })
+
+  it('never writes into a hard link or a link at the marker, and never reads one', () => {
+    const gitDir = tmp()
+    const other = path.join(tmp(), 'other.txt')
+    fs.writeFileSync(other, 'someone else\n')
+    fs.linkSync(other, path.join(gitDir, 'mentat-review-id'))
+    assert.throws(() => ensureMarker(gitDir), /not an id of ours/)
+    assert.equal(fs.readFileSync(other, 'utf8'), 'someone else\n')
+    const gitDir2 = tmp()
+    const real = path.join(tmp(), 'id')
+    fs.writeFileSync(real, `${'a'.repeat(32)}\n`)
+    fs.symlinkSync(real, path.join(gitDir2, 'mentat-review-id'))
+    assert.throws(() => ensureMarker(gitDir2), /not an id of ours/)
   })
 
   it('keeps the id of a marker that is there, and makes one when there is none', () => {

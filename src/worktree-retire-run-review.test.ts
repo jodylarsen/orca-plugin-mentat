@@ -12,10 +12,10 @@ const ME = { path: '/w/me', repo: 'p', displayName: 'me' }
 const ps = (rows: Array<Record<string, unknown>>) => ({ worktrees: rows.map((r) => ({ worktreeId: `r::${r.path}`, workspaceKind: 'git', isMainWorktree: false, isArchived: false, agents: [], branch: '', ...r })) })
 const record = (over: Partial<ReviewRecord> = {}): ReviewRecord => ({ purpose: 'review', repo: 'ocuio', pr: '1', head: TIP, outDir: '/out', gitDir: '/g/review-1', marker: 'a1'.repeat(16), recordedAtMs: NOW.getTime() - 40 * HOUR, ...over })
 
-interface Calls { order: string[]; cli: string[][]; backlog: string[]; moves: Array<{ root: string; entries: readonly string[] }>; removed: string[] }
+interface Calls { undone: number; order: string[]; cli: string[][]; backlog: string[]; moves: Array<{ root: string; entries: readonly string[] }>; removed: string[] }
 
-function deps(over: { view?: Partial<GitView>; records?: Map<string, ReviewRecord>; move?: 'ok' | 'fail' | 'none'; viewAfter?: () => Partial<GitView> } = {}): { d: RetireDeps; calls: Calls } {
-  const calls: Calls = { order: [], cli: [], backlog: [], moves: [], removed: [] }
+function deps(over: { view?: Partial<GitView>; records?: Map<string, ReviewRecord>; move?: 'ok' | 'fail' | 'none'; undo?: 'ok' | 'stuck'; viewAfter?: () => Partial<GitView> } = {}): { d: RetireDeps; calls: Calls } {
+  const calls: Calls = { undone: 0, order: [], cli: [], backlog: [], moves: [], removed: [] }
   let reads = 0
   let moved = false
   const d: RetireDeps = {
@@ -47,7 +47,7 @@ function deps(over: { view?: Partial<GitView>; records?: Map<string, ReviewRecor
       calls.moves.push({ root: m.root, entries: m.entries })
       calls.order.push('move')
       moved = true
-      return { queueDir: '/q/ocuio-review-1', moved: m.entries.length }
+      return { queueDir: '/q/ocuio-review-1', moved: m.entries.length, undo: () => { calls.undone++; return over.undo === 'stuck' ? { ok: false, detail: 'notes.md could not be put back' } : { ok: true, detail: 'put back' } } }
     } }),
     removeRecord: (p) => void calls.removed.push(p)
   }
@@ -115,7 +115,8 @@ describe('retiring a review worktree', () => {
     // the plan's reads come first; only the read after the move sees the new file
     const seen = await dry(d)
     const out = await runRetirement(d, checkRequest({ ...base, apply: true, planHash: seen.planHash }))
-    assert.match(out.applied[0].error ?? '', /new files appeared.*already moved to \/q\/ocuio-review-1/)
+    assert.match(out.applied[0].error ?? '', /new files appeared.*put back/)
+    assert.equal(calls.undone, 1)
     assert.equal(rms(calls).length, 0)
   })
 
@@ -135,7 +136,8 @@ describe('retiring a review worktree', () => {
     }
     const seen = await dry(d)
     const out = await runRetirement(d, checkRequest({ ...base, apply: true, planHash: seen.planHash }))
-    assert.match(out.applied[0].error ?? '', /Orca went away.*already moved to \/q\/ocuio-review-1/)
+    assert.match(out.applied[0].error ?? '', /Orca went away.*put back/)
+    assert.equal(calls.undone, 1)
     assert.equal(rms(calls).length, 0)
   })
 
@@ -154,8 +156,21 @@ describe('retiring a review worktree', () => {
       return cli(args)
     }
     const out = await apply(d)
-    assert.match(out.applied[0].error ?? '', /refused by Orca.*already moved to \/q\/ocuio-review-1/)
+    assert.match(out.applied[0].error ?? '', /refused by Orca.*put back/)
+    assert.equal(calls.undone, 1)
     assert.equal(calls.removed.length, 0)
+  })
+
+  it('names the queue folder and writes a backlog line when its files cannot be put back', async () => {
+    const { d, calls } = deps({ undo: 'stuck' })
+    const cli = d.cli
+    d.cli = async (args) => {
+      if (args[0] === 'worktree' && args[1] === 'rm') throw new Error('refused by Orca')
+      return cli(args)
+    }
+    const out = await apply(d)
+    assert.match(out.applied[0].error ?? '', /refused by Orca.*moved to \/q\/ocuio-review-1; notes.md could not be put back/)
+    assert.match(calls.backlog[0], /NOT RETIRED .*moved to \/q\/ocuio-review-1/)
   })
 
   it('is kept when it has no record, and retired when the request names it', async () => {
