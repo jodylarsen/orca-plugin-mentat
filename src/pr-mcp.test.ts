@@ -10,7 +10,7 @@ import { runGit } from './pr-review-git'
 import { runsRoot } from './pr-review-mcp'
 import { VERDICT_FILE, VERDICT_SCHEMA, writeVerdictFile } from './pr-review'
 import { WORK_RUNS_FOLDER, workRunDirName } from './pr-review-process'
-import { resultOf, writeResultFile, type ResultVerdict } from './pr-review-result'
+import { cannotRunResult, resultOf, writeResultFile, writeReviewedHead, type ResultVerdict } from './pr-review-result'
 import { createTaskTools } from './task-mcp'
 
 const dirs: string[] = []
@@ -103,6 +103,7 @@ function setup(options: { origin?: string; foreign?: string; intercept?: (args: 
     const dir = path.join(runsRoot(stateDir), runId)
     fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ runId, repoDir: root, pid: 1, startedAt: of.startedAt ?? runs }))
+    writeReviewedHead(path.join(dir, 'result.json'), of.head ?? head)
     const finishedAt = of.finishedAt === undefined ? (of.startedAt ?? runs) : of.finishedAt
     writeResultFile(path.join(dir, 'result.json'), { ...(finishedAt === null ? {} : { finishedAt }), ...resultOf({ exitCode: EXIT[verdict], round: 1, outDir: of.outDir, reviewed: { head: of.head ?? head, base: of.base ?? base, baseRef: 'origin/main', fromHead: of.fromHead ?? null, scope: of.fromHead ? 'delta' : 'whole' } }) })
     return runId
@@ -168,13 +169,73 @@ describe('pr_body', () => {
     }
   })
 
-  it('does not count a clean review measured from another base, or a result that cannot be read', async () => {
+  it('does not count a clean review measured from another base, or one whose result cannot be read', async () => {
     const s = setup()
     const between = s.git('rev-parse', 'HEAD~1')
     const runId = s.reviewed('clean', { base: between })
     assert.match((await s.build()).review, /^owed: .* measured from another base/)
     fs.writeFileSync(path.join(runsRoot(s.stateDir), runId, 'result.json'), '{"verdict":"clean"}')
-    assert.match((await s.build()).review, /^owed: no finished review/)
+    assert.match((await s.build()).review, /^owed: a review of this commit \(run 0+1\) has a result that cannot be read/)
+  })
+
+  /** Cuts the result of a run off in the middle, at the time `at`. */
+  const truncate = (s: ReturnType<typeof setup>, runId: string, at: number): void => {
+    const file = path.join(runsRoot(s.stateDir), runId, 'result.json')
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').slice(0, 40))
+    fs.utimesSync(file, new Date(at), new Date(at))
+  }
+
+  it('lets no older clean review stand for a newer one of the same commit whose result cannot be read', async () => {
+    const s = setup()
+    s.reviewed('clean', { startedAt: 10_000 })
+    truncate(s, s.reviewed('findings', { startedAt: 20_000 }), 20_000)
+    assert.match((await s.build()).review, /^owed: a review of this commit \(run 0+2\) has a result that cannot be read, so what it found is not known/)
+    await assert.rejects(s.open(), /is owed \(a review of this commit \(run 0+2\) has a result that cannot be read/)
+    assert.equal(s.calls.length, 0)
+    s.reviewed('clean', { startedAt: 30_000 })
+    assert.equal((await s.build()).review, 'clean', 'a clean one that finished later counts')
+  })
+
+  it('counts a run that broke after its reviewers had started against an older clean one', async () => {
+    const s = setup()
+    s.reviewed('clean', { startedAt: 10_000 })
+    const file = path.join(runsRoot(s.stateDir), s.reviewed('findings', { startedAt: 20_000 }), 'result.json')
+    writeResultFile(file, { ...cannotRunResult('ENOSPC'), finishedAt: 20_000 })
+    assert.match((await s.build()).review, /^owed: the newest review of this commit \(run 0+2\) ended with cannot-run/)
+    fs.rmSync(`${file}.head`)
+    assert.equal((await s.build()).review, 'clean', 'one that reached no reviewer is no review')
+  })
+
+  it('takes an unreadable result of another commit for no review of this one, and one of no known commit for a review of any', async () => {
+    const s = setup()
+    s.reviewed('clean', { startedAt: 10_000 })
+    const other = s.reviewed('findings', { head: s.base, startedAt: 20_000 })
+    truncate(s, other, 20_000)
+    assert.equal((await s.build()).review, 'clean')
+    fs.rmSync(path.join(runsRoot(s.stateDir), other, 'result.json.head'))
+    s.reviewed('clean', { startedAt: 30_000 })
+    assert.match((await s.build()).review, /^owed: the result of review run 0+2 cannot be read, and its folder does not say which commit it reviewed/)
+    fs.rmSync(path.join(runsRoot(s.stateDir), other), { recursive: true })
+    assert.equal((await s.build()).review, 'clean')
+  })
+
+  it('counts a review that reached the reviewers and left no result as one whose outcome is not known, until a clean one finishes after it', async () => {
+    const s = setup()
+    s.reviewed('clean', { startedAt: 10_000 })
+    const dir = path.join(runsRoot(s.stateDir), s.reviewed('findings', { startedAt: 20_000 }))
+    fs.rmSync(path.join(dir, 'result.json'))
+    fs.writeFileSync(path.join(dir, 'result.json.alive'), '1 20000\n')
+    s.clock.now = 21_000
+    assert.match((await s.build()).review, /^owed: a review of this commit \(run 0+2\) has left no result: it is still running, or it was stopped/)
+    s.reviewed('clean', { startedAt: 30_000 })
+    assert.match((await s.build()).review, /has left no result/, 'it may still be running')
+    s.clock.now += 60 * 60_000
+    assert.equal((await s.build()).review, 'clean')
+    fs.writeFileSync(path.join(dir, 'result.json.alive'), '1 30000\n')
+    assert.match((await s.build()).review, /has left no result/, 'the clean one must have finished later')
+    // One that ended before it had a commit reviewed nothing.
+    fs.rmSync(path.join(dir, 'result.json.head'))
+    assert.equal((await s.build()).review, 'clean')
   })
 
   it('counts a review measured from the tip of the base branch, as one of a pull request is', async () => {

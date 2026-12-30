@@ -11,7 +11,7 @@ import { afterEach, describe, it } from 'node:test'
 import * as prReview from './pr-review'
 import type { FetchFn, ProcessOutcome } from './pr-review'
 import { applyReviewProcess, defaultReviewProcess } from './pr-review-process'
-import { HEARTBEAT_SUFFIX, cannotRunResult, RESULT_ANSWER_MAX_CHARS, answersOf, lastHeartbeat, readResultFile, resultFileArg, resultOf, startHeartbeat, validateResult, writeResultFile, type RunResultFile } from './pr-review-result'
+import { HEARTBEAT_SUFFIX, readReviewedHead, writeReviewedHead, cannotRunResult, RESULT_ANSWER_MAX_CHARS, answersOf, lastHeartbeat, readResultFile, resultFileArg, resultOf, startHeartbeat, validateResult, writeResultFile, type RunResultFile } from './pr-review-result'
 import { EXIT, runPrReview, type RunDeps } from './pr-review-run'
 
 const tempDirs: string[] = []
@@ -195,6 +195,7 @@ describe('result file: the shell entry', () => {
     const file = path.join(dir, 'result.json')
     writeResultFile(file, resultOf({ exitCode: 0, verdict: 'clean', outDir: '/earlier', round: 1 }))
     fs.writeFileSync(file + HEARTBEAT_SUFFIX, `1 1\n`)
+    writeReviewedHead(file, 'a'.repeat(40))
     // Settings that are never read to the end: the run hangs before it reviews anything.
     const config = path.join(dir, 'pr-review.json')
     execFileSync('mkfifo', [config])
@@ -204,6 +205,7 @@ describe('result file: the shell entry', () => {
       for (let i = 0; i < 300 && alive() < 1_000_000; i++) await new Promise((r) => setTimeout(r, 100))
       assert.ok(alive() > 1_000_000, 'the run said that it is alive')
       assert.equal(readResultFile(file).ok, false, 'the earlier result is gone while the run goes on')
+      assert.deepEqual(readReviewedHead(file), { ok: false, missing: true }, 'and so is the commit it was for')
     } finally {
       child.kill('SIGKILL')
       await new Promise((r) => child.once('exit', r))

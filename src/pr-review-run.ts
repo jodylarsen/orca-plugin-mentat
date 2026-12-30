@@ -119,6 +119,8 @@ export interface RunDeps {
   runReviewer?: (inv: ReviewerInvocation, cwd: string, timeoutMs: number) => Promise<ProcessOutcome>
   /** Delta mode: replaces how git is spawned (tests). */
   git?: GitRunner
+  /** Told the commit under review right before the reviewers start (work and pull request mode). When it throws, nothing is reviewed. */
+  onReview?: (head: string) => void
 }
 
 export interface RunResult {
@@ -549,6 +551,7 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
     throw new CannotRun(`not sending this PR to reviewers: ${reasons.join('; ')}. Ask the supervisor.`)
   }
 
+  deps.onReview?.(head)
   const results = await runReviewers(prompt, deps, runsDir, outDir, [token])
   const verdict = overallVerdict(results)
   const round = reviewRound(runsDir, args.repo, args.number, head)
@@ -611,7 +614,7 @@ async function runWork(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const secrets = knownSecretsOf(deps)
   const r = await runWorkReview(
     { repoDir: args.repoDir ?? '', base: args.base, readContext: () => readContext(args.contextFile, deps.config.tokenFile), outDir: args.outDir },
-    { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, knownSecrets: secrets, review: (prompt, runsDir, outDir) => runReviewers(prompt, deps, runsDir, outDir, secrets) }
+    { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, knownSecrets: secrets, onReview: deps.onReview, review: (prompt, runsDir, outDir) => runReviewers(prompt, deps, runsDir, outDir, secrets) }
   )
   const reviewed: ReviewedRange = { head: r.head, base: r.base, baseRef: r.baseRef, fromHead: r.fromHead, scope: r.fromHead ? 'delta' : 'whole' }
   return { exitCode: exitCodeOf(r.verdict), verdict: r.verdict, outDir: r.outDir, results: r.results, round: r.round, ...(r.next ? { next: r.next } : {}), ...errorDetail(r.results, secrets), reviewed, answers: answersOf(r.results, secrets) }
@@ -701,7 +704,7 @@ the reason for the last three. head is the commit reviewed, base the commit it w
 scope whole or delta, fromHead the earlier head of a delta review; answers are this run's reviewer
 answers, one withheld when it holds the forge token or what looks like a secret. A file an earlier run
 left at FILE is removed before the run starts (exit 4 when it cannot be). While the run goes on,
-FILE.alive is rewritten every few seconds.
+FILE.alive is rewritten every few seconds; FILE.head names the commit once the reviewers start.
 
 Besides the answer files, the run folder gets a verdict.json with the PR, head, diff hash,
 overall and per-provider verdicts and error kinds, so other tools need not read the prose.

@@ -79,7 +79,13 @@ one line they become. Code reads the rest:
   reviews of exactly this commit count. Reviews can overlap, so the time each one **finished** decides (`finishedAt` in
   its result): one that ended with anything but clean blocks, unless a clean one finished strictly later than all of
   those; a result that does not say when it finished counts against the clean verdict. The clean one must be measured
-  from the same merge base. Everything else is "review owed" with the reason. A verdict cannot be given as an argument.
+  from the same merge base. Everything else is "review owed" with the reason.
+  A review whose **outcome is not known** is never left out. The review tool writes the commit into the run folder
+  (`result.json.head`) right before the first reviewer starts. So a run whose result is damaged or missing, but that
+  has this commit there, counts as an unknown review: a clean one counts only when it finished after it (after the damaged file
+  was last written, or after the run's last sign of life; a run that gave one in the last ten minutes may still be running). A damaged
+  result in a folder that names no commit may be about any, so no commit counts as reviewed until the owner has removed that
+  folder or it is seven days old. A run that has neither a result nor a commit reached no reviewer and is no review. A verdict cannot be given as an argument.
 
 A clean **delta** review counts by the session driver's rule, which is one function for both (`deltaCounts` in
 `src/pr-review-process.ts`): as many whole reviews on record as the whole-round cap of the review process, and an

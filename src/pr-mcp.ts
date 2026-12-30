@@ -156,7 +156,7 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
           return false
         }
       }
-    })
+    }, io.now())
 
   async function changesOf({ root, mergeBase, head }: Work): Promise<FileChange[]> {
     const r = await io.git(root, ['diff', '--name-status', '-z', '--no-ext-diff', '--no-textconv', '--no-color', '--no-relative', '--ignore-submodules=none', '-O/dev/null', '-M', mergeBase, head, '--'])

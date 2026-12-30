@@ -4,6 +4,8 @@
  * reviewed anything. It is what another program reads (the MCP server of pr-review-mcp.ts), so
  * that nothing has to parse the printed text. While the run goes on, `FILE.alive` is rewritten
  * every few seconds: a reader that finds no result tells a run that still works from one that died.
+ * `FILE.head` is written once, before the first reviewer starts, and stays: it names the commit under
+ * review, so that a result that is lost or damaged can still be told to be about that commit.
  *
  * Rules of the pr-review files: erasable TypeScript, `.ts` relative imports, `node:` imports otherwise.
  */
@@ -64,6 +66,8 @@ export interface RunResultFile {
 const EXIT_VERDICTS: Record<number, ResultVerdict> = { 0: 'clean', 1: 'findings', 2: 'ci-failed', 3: 'error', 4: 'cannot-run' }
 const DETAIL_MAX_CHARS = 4000
 export const HEARTBEAT_SUFFIX = '.alive'
+/** The file beside the result that names the commit under review. */
+export const HEAD_SUFFIX = '.head'
 export const HEARTBEAT_MS = 5000
 
 const SECRET_REASON_RE = /-shaped string|forge token/
@@ -133,12 +137,12 @@ export function cannotRunResult(detail: string): RunResultFile {
 
 let tmpCounter = 0
 
-/** Write the result file atomically (a temp file beside it, then a rename), readable by the owner only. */
-export function writeResultFile(file: string, result: RunResultFile): void {
+/** Write `text` to `file` atomically (a temp file beside it, then a rename), readable by the owner only. */
+function writeOwnerOnly(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
   const tmp = `${file}.${process.pid}.${++tmpCounter}.tmp`
   try {
-    fs.writeFileSync(tmp, JSON.stringify(result, null, 2) + '\n', { mode: 0o600 })
+    fs.writeFileSync(tmp, text, { mode: 0o600 })
     fs.chmodSync(tmp, 0o600)
     renameWithRetry(tmp, file)
   } catch (err) {
@@ -147,13 +151,28 @@ export function writeResultFile(file: string, result: RunResultFile): void {
   }
 }
 
+export const writeResultFile = (file: string, result: RunResultFile): void => writeOwnerOnly(file, JSON.stringify(result, null, 2) + '\n')
+
+/** Names the commit a run is about to show its reviewers. Throws when it cannot: without it, a result that is lost later could not be told to be about this commit. */
+export const writeReviewedHead = (file: string, head: string): void => writeOwnerOnly(file + HEAD_SUFFIX, `${head}\n`)
+
+/** The commit a run showed its reviewers, whatever became of its result. `missing` when the run reached no reviewer, or is of an older version. Never throws. */
+export function readReviewedHead(file: string): { ok: true; head: string } | { ok: false; missing: boolean } {
+  try {
+    const head = fs.readFileSync(file + HEAD_SUFFIX, 'utf8').trim()
+    return COMMIT_RE.test(head) ? { ok: true, head } : { ok: false, missing: false }
+  } catch (err) {
+    return { ok: false, missing: (err as NodeJS.ErrnoException | null)?.code === 'ENOENT' }
+  }
+}
+
 /**
- * Remove what an earlier run left at `file`: its result and its sign of life. Called before a run
+ * Remove what an earlier run left at `file`: its result, its commit and its sign of life. Called before a run
  * starts, so that a run that is killed leaves no result, never the earlier one to be read as its
- * own. Throws when either cannot be removed.
+ * own. Throws when one cannot be removed.
  */
 export function clearResultFile(file: string): void {
-  for (const f of [file, file + HEARTBEAT_SUFFIX]) {
+  for (const f of [file, file + HEAD_SUFFIX, file + HEARTBEAT_SUFFIX]) {
     let why = ''
     try {
       fs.rmSync(f, { force: true })

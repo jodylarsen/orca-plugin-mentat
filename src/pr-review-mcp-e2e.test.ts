@@ -198,7 +198,8 @@ describe('mentat MCP server: end to end with real processes', { skip: process.pl
     // One folder per head: the newest run on the second head, the clean one, is what it holds now.
     assert.deepEqual(heads, [`${head1} clean feat/x origin/main`, `${head2} clean feat/x origin/main`].sort())
     const runDir = path.join(stateDir, 'pr-review', 'mcp-runs', second.runId)
-    assert.deepEqual(fs.readdirSync(runDir).sort(), ['context.txt', 'output.log', 'result.json', 'run.json'])
+    assert.deepEqual(fs.readdirSync(runDir).sort(), ['context.txt', 'output.log', 'result.json', 'result.json.head', 'run.json'])
+    assert.equal(fs.readFileSync(path.join(runDir, 'result.json.head'), 'utf8'), `${head2}\n`, 'the commit is on record beside the result')
     assert.match(fs.readFileSync(path.join(runDir, 'output.log'), 'utf8'), /VERDICT FINDINGS local\/repo branch feat\/x /)
     assert.equal(fs.statSync(runDir).mode & 0o777, 0o700)
 

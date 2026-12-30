@@ -9,13 +9,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { readPrReviewConfig, readTokenFile, PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
 import { applyReviewProcess, readReviewProcessFile } from './pr-review-process.ts'
-import { HEARTBEAT_SUFFIX, clearResultFile, resultFileArg, resultOf, startHeartbeat, writeResultFile, type FinishedRun } from './pr-review-result.ts'
+import { HEARTBEAT_SUFFIX, clearResultFile, resultFileArg, resultOf, startHeartbeat, writeResultFile, writeReviewedHead, type FinishedRun } from './pr-review-result.ts'
 import { EXIT, USAGE, describeError, parseRunArgs, runPrReview } from './pr-review-run.ts'
 
 /** How a run ended, for the exit code and the result file. */
 type Outcome = FinishedRun
 
-async function run(argv: string[]): Promise<Outcome> {
+async function run(argv: string[], resultFile: string | undefined): Promise<Outcome> {
   const stop = (text: string, usage = false): Outcome => {
     process.stderr.write(usage ? `${text}\n\n${USAGE}\n` : `cannot review: ${text}\n`)
     return { exitCode: EXIT.cannotRun, detail: text }
@@ -49,7 +49,10 @@ async function run(argv: string[]): Promise<Outcome> {
     now: Date.now,
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     print: (line) => process.stdout.write(line + '\n'),
-    stateDir
+    stateDir,
+    onReview: (head) => {
+      if (resultFile) writeReviewedHead(resultFile, head)
+    }
   })
 }
 
@@ -72,7 +75,7 @@ async function main(argv: string[]): Promise<number> {
   const stopHeartbeat = resultFile ? startHeartbeat(resultFile) : () => {}
   let outcome: Outcome
   try {
-    outcome = await run(argv)
+    outcome = await run(argv, resultFile)
   } catch (err) {
     process.stderr.write(`cannot review: ${describeError(err)}\n`)
     outcome = { exitCode: EXIT.cannotRun, detail: describeError(err) }

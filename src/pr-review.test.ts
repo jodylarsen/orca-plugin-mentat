@@ -435,6 +435,17 @@ describe('pr-review run', () => {
     assert.ok(!s.printed.join('\n').includes(TOKEN))
   })
 
+  it('names the commit before the first reviewer starts, and reviews nothing when that fails', async () => {
+    const s = setup(allClean)
+    const seen: Array<[string, number]> = []
+    const r = await runPrReview(args, { ...s.deps, onReview: (head) => seen.push([head, s.invoked.length]) })
+    assert.deepEqual(seen, [[r.reviewed!.head, 0]])
+    const t = setup(allClean)
+    const stopped = await runPrReview(args, { ...t.deps, onReview: () => { throw new Error('disk full') } })
+    assert.equal(stopped.exitCode, EXIT.cannotRun)
+    assert.equal(t.invoked.length, 0)
+  })
+
   it('exits 3 on the #353 pattern instead of reporting findings', async () => {
     const s = setup({ ...allClean, claude: claudeOut('') })
     const r = await runPrReview(args, s.deps)
