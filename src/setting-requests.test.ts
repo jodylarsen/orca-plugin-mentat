@@ -83,9 +83,12 @@ async function mount({ settings = {}, deps = {}, results = {}, storage = {} }: M
    */
   const fromCli = async (name: string, input: unknown = null): Promise<any> =>
     handlers.get(name)!(input, { panel: { id: 'orca-cli', surface: 'panel', contributionId: manifest.contributes.panels[0].id }, signal: new AbortController().signal })
+  /** A request as Mentat's open panel makes it: Orca gives the panel its own id, which is not the command line's. */
+  const fromPanel = async (name: string, input: unknown = null, caller: { id?: string; surface?: string } = {}): Promise<any> =>
+    handlers.get(name)!(input, { panel: { id: 'panel-1', surface: 'panel', contributionId: manifest.contributes.panels[0].id, ...caller }, signal: new AbortController().signal })
   const set = (key: unknown, value: unknown): Promise<any> => fromCli('mentat.setSetting', { key, value })
   const errors = () => (fs.existsSync(path.join(paths.stateDir, ERROR_LOG_FILE)) ? fs.readFileSync(path.join(paths.stateDir, ERROR_LOG_FILE), 'utf8') : '')
-  return { w, host, paths, lock, fromCli, set, changeInSettingsScreen, errors }
+  return { w, host, paths, lock, fromCli, fromPanel, set, changeInSettingsScreen, errors }
 }
 
 const flush = async (turns = 60) => {
@@ -432,8 +435,8 @@ describe('the note of mentat.setSetting', () => {
 
 describe('the Settings tab requests', () => {
   it('settings.view lists every declared setting in the groups, with the stored values', async () => {
-    const { w } = await mount({ settings: { refreshSeconds: 30 } })
-    const res: any = await w.request('settings.view')
+    const { fromPanel } = await mount({ settings: { refreshSeconds: 30 } })
+    const res: any = await fromPanel('settings.view')
     assert.equal(res.ok, true)
     const rows = res.view.groups.flatMap((g: { rows: { key: string }[] }) => g.rows)
     assert.deepEqual(rows.map((r: { key: string }) => r.key).sort(), manifest.contributes.settings.map((s: { key: string }) => s.key).sort())
@@ -441,8 +444,8 @@ describe('the Settings tab requests', () => {
   })
 
   it('settings.save stores a valid value the way mentat.setSetting does, and answers with the view', async () => {
-    const { w, host } = await mount({ settings: { excludedProjects: '' } })
-    const res: any = await w.request('settings.save', { key: 'excludedProjects', value: 'alpha' })
+    const { w, host, fromPanel } = await mount({ settings: { excludedProjects: '' } })
+    const res: any = await fromPanel('settings.save', { key: 'excludedProjects', value: 'alpha' })
     assert.deepEqual(res.answer, { ok: true, key: 'excludedProjects', previous: '', value: 'alpha' })
     assert.equal(host.data().settings.excludedProjects, 'alpha')
     assert.equal(res.view.view.groups.flatMap((g: { rows: { key: string; value: unknown }[] }) => g.rows).find((r: { key: string }) => r.key === 'excludedProjects').value, 'alpha')
@@ -450,20 +453,20 @@ describe('the Settings tab requests', () => {
   })
 
   it('settings.save stores nothing for a value the manifest or the setting\'s own rules refuse', async () => {
-    const { w, host } = await mount({ settings: { refreshSeconds: 20 } })
+    const { host, fromPanel } = await mount({ settings: { refreshSeconds: 20 } })
     for (const [key, value] of [['refreshSeconds', 4], ['refreshSeconds', '30'], ['driverMode', 'ACT'], ['supervisorPromptDir', '~/.ssh'], ['__proto__', 1], ['nothing', 1]] as const) {
-      const res: any = await w.request('settings.save', { key, value })
+      const res: any = await fromPanel('settings.save', { key, value })
       assert.equal(res.answer.ok, false, key)
     }
-    for (const input of [null, 'x', [], {}]) assert.equal(((await w.request('settings.save', input as never)) as any).answer.ok, false)
+    for (const input of [null, 'x', [], {}]) assert.equal(((await fromPanel('settings.save', input))).answer.ok, false)
     assert.deepEqual(host.callsOf('settings.set'), [])
     assert.deepEqual(host.data().settings, { refreshSeconds: 20 })
   })
 
   it('settings.save refuses a setting Mentat sets itself, which has its own control', async () => {
-    const { w, host } = await mount()
+    const { host, fromPanel } = await mount()
     for (const key of ['supervisorTarget', 'supervisorTerminal', 'automationId']) {
-      const res: any = await w.request('settings.save', { key, value: '' })
+      const res: any = await fromPanel('settings.save', { key, value: '' })
       assert.equal(res.answer.ok, false, key)
       assert.match(res.answer.error, /set by Mentat/, key)
     }
@@ -471,9 +474,36 @@ describe('the Settings tab requests', () => {
   })
 
   it('settings.save changes the driver mode through the driver, as its own control does', async () => {
-    const { w, host } = await mount()
-    const res: any = await w.request('settings.save', { key: 'driverMode', value: 'observe' })
+    const { host, fromPanel } = await mount()
+    const res: any = await fromPanel('settings.save', { key: 'driverMode', value: 'observe' })
     assert.equal(res.answer.ok, true)
     assert.equal(host.data().settings.driverMode, 'observe')
   })
+
+  it('answers only Mentat\'s own panel: not the command line, an editor or a caller with no id', async () => {
+    const { fromCli, fromPanel, host } = await mount({ settings: { refreshSeconds: 20 } })
+    const strangers = [
+      (name: string, input: unknown) => fromCli(name, input),
+      (name: string, input: unknown) => fromPanel(name, input, { surface: 'editor' }),
+      (name: string, input: unknown) => fromPanel(name, input, { id: undefined as never }),
+      (name: string, input: unknown) => fromPanel(name, input, { id: 'orca-cli' })
+    ]
+    for (const ask of strangers) {
+      const view = await ask('settings.view', null)
+      assert.deepEqual(Object.keys(view).sort(), ['error', 'ok'])
+      assert.equal(view.ok, false)
+      const saved = await ask('settings.save', { key: 'prReviewCodexCommand', value: 'sh' })
+      assert.equal(saved.answer.ok, false)
+      assert.match(saved.answer.error, /only caller/)
+    }
+    assert.deepEqual(host.callsOf('settings.set'), [])
+    assert.deepEqual(host.data().settings, { refreshSeconds: 20 })
+  })
+
+  it('does not let the panel\'s requests be used from the command line, and the command line\'s not from the panel', async () => {
+    const { fromCli, fromPanel } = await mount()
+    assert.equal((await fromPanel('mentat.setSetting', { key: 'refreshSeconds', value: 30 })).ok, false)
+    assert.equal((await fromCli('settings.save', { key: 'refreshSeconds', value: 30 })).answer.ok, false)
+  })
 })
+

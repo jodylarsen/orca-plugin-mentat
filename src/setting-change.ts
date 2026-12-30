@@ -77,6 +77,19 @@ export function callerProblem(context: unknown): string | null {
   return isRecord(panel) && panel.id === CLI_CALLER_ID && panel.surface === 'panel' ? null : CLI_ONLY
 }
 
+const PANEL_ONLY = 'The Settings tab is the only caller of this request: it comes from Mentat\'s own panel, not from the command line or another page.'
+
+/**
+ * Why the caller in the context of a request may not use the Settings tab's requests (`settings.view`,
+ * `settings.save`), or null for a panel. The command line has `mentat.getSettings` and `mentat.setSetting`, and
+ * an editor has no part in the tab. Like `callerProblem` it keeps the plugin's own pages apart; it does not keep
+ * a page from `orca.settings`, which `settings:own` allows.
+ */
+export function panelCallerProblem(context: unknown): string | null {
+  const panel = isRecord(context) ? context.panel : undefined
+  return isRecord(panel) && panel.surface === 'panel' && typeof panel.id === 'string' && panel.id !== CLI_CALLER_ID ? null : PANEL_ONLY
+}
+
 function readDefinition(raw: unknown): SettingDefinition | null {
   if (!isRecord(raw) || typeof raw.key !== 'string' || raw.key === '') return null
   const { key, type, default: fallback, minimum, maximum, maxLength } = raw

@@ -11,6 +11,7 @@ import { buildSettingsView, type SettingsView } from './settings-view'
 import {
   callerProblem,
   judgeSettingChange,
+  panelCallerProblem,
   loggedSetting,
   parseSettingDefinitions,
   settingReport,
@@ -64,13 +65,13 @@ export interface SettingRequests {
   /** `caller` is the context Orca passes to the handler; anybody but the command line is refused before anything is read. */
   get: (caller: unknown) => Promise<GetSettingsAnswer>
   set: (input: unknown, caller: unknown) => Promise<SetSettingAnswer>
-  /** The Settings tab's view of the settings. For the panel: the command line has `get`. */
-  view: () => Promise<SettingsViewAnswer>
+  /** The Settings tab's view of the settings. `caller` must be Mentat's own panel: the command line has `get`. */
+  view: (caller: unknown) => Promise<SettingsViewAnswer>
   /**
    * A change the Settings tab sends. It is judged as `set` judges it (the manifest, then the setting's own
    * validator) and stored the same way. A setting Mentat manages itself is refused: it has its own control.
    */
-  setFromPanel: (input: unknown) => Promise<SetSettingAnswer>
+  setFromPanel: (input: unknown, caller: unknown) => Promise<SetSettingAnswer>
 }
 
 /** orca-plugin.json next to `src/`, or null when Orca loads the worker from a non-file URL. */
@@ -168,7 +169,9 @@ export function createSettingRequests(deps: SettingRequestDeps): SettingRequests
         return refuse(errorText(err))
       }
     },
-    async view() {
+    async view(caller) {
+      const stranger = panelCallerProblem(caller)
+      if (stranger) return refuse(stranger)
       try {
         const manifest = readManifest(deps.manifest)
         return { ok: true, view: buildSettingsView(manifest, settingReport(parseSettingDefinitions(manifest), await deps.context())) }
@@ -176,7 +179,9 @@ export function createSettingRequests(deps: SettingRequestDeps): SettingRequests
         return refuse(errorText(err))
       }
     },
-    async setFromPanel(input) {
+    async setFromPanel(input, caller) {
+      const stranger = panelCallerProblem(caller)
+      if (stranger) return refuse(stranger)
       try {
         const named = (typeof input === 'object' && input !== null ? (input as { key?: unknown }).key : undefined)
         if (typeof named === 'string' && isManaged(named)) return refuse(`${cleanText(named).slice(0, 80)} is set by Mentat, not here: use the control the tab names for it.`)
