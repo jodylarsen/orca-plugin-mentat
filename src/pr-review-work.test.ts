@@ -61,12 +61,12 @@ function makeRepo(opts: { origin?: boolean; folder?: string } = {}): Repo {
 
 const answer = (text: string): ProcessOutcome => ({ code: 0, stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: text }), stderr: '', timedOut: false })
 
-function setup(opts: { cap?: number; reply?: (prompt: string) => ProcessOutcome; maxDiffKb?: number; token?: string | (() => string); tokenFileSetting?: string } = {}) {
+function setup(opts: { cap?: number; deltaCap?: number; reply?: (prompt: string) => ProcessOutcome; maxDiffKb?: number; token?: string | (() => string); tokenFileSetting?: string } = {}) {
   const printed: string[] = []
   const prompts: string[] = []
   const stateDir = tempDir()
   const parsed = prReview.parsePrReviewSettings({ prReviewClaudeCommand: 'claude', ...(opts.maxDiffKb ? { prReviewMaxDiffKb: opts.maxDiffKb } : {}), ...(opts.tokenFileSetting === undefined ? {} : { prReviewTokenFile: opts.tokenFileSetting }) })
-  const config = { ...applyReviewProcess(parsed.config, { ...defaultReviewProcess(), wholeRoundCap: opts.cap ?? 3 }), ...(opts.token === undefined ? {} : { tokenFile: path.join(stateDir, 'forge-token') }) }
+  const config = { ...applyReviewProcess(parsed.config, { ...defaultReviewProcess(), wholeRoundCap: opts.cap ?? 3, ...(opts.deltaCap ? { deltaReviewCap: opts.deltaCap } : {}) }), ...(opts.token === undefined ? {} : { tokenFile: path.join(stateDir, 'forge-token') }) }
   let t = 1_700_000_000_000
   const deps: RunDeps = {
     config,
@@ -82,7 +82,7 @@ function setup(opts: { cap?: number; reply?: (prompt: string) => ProcessOutcome;
       return (opts.reply ?? (() => answer('No findings.')))(inv.stdin)
     }
   }
-  const review = (repo: Repo, more: { base?: string; contextFile?: string } = {}) => runPrReview({ repo: '', number: 0, ciOnly: false, work: true, repoDir: repo.dir, ...more }, deps)
+  const review = (repo: Repo, more: { base?: string; contextFile?: string; deltaAfterCap?: boolean } = {}) => runPrReview({ repo: '', number: 0, ciOnly: false, work: true, repoDir: repo.dir, ...more }, deps)
   const verdicts = () => {
     const dir = path.join(stateDir, 'pr-review', WORK_RUNS_FOLDER)
     return (fs.existsSync(dir) ? fs.readdirSync(dir) : []).map((f) => JSON.parse(fs.readFileSync(path.join(dir, f, 'verdict.json'), 'utf8')))
@@ -124,8 +124,18 @@ describe('work mode: arguments', () => {
     assert.throws(() => parseRunArgs(['o/r', '7', '--repo-dir', '/w']), /--repo-dir needs --delta-from, --auto-delta or --tdd-red/)
   })
 
+  it('takes --delta-after-cap where a delta review can run, and nowhere else', () => {
+    assert.equal(parseRunArgs(['--work', '--repo-dir', '/w', '--delta-after-cap']).deltaAfterCap, true)
+    assert.equal(parseRunArgs(['--work', '--repo-dir', '/w']).deltaAfterCap, undefined)
+    assert.equal(parseRunArgs(['o/r', '7', '--auto-delta', '--repo-dir', '/w', '--delta-after-cap']).deltaAfterCap, true)
+    assert.equal(parseRunArgs(['o/r', '7', '--delta-from', 'a'.repeat(40), '--repo-dir', '/w', '--delta-after-cap']).deltaAfterCap, true)
+    assert.throws(() => parseRunArgs(['o/r', '7', '--delta-after-cap']), /--delta-after-cap needs --delta-from, --auto-delta or --work/)
+    assert.throws(() => parseRunArgs(['o/r', '7', '--ci-only', '--delta-after-cap']), /--delta-after-cap needs/)
+    assert.throws(() => parseRunArgs(['o/r', '--branch', 'b', '--artifacts', 'a.md', '--delta-after-cap']), /does not apply to --branch/)
+  })
+
   it('is in the usage text', () => {
-    for (const word of ['--work', '--base REF', '--result-file FILE', '--auto-delta']) assert.ok(USAGE.includes(word), word)
+    for (const word of ['--work', '--base REF', '--result-file FILE', '--auto-delta', '--delta-after-cap']) assert.ok(USAGE.includes(word), word)
   })
 })
 
@@ -656,6 +666,58 @@ describe('work mode: rounds under the review process', () => {
     await s.review(repo)
     assert.equal(s.verdicts().find((v) => v.head === h4).fromHead, h3)
     assert.ok(s.verdicts().some((v) => v.head === h1 && v.fromHead === null))
+  })
+
+  it('hands the decision to the owner at the last delta review, and reviews no further head until the owner allowed one more', async () => {
+    const repo = makeRepo()
+    const s = setup({ cap: 1, deltaCap: 2, reply: () => answer('[High] src/a.ts: still wrong. Reproducer: x. Fix: y.') })
+    const next = (n: number) => {
+      repo.put('src/a.ts', `export const a = ${n}\n`)
+      return repo.commitAll(`commit ${n}`)
+    }
+    next(11)
+    assert.match((await s.review(repo)).next ?? '', /^This was the last whole round \(1 of 1\)/)
+    next(12)
+    assert.match((await s.review(repo)).next ?? '', /^Only Critical and High findings in the changed lines block\. Fix each of those, commit, and start the review again/)
+    const h3 = next(3)
+    const last = await s.review(repo)
+    assert.equal(last.exitCode, EXIT.findings, s.out())
+    assert.match(last.next ?? '', /^This was the last delta review \(2 of 2\)\. .*do not fix it and review again by yourself: put the decision to the owner.*or hold the work/)
+    assert.ok(s.printed.includes(`NEXT: ${last.next}`))
+    // The same head again is the same delta review, so it still runs.
+    assert.equal((await s.review(repo)).exitCode, EXIT.findings, s.out())
+    assert.equal(s.prompts.length, 4)
+
+    const h4 = next(4)
+    const refused = await s.review(repo)
+    assert.equal(refused.exitCode, EXIT.cannotRun, s.out())
+    assert.match(refused.detail ?? '', /^delta reviews stop at 2 on one line of work, and this would be delta review 3\. Do not fix and review again by yourself.*--delta-after-cap/)
+    assert.equal(s.prompts.length, 4, 'no reviewer was asked')
+    assert.equal(s.verdicts().some((v) => v.head === h4), false, 'a refused run writes no verdict')
+    assert.equal(refused.next, undefined)
+    // Refused again and again: an unattended session gets no further review by starting one.
+    assert.equal((await s.review(repo)).exitCode, EXIT.cannotRun)
+
+    const allowed = await s.review(repo, { deltaAfterCap: true })
+    assert.equal(allowed.exitCode, EXIT.findings, s.out())
+    assert.equal(s.verdicts().find((v) => v.head === h4).fromHead, h3)
+    assert.match(allowed.next ?? '', /^This delta review was past the cap \(delta review 3, cap 2\)\. .*put the decision to the owner/)
+    // The owner's one more review was for that head: the next head is refused again.
+    next(5)
+    assert.equal((await s.review(repo)).exitCode, EXIT.cannotRun)
+  })
+
+  it('needs no decision of the owner for a clean delta review at the cap', async () => {
+    const repo = makeRepo()
+    const s = setup({ cap: 1, deltaCap: 1 })
+    repo.put('src/a.ts', 'export const a = 2\n')
+    repo.commitAll('one')
+    await s.review(repo)
+    repo.put('src/a.ts', 'export const a = 3\n')
+    repo.commitAll('two')
+    const r = await s.review(repo)
+    assert.equal(r.exitCode, EXIT.clean, s.out())
+    assert.match(r.next ?? '', /^The review is clean for head .*merge rests on a delta review/)
   })
 
   it('starts the rounds again when the history was rewritten, and says that the earlier review does not count', async () => {

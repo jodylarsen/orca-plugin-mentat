@@ -35,6 +35,7 @@ import { buildWorkPrompt } from './pr-review-prompt.ts'
 import {
   WORK_RUNS_FOLDER,
   chooseReviewScope,
+  deltaRoundRefusal,
   nextStep,
   reviewerShortfall,
   workHistory,
@@ -49,6 +50,8 @@ export interface WorkRunArgs {
   repoDir: string
   /** The ref the work is measured against. Unset: the default branch of `origin`. */
   base?: string
+  /** `--delta-after-cap`: the owner allowed one more delta review past the cap of the review process. */
+  deltaAfterCap?: boolean
   readContext: () => string
   outDir?: string
 }
@@ -140,6 +143,9 @@ export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promi
   const fromHead = scope.kind === 'delta' ? scope.fromHead : null
   if (scope.kind === 'whole' && scope.note) print(`note: ${scope.note}.`)
   if (fromHead) print(`delta review: only the changes since ${fromHead}, the head reviewed last (whole rounds stop at round ${config.process?.wholeRoundCap}).`)
+  // Before the earlier verdict of this head is cleared and before anything is built: past the cap on delta reviews nothing is reviewed until the owner allowed it.
+  const capRefusal = config.process && fromHead && !args.deltaAfterCap ? deltaRoundRefusal(config.process, history.deltaRound, 'work') : null
+  if (capRefusal) throw new WorkError(capRefusal)
   const outDir = args.outDir ?? path.join(runsDir, WORK_RUNS_FOLDER, workRunDirName(repo, branch, head, fromHead))
   if (!args.outDir) clearOld(outDir)
 
@@ -193,7 +199,7 @@ export async function runWorkReview(args: WorkRunArgs, deps: WorkRunDeps): Promi
   const round = history.round
   save({ diffHash: built.diffHash, round, verdict, errorKind: overallErrorKind(results), providers: providerVerdicts(results, secrets) })
   print(`\nVERDICT ${verdict.toUpperCase()} ${repo} branch ${branch} ${head}`)
-  const next = config.process ? nextStep(config.process, { kind: fromHead ? 'delta' : 'whole', verdict, round: history.wholeRound, head, flow: 'work', base: { ref: baseRef.ref, sha: base } }) : undefined
+  const next = config.process ? nextStep(config.process, { kind: fromHead ? 'delta' : 'whole', verdict, round: history.wholeRound, deltaRound: history.deltaRound, head, flow: 'work', base: { ref: baseRef.ref, sha: base } }) : undefined
   if (next) print(`NEXT: ${next}`)
   return { verdict, outDir, results, round, ...(next ? { next } : {}), head, base, baseRef: baseRef.ref, fromHead }
 }

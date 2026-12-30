@@ -403,12 +403,12 @@ describe('result file: the shell entry', () => {
 const TOKEN = 'forge-token-abcdef123456'
 const BASE = 'b'.repeat(40)
 
-function prSetup(opts: { cap?: number; ci?: string; reply?: () => ProcessOutcome } = {}) {
+function prSetup(opts: { cap?: number; deltaCap?: number; ci?: string; reply?: () => ProcessOutcome } = {}) {
   const printed: string[] = []
   const prompts: string[] = []
   const stateDir = tempDir()
   const parsed = prReview.parsePrReviewSettings({ prReviewForgeApiUrl: 'https://forge.example/api/v1', prReviewTokenFile: '/unused', prReviewClaudeCommand: 'claude', prReviewCiWaitMinutes: 1 })
-  const config = applyReviewProcess(parsed.config, { ...defaultReviewProcess(), wholeRoundCap: opts.cap ?? 3 })
+  const config = applyReviewProcess(parsed.config, { ...defaultReviewProcess(), wholeRoundCap: opts.cap ?? 3, ...(opts.deltaCap ? { deltaReviewCap: opts.deltaCap } : {}) })
   const state = { head: '' }
   let t = 1_700_000_000_000
   const fetch: FetchFn = async (url) => {
@@ -553,6 +553,41 @@ describe('pull request flow: --auto-delta', () => {
     assert.ok(s.printed.some((l) => /^note: whole rounds stop at round 1, and this would be round 2, but the head reviewed last .* is not an ancestor.*reviewing the whole diff \(or .* does not hold both commits\)\.$/.test(l)), s.out())
     assert.ok(s.prompts[1].includes(`whole diff of ${'c'.repeat(40)}`))
     assert.match(r.next ?? '', /^This whole review was past the round cap \(round 2, cap 1\)/)
+  })
+
+  it('hands the decision to the owner at the last delta review, and refuses the next head before the CI wait and the reviewers', async () => {
+    const repo = repoWithHeads()
+    const s = prSetup({ cap: 1, deltaCap: 1 })
+    const auto = (more: { deltaAfterCap?: boolean } = {}) => runPrReview({ repo: 'o/r', number: 7, ciOnly: false, autoDelta: true, repoDir: repo.dir, ...more }, s.deps)
+    s.state.head = repo.commit('one\n')
+    await auto()
+    const h2 = (s.state.head = repo.commit('two\n'))
+    const last = await auto()
+    assert.equal(last.exitCode, EXIT.findings, s.out())
+    assert.match(last.next ?? '', /^This was the last delta review \(1 of 1\)\. .*do not fix it and review again by yourself: put the decision to the owner.*or hold the pull request.*review_work: "delta_after_cap": true/)
+
+    const h3 = (s.state.head = repo.commit('three\n'))
+    const calls: string[] = []
+    const watched: RunDeps = { ...s.deps, fetch: (url, init) => (calls.push(url), s.deps.fetch(url, init)) }
+    const refused = await runPrReview({ repo: 'o/r', number: 7, ciOnly: false, autoDelta: true, repoDir: repo.dir }, watched)
+    assert.equal(refused.exitCode, EXIT.cannotRun, s.out())
+    assert.match(refused.detail ?? '', /^delta reviews stop at 1 on one pull request, and this would be delta review 2\. Do not fix and review again by yourself/)
+    assert.equal(s.prompts.length, 2, 'no reviewer was asked')
+    assert.equal(calls.some((c) => c.includes('/status')), false, 'CI was not waited for')
+    // The flow with flags is refused alike, and told the flag only.
+    const typed = await runPrReview({ repo: 'o/r', number: 7, ciOnly: false, deltaFrom: h2, repoDir: repo.dir }, s.deps)
+    assert.equal(typed.exitCode, EXIT.cannotRun)
+    assert.match(typed.detail ?? '', /would be delta review 2.*add --delta-after-cap\b/)
+    assert.equal((typed.detail ?? '').includes('delta_after_cap'), false)
+    assert.equal(s.prompts.length, 2)
+
+    const allowed = await auto({ deltaAfterCap: true })
+    assert.equal(allowed.exitCode, EXIT.findings, s.out())
+    assert.ok(path.basename(allowed.outDir!).endsWith(`${h3.slice(0, 12)}-delta-${h2.slice(0, 12)}`))
+    assert.match(allowed.next ?? '', /^This delta review was past the cap \(delta review 2, cap 1\)\. /)
+    s.state.head = repo.commit('four\n')
+    assert.equal((await auto()).exitCode, EXIT.cannotRun, 'the next head needs the owner again')
+    assert.equal((await runPrReview({ repo: 'o/r', number: 7, ciOnly: false, deltaFrom: h3, repoDir: repo.dir, deltaAfterCap: true }, s.deps)).exitCode, EXIT.findings, s.out())
   })
 
   it('without it, a whole review past the cap is still refused, with the flags to pass', async () => {

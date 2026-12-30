@@ -2,7 +2,8 @@
  * The review process: the one definition of how an adversarial review is run and what
  * its result means. It holds the stances the reviewers take (lenses), which reviewers
  * take part and how many must, how many whole-PR rounds there are before reviews turn
- * into delta reviews, and which severities block at each stage.
+ * into delta reviews, how many delta reviews there are before the decision goes to the
+ * owner, and which severities block at each stage.
  *
  * The owner edits it in Mentat's Review tab. The worker stores it as
  * `<stateDir>/review-process.json`, beside `pr-review.json`, and the review tool reads it
@@ -47,6 +48,12 @@ export interface ReviewProcess {
   minReviewers: number
   /** Whole-PR rounds on one pull request. Every later head gets a delta review. */
   wholeRoundCap: number
+  /**
+   * Delta reviews of one pull request, or of one line of work. When the last of them is not clean the
+   * session does not fix and review again by itself: the owner decides. A later head is reviewed only
+   * when the caller says that the owner allowed one more (`--delta-after-cap`).
+   */
+  deltaReviewCap: number
   blocking: BlockingRules
   /** Free text for the reviewers, after the lenses. */
   extraInstructions: string
@@ -59,6 +66,7 @@ export const MAX_LENS_TITLE_CHARS = 80
 export const MAX_LENS_INSTRUCTION_CHARS = 1200
 export const MAX_EXTRA_INSTRUCTION_CHARS = 2000
 export const MAX_WHOLE_ROUND_CAP = 10
+export const MAX_DELTA_REVIEW_CAP = 20
 const LENS_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/
 /**
  * Characters the owner could not see in the panel: controls, format characters (zero-width,
@@ -138,6 +146,7 @@ export function defaultReviewProcess(): ReviewProcess {
     reviewers: { codex: true, claude: true, google: true },
     minReviewers: 1,
     wholeRoundCap: 3,
+    deltaReviewCap: 5,
     blocking: { beforeCap: [...SEVERITIES], atCap: ['critical', 'high'], delta: ['critical', 'high'] },
     extraInstructions: ''
   }
@@ -260,6 +269,8 @@ export function parseReviewProcess(raw: unknown): { process: ReviewProcess; erro
     reviewers,
     minReviewers: parseWhole(raw.minReviewers, 'minReviewers', 1, REVIEWERS.length, d.minReviewers, errors),
     wholeRoundCap: parseWhole(raw.wholeRoundCap, 'wholeRoundCap', 1, MAX_WHOLE_ROUND_CAP, d.wholeRoundCap, errors),
+    // A file stored before this limit existed has none: it gets the default, and that is no problem of the file.
+    deltaReviewCap: parseWhole(raw.deltaReviewCap, 'deltaReviewCap', 1, MAX_DELTA_REVIEW_CAP, d.deltaReviewCap, errors),
     blocking: {
       beforeCap: parseSeverities(b.beforeCap, 'blocking.beforeCap', d.blocking.beforeCap, errors),
       atCap: parseSeverities(b.atCap, 'blocking.atCap', d.blocking.atCap, errors),
@@ -340,7 +351,7 @@ export function reviewProcessView(stateDir: string, config: PrReviewConfig): {
   stored: boolean
   revision: string
   reviewers: { name: ReviewerName; label: string; configured: boolean }[]
-  limits: { lenses: number; lensTitleChars: number; lensInstructionChars: number; extraInstructionChars: number; wholeRoundCap: number; reviewers: number }
+  limits: { lenses: number; lensTitleChars: number; lensInstructionChars: number; extraInstructionChars: number; wholeRoundCap: number; deltaReviewCap: number; reviewers: number }
 } {
   const read = readReviewProcessFile(stateDir)
   const labels: Record<ReviewerName, string> = { codex: 'Codex', claude: 'Claude', google: 'Google' }
@@ -354,6 +365,7 @@ export function reviewProcessView(stateDir: string, config: PrReviewConfig): {
       lensInstructionChars: MAX_LENS_INSTRUCTION_CHARS,
       extraInstructionChars: MAX_EXTRA_INSTRUCTION_CHARS,
       wholeRoundCap: MAX_WHOLE_ROUND_CAP,
+      deltaReviewCap: MAX_DELTA_REVIEW_CAP,
       reviewers: REVIEWERS.length
     }
   }
@@ -446,6 +458,18 @@ export function wholeRound(runsDir: string, repo: string, number: number, head: 
 }
 
 /**
+ * The delta review a delta review of `head` is: the distinct heads of this pull request with a
+ * delta review in which every reviewer gave a review, counting `head`. A whole-PR review is no
+ * delta review and neither is a run that ended in an error. Every delta review of the pull request
+ * counts, whatever it started from: a whole review in between does not start the count again.
+ */
+export function deltaRound(runsDir: string, repo: string, number: number, head: string): number {
+  const heads = new Set([head])
+  for (const run of reviewedRuns(runsDir, repo, number)) if (run.fromHead !== null) heads.add(run.head)
+  return heads.size
+}
+
+/**
  * The head of this pull request that was reviewed last, other than `head`: whole or delta,
  * the one whose review finished latest. A delta review starts there, so that the chain of
  * reviews has no gap. Null when no other head was reviewed.
@@ -496,6 +520,51 @@ export function wholeRoundRefusal(process: ReviewProcess, round: number, lastHea
   )
 }
 
+/** What the owner decides after the last delta review, and what the session gives the owner to decide on. Fixed text. */
+function ownerDecisionWords(flow: ReviewFlow): string {
+  return (
+    `put the decision to the owner: merge and file the finding as a follow-up, fix it and review once more, or hold the ${flow === 'work' ? 'work' : 'pull request'}. ` +
+    'Give the owner the finding, its failure scenario and whether it can occur in the shipped program.'
+  )
+}
+
+/** How a review past the delta cap is started, once the owner has allowed it. The flows an agent's tool starts name its argument too. */
+function afterCapWords(flow: ReviewFlow): string {
+  return flow === 'pr' ? '--delta-after-cap' : '--delta-after-cap (review_work: "delta_after_cap": true)'
+}
+
+/**
+ * Why a delta review that would be number `round` (`deltaRound`, or `WorkHistory.deltaRound`) is
+ * refused, or null. Past the cap the tool reviews nothing by itself, in every flow: a session that
+ * goes on fixing and reviewing gets this refusal each time, and only the owner's choice of one more
+ * review, passed on with `--delta-after-cap`, lets one head through.
+ */
+export function deltaRoundRefusal(process: ReviewProcess, round: number, flow: ReviewFlow): string | null {
+  if (round <= process.deltaReviewCap) return null
+  return (
+    `delta reviews stop at ${process.deltaReviewCap} on one ${flow === 'work' ? 'line of work' : 'pull request'}, and this would be delta review ${round}. ` +
+    `Do not fix and review again by yourself: ${ownerDecisionWords(flow)} ` +
+    `Only when the owner has chosen to fix and review once more, add ${afterCapWords(flow)}: it lets this one head through.`
+  )
+}
+
+/**
+ * The next step after a delta review with findings that was the last one the process has, or one
+ * past it. Null below the cap, and when the caller did not count the delta reviews.
+ */
+function deltaCapStep(process: ReviewProcess, input: NextStepInput, flow: ReviewFlow, linked: string): string | null {
+  const round = input.deltaRound
+  const cap = process.deltaReviewCap
+  if (round === undefined || round < cap) return null
+  const which = round === cap ? `This was the last delta review (${round} of ${cap}).` : `This delta review was past the cap (delta review ${round}, cap ${cap}).`
+  return (
+    `${which} Only ${severityWords(process.blocking.delta, 'and')} findings in the changed lines block. ` +
+    `If there is one, do not fix it and review again by yourself: ${ownerDecisionWords(flow)}` +
+    ` File every other finding, also a ${severityWords(process.blocking.delta, 'or')} one on unchanged code, as a follow-up issue${linked}; it then counts as resolved.` +
+    ` Only when the owner has chosen to fix and review once more: fix it, ${flow === 'work' ? 'commit' : 'commit and push'}, and start the review with ${afterCapWords(flow)}.`
+  )
+}
+
 /**
  * Who picks between a whole and a delta review, and of what. `pr` (the default): a pull request,
  * and the caller passes `--delta-from`. `pr-auto`: a pull request, and the tool picks
@@ -508,6 +577,8 @@ export interface NextStepInput {
   verdict: ReviewVerdict
   /** The whole-PR round of this run (`wholeRound`). Not read for a delta run. */
   round: number
+  /** The delta review this run is (`deltaRound`, `WorkHistory.deltaRound`). Read only for a delta run. */
+  deltaRound?: number
   head: string
   flow?: ReviewFlow
   /** Work mode: what the head was measured against, named in the line of a clean review. */
@@ -536,6 +607,8 @@ function toolChosenStep(process: ReviewProcess, input: NextStepInput, flow: 'pr-
       : `The review is clean for head ${short} only${against}. A new commit needs a new review.`
   }
   if (kind === 'delta') {
+    const capped = deltaCapStep(process, input, flow, linked)
+    if (capped) return capped
     return (
       `Only ${severityWords(process.blocking.delta, 'and')} findings in the changed lines block. Fix each of those, ${deltaNext}.` +
       ` File every other finding, also a ${severityWords(process.blocking.delta, 'or')} one on unchanged code, as a follow-up issue${linked}; it then counts as resolved.`
@@ -565,6 +638,8 @@ export function nextStep(process: ReviewProcess, input: NextStepInput): string {
   }
   const cap = process.wholeRoundCap
   if (kind === 'delta') {
+    const capped = deltaCapStep(process, input, 'pr', ' linked from the pull request')
+    if (capped) return capped
     return (
       `Only ${severityWords(process.blocking.delta, 'and')} findings in the changed lines block. Fix each of those, push, and review the new changes with ${delta}.` +
       ` File every other finding, also a ${severityWords(process.blocking.delta, 'or')} one on unchanged code, as a follow-up issue linked from the pull request; it then counts as resolved.`
@@ -634,6 +709,8 @@ export function workRuns(runsDir: string, repo: string, branch: string): WorkRun
 export interface WorkHistory {
   /** The whole round a review of the head is: the heads whose whole review counts, and this one. */
   wholeRound: number
+  /** The delta review a delta review of the head is: the heads whose delta review counts, and this one. */
+  deltaRound: number
   /** The `round` of the verdict: the heads of this line of work that reached the reviewers, and this one. */
   round: number
   /** The head a delta review may start from: the one reviewed last whose review counts, other than this head. */
@@ -683,6 +760,7 @@ export async function workHistory(runs: readonly WorkRun[], head: string, base: 
   const last = good.filter((r) => r.head !== head).reduce<WorkRun | null>((best, r) => (!best || r.finishedAt > best.finishedAt ? r : best), null)
   return {
     wholeRound: new Set([head, ...good.filter((r) => r.fromHead === null).map((r) => r.head)]).size,
+    deltaRound: new Set([head, ...good.filter((r) => r.fromHead !== null).map((r) => r.head)]).size,
     round: new Set([head, ...runs.filter((_, i) => within[i]).map((r) => r.head)]).size,
     lastHead: last?.head ?? null,
     ignored: within.filter((w) => !w).length

@@ -66,7 +66,7 @@ import { buildPrompt } from './pr-review-prompt.ts'
 
 export { buildPrompt, buildWorkPrompt } from './pr-review-prompt.ts'
 
-import { chooseReviewScope, lastReviewedHead, nextStep, reviewerShortfall, wholeRound, wholeRoundRefusal, withStance } from './pr-review-process.ts'
+import { chooseReviewScope, deltaRound, deltaRoundRefusal, lastReviewedHead, nextStep, reviewerShortfall, wholeRound, wholeRoundRefusal, withStance } from './pr-review-process.ts'
 import { runGit } from './pr-review-git.ts'
 import { runWorkReview } from './pr-review-work.ts'
 import { answersOf, type ResultAnswer, type ReviewedRange } from './pr-review-result.ts'
@@ -94,6 +94,8 @@ export interface RunArgs {
   fullTextExclude?: string
   /** Review the whole pull request although the process's whole-PR rounds are used up. */
   wholeAfterCap?: boolean
+  /** `--delta-after-cap`: the owner allowed one more delta review past the cap of the review process. It lets this head through and no other. */
+  deltaAfterCap?: boolean
   /** `--auto-delta`: past the round cap the tool reviews, by itself, only the changes since the head reviewed last. Needs `repoDir`. */
   autoDelta?: boolean
   /** Work mode (`--work`): review the committed work in `repoDir`, with no pull request and no forge. `repo` is empty and `number` 0. */
@@ -159,6 +161,7 @@ export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: 
     }
     if (a === '--ci-only') out.ciOnly = true
     else if (a === '--whole-after-cap') out.wholeAfterCap = true
+    else if (a === '--delta-after-cap') out.deltaAfterCap = true
     else if (a === '--auto-delta') out.autoDelta = true
     else if (a === '--work') out.work = true
     else if (a === '--base') {
@@ -201,6 +204,7 @@ export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: 
   if (out.base !== undefined) throw new CannotRun('--base needs --work')
   if (out.branch !== undefined) {
     if (out.autoDelta) throw new CannotRun('--auto-delta is for a PR review and does not apply to --branch')
+    if (out.deltaAfterCap) throw new CannotRun('--delta-after-cap is for a delta review and does not apply to --branch')
     return parseBranchArgs(out, positional, artifactSpecs, tddFlags)
   }
   if (artifactSpecs || out.since !== undefined) throw new CannotRun('--artifacts and --since need --branch')
@@ -210,6 +214,8 @@ export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: 
   if (!Number.isInteger(n) || n <= 0) throw new CannotRun(`PR number must be a positive integer, got ${positional[1]}`)
   // --repo-dir serves delta mode and the TDD check; alone it serves neither.
   if (out.repoDir !== undefined && out.deltaFrom === undefined && tddFlags.red === undefined && !out.autoDelta) throw new CannotRun('--repo-dir needs --delta-from, --auto-delta or --tdd-red')
+  // It speaks of a delta review, so it is taken only where one can run: never with a review that is whole or reviews nothing.
+  if (out.deltaAfterCap && ((out.deltaFrom === undefined && !out.autoDelta) || out.ciOnly)) throw new CannotRun('--delta-after-cap needs --delta-from, --auto-delta or --work, and does not apply to --ci-only: it lets one delta review past the cap through')
   if (out.autoDelta) {
     if (!out.repoDir) throw new CannotRun('--auto-delta needs --repo-dir, a repository folder that holds the reviewed heads')
     if (out.deltaFrom !== undefined || out.wholeAfterCap || out.ciOnly || tddFlags.red !== undefined) throw new CannotRun('--auto-delta cannot be combined with --delta-from, --whole-after-cap, --ci-only or --tdd-red: it picks the kind of review itself')
@@ -473,6 +479,11 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
       if (refusal) throw new CannotRun(refusal)
     }
   }
+  // Also before the verdict is cleared, the CI wait and the reviewers: past the cap on delta reviews nothing is reviewed until the owner allowed it.
+  if (config.process && deltaFrom && !args.ciOnly && !args.deltaAfterCap) {
+    const refusal = deltaRoundRefusal(config.process, deltaRound(runsDir, args.repo, args.number, head), args.autoDelta ? 'pr-auto' : 'pr')
+    if (refusal) throw new CannotRun(refusal)
+  }
   const deltaSuffix = deltaFrom ? `-delta-${deltaFrom.slice(0, 12)}` : ''
   const outDir = args.outDir ?? path.join(runsDir, `${args.repo.replace('/', '__')}-${args.number}-${head.slice(0, 12)}${deltaSuffix}`)
   if (!args.outDir && !args.ciOnly) clearOldVerdict(deps, outDir)
@@ -565,7 +576,7 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   }, deltaFields)
   print(`\nVERDICT ${verdict.toUpperCase()} ${args.repo}#${args.number} ${head}`)
   const next = config.process
-    ? nextStep(config.process, { kind: delta ? 'delta' : 'whole', verdict, round: wholeRound(runsDir, args.repo, args.number, head), head, ...(args.autoDelta ? { flow: 'pr-auto' as const } : {}) })
+    ? nextStep(config.process, { kind: delta ? 'delta' : 'whole', verdict, round: wholeRound(runsDir, args.repo, args.number, head), deltaRound: deltaRound(runsDir, args.repo, args.number, head), head, ...(args.autoDelta ? { flow: 'pr-auto' as const } : {}) })
     : undefined
   if (next) print(`NEXT: ${next}`)
   const baseRef = typeof pull?.base?.ref === 'string' && pull.base.ref ? withoutSecret(pull.base.ref, token).slice(0, 255) : null
@@ -613,7 +624,7 @@ function knownSecretsOf(deps: RunDeps): string[] {
 async function runWork(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const secrets = knownSecretsOf(deps)
   const r = await runWorkReview(
-    { repoDir: args.repoDir ?? '', base: args.base, readContext: () => readContext(args.contextFile, deps.config.tokenFile), outDir: args.outDir },
+    { repoDir: args.repoDir ?? '', base: args.base, deltaAfterCap: args.deltaAfterCap, readContext: () => readContext(args.contextFile, deps.config.tokenFile), outDir: args.outDir },
     { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, knownSecrets: secrets, onReview: deps.onReview, review: (prompt, runsDir, outDir) => runReviewers(prompt, deps, runsDir, outDir, secrets) }
   )
   const reviewed: ReviewedRange = { head: r.head, base: r.base, baseRef: r.baseRef, fromHead: r.fromHead, scope: r.fromHead ? 'delta' : 'whole', mode: 'work' }
@@ -651,10 +662,10 @@ export async function runPrReview(args: RunArgs, deps: RunDeps): Promise<RunResu
 }
 
 export const USAGE = `Usage: mentat-pr-review OWNER/REPO PR_NUMBER [--context FILE] [--ci-only] [--whole-after-cap] [--out DIR] [--result-file FILE] [--config FILE]
-       mentat-pr-review OWNER/REPO PR_NUMBER --delta-from SHA --repo-dir DIR [--full-text-exclude GLOBS] [...]
-       mentat-pr-review OWNER/REPO PR_NUMBER --auto-delta --repo-dir DIR [...]
+       mentat-pr-review OWNER/REPO PR_NUMBER --delta-from SHA --repo-dir DIR [--full-text-exclude GLOBS] [--delta-after-cap] [...]
+       mentat-pr-review OWNER/REPO PR_NUMBER --auto-delta --repo-dir DIR [--delta-after-cap] [...]
          [--repo-dir DIR --tdd-red SHA [--tdd-failing-tests-file FILE] [--tdd-opt-out "ID: REASON"]... [--tdd-test-paths GLOB,GLOB]]
-       mentat-pr-review --work --repo-dir DIR [--base REF] [--context FILE] [--result-file FILE] [--out DIR] [--config FILE]
+       mentat-pr-review --work --repo-dir DIR [--base REF] [--delta-after-cap] [--context FILE] [--result-file FILE] [--out DIR] [--config FILE]
 
 Waits for CI on the PR's live head (prints failing job log tails and exits 2 on
 failure), then runs each reviewer configured in Mentat's settings read-only on
@@ -678,6 +689,12 @@ After the verdict the tool prints a line starting "NEXT: " that says what the pr
 With --auto-delta the tool picks instead of stopping: past the round cap it reviews only the changes
 since the head reviewed last, when --repo-dir holds both commits and one leads to the other, and the
 whole pull request otherwise, with a line that says why.
+
+The process also caps the delta reviews of one pull request, and of one line of work in work mode.
+When the last of them has findings, the "NEXT: " line says to put the decision to the owner and not
+to fix and review again. A delta review of a further head stops with exit 4, in every flow, and says
+the same. --delta-after-cap lets one head through: pass it only when the owner chose to fix and
+review once more.
 
 Work mode (--work) reviews committed work before a pull request exists, on any repository, with no
 forge call and no CI wait. A configured forge token is read only to keep it out of what reviewers are
