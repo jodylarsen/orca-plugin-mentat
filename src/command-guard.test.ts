@@ -16,7 +16,7 @@ interface Refusal {
   rule: string
   reason: string
 }
-type Judge = (command: string, place: { cwd?: string | null; roots?: string[]; home?: string | null }) => Refusal | null
+type Judge = (command: string, place: { cwd?: string | null; roots?: string[]; home?: string | null; worktrees?: string[]; worktreeAt?: (path: string) => string | null }) => Refusal | null
 
 const HOOK_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'agent-plugin', 'mentat', 'hooks')
 const SCRIPT = path.join(HOOK_DIR, 'command-guard.mjs')
@@ -372,6 +372,45 @@ describe('command guard rules: rm -rf outside the worktree', () => {
     expectAll(['rm -rf /work/tree/nested'], 'rm-outside', { ...place, roots: ['/work/tree', '/work/tree/nested'] })
   })
 
+  it('takes a path inside another worktree of the session\'s repository, which it is told by a look-up', () => {
+    const others = ['/work/other', '/work/tree/.worktrees/a']
+    const worktreeAt = (target: string): string | null => others.find((root) => target === root || target.startsWith(`${root}/`)) ?? (target.startsWith('/work/lying/') ? '/work/elsewhere' : null)
+    const place = { cwd: '/work/tree', roots: ['/work/tree'], home: null, worktrees: ['/work/tree', ...others], worktreeAt }
+    expectAll(['rm -rf /work/other/build', 'cd /work/other && rm -rf build', 'cd /work/other/sub && rm -rf ../build x', 'rm -rf .worktrees/a/build', 'rm -rf /work/tree/.worktrees/a/build', 'rm -rf .github', 'rm -rf sub/.gitx'], null, place)
+    expectAll(
+      [
+        'rm -rf /work/other',
+        'rm -rf /work/other/',
+        'cd /work/other && rm -rf .',
+        'cd /work/other/sub && rm -rf ..',
+        'rm -rf /work/tree/.worktrees',
+        'rm -rf .worktrees',
+        'rm -rf .worktrees/a',
+        'rm -rf /work/other/.git',
+        'rm -rf /work/other/.git/worktrees/x',
+        'rm -rf .git',
+        'rm -rf .git/hooks',
+        'rm -rf sub/.git',
+        'rm -rf sub/.git/objects',
+        'cd .git && rm -rf hooks',
+        'rm -rf /work/stranger/build',
+        'rm -rf /work/lying/build',
+        'rm -rf /work',
+        'rm -rf build /work/other'
+      ],
+      'rm-outside',
+      place
+    )
+    expectAll(['cd /work/other; rm -rf build', 'cd /work/other && rm -rf $X'], 'rm-unjudged', place)
+    expectAll(['rm -rf /work/other', 'cd /work/other && rm -rf .'], 'rm-outside', { ...place, worktrees: [] })
+    expectAll(['rm -rf /work/other/build'], null, { ...place, worktrees: [] })
+    expectAll(['rm -rf /work/other/build'], 'rm-outside', { ...place, worktreeAt: undefined })
+    expectAll(['rm -rf /work/other/build'], 'rm-outside', { ...place, worktreeAt: () => { throw new Error('unreadable') } })
+    const windows = { cwd: 'C:\\work\\tree', roots: ['C:\\work\\tree'], home: null, worktrees: ['C:\\work\\tree', 'C:\\work\\other'], worktreeAt: (target: string) => (target.toLowerCase().startsWith('c:\\work\\other') ? 'C:\\work\\other' : null) }
+    expectAll(['rm -rf /c/work/other/build', 'rm -rf "C:\\work\\other\\build"', 'cd /c/work/other && rm -rf build'], null, windows)
+    expectAll(['rm -rf /c/work/other', 'rm -rf "C:\\WORK\\OTHER"', 'rm -rf .GIT', 'rm -rf /c/work/other/.Git/x', 'rm -rf /c/work/third/build'], 'rm-outside', windows)
+  })
+
   it('reads a bare drive of Git Bash as the drive, from a subfolder too', () => {
     const place = { cwd: 'C:\\work\\tree\\sub', roots: ['C:\\work\\tree'], home: null }
     expectAll(['rm -rf /c', 'rm -rf /c/', 'rm -rf /C', 'rm -rf /c/work', 'rm -rf /d'], 'rm-outside', place)
@@ -631,12 +670,14 @@ describe('the command guard hook as Claude Code runs it', () => {
     }
   }
   /** A second worktree of the repository `main`, as `git worktree add` lays it out; `how` damages it. */
-  function linked(main: string, how: 'whole' | 'no-commondir' | 'no-gitdir' | 'relative' = 'whole'): string {
-    const root = folder()
+  function linked(main: string, how: 'whole' | 'no-commondir' | 'no-gitdir' | 'relative' = 'whole', at?: string): string {
+    const root = at ?? folder()
+    fs.mkdirSync(root, { recursive: true })
     const name = path.basename(root)
     const gitDir = path.join(main, '.git', 'worktrees', name)
     if (how !== 'no-gitdir') fs.mkdirSync(gitDir, { recursive: true })
     if (how === 'whole' || how === 'relative') fs.writeFileSync(path.join(gitDir, 'commondir'), '../..\n')
+    if (how !== 'no-gitdir') fs.writeFileSync(path.join(gitDir, 'gitdir'), `${how === 'relative' ? path.relative(gitDir, path.join(root, '.git')) : path.join(root, '.git')}\n`)
     fs.writeFileSync(path.join(root, '.git'), `gitdir: ${how === 'relative' ? path.relative(root, gitDir) : gitDir}\n`)
     fs.mkdirSync(path.join(root, 'sub'))
     return root
@@ -702,9 +743,62 @@ describe('the command guard hook as Claude Code runs it', () => {
     assert.equal(run(bash('rm -rf build', linked(main, 'relative')), started).stdout, '', 'one whose git folder is named by a relative path')
     assert.equal(run(bash(`rm -rf ${path.join(second, 'build')}`, main), { ...ORCA, CLAUDE_PROJECT_DIR: path.join(second, 'sub') }).stdout, '', 'started in the second worktree, the shell in the main one')
     assert.match(run(bash('rm -rf build', stranger), started).stdout, /rule rm-outside/, 'a worktree of another repository that the shell is in')
-    assert.match(run(bash(`rm -rf ${path.join(second, 'build')}`, main), started).stdout, /rule rm-outside/, 'a worktree of the same repository that the session is not in')
-    assert.match(run(bash(`cd ${second} && rm -rf build`, main), started).stdout, /rule rm-outside/, 'nor one the command moves into')
+    assert.match(run(bash(`rm -rf ${path.join(stranger, 'build')}`, main), started).stdout, /rule rm-outside/, 'a worktree of another repository, by its path')
+    assert.match(run(bash(`cd ${stranger} && rm -rf build`, main), started).stdout, /rule rm-outside/, 'nor when the command moves into it')
     assert.match(run(bash(`rm -rf ${second}`, second), started).stdout, /rule rm-outside/, 'the second worktree itself')
+  })
+
+  it('takes every worktree of the session\'s repository for inside, the way a subagent works in one of its own', () => {
+    const main = worktree()
+    const own = linked(main)
+    const other = linked(main)
+    const relative = linked(main, 'relative')
+    const nested = linked(main, 'whole', path.join(main, '.worktrees', 'nested'))
+    const started = { ...ORCA, CLAUDE_PROJECT_DIR: own }
+    const allowed = [
+      `cd ${other} && rm -rf build`,
+      `rm -rf ${path.join(other, 'build')}`,
+      `cd ${path.join(other, 'sub')} && rm -rf ../build`,
+      `rm -rf ${path.join(other, 'not', 'there', 'yet')}`,
+      `cd ${main} && rm -rf build`,
+      `rm -rf ${path.join(main, 'sub')}`,
+      `rm -rf ${path.join(relative, 'build')}`,
+      `rm -rf ${path.join(nested, 'build')}`,
+      `cd ${nested} && rm -rf build`
+    ]
+    for (const command of allowed) assert.equal(run(bash(command, own), started).stdout, '', command)
+    assert.equal(run(bash(`rm -rf ${path.join(other, 'build')}`, own), ORCA).stdout, '', 'without a start folder: the repository of the shell')
+    const refused = [
+      `rm -rf ${other}`,
+      `cd ${other} && rm -rf .`,
+      `rm -rf ${main}`,
+      `rm -rf ${nested}`,
+      `rm -rf ${path.join(main, '.worktrees')}`,
+      `cd ${main} && rm -rf .worktrees`,
+      `rm -rf ${path.join(main, '.git')}`,
+      `rm -rf ${path.join(main, '.git', 'worktrees')}`,
+      `cd ${main} && rm -rf .git/hooks`,
+      `rm -rf ${path.join(other, '.git')}`,
+      `rm -rf ${path.dirname(other)}`,
+      `rm -rf ${path.join(linked(main, 'no-commondir'), 'build')}`,
+      `rm -rf ${path.join(linked(main, 'no-gitdir'), 'build')}`,
+      `rm -rf ${path.join(worktree(), 'build')}`,
+      `rm -rf ${path.join(folder(), 'build')}`
+    ]
+    for (const command of refused) assert.match(run(bash(command, own), started).stdout, /rule rm-outside/, command)
+    const inner = path.join(other, 'vendor', 'clone')
+    fs.mkdirSync(path.join(inner, '.git'), { recursive: true })
+    fs.writeFileSync(path.join(inner, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    assert.match(run(bash(`rm -rf ${path.join(inner, 'build')}`, own), started).stdout, /rule rm-outside/, 'a repository of its own inside the other worktree')
+    assert.match(run(bash(`rm -rf ${path.join(other, 'build')}`, folder()), { ...ORCA, CLAUDE_PROJECT_DIR: folder() }).stdout, /rule rm-outside/, 'a session in no repository has none')
+    // A main checkout that lies inside one of its own linked worktrees is still not removed with a folder that holds it.
+    const outer = folder()
+    const held = path.join(outer, 'vendor', 'main')
+    fs.mkdirSync(path.join(held, '.git'), { recursive: true })
+    fs.writeFileSync(path.join(held, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    linked(held, 'whole', outer)
+    assert.match(run(bash('rm -rf vendor', outer), { ...ORCA, CLAUDE_PROJECT_DIR: outer }).stdout, /rule rm-outside/, 'a folder that holds the main checkout')
+    assert.equal(run(bash('rm -rf vendor/main/build', outer), { ...ORCA, CLAUDE_PROJECT_DIR: outer }).stdout, '')
   })
 
   it('does not take a worktree whose repository it cannot read', () => {

@@ -4,9 +4,9 @@
 // guard"). The rules are in command-guard-rules.mjs. It refuses nothing outside Orca: the plugin is installed
 // for the user, and the owner's own sessions are not restricted. It is a guard against an agent's mistakes
 // and shortcuts, not a sandbox.
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { judgeCommand } from './command-guard-rules.mjs'
 
 const ORCA_VARIABLES = ['ORCA_CLI_COMMAND', 'ORCA_USER_DATA_PATH']
@@ -57,17 +57,47 @@ function repositoryOf(folder) {
   }
 }
 
+/** The most worktrees of one repository that are read from its git folder. */
+const MAX_WORKTREES = 2000
+
 /**
- * The session's worktrees: the one Claude Code was started in, and the one its shell is in when that is a
- * worktree of the same repository (or when no start folder is known). A folder in no repository gives none.
- * Undefined when neither folder is known: then there is nothing to judge a removal by.
+ * Every worktree of the repository with this shared git folder, from its files: the main one beside a
+ * `.git` folder, and each linked one that `worktrees/<name>/gitdir` names. One whose file cannot be read
+ * is left out.
  */
-function worktreesOf(cwd, project) {
-  if (cwd === null && project === null) return undefined
+function worktreesOfRepository(common) {
+  const main = basename(common) === '.git' ? [dirname(common)] : []
+  try {
+    const names = readdirSync(join(common, 'worktrees')).slice(0, MAX_WORKTREES)
+    const linked = names.map((name) => [join(common, 'worktrees', name), pointerIn(join(common, 'worktrees', name, 'gitdir'))])
+    return [...main, ...linked.filter(([, entry]) => entry).map(([gitDir, entry]) => realFolder(dirname(resolve(gitDir, entry))))]
+  } catch {
+    return main
+  }
+}
+
+/**
+ * Where the session may remove folders: `roots`, the worktree Claude Code was started in and the one its
+ * shell is in when that is of the same repository (or when no start folder is known); `worktrees`, every
+ * worktree of that repository; and `worktreeAt`, which names the worktree of that repository a path is in.
+ * A folder in no repository gives nothing. Without any folder there is nothing to judge a removal by.
+ */
+function sessionPlace(cwd, project) {
+  if (cwd === null && project === null) return {}
   const started = project === null ? null : repositoryOf(project)
   const shell = cwd === null ? null : repositoryOf(cwd)
-  const isSameRepository = shell !== null && (project === null || shell.common === started?.common)
-  return [...new Set([started?.root, isSameRepository ? shell.root : undefined].filter((root) => root !== undefined))]
+  const session = project === null ? shell : started
+  if (session === null) return { roots: [] }
+  const roots = [...new Set([session.root, shell?.common === session.common ? shell.root : session.root])]
+  const worktreeAt = (path) => {
+    try {
+      const found = repositoryOf(path)
+      return found?.common === session.common ? found.root : null
+    } catch {
+      return null
+    }
+  }
+  return { roots, worktrees: worktreesOfRepository(session.common), worktreeAt }
 }
 
 /** The answer to give for one hook input, or null to let the call go on. */
@@ -76,7 +106,7 @@ function decide(input, env) {
   if (input?.tool_name !== 'Bash' || typeof command !== 'string' || !inOrca(env)) return null
   // The folder the session's shell is in, which the input names, and the one Claude Code was started in.
   const [cwd, project] = [input.cwd, env.CLAUDE_PROJECT_DIR].map((folder) => (typeof folder === 'string' && isAbsolute(folder) ? realFolder(folder) : null))
-  const refusal = judgeCommand(command, { cwd, roots: worktreesOf(cwd, project), home: homedir() })
+  const refusal = judgeCommand(command, { cwd, home: homedir(), ...sessionPlace(cwd, project) })
   if (!refusal) return null
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: refusal.reason } }
 }

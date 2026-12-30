@@ -1,6 +1,7 @@
 // The rules of the command guard (docs/agent-plugins.md, "The command guard"): which commands of the Bash
 // tool are refused inside an Orca session. Pure: it reads the command text and the folders it is given, no
-// file, no process, no environment. It is a guard against an agent's mistakes and shortcuts, not a sandbox:
+// file, no process, no environment; which worktree a path outside the session's own is in, it asks the
+// look-up it is given. It is a guard against an agent's mistakes and shortcuts, not a sandbox:
 // it reads a command the way a shell would in the ordinary cases and knows nothing of aliases, functions,
 // scripts or what a variable holds.
 import { posix, win32 } from 'node:path'
@@ -24,7 +25,7 @@ const REASONS = {
   stash:
     'the stash stack is shared by every worktree of the repository, so an untagged stash, `pop`, `drop`, `clear` and `apply` without a commit can take or lose the work of another session. Prefer a WIP commit. If you must stash: `git stash push -u -m "<unique-tag>"`, find your entry with `git stash list --format=\'%H %gs\'`, and restore it with `git stash apply <sha>`. Leave the entry on the stack and say in your answer that it is there.',
   'rm-outside':
-    "`rm -rf` of a path that is not inside this session's worktree (a worktree folder itself counts as outside, and a session in no repository has none). Remove only what is inside the worktree. If something outside it has to go, ask the owner.",
+    "`rm -rf` of a path that is not inside a worktree of this session's repository (a worktree folder itself, a folder that holds one and anything in `.git` count as outside, and a session in no repository has none). Remove only what is inside the worktree. If something outside it has to go, ask the owner.",
   'rm-unjudged':
     'the guard cannot tell where a path of this `rm -rf` leads: it holds a variable, a command substitution, braces or `~user`, comes from `xargs` or `find -exec`, or the guard cannot be sure which folder the command runs in (a `cd` that is not joined to the `rm` by `&&`, or one it could not follow). Run it again with a literal path inside the worktree: an absolute one, or `cd <folder> && rm -rf <path>`.'
 }
@@ -185,10 +186,27 @@ function isAtOrBelow(inner, outer, paths) {
   return steps !== '..' && !steps.startsWith(`..${paths.sep}`) && !paths.isAbsolute(steps)
 }
 
-/** Whether `path` may be removed: below one of the session's worktrees, and neither a worktree nor a folder that holds one. */
+/** The worktree of the session's repository that `path` is in, by the look-up of `place`; null when it names none. */
+function otherWorktreeOf(path, place) {
+  try {
+    const root = place.worktreeAt?.(path)
+    return typeof root === 'string' && root !== '' ? root : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Whether `path` may be removed: below a worktree of the session's repository, and neither a worktree, nor a
+ * folder that holds one, nor a `.git` entry or anything in one.
+ */
 function isInsideWorktree(path, place) {
-  if (place.roots.some((root) => isAtOrBelow(root, path, place.paths))) return false
-  return place.roots.some((root) => isAtOrBelow(path, root, place.paths))
+  const { paths } = place
+  if (path.split(paths.sep).some((part) => (paths === win32 ? part.toLowerCase() : part) === '.git')) return false
+  if ([...place.roots, ...place.worktrees].some((root) => isAtOrBelow(root, path, paths))) return false
+  if (place.roots.some((root) => isAtOrBelow(path, root, paths))) return true
+  const other = otherWorktreeOf(path, place)
+  return other !== null && isAtOrBelow(path, other, paths) && paths.relative(other, path) !== ''
 }
 
 /** The rule a call of rm breaks, or null. `fromInput` says that more paths reach it than its words name. */
@@ -385,10 +403,12 @@ function excerptOf(words) {
 }
 
 /**
- * Judges the command of one Bash call. `place` is `{ cwd, roots, home }`: the folder the command starts in,
- * the session's worktrees and the home folder, each an absolute path; what is not one is left out. With
- * `roots` there is a rule about `rm -rf`, and with an empty list every such removal is refused; without
- * `roots` there is none. Returns null to let the call go on, or `{ rule, reason }`: the reason is fixed text
+ * Judges the command of one Bash call. `place` is `{ cwd, roots, home, worktrees, worktreeAt }`: the folder
+ * the command starts in, the session's worktrees and the home folder, each an absolute path (what is not one
+ * is left out); every worktree of the session's repository that is known, none of which may be removed; and
+ * a look-up that names, for an absolute path outside `roots`, the worktree of that repository it is in, or
+ * null. With `roots` there is a rule about `rm -rf`, and with an empty list and no look-up every such
+ * removal is refused; without `roots` there is none. Returns null to let the call go on, or `{ rule, reason }`: the reason is fixed text
  * for the rule, with a bounded excerpt of the refused command.
  */
 export function judgeCommand(command, place = {}) {
@@ -397,7 +417,9 @@ export function judgeCommand(command, place = {}) {
   const roots = Array.isArray(place.roots) ? place.roots.filter((root) => absolute(root) !== null) : null
   const cwd = absolute(place.cwd)
   const paths = isWindowsPath(roots?.[0] ?? cwd ?? '') ? win32 : posix
-  const refusal = judgeText(command, { cwd, moved: false, origin: cwd, roots, home: absolute(place.home), paths }, 0)
+  const worktrees = (Array.isArray(place.worktrees) ? place.worktrees : []).filter((root) => absolute(root) !== null)
+  const worktreeAt = typeof place.worktreeAt === 'function' ? place.worktreeAt : undefined
+  const refusal = judgeText(command, { cwd, moved: false, origin: cwd, roots, worktrees, worktreeAt, home: absolute(place.home), paths }, 0)
   if (!refusal) return null
   return { rule: refusal.rule, reason: `${PREFIX} (rule ${refusal.rule}), at "${excerptOf(refusal.words)}": ${REASONS[refusal.rule]}` }
 }
