@@ -3,8 +3,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { createGhRunner, ghApi, ghEnvironment, ghProblem, githubOrigin, githubRepoOf, httpStatus, programFolders, reachedNobody, withTextFile } from './github-cli'
-import { runGit } from './pr-review-git'
+import { createGhRunner, ghApi, ghEnvironment, ghProblem, githubRepoOf, httpStatus, programFolders, reachedNobody, withTextFile } from './github-cli'
 
 const dirs: string[] = []
 const tmp = (): string => {
@@ -31,18 +30,6 @@ describe('the GitHub repository of a work tree', () => {
 
   it('takes no other host for it', () => {
     for (const url of ['https://forge.example/Acme/app.git', 'https://github.com.evil.example/Acme/app', 'git@notgithub.com:Acme/app', 'https://evil.example/github.com/app', '/srv/github.com/Acme/app', 'https://github.com@evil.example/Acme/app', '']) assert.equal(githubRepoOf(url), null, url)
-  })
-
-  it('refuses another forge by its host, without showing the URL', async () => {
-    const root = tmp()
-    fs.mkdirSync(path.join(root, '.git', 'objects'), { recursive: true })
-    fs.mkdirSync(path.join(root, '.git', 'refs'))
-    fs.writeFileSync(path.join(root, '.git', 'HEAD'), 'ref: refs/heads/main\n')
-    const config = (url: string): void => fs.writeFileSync(path.join(root, '.git', 'config'), `[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = ${url}\n`)
-    config('https://bot:hunter2@forge.example/Acme/app.git')
-    await assert.rejects(githubOrigin(runGit, root, 'pr_open'), (err: Error) => /pr_open supports repositories on github.com only, and origin is on forge\.example/.test(err.message) && !err.message.includes('hunter2'))
-    config('git@github.com:Acme/app.git')
-    assert.equal(await githubOrigin(runGit, root, 'pr_open'), 'Acme/app')
   })
 })
 

@@ -11,7 +11,7 @@ const MAX_REASON_CHARS = 160
 const MAX_REASONS = 20
 const OTHER_REASON = `another reason, which is not kept (the record holds ${MAX_REASONS} others)`
 
-/** GitHub's own blocked-by edge from one blocker. `failed`: GitHub refused it for good, so it is not tried again. `pending`: not settled yet. */
+/** The tracker's own blocked-by edge from one blocker. `failed`: the tracker refused it for good, so it is not tried again. `pending`: not settled yet. */
 export type EdgeOutcome = { state: 'done' } | { state: 'failed'; reason: string } | { state: 'pending'; reason?: string }
 export type Edge = { blockedBy: string } & EdgeOutcome
 
@@ -29,7 +29,7 @@ export type RecordTicket = { key: string; hash: string; blockedBy: readonly stri
 
 export interface PublishRecord {
   schema: typeof RECORD_SCHEMA
-  /** `OWNER/REPO`: the repository every number in here is about. */
+  /** The repository every number in here is about: `OWNER/REPO` on github.com, `HOST/OWNER/REPO` on another forge. */
   repo: string
   /** Part of every marker of this breakdown. */
   run: string
@@ -39,10 +39,13 @@ export interface PublishRecord {
 const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x)
 export const isIssueNumber = (x: unknown): x is number => Number.isInteger(x) && (x as number) > 0
 
-/** The issue a URL printed or listed by gh names, when it is one of `repo`. */
+const ISSUE_URL_RE = /https?:\/\/([A-Za-z0-9.:[\]-]+)\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/(\d+)/g
+
+/** The issue a URL in `text` names, when it is one of `repo`, written as in `PublishRecord`. */
 export function issueOf(text: string, repo: string): { number: number; url: string } | null {
-  for (const [url, owner, name, number] of text.matchAll(/https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/(\d+)/g)) {
-    if (`${owner}/${name}`.toLowerCase() === repo.toLowerCase()) return { number: Number(number), url }
+  const wanted = (repo.split('/').length === 2 ? `github.com/${repo}` : repo).toLowerCase()
+  for (const [url, host, owner, name, number] of text.matchAll(ISSUE_URL_RE)) {
+    if (`${host}/${owner}/${name}`.toLowerCase() === wanted && (host.toLowerCase() !== 'github.com' || url.startsWith('https:'))) return { number: Number(number), url }
   }
   return null
 }

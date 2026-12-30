@@ -4,13 +4,16 @@
  * Node runs this without Orca's loader: `node:` builtins only and `.ts` suffixes.
  */
 import path from 'node:path'
-import { githubOrigin, refuseOutward, type GhRunner } from './github-cli.ts'
+import { publishTarget, type ForgeIo } from './forge-origin.ts'
+import { refuseOutward, type GhRunner } from './github-cli.ts'
 import type { GitRunner } from './pr-review-work-git.ts'
 import { publicText, refuseSecrets } from './public-text.ts'
 import { TaskRefused, type TaskScope } from './task-store.ts'
 import { SLUG_PATTERN, ticketFolder, withFolderLock, writeTicketFiles } from './ticket-folder.ts'
 import { MAX_ACCEPTANCE, MAX_BLOCKERS, MAX_BUILD_CHARS, MAX_CRITERION_CHARS, MAX_PARENT_CHARS, MAX_TICKETS, MAX_TITLE_CHARS, TICKET_KEY_PATTERN, checkTickets, type Breakdown } from './ticket-graph.ts'
-import { publishToGithub } from './ticket-publish.ts'
+import { forgejoTracker } from './ticket-forgejo.ts'
+import { githubTracker } from './ticket-github.ts'
+import { publishIssues } from './ticket-publish.ts'
 import { localTickets } from './ticket-text.ts'
 import type { ToolDefinition, ToolGroup } from './tool-group.ts'
 
@@ -22,11 +25,15 @@ export interface TicketToolsIo {
   now: () => number
   git: GitRunner
   gh: GhRunner
+  /** The forge in the owner's settings, for an `origin` that is not on github.com. */
+  forge: ForgeIo
   /** Secrets of this machine that must not be sent out. Throws `TaskRefused` when one is configured and cannot be read. */
   knownSecrets: () => readonly string[]
   /** Why this session may send nothing out, or null (`outwardProblem` of task-mcp.ts). */
   outwardProblem: () => Promise<string | null>
 }
+
+const TARGETS = ['files', 'github', 'forgejo'] as const
 
 const breakdownProperties = {
   tickets: {
@@ -64,14 +71,14 @@ export const TICKET_TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     title: 'Publish a ticket breakdown',
     description:
       'Checks the breakdown as tickets_check does and publishes it, blockers first. target "files" writes one file per ticket under .scratch/<slug>/issues/ of your worktree and never writes over one. ' +
-      'target "github" makes one issue per ticket in the repository that origin names, which must be on github.com. ' +
-      'Calling it again with the same arguments makes nothing twice; when the answer is status "incomplete", do that. Status "published_with_problems" means every issue is made and names its blockers, and GitHub refused some of its own blocked-by edges for good: report failed_edges and do not call again. Published issues are not changed.',
+      'target "github" makes one issue per ticket in the repository that origin names, which must be on github.com; target "forgejo" does the same on the Forgejo forge the owner has set, which origin must be on. ' +
+      'Calling it again with the same arguments makes nothing twice; when the answer is status "incomplete", do that. Status "published_with_problems" means every issue is made and names its blockers, and the tracker refused some of its own blocked-by edges for good: report failed_edges and do not call again. Published issues are not changed.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['target', 'slug', 'tickets'],
-      properties: { target: { type: 'string', enum: ['files', 'github'] }, slug: { type: 'string', pattern: SLUG_PATTERN, description: 'The short name of the feature.' }, ...breakdownProperties }
+      properties: { target: { type: 'string', enum: [...TARGETS] }, slug: { type: 'string', pattern: SLUG_PATTERN, description: 'The short name of the feature.' }, ...breakdownProperties }
     }
   }
 ]
@@ -84,7 +91,7 @@ function checked(input: Record<string, unknown>): Breakdown {
 
 export function createTicketTools(io: TicketToolsIo): ToolGroup {
   async function publish({ target, slug, ...input }: Record<string, unknown>): Promise<unknown> {
-    if (target !== 'files' && target !== 'github') throw new TaskRefused('target must be "files" or "github"')
+    if (target !== 'files' && target !== 'github' && target !== 'forgejo') throw new TaskRefused('target must be "files", "github" or "forgejo"')
     const breakdown = checked(input)
     const scope = await io.scope()
     if (scope.project === '(none)') throw new TaskRefused('this session works in no git work tree, so there is no place to publish tickets from')
@@ -97,9 +104,11 @@ export function createTicketTools(io: TicketToolsIo): ToolGroup {
       return { status: 'published', files: written.map((file, i) => ({ key: breakdown.tickets[i].key, path: path.relative(root, file).split(path.sep).join('/') })) }
     }
     await refuseOutward(io.outwardProblem, 'tickets_publish')
-    const repo = await githubOrigin(io.git, root, 'tickets_publish')
+    const place = await publishTarget(io.git, root, 'tickets_publish', io.forge)
+    if (place.forge !== target) throw new TaskRefused(`target is ${JSON.stringify(target)}, and origin is on ${place.forge === 'github' ? 'github.com' : `the forge at ${place.host}`}. Nothing was published: use target ${JSON.stringify(place.forge)}, or "files".`)
+    const tracker = place.forge === 'github' ? githubTracker(place.repo, (args, timeoutMs) => io.gh(args, root, timeoutMs)) : forgejoTracker(place)
     const folder = ticketFolder(root, slug)
-    return withFolderLock(folder, (lock) => publishToGithub({ stateDir: io.stateDir, gh: (args, timeoutMs) => io.gh(args, root, timeoutMs), now: io.now, knownSecrets: io.knownSecrets, isMine: lock.isMine }, folder, repo, breakdown))
+    return withFolderLock(folder, (lock) => publishIssues({ stateDir: io.stateDir, tracker, now: io.now, knownSecrets: io.knownSecrets, isMine: lock.isMine }, folder, breakdown))
   }
 
   async function call(name: string, args: Record<string, unknown>): Promise<unknown> {

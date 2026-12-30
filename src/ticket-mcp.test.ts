@@ -88,6 +88,7 @@ function setup(options: Parameters<typeof fakeGithub>[0] & { origin?: string; ti
     now: () => (clock.now += options.tick ?? 1),
     git: runGit,
     gh: github.gh,
+    forge: { settings: () => ({ apiUrl: '', tokenFile: '', prOpen: { forgeUser: '', maxOpenPrs: 0, problems: [] } }) },
     knownSecrets: () => ['forge-secret-1'],
     outwardProblem: async () => options.foreign ?? null
   })
@@ -499,7 +500,7 @@ describe('tickets_publish to GitHub', () => {
 
   it('refuses before the first issue: another forge, a repository without issues or of another name, a secret in the last ticket', async () => {
     const forge = setup({ origin: 'https://forge.example/Acme/app.git' })
-    await assert.rejects(forge.publish(), /github\.com only, and origin is on forge\.example/)
+    await assert.rejects(forge.publish(), /origin is on forge\.example, and that setting is empty/)
     assert.equal(forge.github.calls.length, 0)
     assert.equal(fs.existsSync(path.join(forge.root, '.scratch')), false)
     for (const [facts, what] of [[{ has_issues: false }, /takes no issues/], [{ archived: true }, /takes no issues/], [{ full_name: 'Acme/other' }, /renamed or moved/]] as const) {

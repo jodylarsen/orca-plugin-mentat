@@ -1,5 +1,5 @@
 /**
- * The text of a published ticket: a local file or a GitHub issue, by the templates of the `to-tickets`
+ * The text of a published ticket: a local file or an issue, by the templates of the `to-tickets`
  * skill. Pure: the words are the agent's, the shape is this module's (docs/tickets-and-prs.md).
  * Node runs this without Orca's loader.
  */
