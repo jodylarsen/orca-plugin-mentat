@@ -4,7 +4,7 @@
  * Node runs this without Orca's loader: `node:` builtins only and `.ts` suffixes.
  */
 import path from 'node:path'
-import { githubOrigin, type GhRunner } from './github-cli.ts'
+import { githubOrigin, refuseOutward, type GhRunner } from './github-cli.ts'
 import type { GitRunner } from './pr-review-work-git.ts'
 import { publicText, refuseSecrets } from './public-text.ts'
 import { TaskRefused, type TaskScope } from './task-store.ts'
@@ -22,6 +22,8 @@ export interface TicketToolsIo {
   gh: GhRunner
   /** Secrets of this machine that must not be sent out. Throws `TaskRefused` when one is configured and cannot be read. */
   knownSecrets: () => readonly string[]
+  /** Why this session may send nothing out, or null (`outwardProblem` of task-mcp.ts). */
+  outwardProblem: () => Promise<string | null>
 }
 
 const breakdownProperties = {
@@ -92,6 +94,7 @@ export function createTicketTools(io: TicketToolsIo): ToolGroup {
       const written = await withFolderLock(folder, io.now, async () => writeTicketFiles(folder, files))
       return { status: 'published', files: written.map((file, i) => ({ key: breakdown.tickets[i].key, path: path.relative(root, file).split(path.sep).join('/') })) }
     }
+    await refuseOutward(io.outwardProblem, 'tickets_publish')
     const repo = await githubOrigin(io.git, root, 'tickets_publish')
     const folder = ticketFolder(root, slug)
     return withFolderLock(folder, io.now, () => publishToGithub({ gh: (args) => io.gh(args, root), now: io.now, knownSecrets: io.knownSecrets }, folder, repo, breakdown))

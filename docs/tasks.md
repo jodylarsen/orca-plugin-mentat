@@ -90,9 +90,12 @@ case the register alone could not detect.
   process for each agent session. It lists the task tools only when `ORCA_CLI_COMMAND` and
   `ORCA_USER_DATA_PATH` are set, which Orca does for every terminal and chat session it starts (checked
   on this machine; the review tools are unchanged and still listed everywhere). The server works out the
-  session's repository, worktree and branch from its own working directory, which it reads from the git
-  folder without running git. Codex and Claude Code start it in the session's directory; Antigravity in the
-  plugin's folder, so `ORCA_WORKTREE_ID` names the session's worktree first.
+  session's repository, worktree and branch from its own working directory (`sessionDir`), where Codex and Claude
+  Code start it: the owner may have changed to another repository in an Orca terminal before starting the agent.
+  Only when that directory is in no git work tree, or in a copy of the plugin (`<state folder>/agent-plugin`,
+  `~/.gemini/config/plugins`, where Antigravity starts it), is the worktree in `ORCA_WORKTREE_ID` taken.
+- When the session and the worktree of its terminal are in two known repositories, the tools that send something
+  out (`tickets_publish` to GitHub, `pr_open`) refuse (`outwardProblem`). Tasks go to the session's repository.
 - The store (`src/task-store.ts`) is plain Node (`node:` imports only, `.ts` suffixes), like the
   `pr-review*` files, because Node runs it without Orca's loader.
 - Writes take a lock file created exclusively (`src/lock-file.ts`), read the file inside the lock,
@@ -161,8 +164,9 @@ Real runs of 2026-12-30, each in a throwaway configuration folder (`CLAUDE_CONFI
   key was installed with `codex plugin add` and worked: the model called `task_plan`. `update_plan`
   was not offered to the model.
 - **Antigravity.** It passes the whole environment, but starts a plugin's server in the plugin's own
-  folder, so the session's worktree is read from `ORCA_WORKTREE_ID` (`<repository id>::<path>`,
-  `sessionDir`); with that the work key was right. The model chose `task_plan` over its built-in
+  folder, so there the session's worktree is read from `ORCA_WORKTREE_ID` (`<repository id>::<path>`,
+  `sessionDir`); with that the work key was right. (That run was made when the variable came first for every
+  agent tool; the order since then is tested here, not in a new run.) The model chose `task_plan` over its built-in
   `update_steps` once told the Mentat tools exist, but `update_steps` still works when called, and
   `permissions.deny` (`update_steps`, `UpdateSteps`) via `--settings` does **not** stop it. A
   `PreToolUse` hook with matcher `update_steps` in `~/.gemini/config/hooks.json` (the file Orca writes

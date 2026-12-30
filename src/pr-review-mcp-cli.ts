@@ -16,7 +16,7 @@ import { createPrTools } from './pr-mcp.ts'
 import { runGit } from './pr-review-git.ts'
 import { PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
 import { forgeTokenOf } from './public-text.ts'
-import { createTaskTools, inOrca, scopeFor, sessionDir } from './task-mcp.ts'
+import { createTaskTools, inOrca, outwardProblem, pluginCopyFolders, scopeFor, sessionDir } from './task-mcp.ts'
 import { createTicketTools } from './ticket-mcp.ts'
 import { MAX_LINE_BYTES, createLineReader, createMcpServer, inspectRepo, isProcessAlive, randomRunId, startDetachedReview } from './pr-review-mcp.ts'
 
@@ -35,10 +35,11 @@ const cliPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'pr-revi
 // The agent tool names itself at `initialize`; the task tools record it for the owner's audit.
 let clientName = ''
 const agentName = (): string => clientName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(0, 40) || 'agent'
-const scope = () => scopeFor(sessionDir(process.env, process.cwd()), inspectRepo)
+const place = { env: process.env, cwd: process.cwd(), pluginFolders: pluginCopyFolders(path.dirname(configPath), os.homedir()) }
+const scope = () => scopeFor(sessionDir(place), inspectRepo)
 const knownSecrets = () => forgeTokenOf(configPath)
 // These tools are offered only inside an Orca session (docs/tasks.md); elsewhere they are not listed.
-const shared = { stateDir: path.dirname(configPath), scope, now: Date.now, git: runGit, gh: createGhRunner(), knownSecrets }
+const shared = { stateDir: path.dirname(configPath), scope, now: Date.now, git: runGit, gh: createGhRunner(), knownSecrets, outwardProblem: () => outwardProblem(place, inspectRepo) }
 const groups = inOrca(process.env)
   ? [createTaskTools({ stateDir: shared.stateDir, scope, now: Date.now, agent: agentName }), createTicketTools(shared), createPrTools(shared)]
   : []

@@ -68,7 +68,7 @@ function fakeGithub(options: { edges?: boolean; facts?: Record<string, unknown>;
   return { issues, calls, gh, make, creates: () => calls.filter((c) => c[1] === 'create').length }
 }
 
-function setup(options: Parameters<typeof fakeGithub>[0] & { origin?: string; tick?: number } = {}) {
+function setup(options: Parameters<typeof fakeGithub>[0] & { origin?: string; tick?: number; foreign?: string } = {}) {
   const root = repo(options.origin)
   const github = fakeGithub(options)
   let clock = 1_000_000
@@ -77,7 +77,8 @@ function setup(options: Parameters<typeof fakeGithub>[0] & { origin?: string; ti
     now: () => (clock += options.tick ?? 1),
     git: runGit,
     gh: github.gh,
-    knownSecrets: () => ['forge-secret-1']
+    knownSecrets: () => ['forge-secret-1'],
+    outwardProblem: async () => options.foreign ?? null
   })
   const publish = (more: Record<string, unknown> = {}): Promise<any> => tools.call('tickets_publish', { target: 'github', slug: 'export', tickets, ...more })
   const recordFile = path.join(root, '.scratch', 'export', 'published.json')
@@ -291,6 +292,14 @@ describe('tickets_publish to GitHub', () => {
       await assert.rejects(s.publish(), /cannot be read\. Nothing was published/)
     }
     assert.equal(s.github.creates(), 3)
+  })
+
+  it('makes no issue from a session whose terminal belongs to another repository, and still writes files', async () => {
+    const { publish, github, root } = setup({ foreign: 'this session works in acme/app, and its Orca terminal belongs to a worktree of acme/other' })
+    await assert.rejects(publish(), /tickets_publish sends nothing: this session works in acme\/app/)
+    assert.equal(github.calls.length, 0)
+    assert.equal(fs.existsSync(path.join(root, '.scratch')), false)
+    assert.equal((await publish({ target: 'files' })).status, 'published')
   })
 
   it('adds a ticket to a published breakdown', async () => {

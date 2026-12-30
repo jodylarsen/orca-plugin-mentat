@@ -4,7 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { createMcpServer, TOOLS, type McpIo } from './pr-review-mcp'
-import { TASK_TOOL_DEFINITIONS, branchOf, createTaskTools, inOrca, projectOf, scopeFor, sessionDir } from './task-mcp'
+import { TASK_TOOL_DEFINITIONS, branchOf, createTaskTools, inOrca, outwardProblem, pluginCopyFolders, projectOf, scopeFor, sessionDir } from './task-mcp'
 import { readTaskFile, taskFilePath, workKeyOf, type TaskScope } from './task-store'
 
 const dirs: string[] = []
@@ -183,13 +183,63 @@ describe('where a session works', () => {
     assert.equal(branchOf(path.join(top, 'missing')), '')
   })
 
-  it("takes the session's worktree from ORCA_WORKTREE_ID, since Antigravity starts the server in the plugin's folder", () => {
-    const dir = tmp()
-    assert.equal(sessionDir({ ORCA_WORKTREE_ID: `0000::${dir}` }, '/plugin'), dir)
-    assert.equal(sessionDir({ ORCA_WORKTREE_ID: '0000::/no/such/folder' }, '/plugin'), '/plugin', 'a path that is not a folder here')
-    assert.equal(sessionDir({ ORCA_WORKTREE_ID: 'no-separator' }, '/plugin'), '/plugin')
-    assert.equal(sessionDir({ ORCA_WORKTREE_ID: '0000::relative/path' }, '/plugin'), '/plugin')
-    assert.equal(sessionDir({}, '/plugin'), '/plugin')
+  /** A folder that is a git work tree as far as this module looks. */
+  const workTree = (): string => {
+    const dir = fs.realpathSync(tmp())
+    fs.mkdirSync(path.join(dir, '.git'))
+    fs.writeFileSync(path.join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    return dir
+  }
+  const env = (dir: string) => ({ ORCA_WORKTREE_ID: `0000::${dir}` })
+
+  it('works where the agent was started, also when its Orca terminal belongs to another repository', () => {
+    const [a, b] = [workTree(), workTree()]
+    assert.equal(sessionDir({ env: env(a), cwd: b, pluginFolders: [] }), b)
+    const below = path.join(b, 'src', 'deep')
+    fs.mkdirSync(below, { recursive: true })
+    assert.equal(sessionDir({ env: env(a), cwd: below, pluginFolders: [] }), below)
+    assert.equal(sessionDir({ env: {}, cwd: b, pluginFolders: [] }), b)
+  })
+
+  it('takes the worktree of the terminal when the server was started in a copy of the plugin, as Antigravity does', () => {
+    const terminal = workTree()
+    // A home folder that is a repository itself makes every folder below it part of a work tree.
+    const home = workTree()
+    const stateDir = path.join(home, '.local', 'state', 'mentat')
+    const pluginFolders = pluginCopyFolders(stateDir, home)
+    for (const cwd of [path.join(home, '.gemini', 'config', 'plugins', 'mentat'), path.join(stateDir, 'agent-plugin', 'mentat')]) {
+      fs.mkdirSync(cwd, { recursive: true })
+      assert.equal(sessionDir({ env: env(terminal), cwd, pluginFolders }), terminal)
+      const link = path.join(tmp(), 'link')
+      fs.symlinkSync(cwd, link)
+      assert.equal(sessionDir({ env: env(terminal), cwd: link, pluginFolders }), terminal, 'through a link')
+      assert.equal(sessionDir({ env: {}, cwd, pluginFolders }), cwd, 'nothing better is known')
+    }
+    assert.equal(sessionDir({ env: env(terminal), cwd: home, pluginFolders }), home)
+  })
+
+  it('takes the worktree of the terminal when the server was started outside any work tree, if it names a folder', () => {
+    const [terminal, cwd] = [workTree(), tmp()]
+    fs.mkdirSync(path.join(cwd, '.git')) // an empty folder of that name makes no repository
+    const at = (ORCA_WORKTREE_ID?: string): string => sessionDir({ env: { ORCA_WORKTREE_ID }, cwd, pluginFolders: [] })
+    assert.equal(at(`0000::${terminal}`), terminal)
+    for (const id of ['0000::/no/such/folder', 'no-separator', '0000::relative/path', '', undefined]) assert.equal(at(id), cwd, String(id))
+  })
+
+  it('lets nothing out when the session and its terminal are in two known repositories', async () => {
+    const [a, b, second] = [workTree(), workTree(), workTree()]
+    const origins: Record<string, string | null> = { [a]: 'Acme/a', [b]: 'Acme/b', [second]: 'acme/A' }
+    const inspect = async (dir: string) => (dir in origins ? { top: dir, origin: origins[dir] } : null)
+    const ask = (terminal: string, cwd: string, pluginFolders: string[] = []) => outwardProblem({ env: env(terminal), cwd, pluginFolders }, inspect)
+    assert.match((await ask(a, b)) ?? '', /works in acme\/b, and its Orca terminal belongs to a worktree of acme\/a/)
+    assert.equal(await ask(a, second), null, 'another worktree of the same repository')
+    assert.equal(await ask(a, a), null)
+    assert.equal(await ask(a, b, [b]), null, 'the plugin folder is no place of work')
+    assert.equal(await ask(a, tmp()), null, 'the session is in no repository of its own')
+    assert.equal(await ask('/no/such/folder', b), null, 'the repository of the terminal is not known')
+    assert.equal(await outwardProblem({ env: {}, cwd: b, pluginFolders: [] }, inspect), null)
+    origins[a] = null
+    assert.match((await ask(a, b)) ?? '', /belongs to a worktree of/, 'a repository without an origin is another one too')
   })
 
   it('names the project by its origin, else its folder, else (none)', () => {

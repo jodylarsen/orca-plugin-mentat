@@ -57,6 +57,12 @@ export async function githubOrigin(git: GitRunner, root: string, tool: string): 
   throw new TaskRefused(`${tool} supports repositories on github.com only, and origin is on ${hostOf(url) ?? 'no host that could be read'}. Forgejo and other forges are not supported: follow this session's own rules for that forge. Nothing was sent.`)
 }
 
+/** Refuses a tool that sends something out while `problem` says why this session may not (`outwardProblem` of task-mcp.ts). */
+export async function refuseOutward(problem: () => Promise<string | null>, tool: string): Promise<void> {
+  const why = await problem()
+  if (why) throw new TaskRefused(`${tool} sends nothing: ${why}.`)
+}
+
 // ---------------------------------------------------------------------------
 // The program
 // ---------------------------------------------------------------------------

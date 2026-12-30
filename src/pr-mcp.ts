@@ -4,7 +4,7 @@
  * pull request may be opened, and opens it. Nothing here pushes, merges or edits a pull request.
  * Node runs this without Orca's loader: `node:` builtins only and `.ts` suffixes.
  */
-import { ghApi, ghJson, ghProblem, githubOrigin, httpStatus, withTextFile, type GhOutcome, type GhRunner } from './github-cli.ts'
+import { ghApi, ghJson, ghProblem, githubOrigin, httpStatus, refuseOutward, withTextFile, type GhOutcome, type GhRunner } from './github-cli.ts'
 import { DOORS, MAX_CRITERIA, MAX_DECISIONS, MAX_LINE_CHARS, MAX_OUTPUT_CHARS, MAX_PROSE_CHARS, MAX_PR_BODY_CHARS, MAX_SUMMARY_CHARS, checkPrBody, parseNameStatus, renderPrBody, type FileChange } from './pr-body.ts'
 import { readBody, storeBody, type StoredBody } from './pr-body-store.ts'
 import { GitError } from './pr-review-git.ts'
@@ -25,6 +25,8 @@ export interface PrToolsIo {
   gh: GhRunner
   /** Secrets of this machine that must not be sent out. Throws `TaskRefused` when one is configured and cannot be read. */
   knownSecrets: () => readonly string[]
+  /** Why this session may send nothing out, or null (`outwardProblem` of task-mcp.ts). */
+  outwardProblem: () => Promise<string | null>
 }
 
 const MAX_PR_TITLE_CHARS = 200
@@ -191,6 +193,7 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
     if (problem) throw new TaskRefused(problem)
     if (typeof draft !== 'boolean') throw new TaskRefused('draft must be true or false')
     const title = publicText(args.title as string).trim()
+    await refuseOutward(io.outwardProblem, 'pr_open')
     const scope = await io.scope()
     const work = await readWork(scope, base)
     const repo = await githubOrigin(io.git, work.root, 'pr_open')

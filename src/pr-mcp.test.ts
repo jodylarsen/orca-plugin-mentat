@@ -35,7 +35,7 @@ const sections = (more: Record<string, unknown> = {}) => ({
 })
 
 /** A work tree on `feat/x`, two commits ahead of `origin/main`, with a fake GitHub that has the branch pushed. */
-function setup(options: { origin?: string; intercept?: (args: readonly string[]) => GhOutcome | null } = {}) {
+function setup(options: { origin?: string; foreign?: string; intercept?: (args: readonly string[]) => GhOutcome | null } = {}) {
   const root = tmp()
   const stateDir = tmp()
   const git = (...args: string[]): string => execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: root, encoding: 'utf8' }).trim()
@@ -71,7 +71,7 @@ function setup(options: { origin?: string; intercept?: (args: readonly string[])
     return failed(`unexpected ${args.join(' ')}`)
   }
   const scope = async () => ({ host: 'local', project: 'acme/app', worktreePath: root, branch: 'feat/x' })
-  const tools = createPrTools({ stateDir, scope, now: () => 5_000, git: runGit, gh, knownSecrets: () => ['forge-secret-1'] })
+  const tools = createPrTools({ stateDir, scope, now: () => 5_000, git: runGit, gh, knownSecrets: () => ['forge-secret-1'], outwardProblem: async () => options.foreign ?? null })
   const tasks = createTaskTools({ stateDir, scope, now: () => 5_000, agent: () => 'claude' })
   let runs = 0
   /** Leaves what a finished review leaves. */
@@ -216,6 +216,14 @@ describe('pr_open', () => {
     s.git('update-ref', 'refs/remotes/origin/release', s.base)
     await assert.rejects(s.open({ base: 'release' }), /built for feat\/x into main, and this would be feat\/x into release/)
     assert.equal(s.creates().length, 0)
+  })
+
+  it('opens nothing from a session whose terminal belongs to another repository, and still builds a body', async () => {
+    const s = setup({ foreign: 'this session works in acme/app, and its Orca terminal belongs to a worktree of acme/other' })
+    s.reviewed('clean')
+    assert.equal((await s.build()).review, 'clean')
+    await assert.rejects(s.open(), /pr_open sends nothing: this session works in acme\/app/)
+    assert.equal(s.calls.length, 0)
   })
 
   it('refuses a forge other than github.com', async () => {

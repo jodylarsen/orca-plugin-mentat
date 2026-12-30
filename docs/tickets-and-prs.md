@@ -17,8 +17,9 @@ repository**; see the last section.
 | `pr_open` | Opens a pull request on github.com with the body `pr_body` built last for this commit. | `gh` |
 
 None of them commits, pushes, merges, closes or edits anything that exists. All work in the session's own
-work tree as the server finds it (`scopeFor`): an agent that works in another work tree than its session's
-cannot use them there.
+work tree as the server finds it (`sessionDir`, [tasks.md](tasks.md)): an agent that works in another work tree than
+its session's cannot use them there. `tickets_publish` to GitHub and `pr_open` refuse when the session works in one
+repository and its Orca terminal belongs to a worktree of another.
 
 ### `tickets_check`
 

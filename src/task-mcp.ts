@@ -188,24 +188,83 @@ export function inOrca(env: Readonly<Record<string, string | undefined>>): boole
   return ['ORCA_CLI_COMMAND', 'ORCA_USER_DATA_PATH'].every((name) => typeof env[name] === 'string' && env[name] !== '')
 }
 
-/**
- * The folder the session works in. Antigravity starts a plugin's server in the plugin's own folder and
- * Codex and Claude Code in the session's, so the session's worktree is taken from `ORCA_WORKTREE_ID`
- * (`<repository id>::<path>`) when that names a folder that exists, else the server's working directory.
- */
-export function sessionDir(env: Readonly<Record<string, string | undefined>>, cwd: string, isDir: (dir: string) => boolean = defaultIsDir): string {
-  const id = env.ORCA_WORKTREE_ID
-  const at = typeof id === 'string' ? id.indexOf('::') : -1
-  const named = at >= 0 && id ? id.slice(at + 2) : ''
-  return named !== '' && path.isAbsolute(named) && isDir(named) ? named : cwd
+export interface SessionPlace {
+  env: Readonly<Record<string, string | undefined>>
+  /** The server's working directory. */
+  cwd: string
+  /** Folders that hold installed copies of the Mentat plugin (`pluginCopyFolders`): no session works in one. */
+  pluginFolders: readonly string[]
 }
 
-function defaultIsDir(dir: string): boolean {
+const statOf = (target: string): fs.Stats | null => {
   try {
-    return fs.statSync(dir).isDirectory()
+    return fs.statSync(target)
   } catch {
-    return false
+    return null
   }
+}
+
+const realPath = (target: string): string => {
+  try {
+    return fs.realpathSync(target)
+  } catch {
+    return path.resolve(target)
+  }
+}
+
+const isInside = (parent: string, child: string): boolean => {
+  const rel = path.relative(parent, child)
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+}
+
+/** Whether the folder or one above it is the top of a git work tree: its `.git` is a file, or a folder with a HEAD. */
+function inWorkTree(dir: string): boolean {
+  const dot = path.join(dir, '.git')
+  if (statOf(dot)?.isFile() || statOf(path.join(dot, 'HEAD'))) return true
+  const parent = path.dirname(dir)
+  return parent !== dir && inWorkTree(parent)
+}
+
+/** The copy Mentat points the agent tools at, and the folder Antigravity installs plugins in and starts their servers from. */
+export const pluginCopyFolders = (stateDir: string, home: string): string[] => [path.join(stateDir, 'agent-plugin'), path.join(home, '.gemini', 'config', 'plugins')]
+
+/** The folder of the worktree Orca opened the terminal in: `ORCA_WORKTREE_ID` is `<repository id>::<path>`. Null when it names no folder here. */
+function orcaWorktree(env: SessionPlace['env']): string | null {
+  const id = env.ORCA_WORKTREE_ID ?? ''
+  const at = id.indexOf('::')
+  const named = at >= 0 ? id.slice(at + 2) : ''
+  return path.isAbsolute(named) && statOf(named)?.isDirectory() ? named : null
+}
+
+/** Whether the agent tool started the server where the session works: in a git work tree, and not in a copy of the plugin. */
+function startedInWorkTree({ cwd, pluginFolders }: SessionPlace): boolean {
+  const dir = realPath(cwd)
+  return !pluginFolders.some((folder) => isInside(realPath(folder), dir)) && inWorkTree(dir)
+}
+
+/**
+ * The folder the session works in. Claude Code and Codex start the server there, and the owner may have
+ * changed to another repository before starting the agent, so that folder comes first. Antigravity starts
+ * the server in the plugin's own folder: then the worktree of the terminal is taken.
+ */
+export function sessionDir(place: SessionPlace): string {
+  return startedInWorkTree(place) ? place.cwd : (orcaWorktree(place.env) ?? place.cwd)
+}
+
+type InspectRepo = (dir: string) => Promise<{ top: string; origin: string | null } | null>
+
+/**
+ * Why nothing may be sent out from this session, or null. When the session works in one repository and
+ * its Orca terminal belongs to another, code cannot tell which one is meant, and an issue or a pull
+ * request in the wrong one cannot be taken back.
+ */
+export async function outwardProblem(place: SessionPlace, inspect: InspectRepo): Promise<string | null> {
+  const terminal = orcaWorktree(place.env)
+  if (terminal === null || !startedInWorkTree(place)) return null
+  const [here, there] = await Promise.all([inspect(place.cwd), inspect(terminal)])
+  if (!here || !there) return null
+  const [mine, orcas] = [projectOf(here.top, here.origin), projectOf(there.top, there.origin)]
+  return mine === orcas ? null : `this session works in ${mine}, and its Orca terminal belongs to a worktree of ${orcas}. Start the agent in an Orca worktree of the repository you mean`
 }
 
 /** The branch a work tree has checked out, read from its git folder without running git; '' when detached or unknown. */
@@ -233,14 +292,9 @@ export function projectOf(top: string | null, origin: string | null): string {
 }
 
 /** The scope of a session working in `cwd`. `inspect` is `inspectRepo` of pr-review-mcp.ts. */
-export async function scopeFor(cwd: string, inspect: (dir: string) => Promise<{ top: string; origin: string | null } | null>): Promise<TaskScope> {
+export async function scopeFor(cwd: string, inspect: InspectRepo): Promise<TaskScope> {
   const repo = await inspect(cwd).catch(() => null)
   const top = repo?.top ?? cwd
-  let real = top
-  try {
-    real = fs.realpathSync(top)
-  } catch {
-    // keep the name as given
-  }
+  const real = realPath(top)
   return { host: 'local', project: projectOf(repo?.top ?? null, repo?.origin ?? null), worktreePath: real, branch: repo ? branchOf(real) : '' }
 }
