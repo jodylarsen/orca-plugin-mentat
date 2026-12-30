@@ -55,6 +55,15 @@ describe('agent plugin tree: skills', () => {
     assert.deepEqual(missing, [])
   })
 
+  it('keeps inspection read-only and updates the session records before preserving files or retiring', () => {
+    const cleanup = read(join(SKILLS, 'cleanup-merged-worktree', 'SKILL.md'))
+    assert.match(cleanup, /status request, perform only read-only checks/)
+    const updates = cleanup.indexOf('update memories, backlog, and tickets')
+    assert.ok(updates > cleanup.indexOf('## Verify ownership and history'))
+    assert.ok(updates < cleanup.indexOf('## Preserve files'))
+    assert.match(cleanup.slice(updates, cleanup.indexOf('## Preserve files')), /explicit.*clos/i)
+  })
+
   it('gives every SKILL.md a name equal to its folder and a description', () => {
     for (const name of skillNames()) {
       const fields = frontmatter(read(join(SKILLS, name, 'SKILL.md')))
