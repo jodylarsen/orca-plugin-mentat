@@ -144,6 +144,9 @@ export function controlFor(key: string, type?: 'boolean' | 'integer' | 'string')
   return BY_NAME_TYPE.get(key) ?? { kind: 'text' }
 }
 
+/** True for a setting Mentat sets itself, which the tab shows and does not edit. */
+export const isManaged = (key: string): boolean => entries.get(key)?.control?.kind === 'managed'
+
 /** The reason the panel confirms a change of this setting, or null. */
 export const guardFor = (key: string): string | null => entries.get(key)?.guard ?? null
 
