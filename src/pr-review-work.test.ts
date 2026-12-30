@@ -10,6 +10,7 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import * as prReview from './pr-review'
 import type { ProcessOutcome, ReviewerInvocation } from './pr-review'
+import { DELTA_CAP_FOLDER, workCapKey } from './pr-review-delta-cap'
 import { applyReviewProcess, defaultReviewProcess, WORK_RUNS_FOLDER } from './pr-review-process'
 import { resultOf } from './pr-review-result'
 import { EXIT, USAGE, buildWorkPrompt, parseRunArgs, runPrReview, type RunDeps } from './pr-review-run'
@@ -61,7 +62,7 @@ function makeRepo(opts: { origin?: boolean; folder?: string } = {}): Repo {
 
 const answer = (text: string): ProcessOutcome => ({ code: 0, stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: text }), stderr: '', timedOut: false })
 
-function setup(opts: { cap?: number; deltaCap?: number; reply?: (prompt: string) => ProcessOutcome; maxDiffKb?: number; token?: string | (() => string); tokenFileSetting?: string } = {}) {
+function setup(opts: { cap?: number; deltaCap?: number; onPrint?: (line: string) => void; reply?: (prompt: string) => ProcessOutcome; maxDiffKb?: number; token?: string | (() => string); tokenFileSetting?: string } = {}) {
   const printed: string[] = []
   const prompts: string[] = []
   const stateDir = tempDir()
@@ -74,7 +75,7 @@ function setup(opts: { cap?: number; deltaCap?: number; reply?: (prompt: string)
     fetch: async () => assert.fail('work mode calls no forge'),
     now: () => (t += 1000),
     sleep: async () => {},
-    print: (l) => printed.push(l),
+    print: (l) => (opts.onPrint?.(l), printed.push(l)),
     stateDir,
     acquireSlot: async () => () => {},
     runReviewer: async (inv: ReviewerInvocation) => {
@@ -693,7 +694,7 @@ describe('work mode: rounds under the review process', () => {
     const h4 = next(4)
     const refused = await s.review(repo)
     assert.equal(refused.exitCode, EXIT.cannotRun, s.out())
-    assert.ok((refused.detail ?? '').startsWith(`delta reviews stop at 2 on one line of work, and 2 heads have had one. Head ${h4.slice(0, 12)} is not reviewed`), refused.detail)
+    assert.ok((refused.detail ?? '').startsWith(`delta reviews stop at 2 on one line of work, and 2 heads already count against that. Head ${h4.slice(0, 12)} is not reviewed`), refused.detail)
     assert.match(refused.detail ?? '', /The last of those reviews, of head [0-9a-f]{12}, had findings, so the owner may also merge.*--delta-after-cap \(review_work: "delta_after_cap": true\)/)
     assert.equal(s.prompts.length, 4, 'no reviewer was asked')
     assert.equal(s.verdicts().some((v) => v.head === h4), false, 'a refused run writes no verdict')
@@ -732,7 +733,7 @@ describe('work mode: rounds under the review process', () => {
     next(13)
     const refused = await s.review(repo)
     assert.equal(refused.exitCode, EXIT.cannotRun, s.out())
-    assert.match(refused.detail ?? '', /^delta reviews stop at 1 on one line of work, and 1 head has had one\./)
+    assert.match(refused.detail ?? '', /^delta reviews stop at 1 on one line of work, and 1 head already counts against that\./)
   })
 
   it('counts a review written to a folder of the caller, and a refusal leaves the verdict in that folder', async () => {
@@ -755,6 +756,7 @@ describe('work mode: rounds under the review process', () => {
     assert.equal(refused.exitCode, EXIT.cannotRun, s.out())
     assert.match(refused.detail ?? '', /^delta reviews stop at 1 /)
     assert.equal(JSON.parse(fs.readFileSync(path.join(out, 'verdict.json'), 'utf8')).head, h2, 'the refused run reviewed nothing, so the result that was there stands')
+    assert.deepEqual(fs.readdirSync(out).filter((f) => f.includes('held')), [])
     // Any other failure still removes it, so that it is not taken for the result of the failed run.
     const stopped = await s.review(repo, { outDir: out, base: 'no-such-ref' })
     assert.equal(stopped.exitCode, EXIT.cannotRun)
@@ -776,7 +778,7 @@ describe('work mode: rounds under the review process', () => {
     repo.git('commit', '-q', '--amend', '-m', 'two, amended')
     const refused = await s.review(repo)
     assert.equal(refused.exitCode, EXIT.cannotRun, s.out())
-    assert.match(refused.detail ?? '', /^delta reviews stop at 1 on one line of work, and 1 head has had one\./)
+    assert.match(refused.detail ?? '', /^delta reviews stop at 1 on one line of work, and 1 head already counts against that\./)
     assert.equal(s.prompts.length, 2)
     const allowed = await s.review(repo, { deltaAfterCap: true })
     assert.equal(allowed.exitCode, EXIT.findings, s.out())
@@ -787,7 +789,7 @@ describe('work mode: rounds under the review process', () => {
     repo.git('commit', '-q', '-m', 'squashed')
     const squashed = await s.review(repo)
     assert.equal(squashed.exitCode, EXIT.cannotRun, s.out())
-    assert.match(squashed.detail ?? '', /^delta reviews stop at 1 on one line of work, and 2 heads have had one\./)
+    assert.match(squashed.detail ?? '', /^delta reviews stop at 1 on one line of work, and 2 heads already count against that\./)
     const whole = await s.review(repo, { deltaAfterCap: true })
     assert.equal(whole.exitCode, EXIT.findings, s.out())
     assert.equal(s.verdicts().find((v) => v.head === repo.git('rev-parse', 'HEAD')).fromHead, null, 'a whole review')
@@ -796,6 +798,122 @@ describe('work mode: rounds under the review process', () => {
     // Another branch has a count of its own.
     repo.git('checkout', '-q', '-b', 'feat/y')
     assert.notEqual((await s.review(repo)).exitCode, EXIT.cannotRun, s.out())
+  })
+
+  const FOUND = '[High] src/a.ts: still wrong. Reproducer: x. Fix: y.'
+  const TIMEOUT: ProcessOutcome = { code: 1, stdout: '', stderr: 'boom', timedOut: true }
+  const keyFolder = (stateDir: string, repo: Repo) => path.join(stateDir, 'pr-review', DELTA_CAP_FOLDER, workCapKey('local/repo', 'feat/x', repo.git('rev-parse', 'origin/main')))
+  const amend = (repo: Repo, n: number) => {
+    repo.put('src/a.ts', `export const a = ${n}\n`)
+    repo.git('add', '--all')
+    repo.git('commit', '-q', '--amend', '-m', `amended ${n}`)
+    return repo.git('rev-parse', 'HEAD')
+  }
+
+  it('counts a whole review past the whole rounds, so that amending the one commit after every review reaches the cap too', async () => {
+    const repo = makeRepo()
+    const s = setup({ cap: 1, deltaCap: 1, reply: () => answer(FOUND) })
+    repo.put('src/a.ts', 'export const a = 11\n')
+    repo.commitAll('one')
+    await s.review(repo)
+    // From the first fix on, the commit is amended: no reviewed head leads to the next, so the tool only ever picks whole reviews.
+    const h2 = amend(repo, 12)
+    const second = await s.review(repo)
+    assert.equal(second.exitCode, EXIT.findings, s.out())
+    assert.equal(s.verdicts().find((v) => v.head === h2).fromHead, null)
+    assert.match(second.next ?? '', /^The delta reviews of this line of work are used up \(1 of 1\)\. .*put the decision to the owner/)
+    const h3 = amend(repo, 13)
+    const refused = await s.review(repo)
+    assert.equal(refused.exitCode, EXIT.cannotRun, s.out())
+    assert.ok((refused.detail ?? '').startsWith(`delta reviews stop at 1 on one line of work, and 1 head already counts against that. Head ${h3.slice(0, 12)} is not reviewed`), refused.detail)
+    assert.equal(s.prompts.length, 2)
+  })
+
+  it('takes a review from before the record was kept into the record before its verdict can be replaced', async () => {
+    const repo = makeRepo()
+    let reply = answer(FOUND)
+    const s = setup({ cap: 1, deltaCap: 1, reply: () => reply })
+    const next = (n: number) => {
+      repo.put('src/a.ts', `export const a = ${n}\n`)
+      return repo.commitAll(`commit ${n}`)
+    }
+    next(11)
+    await s.review(repo)
+    const h2 = next(12)
+    await s.review(repo)
+    // As it was before this record existed: the reviews are only in the run folders.
+    fs.rmSync(path.join(s.stateDir, 'pr-review', DELTA_CAP_FOLDER), { recursive: true })
+    reply = TIMEOUT
+    assert.equal((await s.review(repo)).exitCode, EXIT.reviewerError, s.out())
+    assert.equal(s.verdicts().find((v) => v.head === h2).verdict, 'error')
+    reply = answer(FOUND)
+    next(13)
+    const refused = await s.review(repo)
+    assert.equal(refused.exitCode, EXIT.cannotRun, s.out())
+    assert.match(refused.detail ?? '', /^delta reviews stop at 1 on one line of work, and 1 head already counts against that\./)
+  })
+
+  it('stops before the reviewers, and before a verdict is removed, when the record cannot be read or written', async () => {
+    const repo = makeRepo()
+    const s = setup({ cap: 1, deltaCap: 1, reply: () => answer(FOUND) })
+    repo.put('src/a.ts', 'export const a = 11\n')
+    const h1 = repo.commitAll('one')
+    await s.review(repo)
+    fs.rmSync(path.join(s.stateDir, 'pr-review', DELTA_CAP_FOLDER), { recursive: true, force: true })
+    fs.mkdirSync(path.dirname(keyFolder(s.stateDir, repo)), { recursive: true })
+    fs.writeFileSync(keyFolder(s.stateDir, repo), 'a file where the folder belongs')
+    for (const more of [{}, { outDir: path.join(tempDir(), 'out') }]) {
+      const r = await s.review(repo, more)
+      assert.equal(r.exitCode, EXIT.cannotRun, s.out())
+      assert.match(r.detail ?? '', /cannot (read|write) the record of (delta )?reviews/)
+    }
+    assert.equal(s.prompts.length, 1, 'no reviewer was asked')
+    assert.equal(s.verdicts().find((v) => v.head === h1).verdict, 'findings', 'the verdict of the head is still there')
+  })
+
+  it('ends as an error, with no verdict, when the review was given and cannot be put on record', async () => {
+    const repo = makeRepo()
+    const out = path.join(tempDir(), 'out')
+    let broken = false
+    const s = setup({
+      cap: 1,
+      deltaCap: 1,
+      reply: () => {
+        // While the reviewer works, the record folder is lost.
+        if (!broken) {
+          fs.rmSync(keyFolder(s.stateDir, repo), { recursive: true })
+          fs.writeFileSync(keyFolder(s.stateDir, repo), 'x')
+          broken = true
+        }
+        return answer(FOUND)
+      }
+    })
+    repo.put('src/a.ts', 'export const a = 11\n')
+    repo.commitAll('one')
+    const r = await s.review(repo, { outDir: out })
+    assert.equal(r.exitCode, EXIT.reviewerError, s.out())
+    assert.equal(r.verdict, 'error')
+    assert.match(r.detail ?? '', /the reviewers answered, but the review could not be put on record for the cap on delta reviews.*so it does not count/)
+    assert.match(r.next ?? '', /neither clean nor a round/)
+    assert.equal(fs.existsSync(path.join(out, 'verdict.json')), false, 'nothing can be taken for a verdict of this run')
+    assert.equal(s.printed.some((l) => l.startsWith('\nVERDICT')), false)
+  })
+
+  it('moves the verdict of an --out folder aside as soon as the run starts, so that a run that is killed leaves none to be taken for its own', async () => {
+    const repo = makeRepo()
+    const out = path.join(tempDir(), 'out')
+    const seen: string[][] = []
+    const s = setup({ reply: () => answer(FOUND), onPrint: () => seen.push(fs.existsSync(out) ? fs.readdirSync(out).filter((f) => f.startsWith('verdict')).sort() : []) })
+    repo.put('src/a.ts', 'export const a = 11\n')
+    repo.commitAll('one')
+    await s.review(repo, { outDir: out })
+    seen.length = 0
+    repo.put('src/a.ts', 'export const a = 12\n')
+    const h2 = repo.commitAll('two')
+    assert.equal((await s.review(repo, { outDir: out })).exitCode, EXIT.findings, s.out())
+    assert.deepEqual(seen[0], ['verdict.json.held'], 'at the first printed line the old verdict is out of the way')
+    assert.deepEqual(fs.readdirSync(out).filter((f) => f.startsWith('verdict')), ['verdict.json'])
+    assert.equal(JSON.parse(fs.readFileSync(path.join(out, 'verdict.json'), 'utf8')).head, h2)
   })
 
   it('says after a clean last delta review that the new head is unreviewed, and speaks of no finding', async () => {

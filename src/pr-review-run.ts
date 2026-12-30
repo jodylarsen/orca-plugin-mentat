@@ -66,7 +66,8 @@ import { buildPrompt } from './pr-review-prompt.ts'
 
 export { buildPrompt, buildWorkPrompt } from './pr-review-prompt.ts'
 
-import { countedHeads, deltaCapRefusal, deltaCapState, prCapKey, recordReview, type DeltaCapState } from './pr-review-delta-cap.ts'
+import { NOT_RECORDED_STEP, capWouldRefuse, notRecorded, pendingMaxAgeMs, prCapKey, takePlace, type FoundReview, type PlaceRequest, type ReviewPlace } from './pr-review-delta-cap.ts'
+import { holdVerdict } from './pr-review-held-verdict.ts'
 import { chooseReviewScope, lastReviewedHead, nextStep, reviewedRuns, reviewerShortfall, wholeRound, wholeRoundRefusal, withStance } from './pr-review-process.ts'
 import { runGit } from './pr-review-git.ts'
 import { runWorkReview } from './pr-review-work.ts'
@@ -436,28 +437,35 @@ function withheldSecretNames(fields: DeltaVerdictFields, token: string): DeltaVe
   }
 }
 
+/** What a run holds while it goes on: its place in the record of reviews, given up when it ends without a review. */
+interface RunHolds {
+  place?: ReviewPlace
+}
+
 /**
- * A pull-request review. The verdict an explicit --out folder holds is removed before this run writes anything
- * there, and also when the run fails before that, so that the old one is not taken for its result. Only a run
- * refused for a cap leaves it: that run reviewed nothing, and the result that was there still stands.
+ * A pull-request review. The verdict an explicit --out folder holds is moved aside at once, so that a run that
+ * fails or is killed leaves none to be taken for its own. Only a run refused for a cap puts it back: that run
+ * reviewed nothing, and the result that was there still stands.
  * A --ci-only run reviews nothing and writes no verdict, so it leaves an earlier review's verdict alone.
  */
 async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
-  let cleared = !args.outDir || args.ciOnly
-  const clearOut = () => {
-    if (cleared) return
-    cleared = true
-    clearOldVerdict(deps, args.outDir!)
-  }
+  const held = args.outDir && !args.ciOnly ? holdVerdict(args.outDir) : null
+  if (held?.problem) deps.print(`warning: could not remove the previous ${VERDICT_FILE}: ${describeError(held.problem)}`)
+  const holds: RunHolds = {}
+  let refused = false
   try {
-    return await runCheckedFrom(args, deps, clearOut)
+    return await runCheckedFrom(args, deps, holds)
   } catch (err) {
-    if (!(err instanceof CapRefusal)) clearOut()
+    refused = err instanceof CapRefusal
     throw err
+  } finally {
+    holds.place?.release()
+    const problem = refused ? held?.restore() : held?.drop()
+    if (problem) deps.print(`warning: could not ${refused ? 'put back' : 'remove'} the previous ${VERDICT_FILE}: ${describeError(problem)}`)
   }
 }
 
-async function runCheckedFrom(args: RunArgs, deps: RunDeps, clearOut: () => void): Promise<RunResult> {
+async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Promise<RunResult> {
   const { config, print } = deps
   const startedAt = new Date(deps.now()).toISOString()
   const problems = configProblems(config)
@@ -483,15 +491,7 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, clearOut: () => void
     deltaFrom = resolved.sha
   }
   // Before this head's earlier verdict is cleared: a refused run reviews nothing and must leave that result standing.
-  // The cap on delta reviews comes first and asks for no kind of review: once it is reached, no further head is reviewed, whole or delta.
-  let cap: DeltaCapState | undefined
-  if (config.process && !args.ciOnly) {
-    const deltaRuns = reviewedRuns(runsDir, args.repo, args.number).filter((r) => r.fromHead !== null)
-    const counted = countedHeads(runsDir, prCapKey(args.repo, args.number), deltaRuns.map((r) => ({ head: r.head, findings: r.verdict === undefined ? null : r.verdict === 'findings', finishedAt: r.finishedAt })))
-    cap = deltaCapState(config.process.deltaReviewCap, counted, head)
-    const refusal = args.deltaAfterCap ? null : deltaCapRefusal(config.process.deltaReviewCap, cap, head, args.autoDelta ? 'pr-auto' : 'pr')
-    if (refusal) throw new CapRefusal(refusal)
-  }
+  let wholeRefusal: string | null = null
   if (config.process && !deltaFrom && !args.ciOnly && !args.wholeAfterCap) {
     const round = wholeRound(runsDir, args.repo, args.number, head)
     const last = lastReviewedHead(runsDir, args.repo, args.number, head)
@@ -505,14 +505,34 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, clearOut: () => void
         print(`note: ${scope.note} (or ${args.repoDir} does not hold both commits).`)
       }
     } else {
-      const refusal = wholeRoundRefusal(config.process, round, last)
-      if (refusal) throw new CapRefusal(refusal)
+      wholeRefusal = wholeRoundRefusal(config.process, round, last)
     }
+  }
+  // The cap on delta reviews. Every review is put on record under the pull request, and this run takes its place there before the CI wait and
+  // the reviewers: once the cap is reached no further head is reviewed, whole or delta, and a record that cannot be written stops the run here.
+  if (config.process && !args.ciOnly) {
+    const key = prCapKey(args.repo, args.number)
+    const found: FoundReview[] = reviewedRuns(runsDir, args.repo, args.number).flatMap((r) =>
+      r.verdict === 'clean' || r.verdict === 'findings' ? [{ head: r.head, kind: r.fromHead === null ? ('whole' as const) : ('delta' as const), verdict: r.verdict, finishedAt: r.finishedAt }] : []
+    )
+    const request: PlaceRequest = {
+      head,
+      kind: deltaFrom ? 'delta' : 'whole',
+      limits: { cap: config.process.deltaReviewCap, wholeCap: config.process.wholeRoundCap },
+      allowed: !!args.deltaAfterCap,
+      flow: args.autoDelta ? 'pr-auto' : 'pr',
+      now: deps.now(),
+      maxAgeMs: pendingMaxAgeMs(config)
+    }
+    // A whole review past the round cap is refused without a place; when the cap on delta reviews would refuse it as well, the run is told that.
+    if (wholeRefusal) throw new CapRefusal(capWouldRefuse(runsDir, key, found, request) ?? wholeRefusal)
+    const taken = takePlace(runsDir, key, found, request)
+    if (taken.refusal !== null) throw new CapRefusal(taken.refusal)
+    holds.place = taken.place
   }
   const deltaSuffix = deltaFrom ? `-delta-${deltaFrom.slice(0, 12)}` : ''
   const outDir = args.outDir ?? path.join(runsDir, `${args.repo.replace('/', '__')}-${args.number}-${head.slice(0, 12)}${deltaSuffix}`)
-  if (args.outDir) clearOut()
-  else if (!args.ciOnly) clearOldVerdict(deps, outDir)
+  if (!args.outDir && !args.ciOnly) clearOldVerdict(deps, outDir)
   const identity = (ciOutcome: CiOutcome | null): VerdictIdentity => ({ repo: args.repo, number: args.number, head, base, startedAt, ci: ciOutcome })
   const capBytes = config.maxDiffKb * 1024
 
@@ -591,6 +611,15 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, clearOut: () => void
   deps.onReview?.(head)
   const results = await runReviewers(prompt, deps, runsDir, outDir, [token])
   const verdict = overallVerdict(results)
+  // The review goes on record before a verdict is stored: one that cannot be counted must not be there to merge on.
+  let deltaRound: number | undefined
+  if (holds.place && verdict !== 'error') {
+    try {
+      deltaRound = holds.place.settle(verdict, deps.now())
+    } catch (err) {
+      return unrecorded(deps, outDir, results, describeError(err), [token])
+    }
+  }
   const round = reviewRound(runsDir, args.repo, args.number, head)
   saveVerdict(deps, outDir, identity(ci), {
     diffHash,
@@ -601,11 +630,8 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, clearOut: () => void
     ...(tddRed ? { tddRed } : {})
   }, deltaFields)
   print(`\nVERDICT ${verdict.toUpperCase()} ${args.repo}#${args.number} ${head}`)
-  // Kept apart from the run folder: a later run on this head that ends in an error, or a verdict written to an --out folder, takes nothing from the count.
-  const recorded = cap && recordReview(runsDir, prCapKey(args.repo, args.number), cap, { head, verdict, isDelta: !!delta, finishedAt: new Date(deps.now()).toISOString() })
-  if (recorded?.problem) print(`warning: could not put this review on record for the cap on delta reviews: ${describeError(recorded.problem)}`)
   const next = config.process
-    ? nextStep(config.process, { kind: delta ? 'delta' : 'whole', verdict, round: wholeRound(runsDir, args.repo, args.number, head), deltaRound: recorded?.round, head, ...(args.autoDelta ? { flow: 'pr-auto' as const } : {}) })
+    ? nextStep(config.process, { kind: delta ? 'delta' : 'whole', verdict, round: wholeRound(runsDir, args.repo, args.number, head), deltaRound, head, ...(args.autoDelta ? { flow: 'pr-auto' as const } : {}) })
     : undefined
   if (next) print(`NEXT: ${next}`)
   const baseRef = typeof pull?.base?.ref === 'string' && pull.base.ref ? withoutSecret(pull.base.ref, token).slice(0, 255) : null
@@ -614,6 +640,18 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, clearOut: () => void
 }
 
 const CI_DETAIL_CHARS = 3000
+
+/**
+ * The end of a run whose reviewers answered and whose review could not be put on record for the cap on delta
+ * reviews: an error, never a verdict. No verdict file is written, so nothing can be merged on, and the place
+ * the run took stays counted until it is too old.
+ */
+function unrecorded(deps: Pick<RunDeps, 'print'>, outDir: string, results: ReviewerResult[], reason: string, redact: readonly string[]): RunResult {
+  const detail = notRecorded(reason)
+  deps.print(`cannot count this review: ${detail}`)
+  deps.print(`NEXT: ${NOT_RECORDED_STEP}`)
+  return { exitCode: EXIT.reviewerError, verdict: 'error', outDir, results, next: NOT_RECORDED_STEP, detail, answers: answersOf(results, redact) }
+}
 
 /** `text` with every occurrence of a secret of 8 or more characters replaced. */
 function withoutSecret(text: string, secret: string): string {
@@ -657,7 +695,7 @@ async function runWork(args: RunArgs, deps: RunDeps): Promise<RunResult> {
     { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, knownSecrets: secrets, onReview: deps.onReview, review: (prompt, runsDir, outDir) => runReviewers(prompt, deps, runsDir, outDir, secrets) }
   )
   const reviewed: ReviewedRange = { head: r.head, base: r.base, baseRef: r.baseRef, fromHead: r.fromHead, scope: r.fromHead ? 'delta' : 'whole', mode: 'work' }
-  return { exitCode: exitCodeOf(r.verdict), verdict: r.verdict, outDir: r.outDir, results: r.results, round: r.round, ...(r.next ? { next: r.next } : {}), ...errorDetail(r.results, secrets), reviewed, answers: answersOf(r.results, secrets) }
+  return { exitCode: exitCodeOf(r.verdict), verdict: r.verdict, outDir: r.outDir, results: r.results, round: r.round, ...(r.next ? { next: r.next } : {}), ...(r.detail ? { detail: r.detail } : errorDetail(r.results, secrets)), reviewed, answers: answersOf(r.results, secrets) }
 }
 
 /** Branch (design review) mode: no PR, no forge call, no token. See pr-review-branch.ts. */
@@ -720,11 +758,15 @@ since the head reviewed last, when --repo-dir holds both commits and one leads t
 whole pull request otherwise, with a line that says why.
 
 The process also caps the delta reviews of one pull request, and of one line of work in work mode
-(a branch at one merge base). When the last of them has findings, the "NEXT: " line says to put the
-decision to the owner and not to fix and review again. A review of a further head, whole or delta,
-stops with exit 4 in every flow and says that the head is not reviewed. --delta-after-cap lets one
-head through: pass it only when the owner allowed one more review. A head that counts already can be
-reviewed again without it.
+(a branch at one merge base). Every review is put on record for that; a delta review counts, and so
+does any review of a head after the first whole rounds, so a history rewritten after every review
+reaches the cap too. When the cap is reached and a review has findings, the "NEXT: " line says to
+put the decision to the owner and not to fix and review again. A review of a further head, whole or
+delta, stops with exit 4 in every flow and says that the head is not reviewed. --delta-after-cap
+lets one head through: pass it only when the owner allowed one more review. A head on record can be
+reviewed again without it. A run takes its place in the record before the reviewers are asked: when
+the record cannot be read or written the run stops with exit 4, and when the review cannot be put
+on record after the reviewers answered the run ends with exit 3 and stores no verdict.
 
 Work mode (--work) reviews committed work before a pull request exists, on any repository, with no
 forge call and no CI wait. A configured forge token is read only to keep it out of what reviewers are

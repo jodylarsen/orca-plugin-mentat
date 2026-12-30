@@ -429,9 +429,13 @@ export interface ReviewedRun {
   verdict?: ReviewVerdict
 }
 
-/** The runs of this pull request in which every reviewer gave a review. A run that ended in an error reviewed nothing. */
+/**
+ * The runs of this pull request in which every reviewer gave a review. A run that ended in an error reviewed nothing.
+ * The case of the repository name is not looked at, as the session driver reads them (`reviewFactFor`): a forge takes
+ * `Owner/Repo` and `owner/repo` for one repository, and a round must not start again with the spelling.
+ */
 export function reviewedRuns(runsDir: string, repo: string, number: number): ReviewedRun[] {
-  const prefix = `${repo.replace('/', '__')}-${number}-`
+  const prefix = `${repo.replace('/', '__')}-${number}-`.toLowerCase()
   let entries: string[]
   try {
     entries = fs.readdirSync(runsDir)
@@ -440,11 +444,11 @@ export function reviewedRuns(runsDir: string, repo: string, number: number): Rev
   }
   const runs: ReviewedRun[] = []
   for (const entry of entries) {
-    if (!entry.startsWith(prefix)) continue
+    if (!entry.toLowerCase().startsWith(prefix)) continue
     const read = readVerdictFile(path.join(runsDir, entry, VERDICT_FILE))
     if (!read.ok) continue
     const v = read.verdict
-    if ((v.kind !== 'whole' && v.kind !== 'delta') || v.repo !== repo || v.number !== number || v.verdict === 'error') continue
+    if ((v.kind !== 'whole' && v.kind !== 'delta') || v.repo.toLowerCase() !== repo.toLowerCase() || v.number !== number || v.verdict === 'error') continue
     runs.push({ head: v.head, fromHead: v.kind === 'delta' ? v.fromHead : null, finishedAt: Date.parse(v.finishedAt), verdict: v.verdict })
   }
   return runs
