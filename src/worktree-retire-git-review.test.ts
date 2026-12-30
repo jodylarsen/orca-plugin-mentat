@@ -206,6 +206,17 @@ describe('readGitView of a detached review worktree', () => {
     assert.equal(await unpreservedWork(nodeGitRunner, fresh, tip), false)
   })
 
+  it('falls back to the configuration for a git that echoes the option, and refuses any other failure', async () => {
+    const fresh = wt('d-fresh')
+    const tip = tipOf('d-fresh')
+    const asking = (answer: { code: number; stdout: string }): typeof nodeGitRunner => async (cwd, args, opts) =>
+      args[0] === 'rev-parse' && args[1] === '--show-ref-format' ? { ...answer, stderr: '' } : nodeGitRunner(cwd, args, opts)
+    assert.equal(await unpreservedWork(asking({ code: 0, stdout: '--show-ref-format\n' }), fresh, tip), false, 'an old git: the files backend, as the configuration says')
+    assert.equal(await unpreservedWork(asking({ code: 0, stdout: 'reftable\n' }), fresh, tip), null)
+    assert.equal(await unpreservedWork(asking({ code: 128, stdout: '' }), fresh, tip), null, 'a failed question is no answer')
+    assert.equal(await unpreservedWork(asking({ code: 0, stdout: 'files\n' }), fresh, tip), false)
+  })
+
   it('does not wait for a reflog that is a pipe with no writer', async function () {
     if (process.platform === 'win32') return
     const fresh = wt('d-fresh')
@@ -228,7 +239,7 @@ describe('readGitView of a detached review worktree', () => {
     try {
       execFileSync('git', ['init', '-q', '--ref-format=reftable', repo], { stdio: 'pipe' })
     } catch (err: any) {
-      if (!/ref-format|reftable|unknown option|unknown ref storage/i.test(String(err?.stderr))) throw err
+      if (!/unknown option.*ref-format|unknown ref storage|invalid.*ref.format|unsupported.*ref.format/i.test(String(err?.stderr))) throw err
       return
     }
     fs.writeFileSync(path.join(repo, 'a.txt'), 'a\n')
@@ -248,7 +259,7 @@ describe('readGitView of a detached review worktree', () => {
       execFileSync('git', ['-c', 'core.logAllRefUpdates=false', ...ID, 'update-ref', name, made], { cwd: fresh, stdio: 'pipe' })
     } catch (err: any) {
       // only a git that refuses the name skips this; any other failure is a failure
-      if (!/not a valid ref name|invalid ref|cannot lock ref/i.test(String(err?.stderr))) throw err
+      if (!/not a valid ref name|invalid ref name/i.test(String(err?.stderr))) throw err
       return
     }
     g(fresh, 'update-ref', '--create-reflog', name, tip)
@@ -276,7 +287,7 @@ describe('readGitView of a detached review worktree', () => {
       execFileSync('git', ['init', '-q', '--ref-format=reftable', repo], { stdio: 'pipe' })
     } catch (err: any) {
       // only a git that does not know reftable skips this; any other failure is a failure
-      if (!/ref-format|reftable|unknown option|unknown ref storage/i.test(String(err?.stderr))) throw err
+      if (!/unknown option.*ref-format|unknown ref storage|invalid.*ref.format|unsupported.*ref.format/i.test(String(err?.stderr))) throw err
       return
     }
     fs.writeFileSync(path.join(repo, 'a.txt'), 'a\n')

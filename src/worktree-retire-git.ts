@@ -112,8 +112,11 @@ const MAX_REFLOG_BYTES = 4 * 1024 * 1024
  */
 async function filesBackend(git: GitRunner, cwd: string): Promise<boolean> {
   const asked = await git(cwd, ['rev-parse', '--show-ref-format'], { timeoutMs: 30_000 })
-  if (asked.code === 0) return asked.stdout.trim() === 'files'
-  const r = await git(cwd, ['config', '--get', 'extensions.refStorage'], { timeoutMs: 30_000 })
+  // Any failure is no answer. A git that does not know the option prints it back and succeeds: that is the old-git case.
+  if (asked.code !== 0) return false
+  const answer = asked.stdout.trim()
+  if (answer !== '--show-ref-format') return answer === 'files'
+  const r = await git(cwd, ['config', '--local', '--get', 'extensions.refStorage'], { timeoutMs: 30_000 })
   return r.code === 1 && r.stdout.trim() === ''
 }
 
