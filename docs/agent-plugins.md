@@ -193,9 +193,12 @@ Qwen Code is not installed over by any start, with or without a record of Mentat
 install would switch it on again; the row says so, and the owner's Install does both.
 
 **A first install that fails takes back what it made** (`takeBack` in `src/agent-plugin-run.ts`).
-When Hermes had no server `mentat` before the attempt and a step fails, Mentat runs
-`hermes mcp remove mentat` if it had tried to set the entry, and removes the link if this attempt
-put it where nothing was. What was there before the attempt, a link that already led to the copy
+When Hermes had no server `mentat` before the attempt and a step fails, Mentat reads Hermes'
+record again and runs `hermes mcp remove mentat` only when the entry there is what this attempt
+wrote (this Mentat's arguments, with or without the command). No entry means nothing to take
+back; an entry that is another's (a second Hermes session made it meanwhile) or that cannot be
+read stays, and the row says that the taking back is incomplete. The link is removed if this
+attempt put it where nothing was. What was there before the attempt, a link that already led to the copy
 or an entry of Mentat's, is never taken back. When the taking back fails too, the row says so.
 
 **What the log lists.** A step is listed when it is tried, after the check that Mentat is not
@@ -219,8 +222,8 @@ runs the tool for this.
 | Claude Code | `<CLAUDE_CONFIG_DIR or ~/.claude>/plugins/installed_plugins.json` | `plugins["mentat@mentat"]` is a list with an entry: `{"version":2,"plugins":{"mentat@mentat":[{"scope":"user","installPath":"…/plugins/cache/mentat/mentat/0.1.0","version":"0.1.0",…}]}}`. After `claude plugin uninstall` it is `"plugins": {}`. `claude plugin disable` leaves the entry and sets `"enabledPlugins": {"mentat@mentat": false}` in `settings.json`. |
 | Codex | `<CODEX_HOME or ~/.codex>/config.toml` | it has the table `[plugins."mentat@mentat"]` (with `enabled = true`). After `codex plugin remove` the table is gone and `[marketplaces.mentat]` stays. With `enabled = false` in the table the plugin is switched off, and `codex plugin add` sets it back to `true`. The file is read by line, not by a TOML parser: the table, a dotted key and an inline table under `[plugins]` are understood, with quoted keys, a comment after the header and a byte order mark. A file that names `mentat@mentat` in any other form outside a comment line is unreadable, never "not there". |
 | Antigravity | the folder `~/.gemini/config/plugins/mentat` | the folder exists. `agy plugin disable mentat` keeps it, and an install over a disabled plugin leaves it disabled. After `agy plugin uninstall mentat` it is gone. |
-| Qwen Code | `<QWEN_HOME or ~/.qwen>/extensions/mentat/.qwen-extension-install.json` | the file is a JSON object (`{"source":"<copy>/mentat","type":"local","originSource":"Claude","externalContent":false}`). After `qwen extensions uninstall mentat` the folder is gone. It is switched off when `extensions/extension-enablement.json` has an entry that starts with `!` under `mentat.overrides`; an enablement file that is there and is not that shape makes the record unreadable. |
-| Hermes | `<HERMES_HOME or ~/.hermes>/config.yaml` | the block `mcp_servers:` at the left margin has the key `mentat:` one level under it, plain or quoted. After `hermes mcp remove mentat` it is gone. A server with `enabled: false` is there (and said to be switched off). The file is read by line, not by a YAML parser (`src/agent-plugin-hermes-record.ts`). Unreadable, never "not there", is whatever may name the mapping or the server in a form the reader does not decode: `mcp_servers` with a value on its own line other than `{}`, `null` or `~` (a flow mapping, an alias, an anchor, a tag); a quoted key with an escape in it, a merge key, a complex key or a flow mapping at the left margin or among the servers; `mentat` with a colon and no space after it (`"mentat":{…}`); the name twice; a tab in the indentation; a dotted `mcp_servers.…` key; a second document (a `---` after the first line); a mapping whose first key does not start at the left margin (the whole file indented); a list item at the left margin that is not under a top-level key with an empty value, or that is under `mcp_servers:` itself. List items at the margin under another key (`toolsets:` followed by `- web`) are followed and skipped. Hermes 0.22.5 itself writes its lists indented under their key and keeps a long path with spaces on one plain line, without folding (seen by hand, throwaway `HERMES_HOME`). The entry itself is read too: `command`, the list `args` and `enabled`, each plain or in quotes without an escape; anything more or anything else makes the entry "not exactly what Mentat writes". |
+| Qwen Code | `<QWEN_HOME or ~/.qwen>/extensions/mentat/.qwen-extension-install.json` | the file is a JSON object (`{"source":"<copy>/mentat","type":"local","originSource":"Claude","externalContent":false}`). After `qwen extensions uninstall mentat` the folder is gone. Anything named `extensions/mentat` (a folder, a link, a file) without the install record is unreadable, not "not there": Qwen Code 0.35.0 loads such a folder as the extension `mentat` and its uninstall deletes it (a link is removed, its target stays; seen by hand, throwaway `QWEN_HOME`), and Mentat did not install it. It is switched off when `extensions/extension-enablement.json` has an entry that starts with `!` under `mentat.overrides`; an enablement file that is there and is not that shape makes the record unreadable. |
+| Hermes | `<HERMES_HOME or ~/.hermes>/config.yaml` | the block `mcp_servers:` at the left margin has the key `mentat:` one level under it, plain or quoted. After `hermes mcp remove mentat` it is gone. A server with `enabled: false` is there (and said to be switched off). The file is read by line, not by a YAML parser (`src/agent-plugin-hermes-record.ts`). Unreadable, never "not there", is whatever may name the mapping or the server in a form the reader does not decode: `mcp_servers` with a value on its own line other than `{}`, `null` or `~` (a flow mapping, an alias, an anchor, a tag); a quoted key with an escape in it, a merge key, a complex key (`? mentat`), a key behind a tag, an anchor or an alias (`!!str mentat:`, `&a mentat:`) or a flow mapping at the left margin or among the servers; `mentat` with a colon and no space after it (`"mentat":{…}`); the name twice; a tab in the indentation; a dotted `mcp_servers.…` key; a second document (a `---` after the first line); a mapping whose first key does not start at the left margin (the whole file indented); a list item at the left margin that is not under a top-level key with an empty value, or that is under `mcp_servers:` itself. List items at the margin under another key (`toolsets:` followed by `- web`) are followed and skipped. Hermes 0.22.5 itself writes its lists indented under their key and keeps a long path with spaces on one plain line, without folding (seen by hand, throwaway `HERMES_HOME`). The entry itself is read too: `command`, the list `args` and `enabled`, each plain or in quotes without an escape; anything more or anything else makes the entry "not exactly what Mentat writes". |
 
 What follows from the read:
 
@@ -509,7 +512,14 @@ every start: with the server there and switched on, the row of an installed Herm
 tools says that headless sessions may start a review and that Mentat writes no allow rule for this
 tool; with `enabled: false` on the server, or an entry without a command or without arguments, it
 says that they cannot, and why; while `config.yaml` cannot be read, or the entry is in a form the
-reader does not decode, it says that Mentat cannot tell. Mentat edits no settings file of Hermes;
+reader does not decode, it says that Mentat cannot tell. An empty list of arguments counts as none.
+
+For both tools, before a rule is written or anything is said to be allowed, at every start and so
+also when no command is due, what is named `mentat` in the tool must be Mentat's by the test under
+"Only what is Mentat's". When it is another's, Mentat writes no rule, takes out the rule it wrote
+for its own server, and the row says that headless sessions cannot start a review with Mentat's
+tools, and why; while the tool's record cannot be read, nothing is changed and the row says that
+Mentat cannot tell. Mentat edits no settings file of Hermes;
 `config.yaml` is changed only by Hermes' own commands.
 
 ## The state file
