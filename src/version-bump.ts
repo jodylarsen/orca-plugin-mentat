@@ -27,14 +27,19 @@ export function isBumpPart(value: string): value is BumpPart {
   return value === 'major' || value === 'minor' || value === 'patch'
 }
 
-/** The version after one bump: a higher part resets the lower ones. */
-export function nextVersion(version: string, part: BumpPart): string {
+/** The most steps one bump may take: a guard against a count gone wrong, not a limit of the release flow. */
+export const MAX_STEPS = 1000
+
+/** The version after `steps` bumps of one part: a higher part resets the lower ones. Exact for any digits. */
+export function nextVersion(version: string, part: BumpPart, steps = 1): string {
   const match = VERSION.exec(version)
   if (!match) throw new BumpError(`not a plain x.y.z version: ${JSON.stringify(version)}`)
-  const [major, minor, patch] = [Number(match[1]), Number(match[2]), Number(match[3])]
-  if (part === 'major') return `${major + 1}.0.0`
-  if (part === 'minor') return `${major}.${minor + 1}.0`
-  return `${major}.${minor}.${patch + 1}`
+  if (!Number.isInteger(steps) || steps < 1 || steps > MAX_STEPS) throw new BumpError(`steps must be a whole number from 1 to ${MAX_STEPS}, not ${steps}`)
+  const [major, minor, patch] = [BigInt(match[1]), BigInt(match[2]), BigInt(match[3])]
+  const by = BigInt(steps)
+  if (part === 'major') return `${major + by}.0.0`
+  if (part === 'minor') return `${major}.${minor + by}.0`
+  return `${major}.${minor}.${patch + by}`
 }
 
 function versionOf(path: string, text: string): string {
@@ -61,13 +66,13 @@ export interface BumpPlan {
 }
 
 /** Plans one bump over the given files. Refuses, never repairs, when the files disagree or carry no clean version. */
-export function planBump(files: readonly { path: string; text: string }[], part: BumpPart): BumpPlan {
+export function planBump(files: readonly { path: string; text: string }[], part: BumpPart, steps = 1): BumpPlan {
   if (files.length === 0) throw new BumpError('no files to bump')
   const versions = files.map((file) => versionOf(file.path, file.text))
   if (new Set(versions).size !== 1) {
     throw new BumpError(`the manifests disagree: ${files.map((file, i) => `${file.path} ${versions[i]}`).join(', ')}`)
   }
-  const to = nextVersion(versions[0], part)
+  const to = nextVersion(versions[0], part, steps)
   const bumped = files.map((file) => ({ path: file.path, text: file.text.replace(VERSION_FIELD, (_all, pre, _old, post) => `${pre}${to}${post}`) }))
   for (const file of bumped) {
     if (topLevelVersion(file.path, file.text) !== to) throw new BumpError(`${file.path}: the bump did not reach the top-level version`)
@@ -78,8 +83,8 @@ export function planBump(files: readonly { path: string; text: string }[], part:
 /** The file operations of `applyBump`, so that a test can make one of them fail. */
 export interface BumpIo {
   read(path: string): string
-  /** Creates the file, and refuses to replace one that exists. */
-  create(path: string, text: string): void
+  /** Creates an empty file, and refuses to replace one that exists. */
+  create(path: string): void
   /** Replaces a file with the given text. */
   overwrite(path: string, text: string): void
   rename(from: string, to: string): void
@@ -88,7 +93,7 @@ export interface BumpIo {
 
 export const nodeBumpIo: BumpIo = {
   read: (path) => readFileSync(path, 'utf8'),
-  create: (path, text) => writeFileSync(path, text, { flag: 'wx' }),
+  create: (path) => writeFileSync(path, '', { flag: 'wx' }),
   overwrite: (path, text) => writeFileSync(path, text),
   rename: (from, to) => renameSync(from, to),
   remove: (path) => rmSync(path, { force: true })
@@ -100,17 +105,18 @@ export const nodeBumpIo: BumpIo = {
  * already renamed. Each undo step is tried on its own, so one that fails neither stops the others
  * nor hides the first error, and only a temporary file this call created is ever removed.
  */
-export function applyBump(root: string, part: BumpPart, files: readonly string[] = VERSION_FILES, io: BumpIo = nodeBumpIo): BumpPlan {
+export function applyBump(root: string, part: BumpPart, files: readonly string[] = VERSION_FILES, io: BumpIo = nodeBumpIo, steps = 1): BumpPlan {
   const before = files.map((path) => ({ path, text: io.read(join(root, path)) }))
-  const plan = planBump(before, part)
+  const plan = planBump(before, part, steps)
   const suffix = `.bump-${randomBytes(6).toString('hex')}.tmp`
   const temps = plan.files.map((file) => `${join(root, file.path)}${suffix}`)
   const created: string[] = []
   const renamed: number[] = []
   try {
     plan.files.forEach((file, i) => {
-      io.create(temps[i], file.text)
+      io.create(temps[i])
       created.push(temps[i])
+      io.overwrite(temps[i], file.text)
     })
     plan.files.forEach((file, i) => {
       io.rename(temps[i], join(root, file.path))

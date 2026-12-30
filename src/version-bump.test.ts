@@ -18,6 +18,8 @@ function fixture(versions: readonly string[]): string {
   })
   return root
 }
+const leftovers = (root: string): string[] =>
+  VERSION_FILES.flatMap((path) => readdirSync(dirname(join(root, path))).filter((name) => name.endsWith('.tmp')))
 const versionsIn = (root: string): string[] => VERSION_FILES.map((path) => JSON.parse(readFileSync(join(root, path), 'utf8')).version)
 
 describe('nextVersion', () => {
@@ -26,6 +28,12 @@ describe('nextVersion', () => {
     assert.equal(nextVersion('0.9.3', 'minor'), '0.10.0')
     assert.equal(nextVersion('0.1.7', 'patch'), '0.1.8')
     assert.equal(nextVersion('1.4.2', 'major'), '2.0.0')
+  })
+  it('takes several steps at once, exactly, however large the number', () => {
+    assert.equal(nextVersion('0.1.7', 'minor', 3), '0.4.0')
+    assert.equal(nextVersion('0.1.7', 'patch', 3), '0.1.10')
+    assert.equal(nextVersion('0.9007199254740992.0', 'minor'), '0.9007199254740993.0')
+    for (const bad of [0, -1, 1.5, 1001, Number.NaN]) assert.throws(() => nextVersion('0.1.7', 'minor', bad), BumpError)
   })
   it('refuses a version that is not plain x.y.z', () => {
     for (const bad of ['', '1.2', '1.2.3-rc1', 'v1.2.3', '1.2.3.4']) assert.throws(() => nextVersion(bad, 'minor'), BumpError)
@@ -53,7 +61,13 @@ describe('applyBump', () => {
     try {
       assert.equal(applyBump(root, 'minor').to, '0.2.0')
       assert.deepEqual(versionsIn(root), ['0.2.0', '0.2.0', '0.2.0', '0.2.0'])
-      assert.deepEqual(readdirSync(join(root, 'agent-plugin/mentat')).filter((name) => name.endsWith('.tmp')), [])
+      assert.deepEqual(leftovers(root), [])
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  it('takes the number of steps it is given', () => {
+    const root = fixture(['0.1.7', '0.1.7', '0.1.7', '0.1.7'])
+    try {
+      assert.equal(applyBump(root, 'minor', VERSION_FILES, nodeBumpIo, 3).to, '0.4.0')
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
   it('changes nothing when the manifests disagree', () => {
@@ -107,7 +121,16 @@ describe('applyBump under failures', () => {
     try {
       assert.throws(() => applyBump(root, 'minor', VERSION_FILES, failing({ rename: (a, b) => { if (++renames === 3) throw new Error('disk gone'); nodeBumpIo.rename(a, b) } })), /disk gone/)
       assert.deepEqual(versionsIn(root), four)
-      assert.deepEqual(readdirSync(join(root, 'agent-plugin/mentat')).filter((name) => name.endsWith('.tmp')), [])
+      assert.deepEqual(leftovers(root), [])
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  it('removes a temporary file that was created and then failed while being written', () => {
+    const root = fixture(four)
+    try {
+      const io = failing({ overwrite: (path, text) => { if (path.endsWith('.tmp')) { writeFileSync(path, text.slice(0, 5)); throw new Error('disk full') } nodeBumpIo.overwrite(path, text) } })
+      assert.throws(() => applyBump(root, 'minor', VERSION_FILES, io), /disk full/)
+      assert.deepEqual(leftovers(root), [])
+      assert.deepEqual(versionsIn(root), four)
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
   it('tries every undo step and reports both errors when restoring fails', () => {
@@ -117,7 +140,7 @@ describe('applyBump under failures', () => {
     try {
       const io = failing({
         rename: (a, b) => { if (++renames === 3) throw new Error('rename failed'); nodeBumpIo.rename(a, b) },
-        overwrite: (path, text) => { if (++restores === 1) throw new Error('restore failed'); nodeBumpIo.overwrite(path, text) }
+        overwrite: (path, text) => { if (!path.endsWith('.tmp') && ++restores === 1) throw new Error('restore failed'); nodeBumpIo.overwrite(path, text) }
       })
       assert.throws(() => applyBump(root, 'minor', VERSION_FILES, io), (error: Error) => /rename failed/.test(error.message) && /restore failed/.test(error.message))
       assert.equal(restores, 2, 'the second restore was still tried')
@@ -141,6 +164,7 @@ describe('the command line', () => {
   })
   it('refuses a missing value or a wrong part, and a failed bump exits 1 with the manifests unchanged', () => {
     assert.equal(run('--part').status, 2)
+    assert.equal(run('--steps', '0').status, 1)
     assert.equal(run('--root').status, 2)
     assert.equal(run('--part', 'nope').status, 2)
     const root = fixture(['0.1.7', '0.1.6', '0.1.7', '0.1.7'])
@@ -167,15 +191,21 @@ describe('the real manifests and the workflow', () => {
   it('quotes its condition, since the text holds a colon and a bare one is not YAML', () => {
     assert.match(workflow, /^ {4}if: "\$\{\{ .*\}\}"$/m)
   })
+  it('counts the commits since the last bump, does nothing when there are none, and tells a refused push from a moved main', () => {
+    assert.match(workflow, /rev-list --first-parent --count "\$last_bump\.\.\$base"/)
+    assert.match(workflow, /"\$steps" -eq 0 \]; then echo .*exit 0/)
+    assert.match(workflow, /--steps "\$steps"/)
+    assert.match(workflow, /"\$now" = "\$base" \]; then echo "::error::the push/)
+  })
   it('keeps the part in one line, defaulting to minor', () => {
     assert.match(workflow, /^ {2}BUMP_PART: minor$/m)
   })
   it('never forces a push or bypasses protection: main only moves by a fast-forward after CI passed on the commit', () => {
     assert.doesNotMatch(workflow, /--force|-f\b|--no-verify/)
     assert.match(workflow, /gh run watch "\$run_id" --exit-status/)
-    assert.ok(workflow.indexOf('gh run watch') < workflow.indexOf('git push --atomic'))
+    assert.ok(workflow.indexOf('gh run watch') < workflow.indexOf('git push -q --atomic'))
     assert.match(workflow, /git rev-parse origin\/main\)" = "\$base"/)
-    assert.match(workflow, /git push --atomic origin "\$sha:refs\/heads\/main" "refs\/tags\/v\$version"/)
+    assert.match(workflow, /git push -q --atomic origin "\$sha:refs\/heads\/main" "refs\/tags\/v\$version"/)
     assert.match(workflow, /candidate="version-bump\/run-\$\{GITHUB_RUN_ID\}/)
   })
   it('lets CI run on the bump commit by dispatch', () => {

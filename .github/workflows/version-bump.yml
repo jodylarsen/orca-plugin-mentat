@@ -6,8 +6,10 @@ name: Version bump
 # workflow_dispatch run, which the GITHUB_TOKEN may start), and only then does main move forward
 # to it, as a fast-forward, together with the tag in one atomic push. A push made with
 # GITHUB_TOKEN starts no workflow, so the bump commit cannot start another bump; the check on the
-# commit message and author below says the same in words. If another merge lands while CI runs,
-# the attempt is thrown away and made again on the new main, so every merge is one bump.
+# commit message and author below says the same in words. The version goes up one step for every
+# commit that landed on main since the last bump (the part is BUMP_PART below), so a bump covers
+# merges that land together, a rerun does nothing, and if another merge lands while CI runs the
+# attempt is thrown away and made again on the new main.
 
 on:
   push:
@@ -59,7 +61,13 @@ jobs:
             git fetch -q origin main --tags
             git switch -q --detach origin/main
             base="$(git rev-parse HEAD)"
-            version="$(node src/version-bump-cli.ts --part "$BUMP_PART")"
+            # One step for every commit that landed on main since the last bump, so that merges which
+            # land together, or whose own run was replaced in the queue, still count one each. None
+            # since the last bump (a rerun, or a run whose merge an earlier run covered): nothing to do.
+            last_bump="$(git log --first-parent -1 --format=%H --author=github-actions --grep='^chore: bump version to ' "$base")"
+            if [ -n "$last_bump" ]; then steps="$(git rev-list --first-parent --count "$last_bump..$base")"; else steps=1; fi
+            if [ "$steps" -eq 0 ]; then echo "main already carries the bump for every commit on it"; exit 0; fi
+            version="$(node src/version-bump-cli.ts --part "$BUMP_PART" --steps "$steps")"
             if [ -n "$(git tag -l "v$version")" ]; then echo "::error::tag v$version already exists"; exit 1; fi
             git commit -q -am "chore: bump version to $version"
             sha="$(git rev-parse HEAD)"
@@ -79,11 +87,16 @@ jobs:
             git fetch -q origin main
             if [ "$(git rev-parse origin/main)" = "$base" ]; then
               git tag -a "v$version" -m "Mentat $version"
-              if git push --atomic origin "$sha:refs/heads/main" "refs/tags/v$version"; then
+              if git push -q --atomic origin "$sha:refs/heads/main" "refs/tags/v$version"; then
                 echo "main is at $version"
                 exit 0
               fi
               git tag -d "v$version"
+              # Why did it fail? Ask the remote rather than guess.
+              git fetch -q origin main
+              now="$(git rev-parse origin/main)"
+              if [ "$now" = "$sha" ]; then echo "the push had landed; main is at $version"; exit 0; fi
+              if [ "$now" = "$base" ]; then echo "::error::the push of $version to main was refused while main did not move; see the git message above"; exit 1; fi
             fi
             echo "::warning::main moved while CI ran (attempt $attempt); making the bump again on the new main"
             drop_branch
