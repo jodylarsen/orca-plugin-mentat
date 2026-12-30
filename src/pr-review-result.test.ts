@@ -11,7 +11,7 @@ import { afterEach, describe, it } from 'node:test'
 import * as prReview from './pr-review'
 import type { FetchFn, ProcessOutcome } from './pr-review'
 import { applyReviewProcess, defaultReviewProcess } from './pr-review-process'
-import { DONE_SUFFIX, HEARTBEAT_MS, HEARTBEAT_SUFFIX, finishResult, readEnd, readReviewedHead, writeReviewedHead, cannotRunResult, RESULT_ANSWER_MAX_CHARS, answersOf, lastHeartbeat, readResultFile, resultFileArg, resultOf, startHeartbeat, validateResult, writeResultFile, type RunResultFile } from './pr-review-result'
+import { clearResultFile, HEAD_SUFFIX, DONE_SUFFIX, HEARTBEAT_MS, HEARTBEAT_SUFFIX, finishResult, readEnd, readReviewedHead, writeReviewedHead, cannotRunResult, RESULT_ANSWER_MAX_CHARS, answersOf, lastHeartbeat, readResultFile, resultFileArg, resultOf, startHeartbeat, validateResult, writeResultFile, type RunResultFile } from './pr-review-result'
 import { EXIT, runPrReview, type RunDeps } from './pr-review-run'
 
 const tempDirs: string[] = []
@@ -262,30 +262,52 @@ describe('result file: the shell entry', () => {
     assert.deepEqual(fs.readdirSync(file), ['kept'])
   })
 
-  it("never removes a file at the completion mark's name that is not a mark: a configuration file named <result>.done stays and the run is refused", () => {
+  it("refuses before removing anything when a file at the completion mark's name is not a mark: the earlier result, its head and heartbeat and the configuration file all stay", () => {
     const dir = tempDir()
     const file = path.join(dir, 'review')
-    const config = file + DONE_SUFFIX
-    fs.writeFileSync(config, '{"reviewers":["keep me"]}\n')
-    const r = runCli(['--work', '--repo-dir', dir, '--config', config, '--result-file', file])
+    fs.writeFileSync(file, 'earlier result')
+    fs.writeFileSync(file + HEAD_SUFFIX, 'abcdef1\n')
+    fs.writeFileSync(file + HEARTBEAT_SUFFIX, '1 1000\n')
+    fs.writeFileSync(file + DONE_SUFFIX, '{"reviewers":["keep me"]}\n')
+    assert.throws(() => clearResultFile(file), /not a completion mark of a review, so nothing was removed/)
+    assert.deepEqual(
+      [file, file + HEAD_SUFFIX, file + HEARTBEAT_SUFFIX, file + DONE_SUFFIX].map((f) => fs.readFileSync(f, 'utf8')),
+      ['earlier result', 'abcdef1\n', '1 1000\n', '{"reviewers":["keep me"]}\n']
+    )
+    // and through the command line: the configuration is not deleted, the run does not start
+    const r = runCli(['--work', '--repo-dir', dir, '--config', file + DONE_SUFFIX, '--result-file', file])
     assert.equal(r.status, EXIT.cannotRun)
     assert.match(r.stderr, /not a completion mark of a review/)
-    assert.equal(fs.readFileSync(config, 'utf8'), '{"reviewers":["keep me"]}\n', 'the file is untouched')
+    assert.equal(fs.readFileSync(file + DONE_SUFFIX, 'utf8'), '{"reviewers":["keep me"]}\n')
   })
 
-  it('still removes the mark of an earlier review, and a link at that name is not followed', () => {
+  it('removes the mark of an earlier review, but never one that is a link, even to a file shaped like a mark', () => {
     const dir = tempDir()
     const file = path.join(dir, 'review')
     fs.writeFileSync(file + DONE_SUFFIX, `${process.pid} 12345\n`)
+    clearResultFile(file)
+    assert.equal(fs.existsSync(file + DONE_SUFFIX), false, 'a mark of an earlier review is removed')
     const target = path.join(dir, 'target')
-    fs.writeFileSync(target, 'precious')
+    fs.writeFileSync(target, `${process.pid} 12345\n`)
     const other = path.join(dir, 'other')
     fs.symlinkSync(target, other + DONE_SUFFIX)
-    const r = runCli(['--work', '--repo-dir', dir, '--config', path.join(dir, 'missing.json'), '--result-file', other])
-    assert.equal(r.status, EXIT.cannotRun)
-    assert.equal(fs.readFileSync(target, 'utf8'), 'precious')
-    runCli(['--work', '--repo-dir', dir, '--config', path.join(dir, 'missing.json'), '--result-file', file])
-    assert.notEqual(readEnd(file), 12345, 'the earlier mark was cleared; the run wrote its own')
+    assert.throws(() => clearResultFile(other), /not a completion mark of a review/)
+    assert.equal(fs.lstatSync(other + DONE_SUFFIX).isSymbolicLink(), true, 'the link is still there')
+    assert.equal(fs.readFileSync(target, 'utf8'), `${process.pid} 12345\n`)
+  })
+
+  it('refuses when the completion mark cannot be looked at, instead of taking that for absence', () => {
+    const dir = tempDir()
+    const sub = path.join(dir, 'sub')
+    fs.mkdirSync(sub)
+    fs.writeFileSync(path.join(sub, 'review.done'), 'not a mark')
+    fs.chmodSync(sub, 0o000)
+    try {
+      if (process.getuid?.() === 0) return // root can look anyway
+      assert.throws(() => clearResultFile(path.join(sub, 'review')), /not a completion mark|still there/)
+    } finally {
+      fs.chmodSync(sub, 0o700)
+    }
   })
 
   it('exits 4 when the result cannot be written', () => {

@@ -210,19 +210,29 @@ export function readReviewedHead(file: string): { ok: true; head: string } | { o
   }
 }
 
-/** Whether `f` is absent or holds exactly what `finishResult` writes there. Never follows a link. */
+/**
+ * Whether `f` is absent or holds exactly what `finishResult` writes there. Never follows a link, and
+ * reads at most a few bytes from one open file, so a swap after the check changes nothing. Any failure
+ * to look other than "not there" counts as not ours.
+ */
 function isOurMark(f: string): boolean {
-  let st: fs.Stats
+  let fd: number
   try {
-    st = fs.lstatSync(f)
-  } catch {
-    return true
+    fd = fs.openSync(f, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0))
+  } catch (err: any) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return true
+    // A link (ELOOP) or anything else that cannot be looked at is not ours, whether or not it is a link.
+    return false
   }
-  if (!st.isFile() || st.size > 64) return false
   try {
-    return DONE_RE.test(fs.readFileSync(f, 'utf8'))
+    if (!fs.fstatSync(fd).isFile()) return false
+    const buf = Buffer.alloc(65)
+    const n = fs.readSync(fd, buf, 0, 65, 0)
+    return n <= 64 && DONE_RE.test(buf.toString('utf8', 0, n))
   } catch {
     return false
+  } finally {
+    fs.closeSync(fd)
   }
 }
 
@@ -232,10 +242,11 @@ function isOurMark(f: string): boolean {
  * own. Throws when one cannot be removed.
  */
 export function clearResultFile(file: string): void {
+  // The completion marker's name is only reserved by this tool, so a file there that is not one of its
+  // marks (a configuration file named `<result>.done`, say) is someone else's: refuse BEFORE removing
+  // anything, so that a refusal leaves the earlier result and everything else as it was.
+  if (!isOurMark(file + DONE_SUFFIX)) throw new Error(`${file + DONE_SUFFIX} is there and is not a completion mark of a review, so nothing was removed: name another --result-file`)
   for (const f of [file, file + HEAD_SUFFIX, file + HEARTBEAT_SUFFIX, file + DONE_SUFFIX]) {
-    // The completion marker's name is only reserved by this tool, so a file there that is not one of its
-    // marks (a configuration file named `<result>.done`, say) is someone else's: leave it and refuse.
-    if (f === file + DONE_SUFFIX && !isOurMark(f)) throw new Error(`${f} is there and is not a completion mark of a review, so it is not removed: name another --result-file`)
     let why = ''
     try {
       fs.rmSync(f, { force: true })
