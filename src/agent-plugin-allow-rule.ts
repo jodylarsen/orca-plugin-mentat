@@ -23,16 +23,18 @@
  * that is `pending`), confirmed after, and settled against the file at the next look. An entry is
  * never applied to another file, and goes only when its own file was read and the rule is not in it.
  *
-  * The pure parts are in `agent-plugin-allow-rule-toml.ts` (Codex) and here (Antigravity);
+ * The pure parts are in `agent-plugin-allow-rule-toml.ts` (Codex) and `agent-plugin-allow-rule-json.ts` (Antigravity);
  * `ensureAllowRule` and `removeAllowRule` work on an injectable file view and never throw.
  */
 import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { CODEX_RULE_LINE, CODEX_RULE_TABLE, addCodexRule, codexEditProblem, codexRule, dropCodexRule, type RuleReading, type RuleState } from './agent-plugin-allow-rule-toml'
+import { CONTAINERS, addJsonRule, dropJsonRule, isObject, jsonMade, jsonRule, type JsonRuleReading, type JsonRuleSpec, type MadeContainer } from './agent-plugin-allow-rule-json'
 import { MAX_RECORD_BYTES, toolRecordPath, type ToolRecord, type ToolRecordPlace } from './agent-plugin-records'
 import { renameWithRetry } from './driver-store'
 
+export type { MadeContainer } from './agent-plugin-allow-rule-json'
 export { CODEX_RULE_LINE, CODEX_RULE_TABLE, addCodexRule, codexEditProblem, codexRule, dropCodexRule, type RuleReading, type RuleState } from './agent-plugin-allow-rule-toml'
 
 /** The agent tools that get the rule. */
@@ -50,101 +52,23 @@ const BY_HAND: Record<AllowRuleAgent, string> = {
 }
 
 // ---------------------------------------------------------------------------
-// Antigravity: settings.json
+// Antigravity: settings.json (the JSON forms are in `agent-plugin-allow-rule-json.ts`)
 // ---------------------------------------------------------------------------
 
-type Json = Record<string, unknown>
-const isObject = (value: unknown): value is Json => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-
-/** The containers of the rule in `settings.json` that Mentat may have had to make. */
-export type MadeContainer = 'permissions' | 'allow'
-const CONTAINERS: readonly MadeContainer[] = ['permissions', 'allow']
-
-/** What the settings say of the tool: the allow entry, and a rule of the owner's against it, each by itself. */
-export interface AntigravityReading extends RuleReading {
-  /** The owner's list that names the tool: it decides, whatever `allow` holds. */
-  against?: 'deny' | 'ask'
+/** The allow entry of each tool whose settings are JSON, and what in `permissions.deny` or `permissions.ask` decides against it. */
+const JSON_RULES: Record<Exclude<AllowRuleAgent, 'codex'>, JsonRuleSpec> = {
+  antigravity: { rule: ANTIGRAVITY_RULE, against: [ANTIGRAVITY_RULE] }
 }
 
-function parseSettings(text: string): { root: Json; allow: unknown[] | undefined } | { reason: string } {
-  let root: unknown
-  try {
-    root = JSON.parse(text)
-  } catch {
-    return { reason: 'is not JSON' }
-  }
-  if (!isObject(root)) return { reason: 'is not a JSON object' }
-  const permissions = root.permissions
-  if (permissions === undefined) return { root, allow: undefined }
-  if (!isObject(permissions)) return { reason: 'has a "permissions" that is not an object' }
-  const allow = permissions.allow
-  if (allow !== undefined && !Array.isArray(allow)) return { reason: 'has a permissions.allow that is not a list' }
-  return { root, allow }
-}
+export type AntigravityReading = Omit<JsonRuleReading, 'againstEntry'>
 
 export function antigravityRule(text: string): AntigravityReading {
-  const parsed = parseSettings(text)
-  if ('reason' in parsed) return { state: 'unreadable', reason: parsed.reason }
-  const permissions = (parsed.root.permissions ?? {}) as Json
-  const against = (['deny', 'ask'] as const).find((key) => Array.isArray(permissions[key]) && (permissions[key] as unknown[]).includes(ANTIGRAVITY_RULE))
-  return { state: parsed.allow?.includes(ANTIGRAVITY_RULE) ? 'present' : 'absent', ...(against ? { against } : {}) }
+  const { againstEntry: _entry, ...reading } = jsonRule(text, JSON_RULES.antigravity)
+  return reading
 }
-
-/** The containers the rule needs that the settings do not have yet. */
-export function antigravityMade(text: string): MadeContainer[] {
-  const parsed = parseSettings(text)
-  if ('reason' in parsed) return []
-  return parsed.root.permissions === undefined ? ['permissions', 'allow'] : parsed.allow === undefined ? ['allow'] : []
-}
-
-/** JSON as Go writes it: `<`, `>`, `&` and the two line separators escaped. They occur only inside strings. */
-const goEscaped = (json: string): string => json.replace(/[<>&\u2028\u2029]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)
-
-/**
- * How to write the settings so that the file comes out byte for byte as it is: its indentation,
- * line ends, final newline and escapes. Throws when no such way is found (a compact file, an array
- * on one line, a number written `1.0`, a key twice): rewriting would then change what is not
- * Mentat's to change.
- */
-function writerOf(text: string, root: Json): (value: Json) => string {
-  const indent = /^\{\r?\n([ \t]+)"/.exec(text)?.[1] ?? '  '
-  const eol = text.includes('\r\n') ? '\r\n' : '\n'
-  const tail = /(\r?\n)*$/.exec(text)?.[0] ?? ''
-  for (const escape of [(json: string) => json, goEscaped]) {
-    const write = (value: Json): string => escape(JSON.stringify(value, null, indent)).replaceAll('\n', eol) + tail
-    if (write(root) === text) return write
-  }
-  throw new Error('is not written the way Mentat can write it back, so the rule cannot be changed without changing the rest of the file')
-}
-
-function settingsOf(text: string): { root: Json; allow: unknown[]; write: (value: Json) => string } {
-  const parsed = parseSettings(text)
-  if ('reason' in parsed) throw new Error(parsed.reason)
-  return { root: parsed.root, allow: parsed.allow ?? [], write: writerOf(text, parsed.root) }
-}
-
-/** The settings with the rule as the last entry of `permissions.allow`. Throws when the file cannot be written back as it is. */
-export function addAntigravityRule(text: string): string {
-  const { root, allow, write } = settingsOf(text)
-  if (allow.includes(ANTIGRAVITY_RULE)) return text
-  return write({ ...root, permissions: { ...((root.permissions ?? {}) as Json), allow: [...allow, ANTIGRAVITY_RULE] } })
-}
-
-/**
- * The settings without the allow entry: one entry, the first. A list or a `permissions` that this leaves empty goes too
- * only when Mentat made it (`made`): an empty one the owner had stays.
- */
-export function dropAntigravityRule(text: string, made: readonly MadeContainer[] = []): string {
-  const { root, allow, write } = settingsOf(text)
-  const at = allow.indexOf(ANTIGRAVITY_RULE)
-  if (at < 0) return text
-  // Mentat wrote one entry: an identical one beside it is the owner's.
-  const left = allow.filter((_entry, index) => index !== at)
-  const { allow: _allow, ...others } = (root.permissions ?? {}) as Json
-  const permissions = left.length || !made.includes('allow') ? { ...(root.permissions as Json), allow: left } : others
-  const { permissions: _permissions, ...rest } = root
-  return write(Object.keys(permissions).length || !made.includes('permissions') ? { ...root, permissions } : rest)
-}
+export const antigravityMade = (text: string): MadeContainer[] => jsonMade(text)
+export const addAntigravityRule = (text: string): string => addJsonRule(text, ANTIGRAVITY_RULE)
+export const dropAntigravityRule = (text: string, made: readonly MadeContainer[] = []): string => dropJsonRule(text, ANTIGRAVITY_RULE, made)
 
 // ---------------------------------------------------------------------------
 // The settings file
@@ -293,7 +217,7 @@ const OFF_TEXT = {
   tool: "leaves review_work out of the tools of the plugin's MCP server (enabled_tools or disabled_tools), so an approval allows nothing"
 } as const
 
-const readRule = (id: AllowRuleAgent, text: string): AntigravityReading => (id === 'codex' ? codexRule(text) : antigravityRule(text))
+const readRule = (id: AllowRuleAgent, text: string): JsonRuleReading => (id === 'codex' ? codexRule(text) : jsonRule(text, JSON_RULES[id]))
 
 /** What the file holds after a write that failed; `unknown` when it cannot be read or followed. */
 function ruleAfterFailure(id: AllowRuleAgent, io: AllowRuleIo): RuleState | 'unknown' {
@@ -327,7 +251,7 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: Too
     if ('problem' in opened) return cannotTell(id, opened.problem, all)
     if ('missing' in opened) {
       // Codex without a configuration has no plugin either. Antigravity keeps its plugins elsewhere.
-      return id === 'antigravity' && here ? cannot(id, `Antigravity has no settings file (${opened.file}) yet, and Mentat does not create one`, all) : { allowed: false, detail: '', ...withWrote(all) }
+      return id !== 'codex' && here ? cannot(id, `${LABEL[id]} has no settings file (${opened.file}) yet, and Mentat does not create one`, all) : { allowed: false, detail: '', ...withWrote(all) }
     }
     const read = readRule(id, opened.text)
     if (read.state === 'unreadable' || read.state === 'foreign') return cannotTell(id, `${opened.file} ${read.reason ?? 'cannot be read'}`, all, read.ownSetting !== true)
@@ -335,17 +259,17 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: Too
     const { mine, rest } = split(all, opened.file, io.stale)
     const kept = read.state === 'present' && mine ? [...rest, mine.unsure ? mine : confirmed(mine)] : rest
     // The owner's rule against the tool decides, with an allow entry beside it or without.
-    if (read.against) return cannot(id, `${opened.file} has ${ANTIGRAVITY_RULE} under permissions.${read.against}`, kept, false)
+    if (read.against) return cannot(id, `${opened.file} has ${read.againstEntry} under permissions.${read.against}`, kept, false)
     if (read.off) return cannot(id, `${opened.file} ${OFF_TEXT[read.off]}`, kept, false)
     const quiet: HeadlessReview = { allowed: false, detail: '', ...withWrote(kept) }
     if (read.state === 'present') return { ...quiet, allowed: here }
     if (!here) return quiet
     // No table of the plugin to stand behind: this file does not hold the plugin (any other form of it is `foreign` above).
     if (id === 'codex' && !read.hasPluginTable) return quiet
-    const made = id === 'antigravity' ? antigravityMade(opened.text) : []
+    const made = id === 'codex' ? [] : jsonMade(opened.text)
     let next: string
     try {
-      next = id === 'codex' ? addCodexRule(opened.text) : addAntigravityRule(opened.text)
+      next = id === 'codex' ? addCodexRule(opened.text) : addJsonRule(opened.text, JSON_RULES[id].rule)
     } catch (err: unknown) {
       return cannot(id, `${opened.file} ${errorText(err)}`, kept)
     }
@@ -441,7 +365,7 @@ export function removeAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev?: Head
       return answer(rest, unknown ? `The allow rule for headless ${LABEL[id]} reviews is still in ${opened.file}: Mentat has no record that it wrote it, so it left it. Take it out by hand if you do not want it.` : '')
     }
     if (mine.unsure) return answer([...rest, mine], `The allow rule for headless ${LABEL[id]} reviews is still in ${opened.file}: a write of Mentat's failed there and Mentat cannot tell whether it wrote this rule, so it may be yours and Mentat left it. Take it out by hand if you do not want it.`)
-    const next = id === 'codex' ? dropCodexRule(opened.text) : dropAntigravityRule(opened.text, mine.made ?? [])
+    const next = id === 'codex' ? dropCodexRule(opened.text) : dropJsonRule(opened.text, JSON_RULES[id].rule, mine.made ?? [])
     const unsafe = editProblem(id, opened, next, 'absent')
     if (unsafe) return left(unsafe)
     let keptFile = ''
