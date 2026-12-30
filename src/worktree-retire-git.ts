@@ -1,0 +1,70 @@
+/**
+ * The git facts `worktree-retire.ts` judges, read with the session driver's hardened git (no filter or
+ * hook program of the repository is run). On top of `collectGitFact` it asks the remote, just now, for the
+ * base branch's tip, because `origin/<base>` in the checkout is only as new as the last fetch.
+ */
+import { execFile } from 'node:child_process'
+import os from 'node:os'
+import { collectGitFact, gitEnvironment, type GitRunner } from './driver-git'
+import type { GitView } from './worktree-retire'
+
+const SHA_RE = /^[0-9a-f]{40}$/
+
+async function out(git: GitRunner, cwd: string, args: string[]): Promise<string | null> {
+  const r = await git(cwd, args, { timeoutMs: 30_000 })
+  return r.code === 0 ? r.stdout : null
+}
+
+/** Asks `url` for one branch: the text `ls-remote` printed, or null. */
+export type RemoteAsk = (worktreePath: string, url: string, ref: string) => Promise<string | null>
+
+/**
+ * The real ask. The driver's git forbids the network (`GIT_ALLOW_PROTOCOL` empty, no SSH agent), so
+ * this one call has its own environment: the driver's trusted PATH, the user's home and SSH agent, and
+ * only the protocols a user may use. It runs in the temp folder, outside any repository, so no
+ * configuration of the worktree applies, and it names the URL, never the remote. Nothing is fetched or written.
+ */
+export const askRemote: RemoteAsk = (worktreePath, url, ref) =>
+  new Promise((resolve) => {
+    const env = gitEnvironment(worktreePath)
+    if (!env) return resolve(null)
+    const extra: Record<string, string | undefined> = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK }
+    const merged: Record<string, string> = { GIT_ALLOW_PROTOCOL: 'file:https:ssh:git' }
+    for (const [k, v] of Object.entries({ ...env, ...extra })) if (typeof v === 'string' && k !== 'GIT_ALLOW_PROTOCOL') merged[k] = v
+    execFile('git', ['-c', 'core.sshCommand=ssh', '-c', 'credential.helper=', 'ls-remote', '--exit-code', '--refs', '--', url, ref], { cwd: os.tmpdir(), env: merged, timeout: 30_000, maxBuffer: 1024 * 1024, encoding: 'utf8', windowsHide: true }, (err, stdout) => resolve(err ? null : stdout))
+  })
+
+/** The base tip on origin; null when it cannot be asked or does not answer with one clear tip. */
+export async function liveTip(git: GitRunner, ask: RemoteAsk, cwd: string, base: string): Promise<string | null> {
+  const url = ((await out(git, cwd, ['remote', 'get-url', 'origin'])) ?? '').trim()
+  if (url === '' || url.startsWith('-') || /^ext:/i.test(url)) return null
+  const lines = ((await ask(cwd, url, `refs/heads/${base}`)) ?? '').split('\n').filter(Boolean)
+  if (lines.length !== 1) return null
+  const [sha, ref] = lines[0].split('\t')
+  return SHA_RE.test(sha) && ref === `refs/heads/${base}` ? sha : null
+}
+
+export async function readGitView(git: GitRunner, worktreePath: string, ask: RemoteAsk = askRemote): Promise<GitView | { error: string }> {
+  const found = await collectGitFact(git, worktreePath, '')
+  if (found === null) return { error: 'the worktree could not be read (not a work tree, no commit, or a git filter that cannot be switched off)' }
+  const f = found.fact
+  const base = f.base
+  const refTip = base === null ? null : (await out(git, worktreePath, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base}`]))?.trim() ?? null
+  const ignored = await out(git, worktreePath, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'])
+  if (ignored === null) return { error: 'the ignored files could not be listed' }
+  return {
+    tip: f.tip,
+    branch: f.branch,
+    base,
+    dirty: f.dirty,
+    untracked: f.untracked,
+    ...(f.treeUnknown !== undefined ? { treeUnknown: f.treeUnknown } : {}),
+    // The comparison is made with origin/<base>; it counts only while that is the live tip (see `base-unverified`).
+    mergedIntoBase: f.mergedIntoBase,
+    aheadOfBase: f.aheadOfBase,
+    mainCheckout: f.mainCheckout,
+    liveBaseTip: base === null ? null : await liveTip(git, ask, worktreePath, base),
+    baseRefTip: refTip && SHA_RE.test(refTip) ? refTip : null,
+    ignoredEntries: ignored.split('\0').filter(Boolean)
+  }
+}

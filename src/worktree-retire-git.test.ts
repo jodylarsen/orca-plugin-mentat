@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { after, before, describe, it } from 'node:test'
+import { nodeGitRunner } from './driver-git'
+import { readGitView } from './worktree-retire-git'
+
+const ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false']
+const g = (cwd: string, ...args: string[]): string => execFileSync('git', [...ID, ...args], { cwd, encoding: 'utf8' }).trim()
+
+let root = ''
+let main = ''
+const wt = (n: string): string => path.join(root, n)
+
+before(() => {
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'retire-git-')))
+  const origin = path.join(root, 'origin.git')
+  fs.mkdirSync(origin)
+  g(origin, 'init', '--bare', '-b', 'main')
+  main = path.join(root, 'main')
+  g(root, 'clone', origin, main)
+  g(main, 'checkout', '-b', 'main')
+  fs.writeFileSync(path.join(main, 'a.txt'), '1\n')
+  g(main, 'add', '.')
+  g(main, 'commit', '-m', 'one')
+  g(main, 'push', '-u', 'origin', 'main')
+  g(main, 'remote', 'set-head', 'origin', 'main')
+  // merged branch: fast-forwarded into main and pushed
+  g(main, 'worktree', 'add', '-b', 'merged', wt('merged'))
+  fs.writeFileSync(path.join(wt('merged'), 'b.txt'), '2\n')
+  g(wt('merged'), 'add', '.')
+  g(wt('merged'), 'commit', '-m', 'two')
+  g(main, 'merge', '--ff-only', 'merged')
+  g(main, 'push', 'origin', 'main')
+  // unmerged branch with a local commit
+  g(main, 'worktree', 'add', '-b', 'unmerged', wt('unmerged'), 'main')
+  fs.writeFileSync(path.join(wt('unmerged'), 'c.txt'), '3\n')
+  g(wt('unmerged'), 'add', '.')
+  g(wt('unmerged'), 'commit', '-m', 'three')
+  // clean branch at main, then dirty / untracked / ignored variants
+  for (const n of ['dirty', 'untracked', 'ignored', 'stale']) g(main, 'worktree', 'add', '-b', n, wt(n), 'main')
+  fs.writeFileSync(path.join(wt('dirty'), 'a.txt'), 'changed\n')
+  fs.writeFileSync(path.join(wt('untracked'), 'new.txt'), 'x\n')
+  fs.writeFileSync(path.join(main, '.git', 'info', 'exclude'), 'secret.local\nnode_modules/\n', { flag: 'a' })
+  fs.writeFileSync(path.join(wt('ignored'), 'secret.local'), 'x\n')
+  fs.mkdirSync(path.join(wt('ignored'), 'node_modules'))
+  fs.writeFileSync(path.join(wt('ignored'), 'node_modules', 'x'), 'x\n')
+  // origin moves on without this checkout fetching
+  const other = path.join(root, 'other')
+  g(root, 'clone', origin, other)
+  fs.writeFileSync(path.join(other, 'd.txt'), '4\n')
+  g(other, 'add', '.')
+  g(other, 'commit', '-m', 'four')
+  g(other, 'push', 'origin', 'main')
+})
+after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+describe('readGitView on real repositories', () => {
+  it('reads a worktree without changes', async () => {
+    const v = await readGitView(nodeGitRunner, wt('dirty'))
+    assert.ok(!('error' in v), JSON.stringify(v))
+    assert.equal(v.dirty, 1)
+    assert.equal(v.branch, 'dirty')
+    assert.equal(v.base, 'main')
+  })
+
+  it('sees an untracked file and an ignored non-disposable file', async () => {
+    const u = await readGitView(nodeGitRunner, wt('untracked'))
+    assert.ok(!('error' in u) && u.untracked === 1)
+    const i = await readGitView(nodeGitRunner, wt('ignored'))
+    assert.ok(!('error' in i))
+    assert.ok(i.ignoredEntries.includes('secret.local'))
+    assert.ok(i.ignoredEntries.some((e) => e.startsWith('node_modules')))
+  })
+
+  it('reports a branch with its own commit as not merged', async () => {
+    const v = await readGitView(nodeGitRunner, wt('unmerged'))
+    assert.ok(!('error' in v))
+    assert.notEqual(v.mergedIntoBase, true)
+    assert.equal(v.aheadOfBase, 1)
+  })
+
+  it('asks the remote for the live tip, which is newer than the checkout\'s last fetch', async () => {
+    const v = await readGitView(nodeGitRunner, wt('stale'))
+    assert.ok(!('error' in v))
+    assert.match(v.liveBaseTip ?? '', /^[0-9a-f]{40}$/)
+    assert.match(v.baseRefTip ?? '', /^[0-9a-f]{40}$/, JSON.stringify(v))
+    assert.notEqual(v.liveBaseTip, v.baseRefTip, 'the plan must see that origin moved')
+  })
+
+  it('has no live tip when origin cannot be reached', async () => {
+    g(wt('merged'), 'remote', 'set-url', 'origin', path.join(root, 'nowhere.git'))
+    const v = await readGitView(nodeGitRunner, wt('merged'))
+    assert.ok(!('error' in v))
+    assert.equal(v.liveBaseTip, null)
+  })
+
+  it('returns an error for a folder that is not a work tree', async () => {
+    const v = await readGitView(nodeGitRunner, path.join(root, 'main', 'nope'))
+    assert.ok('error' in v)
+  })
+})
