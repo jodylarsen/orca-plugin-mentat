@@ -108,10 +108,10 @@ export const TOOLS: readonly ToolDefinition[] = [
   {
     name: 'review_work',
     title: 'Start a review of committed work',
-    // Writes a run folder and starts the reviewers, which reach their models; the work tree and the forge are only read.
+    // Writes a run folder and starts the reviewers, which reach their models; PR reviews also publish phase 1 Medium issues and link them.
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     description:
-      'Start an independent adversarial review of committed work by several reviewer models. Only commits are reviewed: commit first. ' +
+      'Start an independent adversarial review of committed work by several reviewer models. Commit first. PR reviews can create issues for phase 1 Medium findings and link them in a PR comment. ' +
       'Returns at once with { run_id, status: "started" }; call review_result with the run_id until it is done (a review takes minutes). ' +
       'A second review of a work tree is refused while one is running, whichever of its folders is named. A run is kept for 7 days.',
     inputSchema: {

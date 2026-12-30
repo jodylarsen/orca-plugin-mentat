@@ -67,7 +67,7 @@ function setup(opts: { cap?: number; deltaCap?: number; onPrint?: (line: string)
   const prompts: string[] = []
   const stateDir = tempDir()
   const parsed = prReview.parsePrReviewSettings({ prReviewClaudeCommand: 'claude', ...(opts.maxDiffKb ? { prReviewMaxDiffKb: opts.maxDiffKb } : {}), ...(opts.tokenFileSetting === undefined ? {} : { prReviewTokenFile: opts.tokenFileSetting }) })
-  const config = { ...applyReviewProcess(parsed.config, { ...defaultReviewProcess(), wholeRoundCap: opts.cap ?? 3, ...(opts.deltaCap ? { deltaReviewCap: opts.deltaCap } : {}) }), ...(opts.token === undefined ? {} : { tokenFile: path.join(stateDir, 'forge-token') }) }
+  const config = { ...applyReviewProcess(parsed.config, { ...defaultReviewProcess(), fastRounds: 0, wholeRoundCap: opts.cap ?? 3, ...(opts.deltaCap ? { deltaReviewCap: opts.deltaCap } : {}) }), ...(opts.token === undefined ? {} : { tokenFile: path.join(stateDir, 'forge-token') }) }
   let t = 1_700_000_000_000
   const deps: RunDeps = {
     config,
@@ -218,6 +218,26 @@ describe('work mode: filters of the repository', () => {
 })
 
 describe('work mode: one review', () => {
+  it('keeps fast blockers out of whole history and starts phase two after the last fix', async () => {
+    const repo = makeRepo()
+    const s = setup({ reply: prompt => answer(prompt.includes('Phase 1 format') ? '[High] a.ts breaks startup' : 'No findings.') })
+    s.deps.config.process!.fastRounds = 2
+    for (let i = 1; i <= 2; i++) {
+      repo.put('a.ts', String(i))
+      repo.commitAll('fix')
+      const r = await s.review(repo)
+      assert.equal(r.verdict, 'findings', s.out())
+      assert.match(r.next!, new RegExp('Phase 1.*' + i + ' of 2'))
+      assert.equal(s.verdicts().length, 0)
+    }
+    assert.equal((await s.review(repo)).verdict, 'findings')
+    assert.equal(s.prompts.length, 2)
+    repo.put('a.ts', 'fixed')
+    repo.commitAll('last fix')
+    const final = await s.review(repo)
+    assert.deepEqual([final.verdict, final.round, s.prompts.length], ['clean', 1, 3])
+  })
+
   it('reviews the committed diff against the default branch of origin and writes a verdict of kind work', async () => {
     const repo = makeRepo()
     repo.put('src/a.ts', 'export const a = 2\n')

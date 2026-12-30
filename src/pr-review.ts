@@ -85,7 +85,7 @@ export const PR_REVIEW_SETTING_KEYS: readonly string[] = [
 
 /** A bare executable name, an absolute path, or a `~/` path. No spaces or shell syntax. */
 const COMMAND_RE = /^(?:~\/|\/)?[A-Za-z0-9_.+\-/]{1,200}$/
-const MODEL_RE = /^[A-Za-z0-9_.:@+\-/]{1,100}$/
+export const MODEL_RE = /^[A-Za-z0-9_.:@+\-/]{1,100}$/
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
 
 function str(raw: Record<string, unknown>, key: string): string {
@@ -1210,7 +1210,7 @@ export function runProcess(
 // Forge client (Forgejo / Gitea API v1)
 // ---------------------------------------------------------------------------
 
-export type FetchFn = (url: string, init: { headers: Record<string, string>; signal?: AbortSignal; redirect?: 'error' }) => Promise<{
+export type FetchFn = (url: string, init: { headers: Record<string, string>; method?: 'POST'; body?: string; signal?: AbortSignal; redirect?: 'error' }) => Promise<{
   ok: boolean
   status: number
   json(): Promise<any>

@@ -62,6 +62,7 @@ import {
 } from './pr-review-delta.ts'
 import { duplicateArtifact, MAX_ARTIFACTS, parseArtifactSpec, runBranchReview, type ArtifactSpec } from './pr-review-branch.ts'
 import { applyTddFlag, buildTddDiff, collectTddChecked, finishTddFlags, newTddFlags, renderTdd, type TddArgs, type TddChecked, type TddFlags } from './pr-review-tdd.ts'
+import { fastPrKey, phaseTwo, publishMediums, screenChange } from './pr-review-fast.ts'
 import { buildPrompt } from './pr-review-prompt.ts'
 
 export { buildPrompt, buildWorkPrompt } from './pr-review-prompt.ts'
@@ -72,7 +73,7 @@ import { chooseReviewScope, lastReviewedHead, nextStep, reviewedRuns, reviewerSh
 import { runGit } from './pr-review-git.ts'
 import { runWorkReview } from './pr-review-work.ts'
 import { answersOf, type ResultAnswer, type ReviewedRange } from './pr-review-result.ts'
-import { forgeRepositoryId, isAncestor } from './pr-review-work-git.ts'
+import { forgeRepositoryId, isAncestor, originRepository } from './pr-review-work-git.ts'
 
 export const EXIT = { clean: 0, findings: 1, ci: 2, reviewerError: 3, cannotRun: 4 } as const
 
@@ -609,7 +610,41 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
   }
 
   deps.onReview?.(head)
-  const results = await runReviewers(prompt, deps, runsDir, outDir, [token])
+  if (config.process?.fastRounds && !reviewedRuns(runsDir, args.repo, args.number).length) {
+    if (delta) throw new CannotRun('Phase 1 requires the whole PR before any delta review')
+    const repository = forgeRepositoryId(config.forgeApiUrl, args.repo)
+    const stop = await screenChange({
+      config, runsDir, key: fastPrKey(repository, args.number), head, secrets: [token], print,
+      review: (fast, dir) => runReviewers(buildPrompt({ repo: args.repo, number: args.number, title, base, head, ciNote, context: authorContext, diff, tddSection, tddFence, fast: true }), { ...deps, config: fast }, runsDir, dir, [token]),
+      publish: async (dir) => {
+        if (config.prOpen.problems.length) throw new CannotRun('Check the forge publication settings before filing Medium findings')
+        if ((await headNow()) !== head) throw new CannotRun('PR head changed during phase 1. Rerun before filing issues.')
+        if (args.repoDir && await originRepository(deps.git ?? runGit, args.repoDir, () => config.forgeApiUrl) !== repository) {
+          throw new CannotRun('The local origin does not match the PR forge and repository. No follow-ups were sent.')
+        }
+        const login = (await forge.json('user'))?.login
+        if (typeof login !== 'string' || !login || (config.prOpen.forgeUser && login !== config.prOpen.forgeUser)) throw new CannotRun('Unexpected forge account for phase 1 follow-ups')
+        const issuesPath = repoPath(args.repo) + '/issues'
+        const post = async (apiPath: string, body: Record<string, string>) => {
+          const res = await deps.fetch(new URL(apiPath, config.forgeApiUrl).toString(), {
+            method: 'POST', headers: { Authorization: 'token ' + token, 'Content-Type': 'application/json' },
+            body: JSON.stringify(body), signal: AbortSignal.timeout(45000), redirect: 'error'
+          })
+          if (!res.ok) throw new CannotRun('Phase 1 follow-up failed, HTTP ' + res.status)
+          return res
+        }
+        const ids = await publishMediums(dir, args.number, [token], {
+          create: async (title, body) => (await (await post(issuesPath, { title, body })).json()).number,
+          link: async body => { await post(issuesPath + '/' + args.number + '/comments', { body }) }
+        })
+        print('Phase 1 Medium issues: ' + ids.join(', '))
+      }
+    })
+    if (stop) return { ...stop, exitCode: exitCodeOf(stop.verdict), answers: answersOf(stop.results, [token]),
+      reviewed: { head, base, baseRef: typeof pull.base.ref === 'string' ? withoutSecret(pull.base.ref, token).slice(0, 255) : null, fromHead: null, scope: 'whole', mode: 'pr', repository } }
+    if ((await headNow()) !== head) throw new CannotRun('PR head changed during phase 1. Rerun the review.')
+  }
+  const results = await runReviewers(prompt, { ...deps, config: phaseTwo(config) }, runsDir, outDir, [token])
   const verdict = overallVerdict(results)
   // The review goes on record before a verdict is stored: one that cannot be counted must not be there to merge on.
   let deltaRound: number | undefined
@@ -692,7 +727,7 @@ async function runWork(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const secrets = knownSecretsOf(deps)
   const r = await runWorkReview(
     { repoDir: args.repoDir ?? '', base: args.base, deltaAfterCap: args.deltaAfterCap, readContext: () => readContext(args.contextFile, deps.config.tokenFile), outDir: args.outDir },
-    { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, knownSecrets: secrets, onReview: deps.onReview, review: (prompt, runsDir, outDir) => runReviewers(prompt, deps, runsDir, outDir, secrets) }
+    { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, knownSecrets: secrets, onReview: deps.onReview, review: (prompt, runsDir, outDir, config) => runReviewers(prompt, { ...deps, config }, runsDir, outDir, secrets) }
   )
   const reviewed: ReviewedRange = { head: r.head, base: r.base, baseRef: r.baseRef, fromHead: r.fromHead, scope: r.fromHead ? 'delta' : 'whole', mode: 'work' }
   return { exitCode: exitCodeOf(r.verdict), verdict: r.verdict, outDir: r.outDir, results: r.results, round: r.round, ...(r.next ? { next: r.next } : {}), ...(r.detail ? { detail: r.detail } : errorDetail(r.results, secrets)), reviewed, answers: answersOf(r.results, secrets) }
