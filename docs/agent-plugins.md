@@ -29,6 +29,13 @@ tool.
    key for it) and to `mentat/mcp_config.json` (read by Antigravity, which ignores `.mcp.json`).
    Without the entry file the plugin is installed with its skills only, and the card says so. The
    source tree never ships an MCP file: the entry names a path on this machine.
+   **The stamped version.** The copy's three manifests carry the Orca plugin's version and a suffix
+   from the hash of the tree (`0.1.6-t.0123456789ab`). Claude Code keeps a versioned copy and
+   updates only to a new version, so without the suffix an edit or a moved entry file that leaves
+   the source version alone would never reach it. Codex and Antigravity accept the suffix too
+   (tried 2026-12-30). The source manifests must equal `orca-plugin.json` (a test), so a release
+   changes the version itself. The first start with the stamp changed every tree hash, so every
+   installed tool is refreshed once, which also repairs a Claude Code cache left behind before.
 3. **The tree hash.** sha256 over the sorted relative paths and contents of everything the copy
    holds. The entry file's path changes when Mentat is updated, so the hash changes with it.
 4. **Each agent tool found on PATH** gets the plugin unless its record in

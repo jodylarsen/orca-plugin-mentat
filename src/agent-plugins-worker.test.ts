@@ -329,7 +329,8 @@ describe('worker: the Agent plugins card', () => {
     await settled(paths)
     const snap: any = await w.request('supervisor.snapshot')
     assert.equal(snap.agentPlugins.stableDir, stableCopyDir(paths.stateDir))
-    assert.deepEqual([snap.agentPlugins.autoInstall, snap.agentPlugins.available, snap.agentPlugins.pluginVersion, snap.agentPlugins.hasTools, snap.agentPlugins.problem], [true, true, '0.1.0', false, ''])
+    assert.deepEqual([snap.agentPlugins.autoInstall, snap.agentPlugins.available, snap.agentPlugins.hasTools, snap.agentPlugins.problem], [true, true, false, ''])
+    assert.match(snap.agentPlugins.pluginVersion, /^0\.1\.0-t\.[0-9a-f]{12}$/)
     assert.deepEqual(
       snap.agentPlugins.agents.map((a: any) => [a.id, a.label, a.status, a.found]),
       [['claude', 'Claude Code', 'installed', true], ['codex', 'Codex', 'not-found', false], ['antigravity', 'Antigravity', 'not-found', false]]

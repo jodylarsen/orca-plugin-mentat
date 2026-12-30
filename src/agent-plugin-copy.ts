@@ -21,6 +21,10 @@ export const MCP_SERVER_NAME = 'mentat'
 export const MCP_FILES = [`${AGENT_PLUGIN_NAME}/.mcp.json`, `${AGENT_PLUGIN_NAME}/mcp_config.json`] as const
 /** The manifest the plugin's version is read from. */
 const VERSION_MANIFEST = `${AGENT_PLUGIN_NAME}/plugin.json`
+/** Every manifest that carries the version; the copy gets the same stamped version in each. */
+const MANIFESTS = [VERSION_MANIFEST, `${AGENT_PLUGIN_NAME}/.claude-plugin/plugin.json`, `${AGENT_PLUGIN_NAME}/.codex-plugin/plugin.json`] as const
+/** How many hex digits of the tree hash go into the stamped version. */
+const STAMP_DIGITS = 12
 /** The review tool's config in the state folder (`PR_REVIEW_CONFIG_FILE` of the review tool). */
 const REVIEW_CONFIG_FILE = 'pr-review.json'
 
@@ -102,7 +106,7 @@ export interface WantedTree {
   files: Map<string, Buffer>
   /** sha256 over the sorted paths and their contents. */
   treeHash: string
-  /** The plugin's version from its manifest; '' when it has none. */
+  /** The plugin's version from its manifest, with the stamp of this tree (`0.1.6-t.0123456789ab`); '' when it has none. */
   version: string
   /** The tree carries the MCP entry of the review tool. */
   hasTools: boolean
@@ -178,7 +182,30 @@ export function wantedTree(sourceDir: string, mcp: McpEntry | null, tfs: TreeFs)
     const text = Buffer.from(`${JSON.stringify({ mcpServers: { [MCP_SERVER_NAME]: { command: mcp.command, args: mcp.args } } }, null, 2)}\n`)
     for (const rel of MCP_FILES) files.set(rel, text)
   }
+  stampVersions(files)
   return { files, treeHash: hashTree(files), version: manifestVersion(files), hasTools: Boolean(mcp) }
+}
+
+/**
+ * Gives the copy a version that changes with its content: the source version and a suffix from the
+ * hash of the tree as it is without the stamp (`0.1.6-t.0123456789ab`). An agent tool that keeps a
+ * versioned copy (Claude Code) takes a new one only for a new version, so a change that leaves the
+ * source version alone (a moved entry file, an edit before a release) would otherwise never reach it.
+ * A manifest that is not JSON or has no version is left as it is.
+ */
+function stampVersions(files: Map<string, Buffer>): void {
+  const suffix = `t.${hashTree(files).slice(0, STAMP_DIGITS)}`
+  for (const rel of MANIFESTS) {
+    const raw = files.get(rel)
+    if (!raw) continue
+    try {
+      const manifest = JSON.parse(raw.toString('utf8'))
+      if (typeof manifest?.version !== 'string' || !/^[\w.+-]{1,20}$/.test(manifest.version)) continue
+      files.set(rel, Buffer.from(`${JSON.stringify({ ...manifest, version: `${manifest.version}-${suffix}` }, null, 2)}\n`))
+    } catch {
+      // not JSON: the agent tool will say what is wrong with it
+    }
+  }
 }
 
 /** The folders that hold a wanted file, as relative paths. */

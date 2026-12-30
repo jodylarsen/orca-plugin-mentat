@@ -189,7 +189,7 @@ describe('agent plugins: start-up', () => {
       assert.equal(state[id]?.status, 'installed', id)
       assert.equal(state[id]?.found, true)
       assert.equal(state[id]?.treeHash, out.tree?.treeHash)
-      assert.equal(state[id]?.pluginVersion, '0.1.0')
+      assert.match(state[id]?.pluginVersion ?? '', /^0\.1\.0-t\.[0-9a-f]{12}$/)
       assert.equal(state[id]?.hasTools, true)
       assert.equal(state[id]?.detail, '')
       assert.equal(state[id]?.at, '2026-12-29T12:00:00.000Z')
@@ -383,7 +383,9 @@ describe('agent plugins: start-up', () => {
     assert.equal(stored(w).codex?.status, 'installed')
     const view = agentPluginsView({ state: out.state, tree: out.tree, problem: out.problem, autoInstall: false, stateDir: w.stateDir, available: true })
     const codex = view.agents.find((a) => a.id === 'codex')
-    assert.deepEqual([codex?.stale, codex?.pluginVersion, view.pluginVersion], [true, '0.1.0', '0.2.0'])
+    assert.equal(codex?.stale, true)
+    assert.match(codex?.pluginVersion ?? '', /^0\.1\.0-t\.[0-9a-f]{12}$/)
+    assert.match(view.pluginVersion, /^0\.2\.0-t\.[0-9a-f]{12}$/)
   })
 
   it('records the reason on every agent tool when the plugin tree cannot be read, and runs nothing', async () => {
@@ -1096,7 +1098,8 @@ describe('agent plugins: the view', () => {
     const w = world({ found: ['claude'], mcp: true })
     const out = await syncAgentPlugins(w.setup, { autoInstall: true })
     const view = agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true })
-    assert.deepEqual([view.hasTools, view.pluginVersion, view.autoInstall, view.available], [true, '0.1.0', true, true])
+    assert.deepEqual([view.hasTools, view.autoInstall, view.available], [true, true, true])
+    assert.match(view.pluginVersion, /^0\.1\.0-t\.[0-9a-f]{12}$/)
     const claude = view.agents[0]
     assert.deepEqual([claude.status, claude.stale, claude.hasTools, claude.executable, claude.at], ['installed', false, true, BIN.claude, '2026-12-29T12:00:00.000Z'])
   })
