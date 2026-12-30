@@ -114,6 +114,18 @@ describe('task tools of the mentat MCP server', () => {
     assert.deepEqual((await call('task_list')).json.tasks.map((t: { id: string }) => t.id), ['2'])
   })
 
+  it('takes the plan the implement skill asks for: the check of each step in its description', async () => {
+    const skill = fs.readFileSync(new URL('../agent-plugin/mentat/skills/implement/SKILL.md', import.meta.url), 'utf8')
+    assert.match(skill, /one `task_plan` with a step for each criterion and each stage below, the check in each step's description/)
+    const { call } = serverFor()
+    const steps = [{ subject: 'Export works', description: 'npm test -- export prints 0 failures', status: 'in_progress' }, { subject: 'Commit', description: 'git status is clean', status: 'pending' }]
+    const planned = await call('task_plan', { steps })
+    assert.equal(planned.isError, false, planned.text)
+    assert.equal((await call('task_get', { taskId: '2' })).json.task.description, 'git status is clean')
+    const items = (TASK_TOOL_DEFINITIONS.find((t) => t.name === 'task_plan')?.inputSchema as any).properties.steps.items
+    for (const field of Object.keys(steps[0])) assert.ok(field in items.properties, field)
+  })
+
   it("lists one session's tasks by default and the whole project's with scope project", async () => {
     const a = serverFor()
     await a.call('task_create', { subject: 'mine' })

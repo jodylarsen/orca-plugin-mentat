@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import * as fs from 'node:fs'
+import nodeFs, * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
@@ -15,6 +15,7 @@ import {
   readTaskFile,
   replacePlan,
   taskFilePath,
+  MAX_OPEN_TASKS,
   updateTask,
   workKeyOf,
   type TaskFile,
@@ -110,6 +111,22 @@ describe('task store: updating', () => {
     assert.equal(listTasks(file, {}).find((t) => t.id === '2')?.blocked, false)
   })
 
+  it('leaves no half of a dependency behind when a deleted task is restored', () => {
+    let file = made(made(made(emptyTaskFile('acme/app'), 'first'), 'second'), 'third')
+    file = updateTask(file, { taskId: '1', addBlocks: ['2'], addBlockedBy: ['3'] }, now).file
+    file = updateTask(file, { taskId: '1', status: 'deleted' }, now).file
+    file = updateTask(file, { taskId: '1', status: 'pending' }, now).file
+    assert.deepEqual(file.tasks.map((t) => [t.id, t.blocks, t.blockedBy]), [['1', [], []], ['2', [], []], ['3', [], []]])
+  })
+
+  it('takes no dependency on a deleted task, or for one', () => {
+    let file = made(made(emptyTaskFile('acme/app'), 'a'), 'b')
+    file = updateTask(file, { taskId: '1', status: 'deleted' }, now).file
+    assert.throws(() => updateTask(file, { taskId: '2', addBlockedBy: ['1'] }, now), /task 1 is deleted/)
+    assert.throws(() => updateTask(file, { taskId: '1', addBlocks: ['2'] }, now), /task 1 is deleted/)
+    assert.deepEqual(updateTask(file, { taskId: '1', status: 'pending', addBlocks: ['2'] }, now).task.blocks, ['2'], 'restored in the same call')
+  })
+
   it('refuses an unknown status and an update that changes nothing', () => {
     const file = made(emptyTaskFile('acme/app'), 'a')
     assert.throws(() => updateTask(file, { taskId: '1', status: 'done' }, now), /status must be one of/)
@@ -142,6 +159,35 @@ describe('task store: replacing the whole list', () => {
     assert.equal(getTask(file, '1').subject, 'theirs')
   })
 
+  const subjects = (file: TaskFile): string[] => listTasks(file, { workKey: workKeyOf(scope) }).map((t) => t.subject)
+  const steps = (...names: string[]) => names.map((subject) => ({ subject, status: 'pending' }))
+
+  it('keeps the order of the newest plan and the numbers of the tasks, and the tasks of other sessions as they were', () => {
+    let file = plan(made(emptyTaskFile('acme/app'), 'theirs', other), steps('a', 'b'))
+    const theirs = getTask(file, '1')
+    const result = replacePlan(file, scope, { steps: steps('b', 'a') }, 'codex', now)
+    assert.deepEqual(result.tasks.map((t) => [t.subject, t.id]), [['b', '3'], ['a', '2']])
+    file = plan(result.file, steps('b', 'new', 'a'))
+    assert.deepEqual(subjects(file), ['b', 'new', 'a'], 'a step put before one that exists stays there')
+    file = updateTask(file, { taskId: '3', status: 'completed' }, now).file
+    assert.deepEqual(subjects(file), ['b', 'new', 'a'], 'an update moves nothing')
+    assert.deepEqual(getTask(file, '1'), theirs)
+  })
+
+  it('takes a description with a step, and keeps the one it has when a later plan leaves it out', () => {
+    let file = plan(emptyTaskFile('acme/app'), [{ subject: 'a', status: 'pending', description: 'npm test passes' } as never])
+    assert.equal(getTask(file, '1').description, 'npm test passes')
+    file = plan(file, [{ subject: 'a', status: 'in_progress' }])
+    assert.equal(getTask(file, '1').description, 'npm test passes')
+    file = plan(file, [{ subject: 'a', status: 'in_progress', description: 'npm test and lint' } as never])
+    assert.equal(getTask(file, '1').description, 'npm test and lint')
+    assert.throws(() => plan(file, [{ subject: 'a', status: 'pending', description: 3 } as never]), /step 1 description must be text/)
+  })
+
+  it('refuses a deleted step: leaving it out deletes it', () => {
+    assert.throws(() => plan(emptyTaskFile('acme/app'), [{ subject: 'a', status: 'deleted' }]), /leave a step out/)
+  })
+
   it('refuses a step without a subject or with an unknown status, and changes nothing', () => {
     const file = made(emptyTaskFile('acme/app'), 'a')
     assert.throws(() => plan(file, [{ subject: '', status: 'pending' }]), TaskRefused)
@@ -158,13 +204,21 @@ describe('task store: the file', () => {
     assert.ok(path.dirname(taskFilePath(dir, '../../etc')).startsWith(dir), 'a project name cannot leave the folder')
   })
 
-  it('moves a file it cannot read aside and refuses, never starts again from an empty list', () => {
+  it('refuses every call while the file is damaged, names it, leaves it as it is and starts no empty list', () => {
     const dir = tmp()
     const file = taskFilePath(dir, 'acme/app')
     fs.mkdirSync(path.dirname(file), { recursive: true })
-    fs.writeFileSync(file, '{ not json')
-    assert.throws(() => changeTaskFile(dir, 'acme/app', (f) => ({ file: f, result: null })), /could not be read/)
-    assert.ok(fs.readdirSync(path.dirname(file)).some((n) => n.includes('.corrupt-')))
+    for (const text of ['{ not json', 'null', '[]', '{"schema":2}']) {
+      fs.writeFileSync(file, text)
+      for (let call = 1; call <= 3; call++) {
+        assert.throws(() => changeTaskFile(dir, 'acme/app', (f) => ({ file: made(f, 'x'), result: null })), (err: Error) => err instanceof TaskRefused && err.message.includes(file), `${text}, call ${call}`)
+        assert.throws(() => readTaskFile(file, 'acme/app'), /damaged/)
+      }
+      assert.equal(fs.readFileSync(file, 'utf8'), text)
+    }
+    fs.renameSync(file, `${file}.old`)
+    changeTaskFile(dir, 'acme/app', (f) => ({ file: made(f, 'x'), result: null }))
+    assert.equal(readTaskFile(file, 'acme/app').tasks.length, 1, 'the owner has moved it away')
   })
 
   it('does not write when nothing changed', () => {
@@ -195,5 +249,133 @@ describe('task store: the file', () => {
       assert.equal(file.tasks.length, 50)
       assert.equal(new Set(file.tasks.map((t) => t.id)).size, 50)
     })
+  })
+})
+
+describe('task store: how many tasks may be open', () => {
+  const many = (count: number, who: TaskScope = scope): TaskFile =>
+    Array.from({ length: count }, (_, i) => `step ${i}`).reduce((file, subject) => made(file, subject, who), emptyTaskFile('acme/app'))
+  const full = many(MAX_OPEN_TASKS)
+
+  it('counts open tasks only, so completed ones make room', () => {
+    assert.throws(() => made(full, 'one more'), /at most 500 open tasks/)
+    const file = updateTask(full, { taskId: '1', status: 'completed' }, now).file
+    const again = made(file, 'one more')
+    assert.equal(again.tasks.length, MAX_OPEN_TASKS + 1)
+    assert.throws(() => updateTask(again, { taskId: '1', status: 'pending' }, now), /at most 500 open tasks/, 'reopening counts')
+    assert.equal(updateTask(again, { taskId: '2', status: 'in_progress' }, now).task.status, 'in_progress')
+    assert.equal(updateTask(file, { taskId: '1', status: 'pending' }, now).task.status, 'pending', 'there is room for it')
+  })
+
+  it('takes a plan that ends with room, whatever it replaces, and refuses one that does not', () => {
+    const others = many(MAX_OPEN_TASKS - 2, other)
+    const steps = (...names: string[]) => ({ steps: names.map((subject) => ({ subject, status: 'pending' })) })
+    const atLimit = replacePlan(others, scope, steps('a', 'b'), 'codex', now).file
+    assert.deepEqual(replacePlan(atLimit, scope, steps('c'), 'codex', now).tasks.map((t) => t.subject), ['c'])
+    assert.deepEqual(replacePlan(atLimit, scope, steps('c', 'd'), 'codex', now).tasks.map((t) => t.subject), ['c', 'd'])
+    assert.throws(() => replacePlan(atLimit, scope, steps('a', 'b', 'c'), 'codex', now), /at most 500 open tasks/)
+    const done = replacePlan(atLimit, scope, { steps: [{ subject: 'a', status: 'done' }, { subject: 'b', status: 'pending' }, { subject: 'c', status: 'pending' }] }, 'codex', now)
+    assert.equal(done.tasks.length, 3)
+  })
+})
+
+describe('task store: the lock', () => {
+  const add = (dir: string, subject: string, waitMs?: number): void => {
+    changeTaskFile(dir, 'acme/app', (file) => ({ file: made(file, subject), result: null }), waitMs)
+  }
+  const stored = (dir: string): string[][] => readTaskFile(taskFilePath(dir, 'acme/app'), 'acme/app').tasks.map((t) => [t.id, t.subject])
+  /** As long ago as a writer suspended in the middle would have taken its lock. */
+  const age = (file: string, ms: number): void => {
+    const then = new Date(Date.now() - ms)
+    fs.utimesSync(file, then, then)
+  }
+
+  it('waits for a writer that is alive however old its lock is, and never takes its place', () => {
+    const dir = tmp()
+    const lock = `${taskFilePath(dir, 'acme/app')}.lock`
+    changeTaskFile(dir, 'acme/app', (file) => {
+      age(lock, 45_000)
+      assert.throws(() => add(dir, 'B', 100), /busy; try again/)
+      return { file: made(file, 'A'), result: null }
+    })
+    assert.deepEqual(stored(dir), [['1', 'A']])
+    add(dir, 'B')
+    assert.deepEqual(stored(dir), [['1', 'A'], ['2', 'B']])
+  })
+
+  it('stores nothing for a writer that lost its lock while it was suspended', () => {
+    const dir = tmp()
+    const lock = `${taskFilePath(dir, 'acme/app')}.lock`
+    const suspended = (): null =>
+      changeTaskFile(dir, 'acme/app', (file) => {
+        fs.rmSync(lock)
+        add(dir, 'B')
+        return { file: made(file, 'A'), result: null }
+      })
+    assert.throws(suspended, (err: Error) => err instanceof TaskRefused && /not stored; call again/.test(err.message))
+    assert.deepEqual(stored(dir), [['1', 'B']])
+    assert.deepEqual(fs.readdirSync(path.dirname(lock)).filter((n) => n.includes('.tmp.')), [])
+  })
+
+  it("leaves another writer's lock where it is when it has lost its own", () => {
+    const dir = tmp()
+    const lock = `${taskFilePath(dir, 'acme/app')}.lock`
+    changeTaskFile(dir, 'acme/app', (file) => {
+      fs.writeFileSync(lock, `${process.pid}:another`)
+      return { file, result: null }
+    })
+    assert.equal(fs.readFileSync(lock, 'utf8'), `${process.pid}:another`)
+  })
+
+  it('takes over the lock of a process that is gone, and one from before the machine was started', () => {
+    const dir = tmp()
+    add(dir, 'a')
+    const lock = `${taskFilePath(dir, 'acme/app')}.lock`
+    fs.writeFileSync(lock, `${2 ** 30}:gone`)
+    add(dir, 'b')
+    fs.writeFileSync(lock, `${process.pid}:reused id`)
+    age(lock, (os.uptime() + 3600) * 1000)
+    add(dir, 'c')
+    assert.deepEqual(stored(dir).map(([, subject]) => subject), ['a', 'b', 'c'])
+    assert.equal(fs.existsSync(lock), false)
+  })
+
+  it('gives a lock that is not written yet some time, then takes it over', () => {
+    const dir = tmp()
+    add(dir, 'a')
+    const lock = `${taskFilePath(dir, 'acme/app')}.lock`
+    fs.writeFileSync(lock, '')
+    assert.throws(() => add(dir, 'b', 50), /busy/)
+    age(lock, 15_000)
+    add(dir, 'b')
+    assert.equal(stored(dir).length, 2)
+  })
+
+  it('gives up on a lock it cannot read, with the reason, instead of trying for ever', () => {
+    const dir = tmp()
+    const lock = `${taskFilePath(dir, 'acme/app')}.lock`
+    fs.mkdirSync(lock, { recursive: true })
+    assert.throws(() => add(dir, 'a', 100), (err: Error) => err instanceof TaskRefused && /could not be locked \(EISDIR/.test(err.message))
+  })
+
+  it('tries the last step again when Windows refuses it for a moment', () => {
+    const dir = tmp()
+    const real = nodeFs.renameSync
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform') as PropertyDescriptor
+    let calls = 0
+    nodeFs.renameSync = (from, to) => {
+      calls += 1
+      if (calls === 1) throw Object.assign(new Error('in use'), { code: 'EPERM' })
+      real(from, to)
+    }
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
+    try {
+      add(dir, 'a')
+    } finally {
+      nodeFs.renameSync = real
+      Object.defineProperty(process, 'platform', platform)
+    }
+    assert.equal(calls, 2)
+    assert.deepEqual(stored(dir), [['1', 'a']])
   })
 })

@@ -6,6 +6,8 @@
  */
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { lockHolderText, tryLock, type HeldLock } from './lock-file.ts'
+import { renameWithRetry } from './pr-review.ts'
 
 export const TASK_STATUSES = ['pending', 'in_progress', 'completed', 'deleted'] as const
 export type TaskStatus = (typeof TASK_STATUSES)[number]
@@ -44,6 +46,7 @@ export interface TaskFile {
   nextId: number
   /** The last explanation sent with a whole-list replacement, by work key. */
   explanations: Record<string, string>
+  /** The tasks of one work key stand in the order of its plan. */
   tasks: Task[]
 }
 
@@ -72,7 +75,6 @@ export const MAX_PLAN_STEPS = 100
 
 const MAX_ID_CHARS = 10
 const LOCK_WAIT_MS = 5_000
-const LOCK_STALE_MS = 30_000
 const FILE_MODE = 0o600
 const DIR_MODE = 0o700
 
@@ -127,7 +129,13 @@ const idList = (value: unknown, name: string): string[] => {
   return [...new Set(value.map((id) => idOf(id, name)))]
 }
 
-const openCount = (file: TaskFile): number => file.tasks.filter((t) => t.status !== 'deleted').length
+const isOpen = (task: Task): boolean => task.status === 'pending' || task.status === 'in_progress'
+
+/** Refuses a change that leaves more open tasks than allowed, unless it leaves no more than there were. */
+function checkCapacity(before: TaskFile, after: TaskFile): void {
+  const count = (file: TaskFile): number => file.tasks.filter(isOpen).length
+  if (count(after) > MAX_OPEN_TASKS && count(after) > count(before)) throw new TaskRefused(`this project may have at most ${MAX_OPEN_TASKS} open tasks; complete or delete some first`)
+}
 
 function find(file: TaskFile, id: string): Task {
   const task = file.tasks.find((t) => t.id === id)
@@ -138,6 +146,10 @@ function find(file: TaskFile, id: string): Task {
 // ---------------------------------------------------------------------------
 // Operations: each returns a new file and leaves the one it was given as it was
 // ---------------------------------------------------------------------------
+
+function newTask(number: number, scope: TaskScope, subject: string, createdBy: string, now: number): Task {
+  return { id: String(number), subject, description: '', status: 'pending', blocks: [], blockedBy: [], scope, workKey: workKeyOf(scope), createdBy, createdAt: now, updatedAt: now }
+}
 
 export function createTask(
   file: TaskFile,
@@ -152,32 +164,18 @@ export function createTask(
   const description = text(input.description, 'description', MAX_DESCRIPTION_CHARS, false) ?? ''
   const activeForm = text(input.activeForm, 'activeForm', MAX_ACTIVE_FORM_CHARS, false)
   const metadata = metadataOf(input.metadata)
-  if (openCount(file) >= MAX_OPEN_TASKS) throw new TaskRefused(`this project already has ${MAX_OPEN_TASKS} open tasks; complete or delete some first`)
-  const task: Task = {
-    id: String(file.nextId),
-    subject,
-    description,
-    ...(activeForm === undefined ? {} : { activeForm }),
-    status: 'pending',
-    ...(metadata === undefined ? {} : { metadata }),
-    blocks: [],
-    blockedBy: [],
-    scope,
-    workKey: workKeyOf(scope),
-    createdBy,
-    createdAt: now,
-    updatedAt: now
-  }
-  return { file: { ...file, nextId: file.nextId + 1, tasks: [...file.tasks, task] }, task }
+  const task: Task = { ...newTask(file.nextId, scope, subject, createdBy, now), description, ...(activeForm === undefined ? {} : { activeForm }), ...(metadata === undefined ? {} : { metadata }) }
+  const next = { ...file, nextId: file.nextId + 1, tasks: [...file.tasks, task] }
+  checkCapacity(file, next)
+  return { file: next, task }
 }
 
 export function getTask(file: TaskFile, id: unknown): Task {
   return find(file, idOf(id))
 }
 
-const isOpen = (task: Task): boolean => task.status !== 'completed' && task.status !== 'deleted'
-
 export function listTasks(file: TaskFile, filter: { workKey?: string }): TaskSummary[] {
+  const open = new Set(file.tasks.filter(isOpen).map((t) => t.id))
   return file.tasks
     .filter((t) => t.status !== 'deleted' && (filter.workKey === undefined || t.workKey === filter.workKey))
     .map((t) => ({
@@ -186,7 +184,7 @@ export function listTasks(file: TaskFile, filter: { workKey?: string }): TaskSum
       status: t.status,
       ...(t.owner === undefined ? {} : { owner: t.owner }),
       blockedBy: t.blockedBy,
-      blocked: t.blockedBy.some((id) => file.tasks.some((o) => o.id === id && isOpen(o))),
+      blocked: t.blockedBy.some((id) => open.has(id)),
       workKey: t.workKey
     }))
 }
@@ -206,8 +204,11 @@ function reaches(tasks: readonly Task[], from: string, to: string): boolean {
 /** Adds the edge `blocker` blocks `blocked`, on both tasks. */
 function link(tasks: Task[], blocker: string, blocked: string, now: number): Task[] {
   if (blocker === blocked) throw new TaskRefused(`task ${blocker} cannot block itself`)
-  if (!tasks.some((t) => t.id === blocker)) throw new TaskRefused(`there is no task ${blocker}`)
-  if (!tasks.some((t) => t.id === blocked)) throw new TaskRefused(`there is no task ${blocked}`)
+  for (const id of [blocker, blocked]) {
+    const task = tasks.find((t) => t.id === id)
+    if (!task) throw new TaskRefused(`there is no task ${id}`)
+    if (task.status === 'deleted') throw new TaskRefused(`task ${id} is deleted, so it takes no dependency`)
+  }
   if (reaches(tasks, blocked, blocker)) throw new TaskRefused(`task ${blocker} cannot block task ${blocked}: that would make a loop`)
   return tasks.map((t) => {
     if (t.id === blocker && !t.blocks.includes(blocked)) return { ...t, blocks: [...t.blocks, blocked], updatedAt: now }
@@ -216,8 +217,13 @@ function link(tasks: Task[], blocker: string, blocked: string, now: number): Tas
   })
 }
 
-function withoutTask(tasks: readonly Task[], id: string, now: number): Task[] {
-  return tasks.map((t) => (t.blocks.includes(id) || t.blockedBy.includes(id) ? { ...t, blocks: t.blocks.filter((x) => x !== id), blockedBy: t.blockedBy.filter((x) => x !== id), updatedAt: now } : t))
+/** Marks the task deleted and takes its dependencies away on both sides, so that restoring it later finds none of them half there. */
+function markDeleted(tasks: readonly Task[], id: string, now: number): Task[] {
+  return tasks.map((t) => {
+    if (t.id === id) return { ...t, status: 'deleted', blocks: [], blockedBy: [], updatedAt: now }
+    if (!t.blocks.includes(id) && !t.blockedBy.includes(id)) return t
+    return { ...t, blocks: t.blocks.filter((x) => x !== id), blockedBy: t.blockedBy.filter((x) => x !== id), updatedAt: now }
+  })
 }
 
 export function updateTask(file: TaskFile, input: unknown, now: number): { file: TaskFile; task: Task; updated: string[] } {
@@ -253,14 +259,39 @@ export function updateTask(file: TaskFile, input: unknown, now: number): { file:
   let tasks = file.tasks.map((t) => (t.id === id ? { ...t, ...patch, updatedAt: now } : t))
   for (const blocked of blocks) tasks = link(tasks, id, blocked, now)
   for (const blocker of blockedBy) tasks = link(tasks, blocker, id, now)
-  if (patch.status === 'deleted') tasks = withoutTask(tasks, id, now)
-  return { file: { ...file, tasks }, task: tasks.find((t) => t.id === id) as Task, updated }
+  if (patch.status === 'deleted') tasks = markDeleted(tasks, id, now)
+  const next = { ...file, tasks }
+  checkCapacity(file, next)
+  return { file: next, task: find(next, id), updated }
 }
+
+interface PlanStep {
+  subject: string
+  status: TaskStatus
+  /** What the call gave; a field left out keeps what the task has. */
+  given: Partial<Pick<Task, 'description' | 'activeForm'>>
+}
+
+function planStep(raw: unknown, at: string): PlanStep {
+  if (!isRecord(raw)) throw new TaskRefused(`${at} must be an object`)
+  onlyKeys(raw, ['subject', 'status', 'description', 'activeForm'], at)
+  const status = statusOf(raw.status ?? 'pending', true)
+  if (status === 'deleted') throw new TaskRefused(`${at} cannot be deleted: leave a step out of the plan to delete it`)
+  const description = text(raw.description, `${at} description`, MAX_DESCRIPTION_CHARS, false)
+  const activeForm = text(raw.activeForm, `${at} activeForm`, MAX_ACTIVE_FORM_CHARS, false)
+  return {
+    subject: text(raw.subject, `${at} subject`, MAX_SUBJECT_CHARS, true) as string,
+    status,
+    given: { ...(description === undefined ? {} : { description }), ...(activeForm === undefined ? {} : { activeForm }) }
+  }
+}
+
+const sameSubject = (a: string, b: string): boolean => a.trim().toLowerCase() === b.trim().toLowerCase()
 
 /**
  * Replaces the calling session's whole list (the bulk call of `TodoWrite`, `update_plan` and
- * `update_steps`). A step whose subject is listed already keeps its task; one left out is deleted. Tasks of
- * other sessions are not touched.
+ * `update_steps`). A step whose subject is listed already keeps its task; one left out is deleted. The
+ * tasks are stored in the order of the steps. Tasks of other sessions are not touched.
  */
 export function replacePlan(file: TaskFile, scope: TaskScope, input: unknown, createdBy: string, now: number): { file: TaskFile; tasks: TaskSummary[] } {
   if (!isRecord(input)) throw new TaskRefused('task_plan takes an object')
@@ -268,37 +299,34 @@ export function replacePlan(file: TaskFile, scope: TaskScope, input: unknown, cr
   if (!Array.isArray(input.steps)) throw new TaskRefused('steps must be a list')
   if (input.steps.length > MAX_PLAN_STEPS) throw new TaskRefused(`a plan may have at most ${MAX_PLAN_STEPS} steps`)
   const explanation = text(input.explanation, 'explanation', MAX_EXPLANATION_CHARS, false)
-  const steps = input.steps.map((raw, index) => {
-    if (!isRecord(raw)) throw new TaskRefused(`step ${index + 1} must be an object`)
-    onlyKeys(raw, ['subject', 'status', 'activeForm'], `step ${index + 1}`)
-    return {
-      subject: text(raw.subject, `step ${index + 1} subject`, MAX_SUBJECT_CHARS, true) as string,
-      status: statusOf(raw.status ?? 'pending', true),
-      activeForm: text(raw.activeForm, `step ${index + 1} activeForm`, MAX_ACTIVE_FORM_CHARS, false)
-    }
-  })
+  const steps = input.steps.map((raw, index) => planStep(raw, `step ${index + 1}`))
   const key = workKeyOf(scope)
   const mine = file.tasks.filter((t) => t.workKey === key && t.status !== 'deleted')
   const taken = new Set<string>()
-  let next = file
   const kept = steps.map((step) => {
-    const same = mine.find((t) => !taken.has(t.id) && t.subject.trim().toLowerCase() === step.subject.trim().toLowerCase())
-    if (same) {
-      taken.add(same.id)
-      next = { ...next, tasks: next.tasks.map((t) => (t.id === same.id ? { ...t, status: step.status, ...(step.activeForm === undefined ? {} : { activeForm: step.activeForm }), updatedAt: now } : t)) }
-      return same.id
-    }
-    const made = createTask(next, scope, { subject: step.subject, ...(step.activeForm === undefined ? {} : { activeForm: step.activeForm }) }, createdBy, now)
-    next = { ...made.file, tasks: made.file.tasks.map((t) => (t.id === made.task.id ? { ...t, status: step.status } : t)) }
-    taken.add(made.task.id)
-    return made.task.id
+    const same = mine.find((t) => !taken.has(t.id) && sameSubject(t.subject, step.subject))
+    if (same) taken.add(same.id)
+    return same
   })
-  for (const task of mine) {
-    if (taken.has(task.id)) continue
-    next = { ...next, tasks: withoutTask(next.tasks.map((t) => (t.id === task.id ? { ...t, status: 'deleted' as const, updatedAt: now } : t)), task.id, now) }
+  // What the plan leaves out goes first: only the list as it ends up has to fit.
+  let next = file
+  for (const task of mine) if (!taken.has(task.id)) next = { ...next, tasks: markDeleted(next.tasks, task.id, now) }
+  const planned: Task[] = []
+  for (const [i, step] of steps.entries()) {
+    const change = { ...step.given, status: step.status, updatedAt: now }
+    const same = kept[i]
+    if (same) planned.push({ ...find(next, same.id), ...change })
+    else {
+      const task = { ...newTask(next.nextId, scope, step.subject, createdBy, now), ...change }
+      next = { ...next, nextId: next.nextId + 1 }
+      planned.push(task)
+    }
   }
+  const ids = new Set(planned.map((t) => t.id))
+  next = { ...next, tasks: [...next.tasks.filter((t) => !ids.has(t.id)), ...planned] }
+  checkCapacity(file, next)
   if (explanation !== undefined) next = { ...next, explanations: { ...next.explanations, [key]: explanation } }
-  return { file: next, tasks: listTasks(next, { workKey: key }).filter((t) => kept.includes(t.id)) }
+  return { file: next, tasks: listTasks(next, { workKey: key }) }
 }
 
 // ---------------------------------------------------------------------------
@@ -319,111 +347,90 @@ function isTaskFile(raw: unknown): raw is TaskFile {
   return isRecord(raw) && raw.schema === 1 && typeof raw.project === 'string' && typeof raw.nextId === 'number' && isRecord(raw.explanations) && Array.isArray(raw.tasks)
 }
 
-function setAside(file: string, now: number, why: string): never {
-  const aside = `${file}.corrupt-${now}`
+/** The text of the project's file, or null when there is none. */
+function readText(file: string): string | null {
   try {
-    fs.renameSync(file, aside)
-  } catch {
-    // It stays where it is; the refusal below still says so.
+    return fs.readFileSync(file, 'utf8')
+  } catch (err) {
+    const { code } = err as NodeJS.ErrnoException
+    if (code === 'ENOENT') return null
+    throw new TaskRefused(`the task file for this project could not be read (${code ?? 'unknown error'} for ${file})`)
   }
-  throw new TaskRefused(`the task file for this project could not be read (${why}); it was kept as ${path.basename(aside)} and no task was changed`)
 }
 
-/** The project's file, or an empty list when there is none. A file that cannot be read is moved aside and refused. */
-export function readTaskFile(file: string, project: string, now: number = Date.now()): TaskFile {
-  let raw: string
-  try {
-    raw = fs.readFileSync(file, 'utf8')
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return emptyTaskFile(project)
-    throw new TaskRefused(`the task file for this project could not be read (${(err as NodeJS.ErrnoException).code ?? 'unknown error'})`)
-  }
+/** A damaged file stays where it is, so that every call is refused until the owner has dealt with it: an empty list in its place would use the task numbers again. */
+function parseTaskFile(text: string | null, file: string, project: string): TaskFile {
+  if (text === null) return emptyTaskFile(project)
   let parsed: unknown
   try {
-    parsed = JSON.parse(raw)
+    parsed = JSON.parse(text)
   } catch {
-    return setAside(file, now, 'it is not JSON')
+    // refused below
   }
-  return isTaskFile(parsed) ? parsed : setAside(file, now, 'it has an unknown shape')
+  if (isTaskFile(parsed)) return parsed
+  throw new TaskRefused(`the task file for this project is damaged (${parsed === undefined ? 'it is not JSON' : 'it has an unknown shape'}), and no task was read or changed. Every task call is refused until the owner repairs ${file} or moves it away; without it the list starts again from task 1.`)
 }
+
+/** The project's file, or an empty list when there is none. A file that cannot be read or is damaged is refused. */
+export const readTaskFile = (file: string, project: string): TaskFile => parseTaskFile(readText(file), file, project)
 
 const sleepSync = (ms: number): void => {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
-
-/** Runs `fn` holding the project's lock: a file created exclusively. A lock whose process is gone, or that is older than the stale time, is taken over. */
-function withLock<T>(lockFile: string, fn: () => T): T {
-  const token = `${process.pid}:${Math.random().toString(36).slice(2)}`
-  const started = Date.now()
+/** Runs `fn` holding the project's lock. Waits for a holder that is alive, never longer than `waitMs`. */
+function withLock<T>(lockFile: string, waitMs: number, fn: (lock: HeldLock) => T): T {
+  const deadline = Date.now() + waitMs
+  let lock: HeldLock | null = null
   for (;;) {
+    let problem = ''
     try {
-      fs.writeFileSync(lockFile, token, { flag: 'wx', mode: FILE_MODE })
-      break
+      lock = tryLock(lockFile)
+      if (lock) break
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+      // On Windows a file that is just being removed fails for a moment, so an error too is tried again until the deadline.
+      problem = (err as NodeJS.ErrnoException).code ?? 'unknown error'
     }
-    let holder = ''
-    let age = 0
-    try {
-      holder = fs.readFileSync(lockFile, 'utf8')
-      age = Date.now() - fs.statSync(lockFile).mtimeMs
-    } catch {
-      continue // it was released just now
-    }
-    const pid = Number(holder.split(':')[0])
-    if ((age > LOCK_STALE_MS || !Number.isInteger(pid) || !processAlive(pid)) && fs.existsSync(lockFile)) {
-      try {
-        if (fs.readFileSync(lockFile, 'utf8') === holder) fs.unlinkSync(lockFile)
-      } catch {
-        // another process took it over first
-      }
-      continue
-    }
-    if (Date.now() - started > LOCK_WAIT_MS) throw new TaskRefused('the task file is busy; try again')
+    if (Date.now() >= deadline) throw new TaskRefused(problem ? `the task file could not be locked (${problem} for ${lockFile}); no task was changed` : `the task file is busy; try again (${lockHolderText(lockFile)})`)
     sleepSync(10 + Math.floor(Math.random() * 20))
   }
   try {
-    return fn()
+    return fn(lock)
   } finally {
-    try {
-      if (fs.readFileSync(lockFile, 'utf8') === token) fs.unlinkSync(lockFile)
-    } catch {
-      // already gone
-    }
+    lock.release()
   }
 }
 
 let tmpCounter = 0
 
-function writeAtomic(file: string, value: unknown): void {
+/** Replaces the file in one step, when `mayCommit` still holds right before it. */
+function writeAtomic(file: string, value: unknown, mayCommit: () => boolean): void {
   tmpCounter += 1
   const tmp = `${file}.tmp.${process.pid}.${tmpCounter}`
-  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 1)}\n`, { encoding: 'utf8', mode: FILE_MODE })
-  fs.renameSync(tmp, file)
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(value, null, 1)}\n`, { encoding: 'utf8', mode: FILE_MODE })
+    if (!mayCommit()) throw new TaskRefused('another session changed the tasks at the same time, so this change was not stored; call again')
+    renameWithRetry(tmp, file)
+  } catch (err) {
+    fs.rmSync(tmp, { force: true })
+    throw err
+  }
 }
 
 /**
  * Reads the project's file inside its lock, lets `fn` change it, and writes the result when it is another
  * file than the one read. Every change of a task file goes through here: several sessions write one file.
+ * A writer that lost its lock, or whose file was changed under it, stores nothing and is refused.
  * `fn` must not call out to anything slow.
  */
-export function changeTaskFile<T>(stateDir: string, project: string, fn: (file: TaskFile) => { file: TaskFile; result: T }, now: number = Date.now()): T {
-  const dir = tasksDir(stateDir)
-  fs.mkdirSync(dir, { recursive: true, mode: DIR_MODE })
+export function changeTaskFile<T>(stateDir: string, project: string, fn: (file: TaskFile) => { file: TaskFile; result: T }, waitMs: number = LOCK_WAIT_MS): T {
+  fs.mkdirSync(tasksDir(stateDir), { recursive: true, mode: DIR_MODE })
   const file = taskFilePath(stateDir, project)
-  return withLock(`${file}.lock`, () => {
-    const before = readTaskFile(file, project, now)
+  return withLock(`${file}.lock`, waitMs, (lock) => {
+    const text = readText(file)
+    const before = parseTaskFile(text, file, project)
     const { file: after, result } = fn(before)
-    if (after !== before) writeAtomic(file, after)
+    if (after !== before) writeAtomic(file, after, () => lock.isMine() && readText(file) === text)
     return result
   })
 }

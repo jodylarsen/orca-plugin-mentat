@@ -101,7 +101,7 @@ export const TASK_TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: 'task_plan',
     title: 'Replace your whole task list',
-    description: `${REPLACES}Sends your whole list at once, in order, and replaces the old one: a step whose subject is already listed keeps its task, a step left out is deleted. Only your own session's tasks change. Status is pending, in_progress, completed or done.`,
+    description: `${REPLACES}Sends your whole list at once, in order, and replaces the old one: a step whose subject is already listed keeps its task, a step left out is deleted. Only your own session's tasks change. Put the check of a step in its description; a description or activeForm left out keeps what the task has. Status is pending, in_progress, completed or done.`,
     annotations: writeAgain,
     inputSchema: {
       type: 'object',
@@ -116,7 +116,12 @@ export const TASK_TOOL_DEFINITIONS: readonly ToolDefinition[] = [
             type: 'object',
             additionalProperties: false,
             required: ['subject', 'status'],
-            properties: { subject: { type: 'string', maxLength: 200 }, status: { type: 'string', enum: [...TASK_STATUSES.filter((s) => s !== 'deleted'), 'done'] }, activeForm: { type: 'string', maxLength: 200 } }
+            properties: {
+              subject: { type: 'string', maxLength: 200 },
+              status: { type: 'string', enum: [...TASK_STATUSES.filter((s) => s !== 'deleted'), 'done'] },
+              description: { type: 'string', maxLength: 20000 },
+              activeForm: { type: 'string', maxLength: 200 }
+            }
           }
         }
       }
@@ -135,7 +140,7 @@ export function createTaskTools(io: TaskToolsIo): ToolGroup {
     const scope = await io.scope()
     const key = workKeyOf(scope)
     const now = io.now()
-    const change = <T>(fn: Parameters<typeof changeTaskFile<T>>[2]): T => changeTaskFile(io.stateDir, scope.project, fn, now)
+    const change = <T>(fn: Parameters<typeof changeTaskFile<T>>[2]): T => changeTaskFile(io.stateDir, scope.project, fn)
     switch (name) {
       case 'task_create':
         return change((file) => {
@@ -154,7 +159,7 @@ export function createTaskTools(io: TaskToolsIo): ToolGroup {
         })
       case 'task_get': {
         if (Object.keys(args).some((k) => k !== 'taskId')) throw new TaskRefused('task_get takes only taskId')
-        const file = readTaskFile(taskFilePath(io.stateDir, scope.project), scope.project, now)
+        const file = readTaskFile(taskFilePath(io.stateDir, scope.project), scope.project)
         const task = getTask(file, args.taskId)
         const blocked = listTasks(file, {}).find((t) => t.id === task.id)?.blocked ?? false
         return { task: shown(task, blocked) }
@@ -163,7 +168,7 @@ export function createTaskTools(io: TaskToolsIo): ToolGroup {
         const extra = Object.keys(args).find((k) => k !== 'scope')
         if (extra !== undefined) throw new TaskRefused(`task_list has no argument ${JSON.stringify(extra.slice(0, 60))}; it takes scope`)
         if (args.scope !== undefined && args.scope !== 'mine' && args.scope !== 'project') throw new TaskRefused('scope must be "mine" or "project"')
-        const file = readTaskFile(taskFilePath(io.stateDir, scope.project), scope.project, now)
+        const file = readTaskFile(taskFilePath(io.stateDir, scope.project), scope.project)
         return { tasks: listTasks(file, args.scope === 'project' ? {} : { workKey: key }) }
       }
       default:

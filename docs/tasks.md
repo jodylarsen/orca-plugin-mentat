@@ -43,15 +43,17 @@ Antigravity use and Claude's `TodoWrite` also is: the whole list is sent and rep
 | List tasks (id, subject, status, owner, blockedBy) | `TaskList` | | | `task_list` |
 | Change status, text, `activeForm`, owner, metadata | `TaskUpdate` | | | `task_update` |
 | Delete a task | `TaskUpdate` status `deleted` | | | `task_update` status `deleted` (kept as a hidden record) |
-| Dependencies | `addBlocks`, `addBlockedBy` | | | `task_update` `addBlocks`, `addBlockedBy` (both sides kept in step) |
+| Dependencies | `addBlocks`, `addBlockedBy` | | | `task_update` `addBlocks`, `addBlockedBy` (both sides kept in step; deleting a task removes its dependencies for good, and a deleted task takes none) |
 | Replace the whole list | `TodoWrite` `todos[{content,status,activeForm}]` | `update_plan` `plan[{step,status}]`, `explanation` | `update_steps` `steps[{title,status}]` | `task_plan` (see mapping) |
 | Statuses | `pending`, `in_progress`, `completed`, `deleted` | `pending`, `in_progress`, `completed` | `pending`, `in_progress`, `done` | `pending`, `in_progress`, `completed`, `deleted`; `done` is read as `completed` |
 | Unblock dependents when a task completes | automatic | | | automatic in `task_list` and `task_get` (a blocker is open or not) |
 | Hooks on create and complete (`TaskCreated`, `TaskCompleted`) | yes | | | none; the store is the single place, a hook can be added later |
 | Share a list between sessions (`CLAUDE_CODE_TASK_LIST_ID`) | yes | | | every session in a project shares the project's list; a session's own tasks are those with its work key |
 
-`task_plan` mapping: a step has `subject`, `status` and an optional `activeForm`; `explanation` is stored
-on the list. The agent tools' own names for the subject (`content`, `step`, `title`) are not accepted:
+`task_plan` mapping: a step has `subject`, `status` and an optional `description` (its check) and
+`activeForm`; `explanation` is stored on the list. A description or `activeForm` left out keeps what the
+task has. The tasks are stored in the order of the steps, and lists show that order; a step keeps its
+number when it moves. The agent tools' own names for the subject (`content`, `step`, `title`) are not accepted:
 the tools they belonged to are switched off, and a name the model has to guess is refused with the list
 of what the tool takes. A plan call only touches the calling session's own tasks (its work
 key, below), never another session's. Tasks the plan no longer lists are marked `deleted`, as the old
@@ -92,11 +94,19 @@ case the register alone could not detect.
   plugin's folder, so `ORCA_WORKTREE_ID` names the session's worktree first.
 - The store (`src/task-store.ts`) is plain Node (`node:` imports only, `.ts` suffixes), like the
   `pr-review*` files, because Node runs it without Orca's loader.
-- Writes take a lock file created exclusively (the same method as `src/briefing-agent.ts`), read the
-  file again inside the lock, change it and write it by temporary file and rename. Processes of several
-  sessions write the same project's file, so every change is a read-modify-write inside the lock.
-- A file that cannot be read is moved aside and never silently replaced by an empty list. The tool
-  answers with the problem; the leader's digest names the file.
+- Writes take a lock file created exclusively (`src/lock-file.ts`), read the file inside the lock,
+  change it and write it by temporary file and rename. Processes of several sessions write the same
+  project's file, so every change is a read-modify-write inside the lock. A lock is taken over only when
+  its process has ended or the machine was started since, never for its age: a suspended writer goes on
+  where it stopped. Right before the rename a writer checks that the lock is still its own and the file is
+  the one it read; if not, it stores nothing and says to call again. A call waits at most 5 seconds and
+  then names the process and the lock file. When that process id now belongs to another program, the owner
+  removes the lock file.
+- A project may have 500 open tasks (`pending` or `in_progress`). Completed and deleted ones do not count.
+- A file that cannot be read or is damaged is never replaced by an empty list. It stays where it is, and
+  **every task call of that project is refused**, with the path in the refusal, until the owner acts:
+  repair the JSON, or restore the file from a backup. Moving the file away also ends the refusals, but the
+  list then starts again from task 1, so numbers used before come back.
 - The leader's digest is code: `src/task-join.ts` (pure) takes the project's tasks and the driver's
   records and returns the rows by state. No model reads the files.
 

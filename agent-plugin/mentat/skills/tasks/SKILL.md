@@ -10,7 +10,7 @@ If the five tools are not listed, you are not in an Orca session: use your agent
 | You want to | Call |
 | --- | --- |
 | Add one step | `task_create` with `subject` (short, imperative) and, if useful, `description` and `activeForm` ("Fixing the login bug") |
-| Send or revise the whole list at once (what `update_plan`, `update_steps` and `TodoWrite` do) | `task_plan` with `steps` in order, each `{subject, status}`, and an optional `explanation` |
+| Send or revise the whole list at once (what `update_plan`, `update_steps` and `TodoWrite` do) | `task_plan` with `steps` in order, each `{subject, status}` with an optional `description` (the step's check) and `activeForm`, and an optional `explanation` |
 | Start, finish or change a step | `task_update` with `taskId` and the fields that change; status is `pending`, `in_progress`, `completed` or `deleted` |
 | Say one step waits for another | `task_update` with `addBlockedBy` (or `addBlocks`) |
 | Read one step, with what it blocks | `task_get` |

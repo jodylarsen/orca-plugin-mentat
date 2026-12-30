@@ -163,7 +163,7 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
     const changes = await changesOf(work)
     if (changes.length === 0) throw new TaskRefused(`HEAD changes nothing that ${work.base} lacks: commit the work first`)
     const now = io.now()
-    const tasks = listTasks(readTaskFile(taskFilePath(io.stateDir, scope.project), scope.project, now), { workKey: workKeyOf(scope) })
+    const tasks = listTasks(readTaskFile(taskFilePath(io.stateDir, scope.project), scope.project), { workKey: workKeyOf(scope) })
     const review = await reviewOf(work)
     const body = renderPrBody(check.input, { ...work, changes, tasks: tasks.map(({ subject, status }) => ({ subject: publicText(subject), status })), review })
     refuseSecrets(body, 'The body', io.knownSecrets())
