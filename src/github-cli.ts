@@ -8,7 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { hardenedGitEnv, killTree } from './pr-review-git.ts'
-import { hostOf, originUrl, repositoryIdOf, ownerRepoOf, type GitRunner } from './pr-review-work-git.ts'
+import { hostOf, originUrl, ownerRepoOf, repositoryIdOf, type GitRunner } from './pr-review-work-git.ts'
 import { secretReason } from './pr-review-result.ts'
 import { publicText } from './public-text.ts'
 import { TaskRefused } from './task-store.ts'
@@ -176,20 +176,25 @@ export function httpStatus(o: GhOutcome): number | null {
   return found ? Number(found[1]) : null
 }
 
-/** What GitHub says when it limits how fast calls are made, which it also answers with 403. */
+/** What a forge says when it limits how fast calls are made, which GitHub also answers with 403. */
 const RATE_LIMIT_RE = /rate.?limit|abuse|retry.?after|too quickly/i
 
+export type FailureKind = 'rate-limit' | 'transient' | 'permanent'
+
 /**
- * What a failed `gh api` call means for making it again: GitHub is limiting calls, so nothing more is to be
- * sent for now; it may work later (no answer, a server error); or GitHub has refused it and will do so again.
+ * What a call to a forge that was of no use means for making it again: the forge is limiting calls, so
+ * nothing more is to be sent for now; it may work later (no answer, a server error); or the forge has
+ * refused it and will do so again. `text` is what it said, `isAnswered` whether the call itself succeeded.
  */
-export function ghFailure(o: GhOutcome): 'rate-limit' | 'transient' | 'permanent' {
-  const status = httpStatus(o)
-  if (status === 429 || ((status === 403 || status === null) && RATE_LIMIT_RE.test(`${o.stderr}\n${o.stdout}`))) return 'rate-limit'
-  // A call that succeeded and printed something unusable will print it again.
-  if (status === null) return o.code === 0 ? 'permanent' : 'transient'
-  return status === 408 || status >= 500 ? 'transient' : 'permanent'
+export function failureKind(status: number | null, text: string, isAnswered: boolean): FailureKind {
+  if (status === 429 || ((status === 403 || status === null) && RATE_LIMIT_RE.test(text))) return 'rate-limit'
+  // A call that succeeded and gave something unusable will give it again.
+  if (isAnswered) return 'permanent'
+  return status === null || status === 408 || status >= 500 ? 'transient' : 'permanent'
 }
+
+/** `failureKind` of a `gh api` call. */
+export const ghFailure = (o: GhOutcome): FailureKind => failureKind(httpStatus(o), `${o.stderr}\n${o.stdout}`, o.code === 0)
 
 /** The JSON a successful call printed, or undefined. */
 export function ghJson(o: GhOutcome): unknown {

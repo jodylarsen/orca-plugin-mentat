@@ -27,9 +27,10 @@ Write the prose of the PR body yourself and open the pull request; do not ask an
 
 After every new commit the body is out of date: review again, call `pr_body` again, and give an open pull request the new text from `body_file`.
 
-A refusal says what is missing. Do that and call again; do not open the pull request another way to get round it. Two cases are different:
+A refusal says what is missing. Do that and call again; do not open the pull request another way to get round it. Three cases are different:
 
-- **The repository is not on github.com.** `pr_open` refuses. `pr_body` works all the same: open the pull request as this session's instructions say for that forge, with the text in `body_file`.
+- **The repository is on a forge the tool does not know.** `pr_open` works with github.com, and with a Forgejo forge when the owner has put its API address into Mentat's setting `prReviewForgeApiUrl` and a token file into `prReviewTokenFile`. For any other `origin` it refuses and names the setting. `pr_body` works all the same: open the pull request as this session's instructions say for that forge, with the text in `body_file`.
+- **The account or the number of open pull requests is refused** (the settings `prOpenForgeUser` and `prOpenMaxOpenPrs`, for Forgejo only). These are the owner's limits: do not open the pull request with another account or by another route. Finish, merge or close open ones where that is yours to do, or push the branch and report the refusal.
 - **The tools are not listed** (you are not in an Orca session). Write the body yourself from the template at the end.
 
 ## Sections

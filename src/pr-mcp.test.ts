@@ -85,7 +85,7 @@ function setup(options: { origin?: string; foreign?: string; intercept?: (args: 
     return failed(`unexpected ${args.join(' ')}`)
   }
   const scope = async () => ({ host: 'local', project: 'acme/app', worktreePath: root, branch: 'feat/x' })
-  const tools = createPrTools({ stateDir, scope, now: () => clock.now, git: runGit, gh, knownSecrets: () => ['forge-secret-1'], outwardProblem: async () => options.foreign ?? null })
+  const tools = createPrTools({ stateDir, scope, now: () => clock.now, git: runGit, gh, forge: { settings: () => ({ apiUrl: '', tokenFile: '', prOpen: { forgeUser: '', maxOpenPrs: 0, problems: [] } }) }, knownSecrets: () => ['forge-secret-1'], outwardProblem: async () => options.foreign ?? null })
   const tasks = createTaskTools({ stateDir, scope, now: () => 5_000, agent: () => 'claude' })
   let runs = 0
   /** Leaves the verdict file of a review of this branch, as the review tool does, and returns its folder. */
@@ -676,11 +676,11 @@ describe('pr_open', () => {
     assert.equal(s.calls.length, 0)
   })
 
-  it('refuses a forge other than github.com', async () => {
+  it('refuses a forge other than github.com while none is set', async () => {
     const s = setup({ origin: 'https://forge.example/Acme/app.git' })
     s.reviewed('clean', { repository: 'forge.example/acme/app' })
     await s.build()
-    await assert.rejects(s.open(), /pr_open supports repositories on github\.com only, and origin is on forge\.example/)
+    await assert.rejects(s.open(), /origin is on forge\.example, and that setting is empty or not valid\. Nothing was sent: the owner sets it/)
     assert.equal(s.calls.length, 0)
   })
 

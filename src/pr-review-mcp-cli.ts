@@ -11,6 +11,7 @@
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { forgeSettingsOf } from './forge-origin.ts'
 import { createGhRunner } from './github-cli.ts'
 import { createPrTools } from './pr-mcp.ts'
 import { runGit } from './pr-review-git.ts'
@@ -39,7 +40,7 @@ const place = { env: process.env, cwd: process.cwd(), pluginFolders: pluginCopyF
 const scope = () => scopeFor(sessionDir(place), inspectRepo)
 const knownSecrets = () => forgeTokenOf(configPath)
 // These tools are offered only inside an Orca session (docs/tasks.md); elsewhere they are not listed.
-const shared = { stateDir: path.dirname(configPath), scope, now: Date.now, git: runGit, gh: createGhRunner(), knownSecrets, outwardProblem: () => outwardProblem(place, inspectRepo) }
+const shared = { stateDir: path.dirname(configPath), scope, now: Date.now, git: runGit, gh: createGhRunner(), forge: { settings: () => forgeSettingsOf(configPath) }, knownSecrets, outwardProblem: () => outwardProblem(place, inspectRepo) }
 const groups = inOrca(process.env)
   ? [createTaskTools({ stateDir: shared.stateDir, scope, now: Date.now, agent: agentName }), createTicketTools(shared), createPrTools(shared)]
   : []
