@@ -1281,10 +1281,91 @@ describe('allow rule, delta review 1: an intent that could not be taken back', (
     f.fail.replace = ''
     f.set(CODEX_FILE, CODEX_INSTALLED + CODEX_RULE)
     const stale: HeadlessReview = { allowed: false, detail: '', wrote: [{ file: CODEX_FILE, pending: true }] }
-    assert.equal(settleAllowRule('codex', io, stale), stale)
+    assert.deepEqual(settleAllowRule('codex', io, stale).wrote, unsure)
     assert.deepEqual(ensureAllowRule('codex', io, PRESENT, stale).wrote, unsure)
     assert.deepEqual(removeAllowRule('codex', io, stale).wrote, unsure)
     assert.equal(f.text(CODEX_FILE), CODEX_INSTALLED + CODEX_RULE)
     assert.equal(f.writes.length, 0)
+  })
+})
+
+describe('allow rule, delta review 2', () => {
+  const PLAIN: HeadlessReview = { allowed: false, detail: '', wrote: [{ file: CODEX_FILE, pending: true }] }
+  const UNSURE = [{ file: CODEX_FILE, pending: true, unsure: true }]
+  /** A worker whose write failed and whose take-back of the intent could not be stored. */
+  const afterFailedTakeBack = (): { f: ReturnType<typeof fakeFiles>; io: AllowRuleIo } => {
+    const f = fakeFiles({ [CODEX_FILE]: CODEX_INSTALLED })
+    const io = ioOf(f.view)
+    f.fail.replace = 'EACCES: permission denied'
+    let notes = 0
+    ensureAllowRule('codex', io, PRESENT, undefined, {
+      note: () => {
+        if (++notes === 2) throw new Error('ENOSPC')
+      }
+    })
+    f.fail.replace = ''
+    return { f, io }
+  }
+
+  it('a settle hands the unsure entry back to be stored, once, when the stored intent was not taken back', () => {
+    const { f, io } = afterFailedTakeBack()
+    f.set(CODEX_FILE, CODEX_INSTALLED + CODEX_RULE)
+    const settled = settleAllowRule('codex', io, PLAIN)
+    assert.deepEqual(settled, { allowed: false, detail: '', wrote: UNSURE })
+    // Stored so, it is the same after a restart, and is handed back as it is.
+    const restarted = ioOf(f.view)
+    assert.equal(settleAllowRule('codex', restarted, settled), settled)
+    assert.deepEqual(removeAllowRule('codex', restarted, settled).wrote, UNSURE)
+    assert.equal(f.text(CODEX_FILE), CODEX_INSTALLED + CODEX_RULE)
+  })
+
+  it('a later write that goes in is Mentat\'s again, also when its confirming note fails', () => {
+    for (const keptFile of [false, true]) {
+      const { f, io } = afterFailedTakeBack()
+      if (keptFile) {
+        const replace = f.view.replace
+        f.view.replace = (file, data, how) => {
+          replace(file, data, how)
+          throw new SettingsReplaceError('the look failed', '/home/u/.codex/.config.toml.mentat-x.bak')
+        }
+      }
+      let notes = 0
+      const retried = ensureAllowRule('codex', io, PRESENT, PLAIN, {
+        note: () => {
+          if (++notes === 2) throw new Error('ENOSPC')
+        }
+      })
+      assert.equal(retried.allowed, true)
+      assert.equal(f.text(CODEX_FILE), CODEX_INSTALLED + CODEX_RULE)
+      // What is stored is the new plain intent: the rule is there, and it is Mentat's.
+      assert.deepEqual(ensureAllowRule('codex', io, PRESENT, PLAIN).wrote, MINE.wrote, `kept file: ${keptFile}`)
+    }
+  })
+
+  it('a cleanup that fails never hides the error of the replace', { skip: process.platform === 'win32' }, () => {
+    const noRemove = makeSettingsFiles({
+      ...fs,
+      rmSync: (() => {
+        throw new Error('EIO: i/o error, unlink')
+      }) as typeof fs.rmSync
+    })
+    // After the rename: the kept file is still named.
+    const dir = tempDir()
+    const file = path.join(dir, 'settings.json')
+    fs.writeFileSync(file, AGY_SETTINGS)
+    let error: unknown
+    try {
+      noRemove.replace(file, Buffer.from('{}\n'), { mode: 0o600, was: Buffer.from(AGY_SETTINGS) })
+    } catch (err: unknown) {
+      error = err
+    }
+    assert.ok(error instanceof SettingsReplaceError, String(error))
+    assert.equal(fs.readFileSync(error.kept, 'utf8'), AGY_SETTINGS)
+    assert.equal(fs.readFileSync(file, 'utf8'), '{}\n')
+    // Before the rename: the reason the file was not replaced is the one told.
+    const other = path.join(tempDir(), 'settings.json')
+    fs.writeFileSync(other, AGY_SETTINGS)
+    assert.throws(() => noRemove.replace(other, Buffer.from('{}\n'), { mode: 0o600, was: Buffer.from('{ "another": 1 }\n') }), /changed while Mentat was writing it/)
+    assert.equal(fs.readFileSync(other, 'utf8'), AGY_SETTINGS)
   })
 })

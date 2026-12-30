@@ -1676,6 +1676,33 @@ describe('agent plugins, review round 2: Mentat does not lose track of the rule 
     assert.equal(readText(agyFile(w)), byHand)
   })
 
+  it('an intent neither taken back nor stored as unsure is stored so by the next settle of the same worker, and holds through a restart', async () => {
+    const w = ruleWorld()
+    const realWrite = w.setup.io.fs.write
+    w.setup.io.fs = { ...w.setup.io.fs }
+    w.setup.io.allowRule!.files.replace = () => {
+      // The settings write fails, and from here no write of Mentat's record goes through: not the take-back, not the last one.
+      w.setup.io.fs.write = () => {
+        throw new Error('ENOSPC: no space left on device')
+      }
+      throw new Error('EACCES: permission denied')
+    }
+    await installAgentPlugin(w.setup, 'antigravity')
+    assert.deepEqual(stored(w).antigravity?.headless?.wrote, [{ file: agyFile(w), made: AGY_MADE, pending: true }])
+    // Writes work again, and the owner adds the rule by hand.
+    w.setup.io.fs.write = realWrite
+    w.setup.io.allowRule!.files.replace = nodeSettingsFiles.replace
+    const byHand = `{\n  "model": "Gemini (Medium)",\n  "permissions": {\n    "allow": [\n      "${ANTIGRAVITY_RULE}"\n    ]\n  }\n}\n`
+    write(agyFile(w), byHand)
+    await syncAgentPlugins(w.setup, { autoInstall: false })
+    assert.deepEqual(stored(w).antigravity?.headless?.wrote, [{ file: agyFile(w), made: AGY_MADE, pending: true, unsure: true }])
+    // A new worker knows only what is stored.
+    w.setup.io.allowRule = { files: { ...nodeSettingsFiles }, place: { env: {}, home: w.home } }
+    await syncAgentPlugins(w.setup, { autoInstall: true })
+    await removeAgentPlugin(w.setup, 'antigravity')
+    assert.equal(readText(agyFile(w)), byHand)
+  })
+
   it('the row names a file kept beside the settings so that it can be found', async () => {
     const w = ruleWorld()
     const kept = path.join(path.dirname(agyFile(w)), '.settings.json.mentat-0b1c2d3e-0000-4000-8000-123456789abc.bak')

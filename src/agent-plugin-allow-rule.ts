@@ -366,6 +366,7 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: Too
     } catch (err: unknown) {
       if (err instanceof SettingsReplaceError) {
         // The rule is in the file, by Mentat's write.
+        io.stale?.delete(opened.file)
         const wrote = [...kept, entry]
         try {
           ledger?.note(wrote, true)
@@ -389,6 +390,7 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: Too
       if (!unseen) return cannot(id, why, kept)
       return { allowed: 'unknown', detail: `Mentat cannot tell whether headless ${LABEL[id]} sessions may start a review: ${why}, and Mentat could not see afterwards that ${opened.file} is without the rule.`, wrote: after }
     }
+    io.stale?.delete(opened.file)
     const wrote = [...kept, entry]
     try {
       ledger?.note(wrote, true)
@@ -472,7 +474,9 @@ export function settleAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev: Headl
     const { mine, rest } = split(prev.wrote ?? [], opened.file, io.stale)
     if (!mine?.pending) return prev
     const state = readRule(id, opened.text).state
-    if ((state !== 'present' || mine.unsure) && state !== 'absent') return prev
+    // Unsure by this worker's memory only: handed back so that it is stored.
+    if (state === 'present' && mine.unsure) return prev.wrote?.includes(mine) ? prev : { ...prev, wrote: [...rest, mine] }
+    if (state !== 'present' && state !== 'absent') return prev
     const { wrote: _wrote, ...others } = prev
     return { ...others, ...withWrote(state === 'present' ? [...rest, confirmed(mine)] : rest) }
   } catch {
@@ -570,6 +574,13 @@ const NO_FOLLOW = fs.constants.O_NOFOLLOW ?? 0
 /** The file calls the real view makes; a test hands in ones that fail. */
 export type SettingsFsApi = Pick<typeof fs, 'lstatSync' | 'openSync' | 'readFileSync' | 'closeSync' | 'writeSync' | 'fchmodSync' | 'fstatSync' | 'rmSync' | 'linkSync'>
 
+const ignoring = (cleanup: () => void): void => {
+  try {
+    cleanup()
+  } catch {
+    // The error that led here is the one to tell.
+  }
+}
 const sameFile = (a: fs.Stats, b: fs.Stats): boolean => a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs
 
 export function makeSettingsFiles(api: SettingsFsApi = fs): SettingsFiles {
@@ -607,6 +618,7 @@ export function makeSettingsFiles(api: SettingsFsApi = fs): SettingsFiles {
       // Created exclusively: a file or link that is there under the name is an error, and is not this attempt's to remove.
       const fd = api.openSync(tmp, 'wx', how.mode)
       let linked = false
+      let renamed = false
       try {
         try {
           // The umask may have taken bits off: the file has the settings' own mode before it holds a byte of them.
@@ -631,6 +643,7 @@ export function makeSettingsFiles(api: SettingsFsApi = fs): SettingsFiles {
         const last = api.lstatSync(file, { throwIfNoEntry: false })
         if (!last || !sameFile(first, last) || (linked && api.lstatSync(backup).ino !== first.ino)) throw changed()
         renameWithRetry(tmp, file)
+        renamed = true
         if (linked) {
           // From here the second name may be the only copy of another program's save: it goes only once what was replaced is known to be what was read.
           linked = false
@@ -656,10 +669,11 @@ export function makeSettingsFiles(api: SettingsFsApi = fs): SettingsFiles {
           }
         }
       } catch (err: unknown) {
-        api.rmSync(tmp, { force: true })
+        // After the rename there is no temporary file. A cleanup that fails never stands in for the error itself.
+        if (!renamed) ignoring(() => api.rmSync(tmp, { force: true }))
         throw err
       } finally {
-        if (linked) api.rmSync(backup, { force: true })
+        if (linked) ignoring(() => api.rmSync(backup, { force: true }))
       }
     }
   }
