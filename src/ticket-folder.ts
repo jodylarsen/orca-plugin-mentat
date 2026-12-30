@@ -14,7 +14,8 @@ export const SLUG_PATTERN = '^[a-z0-9][a-z0-9-]{0,59}$'
 export const RECORD_FILE = 'published.json'
 const ISSUES_FOLDER = 'issues'
 const LOCK_FILE = 'publish.lock'
-const MAX_RECORD_BYTES = 1024 * 1024
+/** The most a record may have: what `readRecord` refuses to read, `writeRecord` refuses to write. */
+export const MAX_RECORD_BYTES = 1024 * 1024
 
 const statOf = (file: string): fs.Stats | null => fs.lstatSync(file, { throwIfNoEntry: false }) ?? null
 
@@ -61,11 +62,15 @@ export function readRecord(folder: string): unknown {
 export const recordProblem = (folder: string): string =>
   `${path.join(folder, RECORD_FILE)} says which tickets are published already, and it cannot be read. Nothing was published, because a second issue could be made of each. Look at the repository's issues and restore the file.`
 
+/** Replaces the record. One that `readRecord` would refuse for its size is refused here, before anything is written: the one that is there stays. */
 export function writeRecord(folder: string, record: unknown): void {
   const file = path.join(folder, RECORD_FILE)
+  const text = `${JSON.stringify(record, null, 2)}\n`
+  const bytes = Buffer.byteLength(text)
+  if (bytes > MAX_RECORD_BYTES) throw new TaskRefused(`${file} would be larger than it may be (${bytes} bytes, and at most ${MAX_RECORD_BYTES} are read), so it was not written and stays as it was. Publish the tickets in smaller breakdowns, each under a slug of its own.`)
   const tmp = `${file}.${process.pid}.tmp`
   fs.rmSync(tmp, { force: true })
-  fs.writeFileSync(tmp, `${JSON.stringify(record, null, 2)}\n`, { flag: 'wx' })
+  fs.writeFileSync(tmp, text, { flag: 'wx' })
   renameWithRetry(tmp, file)
 }
 

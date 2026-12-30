@@ -16,7 +16,8 @@ repository**; see the last section.
 | `pr_body` | Builds the body of a pull request for the checked-out commit from the agent's prose and facts read by code, and keeps it in the state folder. | Nothing |
 | `pr_open` | Opens a pull request on github.com with the body `pr_body` built last for this commit. | `gh` |
 
-None of them commits, pushes, merges, closes or edits anything that exists. All work in the session's own
+None of them commits, pushes, merges, closes or edits anything that exists; the one exception is the blocked-by edges
+`tickets_publish` sets between issues it made. All work in the session's own
 work tree as the server finds it (`sessionDir`, [tasks.md](tasks.md)): an agent that works in another work tree than
 its session's cannot use them there. `tickets_publish` to GitHub and `pr_open` refuse when the session works in one
 repository and its Orca terminal belongs to a worktree of another.
@@ -35,20 +36,24 @@ criterion, control characters and sizes over the limits. The order is blockers f
   1. Everything that can be refused is refused before the first issue: the graph, a secret in any ticket, the size,
      a repository that takes no issues, is archived or has another name now.
   2. Each issue is made with `gh issue create`, the body in a private temporary file. "Blocked by" names the
-     numbers of issues that exist by then. The body ends with an invisible marker of this breakdown and ticket.
+     numbers of issues that exist by then. The body ends with an invisible marker of this breakdown, ticket and text (`ticketMarker`).
   3. `.scratch/<slug>/published.json` gets the entry `unknown` before the call and `created` with the number after
      it. When a call ends without a usable answer, the newest 100 issues are searched for the marker. Not found
      proves nothing, so the entry stays `unknown`, the tool stops and says so, and never repeats the call.
      When the call that should have made an issue failed, the refusal gives its reason.
   4. GitHub's own blocked-by edges are set through `gh api`. Where the list of a ticket's edges answers 404 or 410, the
      repository has no such feature and the section in the body stands alone. The section is always written, so a failed
-     edge loses nothing. A ticket whose edges fail holds up no other. What a failure means is one function (`ghFailure`):
+     edge loses nothing. What became of **each edge** is recorded by itself (`done`, `failed` or `pending`), before the next call
+     to GitHub, so an edge that fails holds up no other and one that was refused for good is never tried again. What a failure means is one function (`ghFailure`):
      - *May work later* (no answer, 408, a server error): the edge stays in `pending_edges` with the reason, and the
        answer is `incomplete`.
      - *Rate limit* (429, or a 403 whose message says so): the same, and nothing more is sent in this call.
      - *Refused* (every other 4xx, such as 422 or a plain 403): the edge is recorded as failed with the reason and not
        tried again. When only such edges are left the answer is `published_with_problems` with `failed_edges`, which is
        an end: calling again changes nothing.
+     **Before an existing issue is changed or named as a blocker in an edge, it is read back.** It must be an issue of this repository whose text
+     holds the marker of this breakdown, this ticket and this text. If not, the record is refused with the file, the
+     ticket and the number, and nothing more is sent. The edges are the only change this tool makes to an existing issue.
   5. A call takes at most 45 seconds. The time left is checked before every call to GitHub and is the limit of that
      call, and no issue is started with less than 15 seconds left. Then it answers `incomplete`, with the
      edges still to be set in `pending_edges`; the next call with the same arguments goes on.
@@ -56,6 +61,17 @@ criterion, control characters and sizes over the limits. The order is blockers f
      however long it takes; the claim of a process that has ended is cleared away ([tasks.md](tasks.md)). A publisher whose lock was removed
      stops before its next step. When the process id in the lock belongs to another program by now, the owner removes
      the file, which the refusal names.
+
+  **The record is not trusted.** It lies in the work tree, where an agent can write anything into it, and no second copy is
+  kept elsewhere: with the check of the marker, a number that was changed there cannot make this tool change another issue.
+  What such a change can still do: the answer shows the wrong issue, or an edge that is wrongly recorded as settled is never set, and when more
+  tickets of the breakdown are published later, the "Blocked by" section of a new issue names the number the record gives for its blocker.
+  Whoever can edit issues of the repository can copy a marker, which is not guarded against.
+
+  The record names its repository, and every address in it must be of that repository and its number. Why an edge is not set is kept
+  in at most 160 characters, each reason once and at most 20 different ones, after which one common text stands for the
+  rest. A record larger than 1 MiB is neither read nor written (`MAX_RECORD_BYTES`): a write that would exceed it is refused and
+  the file stays as it was. The largest breakdown the graph allows stays below it.
 
   A record that is there and cannot be read or has another shape (a file that holds `null`
   too), that names another repository, or a ticket whose text changed is refused. So is one that has a ticket and not all that block it: a ticket is published

@@ -39,8 +39,10 @@ export function localTickets(tickets: readonly Ticket[], parent?: string): Ticke
   })
 }
 
-/** An invisible line that tells one publishing of one ticket from every other issue of the repository. */
-export const ticketMarker = (run: string, key: string): string => `<!-- mentat-ticket ${run} ${key} -->`
+const MARKER_HASH_CHARS = 16
+export const ticketMarkerStart = (run: string, key: string): string => `<!-- mentat-ticket ${run} ${key} `
+/** An invisible line that tells one publishing of one ticket with one text (`hash`) from every other issue of the repository. */
+export const ticketMarker = (run: string, key: string, hash: string): string => `${ticketMarkerStart(run, key)}${hash.slice(0, MARKER_HASH_CHARS)} -->`
 
 export function issueBody(ticket: Ticket, blockers: readonly number[], marker: string, parent?: string): string {
   const sections = [

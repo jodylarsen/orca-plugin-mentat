@@ -11,7 +11,8 @@ import { publicText, refuseSecrets } from './public-text.ts'
 import { TaskRefused } from './task-store.ts'
 import { RECORD_FILE, readRecord, recordProblem, writeRecord } from './ticket-folder.ts'
 import type { Breakdown, Ticket } from './ticket-graph.ts'
-import { issueBody, ticketMarker } from './ticket-text.ts'
+import { RECORD_SCHEMA, edgesIn, isIssueNumber, issueOf, keptReason, recordFrom, storedRecord, type CreatedTicket, type EdgeOutcome, type PublishRecord, type RecordTicket } from './ticket-record.ts'
+import { issueBody, ticketMarker, ticketMarkerStart } from './ticket-text.ts'
 
 /** GitHub's own limit for the body of an issue. */
 const MAX_BODY_CHARS = 65_000
@@ -21,32 +22,6 @@ export const PUBLISH_BUDGET_MS = 45_000
 const MIN_CREATE_MS = 15_000
 const MIN_CALL_MS = 1_000
 const LOOKUP_LIMIT = 100
-const RECORD_SCHEMA = 1
-
-/**
- * `native`: GitHub's own blocked-by edges are set. `section`: this repository has none, the body's section stands
- * alone. `pending`: not settled yet. `failed`: GitHub refused one or more for good, and `problems` says why.
- */
-type Edges = 'native' | 'section' | 'pending' | 'failed'
-const EDGES: readonly unknown[] = ['native', 'section', 'pending', 'failed'] satisfies Edges[]
-
-/** Why the edge from one blocker is not set. */
-interface EdgeProblem {
-  blockedBy: string
-  reason: string
-}
-type EdgeState = { edges: Edges; problems?: EdgeProblem[] }
-
-type RecordTicket = { key: string; hash: string; blockedBy: readonly string[] } & ({ state: 'unknown' } | ({ state: 'created'; number: number; url: string } & EdgeState))
-type CreatedTicket = Extract<RecordTicket, { state: 'created' }>
-
-interface PublishRecord {
-  schema: typeof RECORD_SCHEMA
-  repo: string
-  /** Part of every marker of this breakdown. */
-  run: string
-  tickets: RecordTicket[]
-}
 
 export interface GithubPublishIo {
   /** Runs `gh` for at most `timeoutMs`. */
@@ -88,25 +63,6 @@ export interface GithubPublishResult {
 class OutOfTime extends Error {}
 
 const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x)
-const isIssueNumber = (x: unknown): x is number => Number.isInteger(x) && (x as number) > 0
-
-const isKeyList = (x: unknown): boolean => Array.isArray(x) && x.every((key) => typeof key === 'string')
-const isEdgeProblem = (x: unknown): boolean => isRecord(x) && typeof x.blockedBy === 'string' && typeof x.reason === 'string'
-
-function isRecordTicket(x: unknown): x is RecordTicket {
-  if (!isRecord(x) || typeof x.key !== 'string' || typeof x.hash !== 'string' || !isKeyList(x.blockedBy)) return false
-  if (x.state === 'unknown') return true
-  const hasProblems = Array.isArray(x.problems) && x.problems.length > 0 && x.problems.every(isEdgeProblem)
-  return x.state === 'created' && isIssueNumber(x.number) && typeof x.url === 'string' && EDGES.includes(x.edges) && (x.problems === undefined ? x.edges !== 'failed' : hasProblems)
-}
-
-function recordOf(raw: unknown, folder: string): PublishRecord {
-  if (isRecord(raw) && raw.schema === RECORD_SCHEMA && typeof raw.repo === 'string' && typeof raw.run === 'string' && /^[0-9a-f]{16}$/.test(raw.run) && Array.isArray(raw.tickets) && raw.tickets.every(isRecordTicket)) {
-    const numbers = raw.tickets.flatMap((t) => (t.state === 'created' ? [t.number] : []))
-    if (new Set(raw.tickets.map((t) => t.key)).size === raw.tickets.length && new Set(numbers).size === numbers.length) return raw as unknown as PublishRecord
-  }
-  throw new TaskRefused(recordProblem(folder))
-}
 
 const cleaned = (breakdown: Breakdown): Breakdown => ({
   tickets: breakdown.tickets.map((t) => ({ ...t, title: publicText(t.title), whatToBuild: publicText(t.whatToBuild), acceptance: t.acceptance.map((c) => publicText(c)) })),
@@ -115,12 +71,10 @@ const cleaned = (breakdown: Breakdown): Breakdown => ({
 
 const hashOf = (ticket: Ticket, parent?: string): string => sha256Hex(JSON.stringify([ticket.title, ticket.whatToBuild, ticket.acceptance, ticket.blockedBy, parent ?? null]))
 
-/** The issue a URL printed or listed by gh names, when it is one of `repo`. */
-function issueOf(text: string, repo: string): { number: number; url: string } | null {
-  for (const [url, owner, name, number] of text.matchAll(/https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/(\d+)/g)) {
-    if (`${owner}/${name}`.toLowerCase() === repo.toLowerCase()) return { number: Number(number), url }
-  }
-  return null
+function recordOf(raw: unknown, folder: string): PublishRecord {
+  const record = recordFrom(raw)
+  if (!record) throw new TaskRefused(recordProblem(folder))
+  return record
 }
 
 export async function publishToGithub(io: GithubPublishIo, folder: string, repo: string, given: Breakdown): Promise<GithubPublishResult> {
@@ -149,13 +103,14 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
     checkLock()
     return io.gh(args, left)
   }
-  const save = (next: RecordTicket[]): void => {
+  const save = (next: readonly RecordTicket[]): void => {
     checkLock()
-    record = { ...record, tickets: next }
-    writeRecord(folder, record)
+    const changed = { ...record, tickets: next }
+    writeRecord(folder, storedRecord(changed))
+    record = changed
   }
-  const put = (entry: RecordTicket): void => save([...record.tickets.filter((t) => t.key !== entry.key), entry])
-  const bodyOf = (ticket: Ticket, blockers: readonly number[]): string => issueBody(ticket, blockers, ticketMarker(record.run, ticket.key), parent)
+  const put = (entry: RecordTicket): void => save(entryOf(entry.key) ? record.tickets.map((t) => (t.key === entry.key ? entry : t)) : [...record.tickets, entry])
+  const bodyOf = (ticket: Ticket, blockers: readonly number[]): string => issueBody(ticket, blockers, ticketMarker(record.run, ticket.key, hashOf(ticket, parent)), parent)
 
   let isLimited = false
 
@@ -177,6 +132,7 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
     for (const ticket of tickets) {
       const entry = entryOf(ticket.key)
       if (entry && entry.hash !== hashOf(ticket, parent)) throw new TaskRefused(`ticket ${ticket.key} was published under this slug with another text. Published issues are not changed from here: send it as it was, or use another slug for a new breakdown.`)
+      if (entry && JSON.stringify(entry.blockedBy) !== JSON.stringify(ticket.blockedBy)) throw new TaskRefused(`${folder}/${RECORD_FILE} does not fit together: its entry of ticket ${ticket.key} names other blockers than the text that was published. Nothing was published. Restore the file.`)
       const body = bodyOf(ticket, ticket.blockedBy.map(() => 999_999_999))
       refuseSecrets(`${ticket.title}\n${body}`, `Ticket ${ticket.key}`, io.knownSecrets())
       if (body.length > MAX_BODY_CHARS) throw new TaskRefused(`ticket ${ticket.key} makes a text of ${body.length} characters, and GitHub takes ${MAX_BODY_CHARS}. Shorten or split it.`)
@@ -191,7 +147,7 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
       if (missing === undefined) continue
       throw new TaskRefused(
         `${folder}/${RECORD_FILE} does not fit together: ticket ${key} is on record, and ticket ${missing}, which blocks it and was published before it, is not. Nothing was published, because a second issue of ${missing} could be made. ` +
-          `Restore the entry with key ${JSON.stringify(missing)} from the issue of ${repo} whose text holds ${ticketMarker(record.run, missing)}, or restore the file.`
+          `Restore the entry with key ${JSON.stringify(missing)} from the issue of ${repo} whose text holds ${JSON.stringify(ticketMarkerStart(record.run, missing))}, or restore the file.`
       )
     }
   }
@@ -206,7 +162,7 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
 
   /** Looks for the issue of a ticket that may have been made. Finding none proves nothing, so it stays unknown. */
   async function settle(ticket: Ticket, failure?: string): Promise<void> {
-    const marker = ticketMarker(record.run, ticket.key)
+    const marker = ticketMarker(record.run, ticket.key, hashOf(ticket, parent))
     const answer = await gh(['issue', 'list', ...target, '--state', 'all', '--limit', String(LOOKUP_LIMIT), '--json', 'number,url,body'])
     const listed = ghJson(answer)
     const found = Array.isArray(listed) ? listed.find((i) => isRecord(i) && typeof i.body === 'string' && i.body.includes(marker)) : undefined
@@ -220,7 +176,7 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
   }
 
   function createdEntry(ticket: Ticket, issue: { number: number; url: string }): CreatedTicket {
-    return { key: ticket.key, hash: hashOf(ticket, parent), blockedBy: ticket.blockedBy, state: 'created', ...issue, edges: ticket.blockedBy.length ? 'pending' : 'section' }
+    return { key: ticket.key, hash: hashOf(ticket, parent), blockedBy: ticket.blockedBy, state: 'created', ...issue, edges: ticket.blockedBy.length ? ticket.blockedBy.map((blockedBy) => ({ blockedBy, state: 'pending' as const })) : 'section' }
   }
 
   async function create(ticket: Ticket): Promise<void> {
@@ -238,75 +194,102 @@ export async function publishToGithub(io: GithubPublishIo, folder: string, repo:
     await settle(ticket, answer.code === 0 ? 'gh named no issue' : ghProblem(answer))
   }
 
-  /** Sets GitHub's own edges where the repository has them. The body names the blockers either way. One ticket that fails holds up no other; only GitHub's rate limit ends it. */
+  /** Sets GitHub's own edges where the repository has them. The body names the blockers either way. One edge that fails holds up no other; only GitHub's rate limit ends it. */
   async function setEdges(): Promise<void> {
     const ids = new Map<string, number>()
-    for (const ticket of tickets) {
-      const { problems: _, ...entry } = createdOf(ticket.key) as CreatedTicket
-      if (entry.edges !== 'pending') continue
-      put({ ...entry, ...(await edgesOf(entry, ticket.blockedBy.map((key) => createdOf(key) as CreatedTicket), ids)) })
+    for (const { key } of tickets) {
+      await setEdgesOf(key, ids)
       if (isLimited) return
     }
   }
 
-  async function edgesOf(entry: CreatedTicket, blockers: readonly CreatedTicket[], ids: Map<string, number>): Promise<EdgeState> {
-    const endpoint = `repos/${repo}/issues/${entry.number}/dependencies/blocked_by`
-    const problems: EdgeProblem[] = []
-    let mayWorkLater = false
-    const fail = (edges: readonly CreatedTicket[], answer: GhOutcome): void => {
-      const kind = ghFailure(answer)
-      isLimited = kind === 'rate-limit'
-      mayWorkLater ||= kind !== 'permanent'
-      problems.push(...edges.map((b) => ({ blockedBy: b.key, reason: answer.code === 0 ? 'the answer has an unknown form' : ghProblem(answer) })))
-    }
-    const state = (): EdgeState => (problems.length === 0 ? { edges: 'native' } : { edges: mayWorkLater ? 'pending' : 'failed', problems })
+  /** The blockers of a ticket whose edges are not settled. */
+  function pendingOf(key: string): string[] {
+    return edgesIn(createdOf(key) as CreatedTicket, 'pending').map((e) => e.blockedBy)
+  }
 
+  /** Records what became of the edges from these blockers, each by itself, before the next call to GitHub. */
+  function mark(key: string, blockers: readonly string[], outcome: EdgeOutcome): void {
+    const entry = createdOf(key) as CreatedTicket
+    if (blockers.length === 0 || entry.edges === 'section') return
+    put({ ...entry, edges: entry.edges.map((e) => (blockers.includes(e.blockedBy) ? { blockedBy: e.blockedBy, ...outcome } : e)) })
+  }
+
+  function markFailed(key: string, blockers: readonly string[], answer: GhOutcome): void {
+    const kind = ghFailure(answer)
+    isLimited = kind === 'rate-limit'
+    const reason = keptReason(record, answer.code === 0 ? 'the answer has an unknown form' : ghProblem(answer))
+    mark(key, blockers, { state: kind === 'permanent' ? 'failed' : 'pending', reason })
+  }
+
+  async function setEdgesOf(key: string, ids: Map<string, number>): Promise<void> {
+    if (pendingOf(key).length === 0) return
+    const entry = createdOf(key) as CreatedTicket
+    const own = await identify(entry, ids)
+    if (typeof own !== 'number') return markFailed(key, pendingOf(key), own)
+    const endpoint = `repos/${repo}/issues/${entry.number}/dependencies/blocked_by`
     const answer = await gh(ghApi(`${endpoint}?per_page=100`))
     const listed = ghJson(answer)
     if (!Array.isArray(listed)) {
-      // GitHub answers 404 or 410 to the list where the repository has no such feature.
-      if ([404, 410].includes(httpStatus(answer) ?? 0)) return { edges: 'section' }
-      fail(blockers, answer)
-      return state()
+      // GitHub answers 404 or 410 to the list where the repository has no such feature; an edge that is settled shows that it has.
+      const isUntouched = edgesIn(entry, 'pending').length === entry.edges.length
+      if (isUntouched && [404, 410].includes(httpStatus(answer) ?? 0)) return put({ ...entry, edges: 'section' })
+      return markFailed(key, pendingOf(key), answer)
     }
     const there = new Set(listed.map((i) => (isRecord(i) ? i.number : null)))
-    const missing = blockers.filter((b) => !there.has(b.number))
+    mark(key, pendingOf(key).filter((blocker) => there.has(createdOf(blocker)?.number)), { state: 'done' })
+    const missing = pendingOf(key)
     for (const [i, blocker] of missing.entries()) {
-      const refused = await addEdge(endpoint, blocker, ids)
-      if (refused) fail([blocker], refused)
-      if (refused && isLimited) {
-        fail(missing.slice(i + 1), refused)
-        break
-      }
+      const refused = await addEdge(endpoint, createdOf(blocker) as CreatedTicket, ids)
+      if (!refused) mark(key, [blocker], { state: 'done' })
+      else markFailed(key, ghFailure(refused) === 'rate-limit' ? missing.slice(i) : [blocker], refused)
+      if (isLimited) return
     }
-    return state()
+  }
+
+  /**
+   * GitHub's id of the issue a ticket is recorded as, or the answer that gave none. The issue is read back
+   * first, and one that does not carry the marker of this publishing, this ticket and this text is refused:
+   * the record lies in the work tree, where anybody can write another number into it.
+   */
+  async function identify(entry: CreatedTicket, ids: Map<string, number>): Promise<number | GhOutcome> {
+    const known = ids.get(entry.key)
+    if (known !== undefined) return known
+    const answer = await gh(ghApi(`repos/${repo}/issues/${entry.number}`))
+    const issue = ghJson(answer)
+    if (!isRecord(issue) || !isIssueNumber(issue.id)) return answer
+    const marker = ticketMarker(record.run, entry.key, entry.hash)
+    // GitHub answers for an issue that was moved to another repository from there.
+    const isOurs = issueOf(String(issue.html_url), repo)?.number === entry.number && typeof issue.body === 'string' && issue.body.includes(marker)
+    if (!isOurs) {
+      throw new TaskRefused(
+        `${folder}/${RECORD_FILE} does not fit together: ticket ${entry.key} is on record as issue #${entry.number}, and that is no issue of ${repo} whose text holds ${marker}. Issue #${entry.number} was not changed, and no more edges are set. ` +
+          `Correct the number and the url of ticket ${entry.key} in the file, or restore the file; if that line was taken out of the issue's text, put it back.`
+      )
+    }
+    ids.set(entry.key, issue.id)
+    return issue.id
   }
 
   /** Sets one edge. Returns the answer that failed, or null. */
   async function addEdge(endpoint: string, blocker: CreatedTicket, ids: Map<string, number>): Promise<GhOutcome | null> {
-    if (!ids.has(blocker.key)) {
-      const answer = await gh(ghApi(`repos/${repo}/issues/${blocker.number}`))
-      const issue = ghJson(answer)
-      if (!isRecord(issue) || !isIssueNumber(issue.id)) return answer
-      ids.set(blocker.key, issue.id)
-    }
-    const made = await gh(ghApi(endpoint, '--method', 'POST', '-F', `issue_id=${ids.get(blocker.key)}`))
+    const id = await identify(blocker, ids)
+    if (typeof id !== 'number') return id
+    const made = await gh(ghApi(endpoint, '--method', 'POST', '-F', `issue_id=${id}`))
     return made.code === 0 ? null : made
   }
 
-  function missingEdges(state: Edges): MissingEdge[] {
-    return tickets.flatMap((t) => {
-      const entry = createdOf(t.key)
-      if (entry?.edges !== state) return []
-      const problems = entry.problems ?? t.blockedBy.map((blockedBy) => ({ blockedBy, reason: 'not settled yet' }))
-      return problems.map(({ blockedBy, reason }) => ({ key: t.key, blocked_by: blockedBy, reason }))
+  function missingEdges(state: 'pending' | 'failed'): MissingEdge[] {
+    return tickets.flatMap(({ key }) => {
+      const entry = createdOf(key)
+      return entry ? edgesIn(entry, state).map((e) => ({ key, blocked_by: e.blockedBy, reason: ('reason' in e && e.reason) || 'not settled yet' })) : []
     })
   }
 
   function result(): GithubPublishResult {
     const issues = tickets.flatMap((t) => {
       const entry = createdOf(t.key)
-      return entry ? [{ key: t.key, number: entry.number, url: entry.url, blocked_by: t.blockedBy.flatMap((key) => createdOf(key)?.number ?? []), native_edges: entry.edges === 'native' }] : []
+      return entry ? [{ key: t.key, number: entry.number, url: entry.url, blocked_by: t.blockedBy.flatMap((key) => createdOf(key)?.number ?? []), native_edges: entry.edges !== 'section' && entry.edges.every((e) => e.state === 'done') }] : []
     })
     const [pending, failed] = [missingEdges('pending'), missingEdges('failed')]
     const failures = failed.length ? { failed_edges: failed } : {}

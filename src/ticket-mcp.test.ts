@@ -6,8 +6,10 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import type { GhOutcome } from './github-cli'
 import { runGit } from './pr-review-git'
+import { MAX_RECORD_BYTES, readRecord, ticketFolder, writeRecord } from './ticket-folder'
 import { createTicketTools } from './ticket-mcp'
 import { PUBLISH_BUDGET_MS } from './ticket-publish'
+import { RECORD_SCHEMA, recordFrom, storedRecord } from './ticket-record'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -58,7 +60,7 @@ function fakeGithub(options: { edges?: boolean; facts?: Record<string, unknown>;
     const found = /^repos\/Acme\/app\/issues\/(\d+)(\/dependencies\/blocked_by)?/.exec(endpoint)
     const issue = issues.find((i) => i.number === Number(found?.[1]))
     if (!issue || (found?.[2] && options.edges === false)) return failed('gh: Not Found (HTTP 404)')
-    if (!found?.[2]) return ok({ id: issue.id, number: issue.number })
+    if (!found?.[2]) return ok({ id: issue.id, number: issue.number, html_url: issue.url, body: issue.body })
     if (args.includes('POST')) {
       const id = Number(args.at(-1)?.replace('issue_id=', ''))
       issue.blockedBy.push((issues.find((i) => i.id === id) as Issue).number)
@@ -92,6 +94,9 @@ const locksOf = (root: string): string[] => {
   return fs.readdirSync(folder).filter((name) => name.startsWith('publish.lock')).map((name) => path.join(folder, name))
 }
 const lockOf = (root: string, pid: number): string => path.join(root, '.scratch', 'export', `publish.lock.${pid}.${'a'.repeat(16)}`)
+
+/** What the record says of the edges of each ticket. */
+const edgeStates = (record: any): unknown[] => record.tickets.map((t: any) => (Array.isArray(t.edges) ? t.edges.map((e: any) => e.state) : t.edges))
 
 const ticket = (key: string, blockedBy: string[] = []) => ({ key, title: `Ticket ${key}`, whatToBuild: `Build ${key}`, acceptance: [`check ${key}`, 'npm test'], blockedBy })
 const tickets = [ticket('ui', ['api', 'db']), ticket('db'), ticket('api', ['db'])]
@@ -174,7 +179,7 @@ describe('tickets_publish to GitHub', () => {
     assert.deepEqual(answer.issues.map((i: any) => [i.key, i.number, i.blocked_by, i.native_edges]), [['db', 10, [], false], ['api', 11, [10], true], ['ui', 12, [11, 10], true]])
     assert.deepEqual(github.issues.map((i) => i.blockedBy), [[], [10], [11, 10]])
     const body = github.issues[2].body
-    assert.match(body, /^## Parent\n\nExport \(#3\)\n\n## What to build\n\nBuild ui\n\n## Acceptance criteria\n\n- \[ \] check ui\n- \[ \] npm test\n\n## Blocked by\n\n- #11\n- #10\n\n<!-- mentat-ticket [0-9a-f]{16} ui -->\n$/)
+    assert.match(body, /^## Parent\n\nExport \(#3\)\n\n## What to build\n\nBuild ui\n\n## Acceptance criteria\n\n- \[ \] check ui\n- \[ \] npm test\n\n## Blocked by\n\n- #11\n- #10\n\n<!-- mentat-ticket [0-9a-f]{16} ui [0-9a-f]{16} -->\n$/)
     assert.deepEqual(record().tickets.map((t: any) => [t.key, t.state, t.number]), [['db', 'created', 10], ['api', 'created', 11], ['ui', 'created', 12]])
     for (const call of github.calls.filter((c) => c[0] === 'issue')) assert.deepEqual(call.slice(2, 4), ['-R', 'github.com/Acme/app'])
   })
@@ -203,7 +208,7 @@ describe('tickets_publish to GitHub', () => {
     assert.equal(answer.status, 'published')
     assert.deepEqual(answer.issues.map((i: any) => i.native_edges), [false, false, false])
     assert.match(github.issues[1].body, /## Blocked by\n\n- #10\n/)
-    assert.deepEqual(record().tickets.map((t: any) => t.edges), ['section', 'section', 'section'])
+    assert.deepEqual(edgeStates(record()), ['section', 'section', 'section'])
   })
 
   it('finishes edges that failed for the moment in the next call, without a second issue or edge', async () => {
@@ -230,7 +235,7 @@ describe('tickets_publish to GitHub', () => {
       assert.equal('pending_edges' in answer, false)
       assert.match(answer.next, /Do not call again/)
       assert.deepEqual(answer.issues.map((i: any) => i.native_edges), [false, false, false])
-      assert.deepEqual(record().tickets.map((t: any) => t.edges), ['section', 'failed', 'failed'])
+      assert.deepEqual(edgeStates(record()), ['section', ['failed'], ['failed', 'failed']])
       const posts = github.calls.filter((c) => c.includes('POST')).length
       assert.deepEqual(await publish(), answer)
       assert.equal(github.calls.filter((c) => c.includes('POST')).length, posts)
@@ -266,6 +271,118 @@ describe('tickets_publish to GitHub', () => {
     assert.deepEqual(github.issues.map((i) => i.blockedBy), [[], [], [11, 10]])
   })
 
+  const posts = (github: { calls: string[][] }): string[] => github.calls.filter((c) => c.includes('POST')).map((c) => `${/issues\/(\d+)/.exec(c[3])?.[1]} by ${c.at(-1)?.replace('issue_id=90', '')}`)
+
+  it('settles each edge of a ticket by itself: one refused for good is never tried again beside one that may still work', async () => {
+    let isDown = true
+    const { publish, github, record } = setup({
+      intercept: (args) => {
+        if (!args.includes('POST') || !args[3].includes('/issues/12/')) return null
+        if (args.at(-1) === 'issue_id=9011') return failed(refusal)
+        return isDown ? failed('gh: Bad Gateway (HTTP 502)') : null
+      }
+    })
+    const failedEdges = [{ key: 'ui', blocked_by: 'api', reason: refusal }]
+    for (let i = 0; i < 3; i++) {
+      const answer = await publish()
+      assert.equal(answer.status, 'incomplete')
+      assert.deepEqual(answer.failed_edges, failedEdges)
+      assert.deepEqual(answer.pending_edges, [{ key: 'ui', blocked_by: 'db', reason: 'gh: Bad Gateway (HTTP 502)' }])
+    }
+    assert.deepEqual(posts(github), ['11 by 10', '12 by 11', '12 by 10', '12 by 10', '12 by 10'])
+    assert.deepEqual(edgeStates(record()), ['section', ['done'], ['failed', 'pending']])
+    isDown = false
+    const last = await publish()
+    assert.equal(last.status, 'published_with_problems')
+    assert.deepEqual(last.failed_edges, failedEdges)
+    assert.equal(posts(github).length, 6)
+    assert.deepEqual(await publish(), last)
+    assert.equal(posts(github).length, 6)
+  })
+
+  it('keeps what became of each edge when the time runs out in the middle of a ticket, so that refusals cannot use up every call', async () => {
+    const many = [...Array.from({ length: 30 }, (_, i) => ticket(`b${i}`)), ticket('last', Array.from({ length: 30 }, (_, i) => `b${i}`))]
+    const s: ReturnType<typeof setup> = setup({ onCall: () => (s.clock.now += 3_000), intercept: (args) => (args.includes('POST') ? failed(refusal) : null) })
+    let answer = await s.publish({ tickets: many })
+    for (let i = 0; i < 20 && answer.status === 'incomplete'; i++) answer = await s.publish({ tickets: many })
+    assert.equal(answer.status, 'published_with_problems')
+    assert.equal(answer.failed_edges.length, 30)
+    assert.equal(posts(s.github).length, 30, 'each once')
+  })
+
+  it('changes no issue the record names wrongly: one without the marker of this ticket, by a swapped number, stays as it is', async () => {
+    const s = setup({ intercept: (args) => (args.includes('POST') ? failed('gh: Bad Gateway (HTTP 502)') : null) })
+    await s.publish()
+    const whole = s.record()
+    const stranger = { number: 77, id: 9077, url: 'https://github.com/Acme/app/issues/77', title: 'Not ours', body: 'Something else', blockedBy: [] as number[] }
+    s.github.issues.push(stranger)
+    const before = posts(s.github).length
+    const rewrite = (key: string, number: number): void => fs.writeFileSync(s.recordFile, JSON.stringify({ ...whole, tickets: whole.tickets.map((t: any) => (t.key === key ? { ...t, number, url: `https://github.com/Acme/app/issues/${number}` } : t)) }))
+    const names = (key: string, number: number) => (err: Error): boolean => err.message.includes(s.recordFile) && err.message.includes(`ticket ${key}`) && err.message.includes(`#${number}`) && /was not changed/.test(err.message)
+    // The dependent, and a blocker.
+    for (const key of ['api', 'db']) {
+      rewrite(key, 77)
+      await assert.rejects(s.publish(), names(key, 77))
+    }
+    // Another ticket's issue, the same ticket of another breakdown, and the ticket with another text.
+    const marker = (run: string, key: string, hash: string): string => `<!-- mentat-ticket ${run} ${key} ${hash} -->`
+    const own = whole.tickets.find((t: any) => t.key === 'api')
+    for (const body of [marker(whole.run, 'ui', own.hash.slice(0, 16)), marker('0'.repeat(16), 'api', own.hash.slice(0, 16)), marker(whole.run, 'api', '0'.repeat(16)), null as unknown as string]) {
+      stranger.body = body
+      rewrite('api', 77)
+      await assert.rejects(s.publish(), names('api', 77))
+    }
+    assert.equal(posts(s.github).length, before)
+    assert.deepEqual(stranger.blockedBy, [])
+    // An issue that was moved to another repository is answered from there.
+    fs.writeFileSync(s.recordFile, JSON.stringify(whole))
+    const api = s.github.issues.find((i) => i.number === 11) as Issue
+    api.url = 'https://github.com/Acme/other/issues/11'
+    await assert.rejects(s.publish(), names('api', 11))
+    assert.equal(posts(s.github).length, before)
+  })
+
+  it('stores a record it can read again when 50 tickets block 50 others and every edge is refused with a long message of its own', async () => {
+    const key = (i: number): string => `${'k'.repeat(37)}${String(i).padStart(3, '0')}`
+    const blockers = Array.from({ length: 50 }, (_, i) => key(i))
+    const large = Array.from({ length: 100 }, (_, i) => ticket(key(i), i < 50 ? [] : blockers))
+    let sent = 0
+    const { publish, record, recordFile } = setup({ tick: 0, intercept: (args) => (args.includes('POST') ? failed(`gh: ${++sent} ${'é'.repeat(300)} (HTTP 422)`) : null) })
+    const answer = await publish({ tickets: large })
+    assert.equal(answer.status, 'published_with_problems')
+    assert.equal(answer.failed_edges.length, 2500)
+    assert.ok(answer.failed_edges.every((e: any) => e.reason.length > 0 && e.reason.length <= 160))
+    assert.ok(new Set(answer.failed_edges.map((e: any) => e.reason)).size <= 21)
+    assert.equal(record().tickets.length, 100)
+    assert.deepEqual(await publish({ tickets: large }), answer, 'the next call reads it and has nothing to do')
+    assert.equal(sent, 2500)
+  })
+
+  it('has room in the record for the most tickets, edges and reasons there can be', () => {
+    const key = (i: number): string => `${'k'.repeat(37)}${String(i).padStart(3, '0')}`
+    const repo = `${'o'.repeat(39)}/${'r'.repeat(100)}`
+    const reasons = Array.from({ length: 21 }, (_, i) => `${i} `.padEnd(160, '\u2028'))
+    const tickets = Array.from({ length: 100 }, (_, i) => {
+      const blockedBy = Array.from({ length: Math.min(i, 50) }, (_, b) => key(i - 1 - b))
+      const number = 9_000_000_000 + i
+      return { key: key(i), hash: 'f'.repeat(64), blockedBy, state: 'created' as const, number, url: `https://github.com/${repo}/issues/${number}`, edges: i === 0 ? ('section' as const) : blockedBy.map((b, n) => ({ blockedBy: b, state: 'pending' as const, reason: reasons[(i + n) % 21] })) }
+    })
+    const folder = ticketFolder(setup().root, 'most')
+    const record = { schema: RECORD_SCHEMA, repo, run: 'a'.repeat(16), tickets } as const
+    writeRecord(folder, storedRecord(record))
+    assert.ok(fs.statSync(path.join(folder, 'published.json')).size < MAX_RECORD_BYTES * 0.9, `${fs.statSync(path.join(folder, 'published.json')).size} bytes`)
+    assert.deepEqual(recordFrom(readRecord(folder)), record)
+  })
+
+  it('writes no record it would refuse to read, and keeps the one it has', () => {
+    const { root } = setup()
+    const folder = ticketFolder(root, 'big')
+    writeRecord(folder, { a: 1 })
+    assert.throws(() => writeRecord(folder, { a: 'é'.repeat(MAX_RECORD_BYTES / 2) }), /published\.json would be larger than .* was not written/)
+    assert.deepEqual(readRecord(folder), { a: 1 })
+    assert.deepEqual(fs.readdirSync(folder), ['published.json'])
+  })
+
   it('stops at a rate limit, which is no missing feature and no refusal, and finishes later', async () => {
     const limits = ['gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)', 'gh: API rate limit exceeded for user ID 1. (HTTP 403)', 'gh: You have triggered an abuse detection mechanism. (HTTP 403)', 'gh: Too Many Requests (HTTP 429)']
     for (const message of limits) {
@@ -284,7 +401,7 @@ describe('tickets_publish to GitHub', () => {
         assert.equal(answered, 1, 'nothing more is sent')
         assert.match(first.next, /in a few minutes/)
         assert.deepEqual(first.pending_edges, [{ key: 'api', blocked_by: 'db', reason: message }, { key: 'ui', blocked_by: 'api', reason: 'not settled yet' }, { key: 'ui', blocked_by: 'db', reason: 'not settled yet' }])
-        assert.deepEqual(record().tickets.map((t: any) => t.edges), ['section', 'pending', 'pending'])
+        assert.deepEqual(edgeStates(record()), ['section', ['pending'], ['pending', 'pending']])
         isLimited = false
         const second = await publish()
         assert.equal(second.status, 'published')
@@ -300,7 +417,7 @@ describe('tickets_publish to GitHub', () => {
     const whole = s.record()
     const without = (key: string): void => fs.writeFileSync(s.recordFile, JSON.stringify({ ...whole, tickets: whole.tickets.filter((t: any) => t.key !== key) }))
     without('db')
-    const names = (key: string) => (err: Error): boolean => err.message.includes(s.recordFile) && err.message.includes(`ticket ${key}, which blocks it`) && err.message.includes(`<!-- mentat-ticket ${whole.run} ${key} -->`)
+    const names = (key: string) => (err: Error): boolean => err.message.includes(s.recordFile) && err.message.includes(`ticket ${key}, which blocks it`) && err.message.includes(JSON.stringify(`<!-- mentat-ticket ${whole.run} ${key} `))
     await assert.rejects(s.publish(), names('db'))
     await assert.rejects(s.publish({ tickets: [ticket('db')] }), names('db'), 'also when the ticket it blocks is not sent')
     without('api')
@@ -310,7 +427,7 @@ describe('tickets_publish to GitHub', () => {
     assert.equal(s.github.issues.length, 3)
     fs.writeFileSync(s.recordFile, JSON.stringify(whole))
     assert.equal((await s.publish()).status, 'published')
-    for (const tickets of [[...whole.tickets, whole.tickets[0]], whole.tickets.map((t: any) => ({ ...t, number: 10 })), whole.tickets.map((t: any) => ({ ...t, edges: 'failed' }))]) {
+    for (const tickets of [[...whole.tickets, whole.tickets[0]], whole.tickets.map((t: any) => ({ ...t, number: 10 })), whole.tickets.map((t: any) => ({ ...t, edges: 'failed' })), whole.tickets.map((t: any) => ({ ...t, url: t.url.replace('Acme/app', 'Acme/other') })), whole.tickets.map((t: any) => ({ ...t, url: `${t.url}0` })), whole.tickets.map((t: any) => (t.key === 'ui' ? { ...t, edges: t.edges.slice(1) } : t))]) {
       fs.writeFileSync(s.recordFile, JSON.stringify({ ...whole, tickets }))
       await assert.rejects(s.publish(), /cannot be read\. Nothing was published/)
     }
@@ -391,8 +508,12 @@ describe('tickets_publish to GitHub', () => {
     await s.publish()
     await assert.rejects(s.publish({ tickets: tickets.map((t) => (t.key === 'db' ? { ...t, title: 'New' } : t)) }), /ticket db was published under this slug with another text/)
     const record = s.record()
-    fs.writeFileSync(s.recordFile, JSON.stringify({ ...record, repo: 'Acme/old' }))
+    fs.writeFileSync(s.recordFile, JSON.stringify(record).replaceAll('Acme/app', 'Acme/old'))
     await assert.rejects(s.publish(), /is about Acme\/old/)
+    fs.writeFileSync(s.recordFile, JSON.stringify({ ...record, repo: 'Acme/old' }))
+    await assert.rejects(s.publish(), /cannot be read\. Nothing was published/, 'its addresses are of another repository than it names')
+    fs.writeFileSync(s.recordFile, JSON.stringify({ ...record, tickets: record.tickets.map((t: any) => (t.key === 'ui' ? { ...t, blockedBy: ['db'], edges: [{ blockedBy: 'db', state: 'pending' }] } : t)) }))
+    await assert.rejects(s.publish(), /its entry of ticket ui names other blockers/)
     for (const text of ['{', '', 'null', '[]', '{}', '0', '"x"', JSON.stringify({ ...record, tickets: [{ key: 'db' }] })]) {
       fs.writeFileSync(s.recordFile, text)
       await assert.rejects(s.publish(), /cannot be read\. Nothing was published/)
@@ -444,7 +565,8 @@ describe('tickets_publish to GitHub', () => {
     assert.equal(answer.status, 'published')
     assert.equal('pending_edges' in answer, false)
     assert.deepEqual(late, [])
-    assert.ok(seen.some((edges) => edges.length === 12 && edges.every((e) => e.key === 'last')), 'it names the edges that are left')
+    const left = seen.filter((edges) => edges.length > 0)
+    assert.ok(left.length > 1 && left.every((edges, i) => edges.every((e) => e.key === 'last') && (i === 0 || edges.length < left[i - 1].length)), 'it names the edges that are left, fewer each time')
     assert.equal(s.github.creates(), 13)
     assert.equal(s.github.issues[12].blockedBy.length, 12)
     assert.equal(new Set(s.github.issues[12].blockedBy).size, 12, 'no edge twice')
