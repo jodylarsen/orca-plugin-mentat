@@ -95,14 +95,18 @@ rebased in, or the caller named another `--base`), as the whole rounds do. A key
 without the merge base would cap a long-lived branch name for good.
 
 **Taking a place.** A run does not only read the record. Before the CI wait and the reviewers
-it writes a pending entry for its head and reads the record again; it goes on only when the
-other heads still leave it room. Each run writes before it looks, so of two runs that start
-together on two heads each sees the other's entry, and at most one takes the last place. A
-run refused only because a run that is still going holds the last place is told to wait and
-start again; that is no decision of the owner's. When the run ends without a review (CI
-failed, a reviewer gave none, the run could not go on) it removes its own pending entry; when
-the review was given the entry becomes the final one. A run that was killed leaves its
-pending entry behind. Such an entry counts for as long as a run of the current settings can
+it writes a place of its own for its head (`<head>.<run>.pending`, a file no other run
+writes or removes) and reads the record again; it goes on only when the other heads still
+leave it room. Each run writes before it looks, so of two runs that start together on two
+heads each sees the other's place, and at most one takes the last place. Two runs on one
+head each have their place and count as one head, and the head stays counted while it has
+the entry of a review or the place of any run; a run never writes over what is there. A run
+refused only because a run that is still going holds the last place is told to wait and
+start again; that is no decision of the owner's. When a run ends it removes its own place
+and no other: without a review (CI failed, a reviewer gave none, the run could not go on)
+nothing else is left of it, and when the review was given the head has its entry by then. A
+run that was killed leaves its place behind. Such a place counts for as long as a run of
+the current settings can
 take (the CI wait and its grace, every reviewer asked twice, and 30 minutes more: 170 minutes
 with the default settings) and is ignored after that, so a dead run holds a place for a
 while and not for ever. A run that outlives that time, for example one that waited very long
