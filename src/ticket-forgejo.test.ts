@@ -9,6 +9,7 @@ import { FORGE_TOKEN, startFakeForgejo, type ForgeAnswer, type ForgeCall } from 
 import { runGit } from './pr-review-git'
 import type { PrOpenSettings } from './pr-review-open-settings'
 import { createTicketTools } from './ticket-mcp'
+import { issueOf } from './ticket-record'
 import { VERIFIED_MS } from './ticket-verified'
 
 const cleanUp: Array<() => unknown> = []
@@ -32,13 +33,14 @@ async function setup(options: { origin?: string; limits?: Partial<PrOpenSettings
   execFileSync('git', ['init', '-q', '-b', 'main', root])
   execFileSync('git', ['-C', root, 'remote', 'add', 'origin', options.origin ?? `http://127.0.0.1:${forge.port}/Acme/app.git`])
   const clock = { now: 1_000_000 }
+  const place = { apiUrl: forge.apiUrl }
   const tools = createTicketTools({
     stateDir,
     scope: async () => ({ host: 'local', project: 'acme/app', worktreePath: root, branch: 'main' }),
     now: () => (clock.now += 1),
     git: runGit,
     gh: async () => assert.fail('gh is not for this forge'),
-    forge: { settings: () => ({ apiUrl: forge.apiUrl, tokenFile, prOpen: { forgeUser: '', maxOpenPrs: 0, problems: [], ...options.limits } }) },
+    forge: { settings: () => ({ apiUrl: place.apiUrl, tokenFile, prOpen: { forgeUser: '', maxOpenPrs: 0, problems: [], ...options.limits } }) },
     knownSecrets: () => [FORGE_TOKEN],
     outwardProblem: async () => null
   })
@@ -61,7 +63,7 @@ async function setup(options: { origin?: string; limits?: Partial<PrOpenSettings
     forge.intercept = (call) => (when(call) ? answer : null)
   }
   const blockers = (): number[][] => forge.issues.map((i) => i.blockedBy)
-  return { forge, root, clock, publish, at, blockers, recordFile, record: () => JSON.parse(fs.readFileSync(recordFile, 'utf8')) }
+  return { forge, place, root, clock, publish, at, blockers, recordFile, record: () => JSON.parse(fs.readFileSync(recordFile, 'utf8')) }
 }
 
 const isEdge = (c: ForgeCall): boolean => c.method === 'POST' && c.path.endsWith('/dependencies')
@@ -212,12 +214,35 @@ describe('tickets_publish to a Forgejo forge', () => {
     const s = await setup()
     await s.publish()
     const record = fs.readFileSync(s.recordFile, 'utf8')
-    for (const [from, to] of [[`http://127.0.0.1:${s.forge.port}/Acme/app`, 'https://github.com/Acme/app'], ['Acme/app', 'Acme/old'], [`127.0.0.1:${s.forge.port}`, 'other.example']] as const) {
+    for (const [from, to] of [[`http://127.0.0.1:${s.forge.port}/Acme/app`, 'https://github.com/Acme/app'], ['Acme/app', 'Acme/old'], [`127.0.0.1:${s.forge.port}`, 'other.example:80']] as const) {
       const changed = record.replaceAll(from, to).replace(`"repo": "127.0.0.1:${s.forge.port}/Acme/app"`, to.startsWith('https') ? '"repo": "Acme/app"' : '$&')
       fs.writeFileSync(s.recordFile, changed)
       await assert.rejects(s.publish(), /is about .*, and origin is 127\.0\.0\.1:\d+\/Acme\/app now/, to)
     }
+    fs.writeFileSync(s.recordFile, record.replace(`"repo": "127.0.0.1:${s.forge.port}/`, '"repo": "127.0.0.1/'))
+    await assert.rejects(s.publish(), /cannot be read\. Nothing was published/, 'a name without the port of the forge')
     assert.equal(s.forge.issues.length, 3)
+  })
+
+  it('publishes to no other forge on the same host what it began on one', async () => {
+    const s = await setup()
+    s.at(isEdge, { status: 502 })
+    assert.equal((await s.publish()).status, 'incomplete')
+    const other = await startFakeForgejo()
+    cleanUp.push(() => other.close())
+    s.place.apiUrl = other.apiUrl
+    await assert.rejects(s.publish(), /they must be the same host and port/)
+    execFileSync('git', ['-C', s.root, 'remote', 'set-url', 'origin', `http://127.0.0.1:${other.port}/Acme/app.git`])
+    await assert.rejects(s.publish(), new RegExp(`is about 127\\.0\\.0\\.1:${s.forge.port}/Acme/app, and origin is 127\\.0\\.0\\.1:${other.port}/Acme/app now`))
+    assert.equal(other.calls.length, 0)
+  })
+
+  it('tells the address of an issue by the port too, also when it is the usual one of the scheme', () => {
+    const [plain, secure] = ['http://forge.example/Acme/app/issues/4', 'https://forge.example/Acme/app/issues/4']
+    assert.deepEqual(issueOf(secure, 'forge.example:443/Acme/app'), { number: 4, url: secure })
+    assert.deepEqual(issueOf(plain, 'forge.example:80/Acme/app'), { number: 4, url: plain })
+    for (const [url, repo] of [[plain, 'forge.example:443/Acme/app'], [secure, 'forge.example:80/Acme/app'], [secure, 'forge.example/Acme/app'], ['https://forge.example:1:2/Acme/app/issues/4', 'forge.example:1/Acme/app']]) assert.equal(issueOf(url, repo), null, `${url} ${repo}`)
+    assert.deepEqual(issueOf('https://github.com/Acme/app/issues/4', 'Acme/app'), { number: 4, url: 'https://github.com/Acme/app/issues/4' })
   })
 
   it('publishes only as the account in the settings, in every call', async () => {

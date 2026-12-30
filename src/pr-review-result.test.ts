@@ -474,7 +474,7 @@ describe('pull request flow: what a run reports for the result file', () => {
       fromHead: null,
       scope: 'whole',
       mode: 'pr',
-      repository: 'forge.example/o/r',
+      repository: 'forge.example:443/o/r',
       answers: [{ reviewer: 'claude', verdict: 'findings', text: '[High] a.ts: wrong. Reproducer: x. Fix: y.', withheld: null }]
     })
   })

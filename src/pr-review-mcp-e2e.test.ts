@@ -296,8 +296,8 @@ describe('mentat MCP server: end to end with real processes', { skip: process.pl
       const factFor = (repository: string) => reviewOfHead(stateDir, repository, head, { covers: async () => true, isAncestor: async () => true }, Date.now())
       const fact = await factFor('github.com/acme/app')
       assert.equal(fact.state, 'owed', JSON.stringify(fact))
-      assert.match((fact as { reason: string }).reason, /was made for 127\.0\.0\.1\/acme\/app, and origin is github\.com\/acme\/app now/)
-      assert.equal((await factFor('127.0.0.1/acme/app')).state, 'clean')
+      assert.match((fact as { reason: string }).reason, /was made for 127\.0\.0\.1:\d+\/acme\/app, and origin is github\.com\/acme\/app now/)
+      assert.equal((await factFor(`127.0.0.1:${port}/acme/app`)).state, 'clean')
       assert.equal(await client.close(), 0)
     } finally {
       forge.closeAllConnections()

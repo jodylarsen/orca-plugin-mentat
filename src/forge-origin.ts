@@ -8,7 +8,7 @@ import { createForgeApi, readLogin, type ForgeApi, type ForgeOutcome, type HttpF
 import { githubRepoOf } from './github-cli.ts'
 import type { PrOpenSettings } from './pr-review-open-settings.ts'
 import { readPrReviewConfig, readTokenFile } from './pr-review.ts'
-import { forgeRepositoryId, hostOf, originUrl, ownerRepoOf, repositoryIdOf, type GitRunner } from './pr-review-work-git.ts'
+import { forgeRepositoryId, hostOf, originUrl, ownerRepoOf, repositoryIdOf, webHostOf, type GitRunner } from './pr-review-work-git.ts'
 import { publicText } from './public-text.ts'
 import { TaskRefused } from './task-store.ts'
 
@@ -43,7 +43,7 @@ export interface ForgejoTarget {
   repo: string
   /** As `repositoryIdOf` writes it. */
   repository: string
-  /** Host, and port where it has one, of the API address. */
+  /** `host:port` of the API address (`webHostOf`), which are the forge's pages' too. */
   host: string
   /** The address of the forge's pages, with a final slash. */
   webUrl: string
@@ -52,16 +52,6 @@ export interface ForgejoTarget {
 }
 
 export type PublishTarget = { forge: 'github'; repo: string; repository: string } | ForgejoTarget
-
-/** Whether a web address of `origin` names another port than the API: two forges can share a host. SSH has a port of its own. */
-function isOtherPort(url: string, api: URL): boolean {
-  try {
-    const { protocol, port } = new URL(url)
-    return protocol === api.protocol && port !== api.port
-  } catch {
-    return false
-  }
-}
 
 /** The repository `origin` names and how its forge is reached. A refusal names hosts and settings, never the URL, which may hold a password. */
 export async function publishTarget(git: GitRunner, root: string, tool: string, forge: ForgeIo): Promise<PublishTarget> {
@@ -74,8 +64,9 @@ export async function publishTarget(git: GitRunner, root: string, tool: string, 
   if (!apiUrl) throw new TaskRefused(`${where}, and that setting is empty or not valid. Nothing was sent: the owner sets it, and prReviewTokenFile, in Mentat's settings.`)
   const api = new URL(apiUrl)
   const repo = ownerRepoOf(url)
-  const repository = repositoryIdOf(url)
-  if (!repo || !repository || forgeRepositoryId(apiUrl, repo) !== repository || isOtherPort(url, api)) throw new TaskRefused(`${where}, and that setting names ${api.host}${api.pathname}. Nothing was sent: they must be the same host, with the API at /api/v1 of it.`)
+  const repository = repositoryIdOf(url, () => apiUrl)
+  const host = webHostOf(apiUrl)
+  if (!repo || !host || forgeRepositoryId(apiUrl, repo) !== repository) throw new TaskRefused(`${where}, and that setting names ${api.host}${api.pathname}. Nothing was sent: they must be the same host and port (an SSH address has a port of its own), with the API at /api/v1 of it.`)
   if (!tokenFile) throw new TaskRefused(`${tool} needs the token of the forge, and the setting prReviewTokenFile is empty or not valid. Nothing was sent.`)
   if (prOpen.problems.length > 0) throw new TaskRefused(`${tool} sends nothing to the forge while a setting that limits it cannot be used: ${prOpen.problems.join('; ')}.`)
   let token: string
@@ -84,7 +75,7 @@ export async function publishTarget(git: GitRunner, root: string, tool: string, 
   } catch (err) {
     throw new TaskRefused(`${tool} has no token for the forge, so nothing was sent: ${publicText((err as Error).message)}`)
   }
-  return { forge: 'forgejo', repo, repository, host: api.host, webUrl: new URL('../../', apiUrl).toString(), api: createForgeApi(apiUrl, token, forge.fetch), limits: prOpen }
+  return { forge: 'forgejo', repo, repository, host, webUrl: new URL('../../', apiUrl).toString(), api: createForgeApi(apiUrl, token, forge.fetch), limits: prOpen }
 }
 
 /**

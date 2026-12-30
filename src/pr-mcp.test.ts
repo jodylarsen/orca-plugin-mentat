@@ -678,7 +678,7 @@ describe('pr_open', () => {
 
   it('refuses a forge other than github.com while none is set', async () => {
     const s = setup({ origin: 'https://forge.example/Acme/app.git' })
-    s.reviewed('clean', { repository: 'forge.example/acme/app' })
+    s.reviewed('clean', { repository: 'forge.example:443/acme/app' })
     await s.build()
     await assert.rejects(s.open(), /origin is on forge\.example, and that setting is empty or not valid\. Nothing was sent: the owner sets it/)
     assert.equal(s.calls.length, 0)

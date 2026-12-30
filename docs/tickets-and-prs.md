@@ -28,7 +28,9 @@ Code tells the forge from `origin` and the settings (`publishTarget`, `src/forge
 
 - `origin` on github.com: `gh`, as described below. The forge settings are not even read.
 - Any other `origin` is accepted only as the one Forgejo (or Gitea) forge the owner has set: its host must be the host of
-  `prReviewForgeApiUrl`, the API must be at `/api/v<N>/` of that host, and a web address of `origin` must name the same port. The
+  `prReviewForgeApiUrl`, the API must be at `/api/v<N>/` of that host, and a web address of `origin` must reach the same port, whatever
+  its scheme: `http://forge.example:8080` does not fit `https://forge.example/api/v1`. A port that is left out is the usual one of the scheme.
+  Only the two SSH forms are free of this, because their port is not that of the pages. The
   test is that `repositoryIdOf` (of `origin`) and `forgeRepositoryId` (of the API) give the same text, which is also what
   a review and a body are bound to. An SSH host name that differs from the API's, and a forge below a path, are refused.
 - Everything else is refused, with the host and the name of the setting, never the URL. A `target` of `tickets_publish` that does not fit `origin` is refused too.
@@ -95,7 +97,7 @@ criterion, control characters and sizes over the limits. The order is blockers f
      the file, which the refusal names.
 
   On **Forgejo**:
-  - The record names the repository as `HOST/OWNER/REPO` (with the port, where there is one). The addresses of issues are built from the setting, not taken from an answer.
+  - The record names the repository as `HOST:PORT/OWNER/REPO`, always with the port; one without it cannot be read and is refused. The addresses of issues are built from the setting, not taken from an answer.
   - An answer with status 3xx or 4xx (but 408) to the call that makes an issue means that none was made: the entry is taken back and the
     next call makes it. Everything else without a usable answer is `unknown`, as on GitHub.
   - The edges are Forgejo's own dependencies (`/issues/{index}/dependencies`), told by number. 404 to the list means that the repository has them switched off.
@@ -163,8 +165,11 @@ is not used, also when it is still there.
 ### `pr_open`
 
 **One repository from review to pull request.** A fork or a public copy can have the same branch and commits, so commits do not
-say where a text may go. The repository is written as `host/owner/repo` in small letters (`repositoryIdOf`; every spelling of
-a URL gives the same text). `review_work` of committed work records what `origin` named when it started (`repository` in the run's
+say where a text may go. The repository is written in small letters as `github.com/owner/repo`, and as `host:port/owner/repo` for every other forge,
+because two forges can share a host (`repositoryIdOf`; every spelling of a URL gives the same text). The port is that of the forge's pages and API:
+a web address gives it, by its scheme when it names none, and for an SSH address it is the port of `prReviewForgeApiUrl` when that is on the same host.
+Without such a setting an SSH address on another forge than GitHub has no port, and what is recorded then fits no forge.
+Records made before the port was part of it (2026-12-30) do not match any more: run `review_work` and `pr_body` again. Those for github.com stay valid. `review_work` of committed work records what `origin` named when it started (`repository` in the run's
 `run.json`). A review of a **pull request** is read from the forge in the settings (`prReviewForgeApiUrl`), which can be another
 than the one `origin` names and have a repository of the same name with the same commits. So the run itself writes the host and
 repository it read into its result (`repository` in `result.json`, `forgeRepositoryId`), and only that counts. Which of

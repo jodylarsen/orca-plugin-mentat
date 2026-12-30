@@ -5,6 +5,8 @@
  * (`identify` in ticket-publish.ts). Node runs this without Orca's loader.
  */
 
+import { webHostOf } from './pr-review-work-git.ts'
+
 export const RECORD_SCHEMA = 2
 /** Characters kept of why an edge is not set, and how many different reasons one record keeps: thousands of edges can fail. */
 const MAX_REASON_CHARS = 160
@@ -29,7 +31,7 @@ export type RecordTicket = { key: string; hash: string; blockedBy: readonly stri
 
 export interface PublishRecord {
   schema: typeof RECORD_SCHEMA
-  /** The repository every number in here is about: `OWNER/REPO` on github.com, `HOST/OWNER/REPO` on another forge. */
+  /** The repository every number in here is about: `OWNER/REPO` on github.com, `HOST:PORT/OWNER/REPO` on another forge. */
   repo: string
   /** Part of every marker of this breakdown. */
   run: string
@@ -45,7 +47,9 @@ const ISSUE_URL_RE = /https?:\/\/([A-Za-z0-9.:[\]-]+)\/([A-Za-z0-9_.-]+)\/([A-Za
 export function issueOf(text: string, repo: string): { number: number; url: string } | null {
   const wanted = (repo.split('/').length === 2 ? `github.com/${repo}` : repo).toLowerCase()
   for (const [url, host, owner, name, number] of text.matchAll(ISSUE_URL_RE)) {
-    if (`${host}/${owner}/${name}`.toLowerCase() === wanted && (host.toLowerCase() !== 'github.com' || url.startsWith('https:'))) return { number: Number(number), url }
+    const isGithub = host.toLowerCase() === 'github.com'
+    const forge = isGithub ? (url.startsWith('https:') ? host : null) : webHostOf(url)
+    if (forge && `${forge}/${owner}/${name}`.toLowerCase() === wanted) return { number: Number(number), url }
   }
   return null
 }

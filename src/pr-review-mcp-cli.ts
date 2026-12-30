@@ -38,6 +38,15 @@ let clientName = ''
 const agentName = (): string => clientName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(0, 40) || 'agent'
 const place = { env: process.env, cwd: process.cwd(), pluginFolders: pluginCopyFolders(path.dirname(configPath), os.homedir()) }
 const scope = () => scopeFor(sessionDir(place), inspectRepo)
+/** The forge in the settings, for the repository a review is made for. Without it a review over SSH counts for no forge. */
+const forgeApiUrl = (): string => {
+  try {
+    return forgeSettingsOf(configPath).apiUrl
+  } catch (err) {
+    log((err as Error).message)
+    return ''
+  }
+}
 const knownSecrets = () => forgeTokenOf(configPath)
 // These tools are offered only inside an Orca session (docs/tasks.md); elsewhere they are not listed.
 const shared = { stateDir: path.dirname(configPath), scope, now: Date.now, git: runGit, gh: createGhRunner(), forge: { settings: () => forgeSettingsOf(configPath) }, knownSecrets, outwardProblem: () => outwardProblem(place, inspectRepo) }
@@ -56,7 +65,7 @@ const server = createMcpServer({
   newRunId: randomRunId,
   startReview: (args, logFile) => startDetachedReview(cliPath, args, logFile),
   isProcessAlive,
-  inspectRepo,
+  inspectRepo: (dir) => inspectRepo(dir, forgeApiUrl),
   log
 })
 

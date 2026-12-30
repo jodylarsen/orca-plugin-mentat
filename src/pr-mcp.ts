@@ -128,7 +128,7 @@ export function createPrTools(io: PrToolsIo): ToolGroup {
     if (branch === WORK_DETACHED_BRANCH) throw new TaskRefused('no branch is checked out: a pull request needs one')
     const base = await baseOf(root, named)
     if (branch === base.name) throw new TaskRefused(`the checked-out branch is ${branch}, the base itself: commit the work on a branch of its own`)
-    return { root, repository: await originRepository(io.git, root), head, branch, base: base.name, mergeBase: await mergeBaseOf(io.git, root, base, head) }
+    return { root, repository: await originRepository(io.git, root, () => io.forge.settings().apiUrl), head, branch, base: base.name, mergeBase: await mergeBaseOf(io.git, root, base, head) }
   }
 
   const reviewOf = ({ root, repository, head, mergeBase }: Work) =>

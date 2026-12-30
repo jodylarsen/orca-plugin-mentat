@@ -9,7 +9,7 @@ import { renameWithRetry, sha256Hex } from './pr-review.ts'
 
 export interface StoredBody {
   schema: 1
-  /** The repository `origin` named when the body was built, as `repositoryIdOf` writes it; null when it named none that can be told. */
+  /** The repository `origin` named when the body was built, as `repositoryIdOf` writes it (one stored without the port of its forge, as before 2026-12-30, fits none); null when it named none that can be told. */
   repository: string | null
   worktree: string
   branch: string

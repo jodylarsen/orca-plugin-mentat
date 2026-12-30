@@ -36,7 +36,7 @@ export type GhRunner = (args: readonly string[], worktree: string, limitMs?: num
 // ---------------------------------------------------------------------------
 
 /** `OWNER/REPO` when `url` is a repository on github.com, else null. */
-export const githubRepoOf = (url: string): string | null => (repositoryIdOf(url)?.startsWith('github.com/') ? ownerRepoOf(url) : null)
+export const githubRepoOf = (url: string): string | null => (repositoryIdOf(url, () => '')?.startsWith('github.com/') ? ownerRepoOf(url) : null)
 
 /** Refuses a tool that sends something out while `problem` says why this session may not (`outwardProblem` of task-mcp.ts). */
 export async function refuseOutward(problem: () => Promise<string | null>, tool: string): Promise<void> {

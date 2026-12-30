@@ -49,6 +49,8 @@ async function setup(options: { origin?: string; limits?: Partial<PrOpenSettings
   forge.commitsSince = (from, to) => git('log', '--format=%H', `${git('merge-base', from, to)}...${to}`).split('\n').filter(Boolean)
 
   const clock = { now: 5_000 }
+  /** What the owner has set; a test changes it. */
+  const place = { apiUrl: forge.apiUrl }
   const limits: PrOpenSettings = { forgeUser: '', maxOpenPrs: 0, problems: [], ...options.limits }
   const tools = createPrTools({
     stateDir,
@@ -56,11 +58,11 @@ async function setup(options: { origin?: string; limits?: Partial<PrOpenSettings
     now: () => clock.now,
     git: runGit,
     gh: async () => assert.fail('gh is not for this forge'),
-    forge: { settings: () => ({ apiUrl: forge.apiUrl, tokenFile: path.join(tokenDir, 'token'), prOpen: limits }) },
+    forge: { settings: () => ({ apiUrl: place.apiUrl, tokenFile: path.join(tokenDir, 'token'), prOpen: limits }) },
     knownSecrets: () => [FORGE_TOKEN],
     outwardProblem: async () => null
   })
-  const review = (repository = '127.0.0.1/acme/app'): void => {
+  const review = (repository = `127.0.0.1:${forge.port}/acme/app`): void => {
     const dir = path.join(runsRoot(stateDir), '1'.padStart(32, '0'))
     fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ runId: '1'.padStart(32, '0'), repoDir: root, pid: 1, startedAt: 1, mode: 'work', repository }))
@@ -80,7 +82,7 @@ async function setup(options: { origin?: string; limits?: Partial<PrOpenSettings
   }
   const build = (): Promise<any> => checked(tools.call('pr_body', sections))
   const open = (more: Record<string, unknown> = {}): Promise<any> => checked(tools.call('pr_open', { title: 'Add b', ...more }))
-  return { forge, root, stateDir, git, commit, base, between, head, clock, limits, review, build, open }
+  return { forge, place, root, stateDir, git, commit, base, between, head, clock, limits, review, build, open }
 }
 
 const ready = async (options?: Parameters<typeof setup>[0]) => {
@@ -183,7 +185,7 @@ describe('pr_open on a Forgejo forge', () => {
 
   it('opens none when origin is on another host than the forge in the settings, and names the setting', async () => {
     const s = await setup({ origin: 'https://other.example/Acme/app.git' })
-    s.review('other.example/acme/app')
+    s.review('other.example:443/acme/app')
     await s.build()
     await assert.rejects(s.open(), /origin is on other\.example, and that setting names 127\.0\.0\.1:\d+\/api\/v1\/.*Nothing was sent/)
     assert.equal(s.forge.calls.length, 0)
@@ -192,13 +194,52 @@ describe('pr_open on a Forgejo forge', () => {
   it('publishes no body and counts no review that was made for another forge or repository', async () => {
     const s = await setup()
     s.review('github.com/acme/app')
-    assert.match((await s.build()).review, /^owed: .* was made for github\.com\/acme\/app, and origin is 127\.0\.0\.1\/acme\/app now/)
+    assert.match((await s.build()).review, /^owed: .* was made for github\.com\/acme\/app, and origin is 127\.0\.0\.1:\d+\/acme\/app now/)
     await assert.rejects(s.open(), /was made for github\.com\/acme\/app/)
     s.review()
     s.git('remote', 'set-url', 'origin', `http://127.0.0.1:${s.forge.port}/Acme/other.git`)
     await s.build()
     s.git('remote', 'set-url', 'origin', `http://127.0.0.1:${s.forge.port}/Acme/app.git`)
-    await assert.rejects(s.open(), /the body was built for 127\.0\.0\.1\/acme\/other, and origin is 127\.0\.0\.1\/acme\/app now/)
+    await assert.rejects(s.open(), /the body was built for 127\.0\.0\.1:\d+\/acme\/other, and origin is 127\.0\.0\.1:\d+\/acme\/app now/)
+    assert.equal(s.forge.calls.length, 0)
+  })
+
+  it('publishes nothing that was reviewed and built for one forge to another one on the same host', async () => {
+    const s = await ready()
+    const other = await startFakeForgejo()
+    cleanUp.push(() => other.close())
+    Object.assign(other, { branches: s.forge.branches, commitsSince: s.forge.commitsSince })
+    // Another forge in the settings alone is refused too, whatever the scheme of origin.
+    s.place.apiUrl = other.apiUrl
+    await assert.rejects(s.open(), /they must be the same host and port/)
+    s.git('remote', 'set-url', 'origin', `http://127.0.0.1:${other.port}/Acme/app.git`)
+    await assert.rejects(s.open(), new RegExp(`the body was built for 127\\.0\\.0\\.1:${s.forge.port}/acme/app, and origin is 127\\.0\\.0\\.1:${other.port}/acme/app now`))
+    assert.match((await s.build()).review, new RegExp(`^owed: .* was made for 127\\.0\\.0\\.1:${s.forge.port}/acme/app, and origin is 127\\.0\\.0\\.1:${other.port}/acme/app now`))
+    await assert.rejects(s.open(), /is owed .* was made for/)
+    assert.equal(other.calls.length, 0)
+
+    // An SSH address names no port of the forge's pages: the one of the API counts.
+    const ssh = await setup({ origin: 'ssh://git@127.0.0.1:2222/Acme/app.git' })
+    ssh.review()
+    await ssh.build()
+    ssh.place.apiUrl = other.apiUrl
+    await assert.rejects(ssh.open(), /the body was built for/)
+    assert.match((await ssh.build()).review, /^owed: .* was made for/)
+    ssh.place.apiUrl = ssh.forge.apiUrl
+    await ssh.build()
+    assert.equal((await ssh.open()).number, 7)
+    assert.equal(other.calls.length, 0)
+  })
+
+  it('uses no body and no review stored without the port of the forge', async () => {
+    const s = await setup()
+    s.review('127.0.0.1/acme/app')
+    assert.match((await s.build()).review, /^owed: .* was made for 127\.0\.0\.1\/acme\/app/)
+    s.review()
+    const { body_file: file } = await s.build()
+    const json = (file as string).replace(/\.md$/, '.json')
+    fs.writeFileSync(json, JSON.stringify({ ...JSON.parse(fs.readFileSync(json, 'utf8')), repository: '127.0.0.1/acme/app' }))
+    await assert.rejects(s.open(), /the body was built for 127\.0\.0\.1\/acme\/app, and origin is/)
     assert.equal(s.forge.calls.length, 0)
   })
 

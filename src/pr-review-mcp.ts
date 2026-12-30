@@ -663,8 +663,8 @@ export function createMcpServer(io: McpIo): McpServer {
 // The real process side
 // ---------------------------------------------------------------------------
 
-/** `McpIo.inspectRepo` on the real repository: the hardened git of pr-review-git.ts, and the configuration file read as text. */
-export async function inspectRepo(dir: string): Promise<InspectedRepo | null> {
+/** `McpIo.inspectRepo` on the real repository: the hardened git of pr-review-git.ts, and the configuration file read as text. `apiUrl` is that of `repositoryIdOf`. */
+export async function inspectRepo(dir: string, apiUrl: () => string = () => ''): Promise<InspectedRepo | null> {
   let top: string
   try {
     top = await toplevel(dir)
@@ -672,7 +672,7 @@ export async function inspectRepo(dir: string): Promise<InspectedRepo | null> {
     return null
   }
   const url = (await originUrl(runGit, top)) ?? ''
-  return { top, origin: ownerRepoOf(url), repository: repositoryIdOf(url) }
+  return { top, origin: ownerRepoOf(url), repository: repositoryIdOf(url, apiUrl) }
 }
 
 /** 128 random bits in lowercase hex. */

@@ -56,7 +56,7 @@ describe('the forge of a work tree', () => {
     for (const url of ['https://forge.example/Acme/app.git', 'git@forge.example:Acme/app.git', 'ssh://git@Forge.example:2222/Acme/app', 'https://bot:hunter2@forge.example/Acme/app/']) {
       const found = await target(url)
       assert.ok(found.forge === 'forgejo')
-      assert.deepEqual([found.repo, found.repository, found.host, found.webUrl], ['Acme/app', 'forge.example/acme/app', 'forge.example', 'https://forge.example/'])
+      assert.deepEqual([found.repo, found.repository, found.host, found.webUrl], ['Acme/app', 'forge.example:443/acme/app', 'forge.example:443', 'https://forge.example/'])
     }
   })
 
@@ -66,6 +66,10 @@ describe('the forge of a work tree', () => {
       ['https://forge.example.evil.example/Acme/app', {}, /origin is on forge\.example\.evil\.example/],
       ['git@ssh.forge.example:Acme/app.git', {}, /origin is on ssh\.forge\.example/],
       ['https://forge.example:8443/Acme/app', {}, /they must be the same host/],
+      ['http://forge.example:8080/Acme/app', {}, /they must be the same host and port/],
+      ['http://forge.example/Acme/app', {}, /they must be the same host and port/],
+      ['https://forge.example/Acme/app', { apiUrl: 'http://forge.example:3000/api/v1/' }, /they must be the same host and port/],
+      ['git://forge.example/Acme/app', {}, /they must be the same host and port/],
       ['https://forge.example/sub/Acme/app', {}, /they must be the same host/],
       ['/srv/app.git', {}, /origin is on no host that could be read/],
       ['https://bot:hunter2@forge.example/Acme/app.git', { apiUrl: '' }, /that setting is empty or not valid/],

@@ -136,15 +136,35 @@ describe('work mode: the repository key', () => {
     }
   })
 
+  const noForge = (): string => ''
+
   it('writes one text with the forge for every spelling of a repository, and none for what cannot be told', () => {
-    for (const url of ['https://github.com/Owner/Repo.git', 'git@github.com:owner/repo.git', 'ssh://git@ssh.github.com:443/owner/repo', 'https://user:pw@GitHub.com/owner/repo/']) assert.equal(repositoryIdOf(url), 'github.com/owner/repo', url)
-    assert.equal(repositoryIdOf('ssh://git@forge.example:2222/owner/repo.git'), 'forge.example/owner/repo')
-    for (const url of ['', '/srv/git/owner/repo.git', 'https://gitlab.example/group/sub/repo.git']) assert.equal(repositoryIdOf(url), null, url)
+    for (const url of ['https://github.com/Owner/Repo.git', 'git@github.com:owner/repo.git', 'ssh://git@ssh.github.com:443/owner/repo', 'https://user:pw@GitHub.com/owner/repo/']) assert.equal(repositoryIdOf(url, () => assert.fail('the settings are not asked for GitHub')), 'github.com/owner/repo', url)
+    for (const url of ['', '/srv/git/owner/repo.git', 'https://gitlab.example/group/sub/repo.git']) assert.equal(repositoryIdOf(url, noForge), null, url)
     // The repository a forge's API answers for, in the same words.
     assert.equal(forgeRepositoryId('https://api.github.com/', 'Owner/Repo'), 'github.com/owner/repo')
-    assert.equal(forgeRepositoryId('https://Forge.example/api/v1/', 'Owner/Repo'), 'forge.example/owner/repo')
+    assert.equal(forgeRepositoryId('https://Forge.example/api/v1/', 'Owner/Repo'), 'forge.example:443/owner/repo')
+    assert.equal(forgeRepositoryId('http://forge.example:3000/api/v1/', 'Owner/Repo'), 'forge.example:3000/owner/repo')
     // An address that does not say which forge it serves is no repository an origin can name.
     for (const api of ['https://github.com/', 'https://forge.example/', 'https://forge.example/git/api/v1/']) assert.equal(forgeRepositoryId(api, 'Owner/Repo'), `${api}owner/repo`)
+  })
+
+  it('tells two forges on one host apart by the port, which an SSH address takes from the API', () => {
+    const api = (url: string) => () => url
+    const web: Array<[string, string]> = [
+      ['https://forge.example/owner/repo.git', '443'],
+      ['https://forge.example:443/owner/repo', '443'],
+      ['http://Forge.example/Owner/Repo', '80'],
+      ['http://user:pw@forge.example:3000/owner/repo', '3000']
+    ]
+    for (const [url, port] of web) assert.equal(repositoryIdOf(url, api('https://forge.example:8443/api/v1/')), `forge.example:${port}/owner/repo`, url)
+    for (const url of ['ssh://git@forge.example:2222/owner/repo.git', 'git@forge.example:owner/repo.git']) {
+      assert.equal(repositoryIdOf(url, api('https://forge.example/api/v1/')), 'forge.example:443/owner/repo', url)
+      assert.equal(repositoryIdOf(url, api('http://forge.example:3000/api/v1/')), 'forge.example:3000/owner/repo', url)
+      // No port is known, and no forge has an identity without one.
+      for (const other of ['', 'https://other.example/api/v1/']) assert.equal(repositoryIdOf(url, api(other)), 'forge.example/owner/repo', url)
+    }
+    assert.equal(repositoryIdOf('git://forge.example/owner/repo', api('https://forge.example/api/v1/')), 'forge.example/owner/repo')
   })
 
   it('takes nothing else for one', () => {
