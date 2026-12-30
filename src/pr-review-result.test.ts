@@ -36,6 +36,12 @@ describe('result file: what a run leaves', () => {
     for (const finishedAt of [null, '5', 0, 1.5]) assert.equal(validateResult({ ...clean, finishedAt }).ok, false, String(finishedAt))
   })
 
+  it('carries the repository a pull request was read from, and refuses one that is no text', () => {
+    const repository = 'github.com/acme/app'
+    assert.deepEqual(validateResult({ ...clean, repository }), { ok: true, result: { ...clean, repository } })
+    for (const bad of [null, '', 5]) assert.equal(validateResult({ ...clean, repository: bad }).ok, false, String(bad))
+  })
+
   it('takes the verdict from the exit code, and a detail only for a run that gave no review', () => {
     assert.deepEqual(resultOf({ exitCode: 0, verdict: 'clean', outDir: '/runs/x', round: 2, next: 'A new commit needs a new review.', detail: 'ignored', reviewed: RANGE, answers: [ANSWER] }), clean)
     assert.deepEqual(resultOf({ exitCode: 1, verdict: 'findings', outDir: '/o', round: 1, next: 'Fix.' }), { exitCode: 1, verdict: 'findings', outDir: '/o', round: 1, next: 'Fix.', detail: null, ...NOTHING })
@@ -312,6 +318,7 @@ describe('pull request flow: what a run reports for the result file', () => {
       baseRef: 'main',
       fromHead: null,
       scope: 'whole',
+      repository: 'forge.example/o/r',
       answers: [{ reviewer: 'claude', verdict: 'findings', text: '[High] a.ts: wrong. Reproducer: x. Fix: y.', withheld: null }]
     })
   })

@@ -10,11 +10,13 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import * as fs from 'node:fs'
+import { createServer } from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import readline from 'node:readline'
 import { after, describe, it } from 'node:test'
 import { readVerdictFile } from './pr-review'
+import { reviewOfHead } from './review-of-head'
 
 const STUB = `#!/usr/bin/env node
 // Stands in for the claude CLI: the prompt on standard input, one JSON object on standard output.
@@ -102,8 +104,8 @@ async function callTool(client: Client, name: string, args: unknown): Promise<an
   return JSON.parse(res.result.content[0].text)
 }
 
-async function review(client: Client, repoDir: string, context: string): Promise<any> {
-  const started = await callTool(client, 'review_work', { repo_dir: repoDir, context })
+async function review(client: Client, repoDir: string, context: string, more: Record<string, unknown> = {}): Promise<any> {
+  const started = await callTool(client, 'review_work', { repo_dir: repoDir, context, ...more })
   assert.equal(started.status, 'started')
   for (let i = 0; i < 30; i++) {
     const result = await callTool(client, 'review_result', { run_id: started.run_id, wait_seconds: 5 })
@@ -248,5 +250,58 @@ describe('mentat MCP server: end to end with real processes', { skip: process.pl
     assert.equal(result.verdict, 'clean', JSON.stringify(result))
     assert.equal(result.answers[0].reviewer, 'claude')
     assert.equal(await second.close(), 0)
+  })
+
+  it('counts the review of a pull request for the forge it was read from, not for a repository of the same name and commits that origin names', { timeout: 240_000 }, async () => {
+    const root = tempDir()
+    const stateDir = path.join(root, 'state')
+    const repoDir = path.join(root, 'repo')
+    fs.mkdirSync(stateDir)
+    fs.mkdirSync(repoDir)
+    const stub = path.join(root, 'claude-stub')
+    fs.writeFileSync(stub, STUB, { mode: 0o755 })
+    const tokenFile = path.join(root, 'token')
+    fs.writeFileSync(tokenFile, 'forge-token-abcdef123456', { mode: 0o600 })
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' }
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repoDir, env, encoding: 'utf8' }).trim()
+    git('init', '-q', '-b', 'main')
+    git('remote', 'add', 'origin', 'git@github.com:Acme/app.git')
+    fs.writeFileSync(path.join(repoDir, 'a.ts'), 'export const a = 1\n')
+    git('add', '--all')
+    git('commit', '-q', '-m', 'base')
+    const base = git('rev-parse', 'HEAD')
+    fs.writeFileSync(path.join(repoDir, 'a.ts'), 'export const a = 2\n')
+    git('commit', '-q', '-am', 'change')
+    const head = git('rev-parse', 'HEAD')
+    // Another forge on this machine, with the same repository name, pull request and commits.
+    const answers: Record<string, unknown> = {
+      '/api/v1/repos/Acme/app/pulls/7': { state: 'open', title: 'Change a', body: '', base: { sha: base, ref: 'main' }, head: { sha: head } },
+      '/api/v1/repos/Acme/app/pulls/7.diff': `${git('diff', base, head)}\n`,
+      [`/api/v1/repos/Acme/app/commits/${head}/status`]: { state: 'success', statuses: [{ context: 'ci/test', status: 'success' }] },
+      '/api/v1/repos/Acme/app/actions/runs': { workflow_runs: [] }
+    }
+    const forge = createServer((req, res) => {
+      const answer = answers[(req.url ?? '').split('?')[0]]
+      res.statusCode = answer === undefined ? 404 : 200
+      res.end(typeof answer === 'string' ? answer : JSON.stringify(answer ?? {}))
+    })
+    await new Promise<void>((resolve) => forge.listen(0, '127.0.0.1', resolve))
+    try {
+      const { port } = forge.address() as { port: number }
+      const configPath = path.join(stateDir, 'pr-review.json')
+      fs.writeFileSync(configPath, JSON.stringify({ version: 1, cli: null, settings: { prReviewClaudeCommand: stub, prReviewForgeApiUrl: `http://127.0.0.1:${port}/api/v1`, prReviewTokenFile: tokenFile } }))
+      const client = startServer(configPath)
+      const done = await review(client, repoDir, 'Sets a to 2.', { pr: { repo: 'Acme/app', number: 7 } })
+      assert.deepEqual([done.verdict, done.head], ['clean', head], JSON.stringify(done))
+      const factFor = (repository: string) => reviewOfHead(stateDir, repository, head, { covers: async () => true, isAncestor: async () => true }, Date.now())
+      const fact = await factFor('github.com/acme/app')
+      assert.equal(fact.state, 'owed', JSON.stringify(fact))
+      assert.match((fact as { reason: string }).reason, /was made for 127\.0\.0\.1\/acme\/app, and origin is github\.com\/acme\/app now/)
+      assert.equal((await factFor('127.0.0.1/acme/app')).state, 'clean')
+      assert.equal(await client.close(), 0)
+    } finally {
+      forge.closeAllConnections()
+      forge.close()
+    }
   })
 })

@@ -236,7 +236,11 @@ export interface RunRecord {
   repoDir: string
   pid: number
   startedAt: number
-  /** The repository `origin` named when the review was started (`InspectedRepo.repository`). Missing when it named none that can be told, and in the runs of older versions. */
+  /**
+   * The repository `origin` named when a review of committed work was started (`InspectedRepo.repository`). Missing when it
+   * named none that can be told, in the runs of older versions, and for a pull request: that one is read from the forge of
+   * the settings, which can be another than origin's, and the run writes into its result which it was.
+   */
   repository?: string
 }
 
@@ -377,7 +381,7 @@ async function startRun(io: McpIo, started: Set<string>, request: ReviewWorkRequ
     fs.rmSync(runDir, { recursive: true, force: true })
     throw new Refused(`the review could not be started: ${(err as Error).message}`)
   }
-  const run: RunRecord = { runId, repoDir, pid, startedAt: io.now(), ...(seen.repository ? { repository: seen.repository } : {}) }
+  const run: RunRecord = { runId, repoDir, pid, startedAt: io.now(), ...(seen.repository && !request.pr ? { repository: seen.repository } : {}) }
   writePrivate(path.join(runDir, RUN_FILE), JSON.stringify(run, null, 2) + '\n')
   started.add(runId)
   return { run_id: runId, status: 'started' }

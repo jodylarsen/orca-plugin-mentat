@@ -14,7 +14,7 @@ import { applyReviewProcess, defaultReviewProcess, WORK_RUNS_FOLDER } from './pr
 import { resultOf } from './pr-review-result'
 import { EXIT, USAGE, buildWorkPrompt, parseRunArgs, runPrReview, type RunDeps } from './pr-review-run'
 import { buildDeltaPrompt } from './pr-review-delta-prompt'
-import { filterOffOptions, localKey, originUrlIn, ownerRepoOf, repositoryIdOf } from './pr-review-work-git'
+import { filterOffOptions, forgeRepositoryId, localKey, originUrlIn, ownerRepoOf, repositoryIdOf } from './pr-review-work-git'
 
 const posix = process.platform !== 'win32'
 const tempDirs: string[] = []
@@ -140,6 +140,11 @@ describe('work mode: the repository key', () => {
     for (const url of ['https://github.com/Owner/Repo.git', 'git@github.com:owner/repo.git', 'ssh://git@ssh.github.com:443/owner/repo', 'https://user:pw@GitHub.com/owner/repo/']) assert.equal(repositoryIdOf(url), 'github.com/owner/repo', url)
     assert.equal(repositoryIdOf('ssh://git@forge.example:2222/owner/repo.git'), 'forge.example/owner/repo')
     for (const url of ['', '/srv/git/owner/repo.git', 'https://gitlab.example/group/sub/repo.git']) assert.equal(repositoryIdOf(url), null, url)
+    // The repository a forge's API answers for, in the same words.
+    assert.equal(forgeRepositoryId('https://api.github.com/', 'Owner/Repo'), 'github.com/owner/repo')
+    assert.equal(forgeRepositoryId('https://Forge.example/api/v1/', 'Owner/Repo'), 'forge.example/owner/repo')
+    // An address that does not say which forge it serves is no repository an origin can name.
+    for (const api of ['https://github.com/', 'https://forge.example/', 'https://forge.example/git/api/v1/']) assert.equal(forgeRepositoryId(api, 'Owner/Repo'), `${api}owner/repo`)
   })
 
   it('takes nothing else for one', () => {

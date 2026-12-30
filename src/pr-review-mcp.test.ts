@@ -403,8 +403,12 @@ describe('mentat MCP server: review_work', () => {
   it('records what origin named when the review was started', async () => {
     const f = fake()
     f.io.inspectRepo = async (dir) => ({ top: dir, origin: 'Acme/app', repository: 'github.com/acme/app' })
-    const id = await startWork(f, createMcpServer(f.io))
+    const server = createMcpServer(f.io)
+    const id = await startWork(f, server)
     assert.equal(readRun(f.runDir(id))?.repository, 'github.com/acme/app')
+    // A pull request is read from the forge of the settings, which origin does not name: the run itself says which it was.
+    const pr = await startWork(f, server, { pr: { repo: 'Acme/app', number: 7 } })
+    assert.equal(readRun(f.runDir(pr))?.repository, undefined)
   })
 
   it('reads the repository of a real folder with no program of the repository run', { skip: process.platform === 'win32' }, async () => {

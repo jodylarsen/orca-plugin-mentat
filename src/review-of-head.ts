@@ -34,7 +34,7 @@ interface FinishedReview {
   runId: string
   /** Null when the result does not say, as those of older versions. */
   finishedAt: number | null
-  /** The repository it was made for (`RunRecord.repository`), or null when the run does not say. */
+  /** The repository it was made for: the one a pull request was read from (`RunResultFile.repository`), else the one origin named (`RunRecord.repository`), or null when the run does not say. */
   repository: string | null
   result: RunResultFile
 }
@@ -79,7 +79,7 @@ function reviewsOnRecord(stateDir: string, head: string, now: number): { finishe
     if (read.ok) {
       // A run that broke after its reviewers started leaves a result without a commit.
       const reviewed = read.result.head === null ? readReviewedHead(file) : null
-      if ((reviewed?.ok ? reviewed.head : read.result.head) === head) finished.push({ runId, finishedAt: read.result.finishedAt ?? null, repository: readRun(path.join(root, runId))?.repository ?? null, result: read.result })
+      if ((reviewed?.ok ? reviewed.head : read.result.head) === head) finished.push({ runId, finishedAt: read.result.finishedAt ?? null, repository: read.result.repository ?? readRun(path.join(root, runId))?.repository ?? null, result: read.result })
       continue
     }
     const review = unknownReview(runId, file, read.missing, head, now)

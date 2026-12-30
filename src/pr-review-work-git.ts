@@ -152,6 +152,19 @@ export function repositoryIdOf(url: string): string | null {
   return host && name ? `${HOST_ALIASES[host] ?? host}/${name}`.toLowerCase() : null
 }
 
+/** Where the API of a forge starts below its host (Forgejo, Gitea, GitHub Enterprise). */
+const API_PATH_RE = /^\/api\/v\d+\/$/
+
+/**
+ * The repository `OWNER/REPO` a forge's API answers for, in the words of `repositoryIdOf`. For an API address
+ * that does not say which forge it serves, that whole address: a text no `origin` gives.
+ */
+export function forgeRepositoryId(apiUrl: string, repo: string): string {
+  const { hostname, pathname } = new URL(apiUrl)
+  const host = hostname === 'api.github.com' && pathname === '/' ? 'github.com' : API_PATH_RE.test(pathname) ? hostname : null
+  return `${host === null ? apiUrl : `${host}/`}${repo}`.toLowerCase()
+}
+
 /** The `url` of `[remote "origin"]` in the text of a git config file, or null. Reads no include. */
 export function originUrlIn(configText: string): string | null {
   let inOrigin = false

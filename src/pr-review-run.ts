@@ -70,7 +70,7 @@ import { chooseReviewScope, lastReviewedHead, nextStep, reviewerShortfall, whole
 import { runGit } from './pr-review-git.ts'
 import { runWorkReview } from './pr-review-work.ts'
 import { answersOf, type ResultAnswer, type ReviewedRange } from './pr-review-result.ts'
-import { isAncestor } from './pr-review-work-git.ts'
+import { forgeRepositoryId, isAncestor } from './pr-review-work-git.ts'
 
 export const EXIT = { clean: 0, findings: 1, ci: 2, reviewerError: 3, cannotRun: 4 } as const
 
@@ -569,7 +569,7 @@ async function runChecked(args: RunArgs, deps: RunDeps): Promise<RunResult> {
     : undefined
   if (next) print(`NEXT: ${next}`)
   const baseRef = typeof pull?.base?.ref === 'string' && pull.base.ref ? withoutSecret(pull.base.ref, token).slice(0, 255) : null
-  const reviewed: ReviewedRange = { head, base, baseRef, fromHead: delta ? delta.fromHead : null, scope: delta ? 'delta' : 'whole' }
+  const reviewed: ReviewedRange = { head, base, baseRef, fromHead: delta ? delta.fromHead : null, scope: delta ? 'delta' : 'whole', repository: forgeRepositoryId(config.forgeApiUrl, args.repo) }
   return { exitCode: exitCodeOf(verdict), verdict, outDir, results, round, ...(next ? { next } : {}), ...errorDetail(results, [token]), reviewed, answers: answersOf(results, [token]) }
 }
 

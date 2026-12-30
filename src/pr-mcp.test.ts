@@ -496,6 +496,17 @@ describe('pr_open', () => {
     assert.equal(s.calls.length, 0)
   })
 
+  it('counts a clean review of a pull request for the forge it was read from, whatever origin was', async () => {
+    const s = setup()
+    const file = path.join(runsRoot(s.stateDir), s.reviewed('clean'), 'result.json')
+    const result = JSON.parse(fs.readFileSync(file, 'utf8'))
+    writeResultFile(file, { ...result, repository: 'forge.example/acme/app' })
+    assert.match((await s.build()).review, /^owed: the clean review of this commit \(run 0+1\) was made for forge\.example\/acme\/app, and origin is github\.com\/acme\/app/)
+    await assert.rejects(s.open(), /was made for forge\.example\/acme\/app/)
+    writeResultFile(file, { ...result, repository: 'github.com/acme/app' })
+    assert.equal((await s.build()).review, 'clean')
+  })
+
   it('refuses a body that was changed on disk or was built for another base', async () => {
     const s = setup()
     s.reviewed('clean')
