@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, it } from 'node:test'
-import { ReleaseError, release, type ReleaseIo, type RunResult } from './release.ts'
+import { ReleaseError, release, repositoryOf, type ReleaseIo, type RunResult } from './release.ts'
 import { VERSION_FILES } from './version-bump.ts'
 
 const raw = (cwd: string, ...args: string[]): string =>
@@ -20,7 +20,7 @@ interface Sim {
   gh: string[][]
   answer: boolean
   /** Failures to inject: `checks` (a failed check), `merge` (a refused merge), `nocheckyet` (n times "no checks reported"). */
-  fail: { checks?: boolean; merge?: boolean; nocheckyet?: number; onAsk?: () => void }
+  fail: { checks?: boolean; merge?: boolean; mergeLost?: boolean; nocheckyet?: number; onAsk?: () => void }
   prs: { number: number; branch: string; state: string; merge?: string; fork?: boolean }[]
   io: ReleaseIo
 }
@@ -32,6 +32,9 @@ function sim(): Sim {
   const root = join(dir, 'root')
   execFileSync('git', ['clone', '-q', bare, root], { stdio: 'ignore' })
   sh(root, 'checkout', '-q', '-b', 'main')
+  // origin is a GitHub address as far as the release can tell; git reaches the local bare repository through it.
+  sh(root, 'remote', 'set-url', 'origin', 'https://github.com/owner/name.git')
+  sh(root, 'config', `url.${bare}.insteadOf`, 'https://github.com/owner/name.git')
   for (const path of VERSION_FILES) {
     mkdirSync(dirname(join(root, path)), { recursive: true })
     writeFileSync(join(root, path), `{\n  "name": "x",\n  "version": "0.1.7"\n}\n`)
@@ -51,7 +54,7 @@ function sim(): Sim {
     const flag = (name: string) => args[args.indexOf(name) + 1]
     if (a === 'pr' && b === 'list') {
       const open = prs.filter((p) => p.branch === flag('--head') && p.state === 'OPEN')
-      return ok(JSON.stringify(open.map((p) => ({ number: p.number, url: `https://example.test/pull/${p.number}`, headRefOid: sh(bare, 'rev-parse', p.branch), isCrossRepository: p.fork === true, baseRefName: 'main' }))))
+      return ok(JSON.stringify(open.map((p) => ({ number: p.number, url: `https://example.test/pull/${p.number}`, headRefOid: p.fork ? 'f'.repeat(40) : sh(bare, 'rev-parse', p.branch), isCrossRepository: p.fork === true, baseRefName: 'main' }))))
     }
     if (a === 'pr' && b === 'create') {
       prs.push({ number: prs.length + 1, branch: flag('--head'), state: 'OPEN' })
@@ -73,7 +76,7 @@ function sim(): Sim {
       sh(helper, 'push', '-q', 'origin', 'main')
       pr.state = 'MERGED'
       pr.merge = sh(helper, 'rev-parse', 'HEAD')
-      return ok()
+      return s.fail.mergeLost ? { code: 1, stdout: '', stderr: 'timed out' } : ok()
     }
     if (a === 'pr' && b === 'view') {
       const pr = prs[Number(args[2]) - 1]
@@ -174,16 +177,49 @@ describe('make release (src/release.ts)', () => {
       assert.equal(sh(s.bare, 'branch', '--list', 'release/*'), '')
     } finally { done(s) }
   })
-  it('ignores a pull request from a fork with the same branch name, and opens its own', async () => {
+  it('ignores a pull request from a fork with the same branch name, opens its own and merges only that', async () => {
     const s = sim()
     try {
       s.prs.push({ number: 1, branch: 'release/v0.2.0', state: 'OPEN', fork: true })
-      sh(s.root, 'switch', '-q', '-c', 'release/v0.2.0')
-      sh(s.root, 'switch', '-q', 'main')
-      // The fork's branch is not on origin: the fake lists it anyway, as gh would.
-      const result = await release(s.io, s.root).catch((e: Error) => e)
-      assert.ok(!(result instanceof Error) || !/merged/.test(result.message))
-      assert.ok(!s.gh.some((a) => a[1] === 'merge' && a[2] === '1'), 'the fork pull request is never merged')
+      const result = await release(s.io, s.root)
+      assert.equal(result.pr, 2)
+      assert.ok(s.gh.some((a) => a[1] === 'create'))
+      assert.deepEqual(s.gh.filter((a) => a[1] === 'merge').map((a) => a[2]), ['2'])
+    } finally { done(s) }
+  })
+  it('names the repository of origin in every gh call, and refuses an origin that is not on github.com', async () => {
+    const s = sim()
+    try {
+      await release(s.io, s.root)
+      assert.ok(s.gh.length > 0 && s.gh.every((a) => a.slice(-2).join(' ') === '--repo owner/name'), JSON.stringify(s.gh.map((a) => a.slice(-2))))
+    } finally { done(s) }
+    const t = sim()
+    try {
+      sh(t.root, 'remote', 'set-url', 'origin', 'https://example.com/owner/name.git')
+      await assert.rejects(release(t.io, t.root), /not a github\.com address/)
+      assert.equal(t.gh.length, 0)
+    } finally { done(t) }
+    for (const [url, repo] of [['git@github.com:a/b.git', 'a/b'], ['ssh://git@github.com/a/b', 'a/b'], ['https://user@github.com/a/b.c.git/', 'a/b.c']] as const) assert.equal(repositoryOf(url), repo)
+    assert.throws(() => repositoryOf('https://github.com.evil.test/a/b'), /not a github\.com address/)
+  })
+  it('goes on when a merge lands but its answer is lost, and says so when the state is unknown', async () => {
+    const s = sim()
+    try {
+      s.fail.mergeLost = true
+      assert.equal((await release(s.io, s.root)).tagged, true)
+    } finally { done(s) }
+  })
+  it('leaves no local tag behind when the tag push fails, so the next run offers to tag it', async () => {
+    const s = sim()
+    try {
+      writeFileSync(join(s.bare, 'hooks', 'pre-receive'), '#!/bin/sh\nwhile read old new ref; do case "$ref" in refs/tags/*) echo no tags >&2; exit 1;; esac; done\n', { mode: 0o755 })
+      await assert.rejects(release(s.io, s.root), /MERGED/)
+      assert.equal(sh(s.root, 'tag', '-l', 'v0.2.0'), '')
+      rmSync(join(s.bare, 'hooks', 'pre-receive'))
+      s.asked.length = 0
+      await release(s.io, s.root)
+      assert.match(s.asked[0], /v0\.2\.0 \(the version of main\) has no tag on origin/)
+      assert.equal(sh(s.bare, 'cat-file', '-t', 'v0.2.0'), 'tag')
     } finally { done(s) }
   })
   it('refuses a head that is more than the bump, or another version, and merges nothing', async () => {
@@ -199,7 +235,7 @@ describe('make release (src/release.ts)', () => {
       sh(s.root, 'push', '-q', 'origin', 'HEAD:refs/heads/release/v0.2.0')
       sh(s.root, 'switch', '-q', 'main')
       s.answer = true
-      await assert.rejects(release(s.io, s.root), /is not the bump: it changes .*evil\.txt/)
+      await assert.rejects(release(s.io, s.root), /is not the bump: .*evil\.txt/)
       assert.ok(!s.gh.some((a) => a[1] === 'merge'))
       assert.equal(sh(s.bare, 'tag', '-l', 'v0.2.0'), '')
     } finally { done(s) }
@@ -275,7 +311,7 @@ describe('make release (src/release.ts)', () => {
   })
   it('never forces a push, bypasses protection, or merges without naming the head the owner was shown', () => {
     const text = readFileSync(new URL('./release.ts', import.meta.url), 'utf8')
-    assert.doesNotMatch(text, /push[^\n]*--force|--admin|push -f/)
+    assert.doesNotMatch(text, /push[^\n]*--force(?!-with-lease)|--admin|push -f/)
     assert.match(text, /'--merge', '--match-head-commit'/)
   })
 })

@@ -4,7 +4,8 @@
  * the pull request is theirs and its check runs normally. No agent review and no LLM: the bump is fixed code and
  * the owner's answer is the approval. Node builtins and `.ts` suffixes only, like the `pr-review*` files.
  */
-import { existsSync } from 'node:fs'
+import { existsSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
 import { BUMP_PART, VERSION_FILES, applyBump, type BumpPart } from './version-bump.ts'
 
 export interface RunResult {
@@ -63,7 +64,9 @@ function parseJson(text: string, what: string): unknown {
 
 export async function release(io: ReleaseIo, root: string, part: BumpPart = BUMP_PART): Promise<ReleaseResult> {
   const git = (cwd: string, ...args: string[]) => io.run('git', args, cwd)
-  const gh = (cwd: string, ...args: string[]) => io.run('gh', args, cwd)
+  // gh is told the repository that origin names, so that its own default can never point somewhere else.
+  const repo = repositoryOf(need(git(root, 'config', '--get', 'remote.origin.url'), 'reading the address of origin'))
+  const gh = (cwd: string, ...args: string[]) => io.run('gh', [...args, '--repo', repo], cwd)
 
   need(git(root, 'fetch', '--quiet', 'origin', BASE), `git fetch origin ${BASE}`)
   const base = need(git(root, 'rev-parse', `refs/remotes/origin/${BASE}^{commit}`), 'reading origin/main')
@@ -97,7 +100,7 @@ export async function release(io: ReleaseIo, root: string, part: BumpPart = BUMP
     // Whoever can push the branch can change it: only exactly this bump of these four files is offered for a yes.
     verifyHead(io, root, branch, pr.headRefOid, plan.files)
 
-    await waitForChecks(io, root, pr.number)
+    await waitForChecks(io, root, repo, pr.number)
     io.say(`Pull request #${pr.number}: ${pr.url}\nIt carries exactly the bump of ${VERSION_FILES.length} manifests from ${plan.from} to ${plan.to}, at ${pr.headRefOid}.`)
     if (!(await io.ask(`Its check passed. Merge #${pr.number} (${pr.headRefOid.slice(0, 12)}) and tag ${tag}?`))) {
       io.say(`Left open. Run make release again to finish it, or close #${pr.number} and remove the branch with git push origin --delete ${branch}.`)
@@ -107,19 +110,39 @@ export async function release(io: ReleaseIo, root: string, part: BumpPart = BUMP
     // The base or the head may have been changed while the owner was reading: look again right before merging.
     const now = parseJson(need(gh(root, 'pr', 'view', String(pr.number), '--json', 'state,baseRefName,headRefOid'), `reading #${pr.number}`), 'gh pr view') as { state?: string; baseRefName?: string; headRefOid?: string }
     if (now.state !== 'OPEN' || now.baseRefName !== BASE || now.headRefOid !== pr.headRefOid) throw new ReleaseError(`#${pr.number} changed while it was shown (state ${now.state}, base ${now.baseRefName}, head ${now.headRefOid}): nothing was merged`)
-    need(gh(root, 'pr', 'merge', String(pr.number), '--merge', '--match-head-commit', pr.headRefOid), `merging #${pr.number}`)
-    return await tagMerged(io, root, pr.number, branch, tag, plan.to)
+    const merge = gh(root, 'pr', 'merge', String(pr.number), '--merge', '--match-head-commit', pr.headRefOid)
+    if (merge.code !== 0) {
+      // A merge can land and its answer be lost: ask the forge what is true before calling it a failure.
+      const after = gh(root, 'pr', 'view', String(pr.number), '--json', 'state')
+      const state = after.code === 0 ? (parseJson(after.stdout, 'gh pr view') as { state?: string }).state : undefined
+      if (state === 'MERGED') io.say(`gh reported an error, but #${pr.number} is merged: ${(merge.stderr || merge.stdout).trim().slice(0, 200)}`)
+      else if (state === 'OPEN') throw new ReleaseError(`merging #${pr.number} failed: ${(merge.stderr || merge.stdout).trim().slice(0, 600)}`)
+      else throw new ReleaseError(`merging #${pr.number} gave an error and its state could not be read, so it is not known whether it was merged: look at ${pr.url}. ${(merge.stderr || merge.stdout).trim().slice(0, 300)}`)
+    }
+    return await tagMerged(io, root, repo, pr.number, branch, pr.headRefOid, tag, plan.to)
   } finally {
     const removed = git(root, 'worktree', 'remove', '--force', work)
-    if (removed.code !== 0 && existsSync(work)) io.say(`Could not remove the work copy ${work}: remove it with git worktree remove --force ${work}`)
+    // A folder that never became a work copy is only a folder.
+    if (removed.code !== 0 && existsSync(work) && !existsSync(join(work, '.git'))) rmSync(work, { recursive: true, force: true })
+    else if (removed.code !== 0 && existsSync(work)) io.say(`Could not remove the work copy ${work}: remove it with git worktree remove --force ${work}`)
   }
+}
+
+/** `owner/name` of a github.com address, in the https, ssh or scp forms. Anything else is refused: gh must not guess. */
+export function repositoryOf(url: string): string {
+  const match = /^(?:https:\/\/(?:[^@/]+@)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+?)(?:\.git)?\/?$/.exec(url.trim())
+  if (!match) throw new ReleaseError(`origin is not a github.com address (${url.trim().slice(0, 120)}): make release works with GitHub only`)
+  return `${match[1]}/${match[2]}`
 }
 
 const PR_FIELDS = 'number,url,headRefOid,isCrossRepository,baseRefName'
 
+function remoteTagExists(io: ReleaseIo, root: string, tag: string): boolean {
+  return need(io.run('git', ['ls-remote', '--tags', 'origin', `refs/tags/${tag}`], root), 'listing the tags of origin') !== ''
+}
+
 function tagExists(io: ReleaseIo, root: string, tag: string): boolean {
-  const remote = need(io.run('git', ['ls-remote', '--tags', 'origin', `refs/tags/${tag}`], root), 'listing the tags of origin')
-  return remote !== '' || io.run('git', ['rev-parse', '-q', '--verify', `refs/tags/${tag}`], root).code === 0
+  return remoteTagExists(io, root, tag) || io.run('git', ['rev-parse', '-q', '--verify', `refs/tags/${tag}`], root).code === 0
 }
 
 /**
@@ -128,34 +151,41 @@ function tagExists(io: ReleaseIo, root: string, tag: string): boolean {
  */
 async function tagThePreviousRelease(io: ReleaseIo, root: string, current: string, base: string): Promise<void> {
   const tag = `v${current}`
-  if (tagExists(io, root, tag)) return
+  if (remoteTagExists(io, root, tag)) return
   const found = io.run('git', ['log', base, '--first-parent', '-1', '--format=%H %s', `-S"version": "${current}"`, '--', 'orca-plugin.json'], root)
   const [commit, ...subject] = found.stdout.trim().split(' ')
   if (found.code !== 0 || !/^[0-9a-f]{40}$/.test(commit ?? '')) {
-    io.say(`${tag} has no tag, and the commit that brought it could not be found: tag it by hand if it was released.`)
+    io.say(`${tag} has no tag on origin, and the commit that brought it could not be found: tag it by hand if it was released.`)
     return
   }
-  if (!(await io.ask(`${tag} (the version of main) has no tag. Tag ${commit.slice(0, 12)} "${subject.join(' ')}" as ${tag} first?`))) return
-  need(io.run('git', ['tag', '-a', tag, '-m', `Release ${tag}`, commit], root), `tagging ${tag}`)
-  need(io.run('git', ['push', '--quiet', 'origin', `refs/tags/${tag}`], root), `pushing ${tag}`)
+  if (!(await io.ask(`${tag} (the version of main) has no tag on origin. Tag ${commit.slice(0, 12)} "${subject.join(' ')}" as ${tag} first?`))) return
+  const local = io.run('git', ['rev-list', '-n1', `refs/tags/${tag}`], root)
+  if (local.code === 0 && local.stdout.trim() !== commit) throw new ReleaseError(`${tag} exists in this repository at ${local.stdout.trim()}, not at ${commit}: remove it with git tag -d ${tag} and run again`)
+  if (local.code !== 0) need(io.run('git', ['tag', '-a', tag, '-m', `Release ${tag}`, commit], root), `tagging ${tag}`)
+  need(io.run('git', ['push', '--quiet', 'origin', `refs/tags/${tag}`], root), `pushing ${tag} (the tag stays in this repository; run make release again to push it)`)
   io.say(`Tagged ${tag} at ${commit}.`)
 }
 
 /** Everything after the merge says that it was merged, and what to do by hand when a step fails. */
-async function tagMerged(io: ReleaseIo, root: string, number: number, branch: string, tag: string, version: string): Promise<ReleaseResult> {
+async function tagMerged(io: ReleaseIo, root: string, repo: string, number: number, branch: string, head: string, tag: string, version: string): Promise<ReleaseResult> {
   let merged = ''
   try {
-    merged = await mergeCommitOf(io, root, number)
+    merged = await mergeCommitOf(io, root, repo, number)
     need(io.run('git', ['fetch', '--quiet', 'origin', BASE], root), 'fetching the merged main')
     need(io.run('git', ['merge-base', '--is-ancestor', merged, `refs/remotes/origin/${BASE}`], root), `checking that ${merged} is on origin/main`)
     need(io.run('git', ['tag', '-a', tag, '-m', `Release ${tag}`, merged], root), `tagging ${tag}`)
-    need(io.run('git', ['push', '--quiet', 'origin', `refs/tags/${tag}`], root), `pushing ${tag}`)
+    const pushed = io.run('git', ['push', '--quiet', 'origin', `refs/tags/${tag}`], root)
+    if (pushed.code !== 0) {
+      // Not left behind: a local tag would make the recovery below, and the next run, think the tag was published.
+      io.run('git', ['tag', '-d', tag], root)
+      need(pushed, `pushing ${tag}`)
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     throw new ReleaseError(`#${number} is MERGED${merged ? ` at ${merged}` : ''}, but the tag is not made: ${message}\nFinish by hand: git tag -a ${tag} -m "Release ${tag}" ${merged || '<the merge commit>'} && git push origin refs/tags/${tag} (running make release again offers to tag it).`)
   }
-  const deleted = io.run('git', ['push', '--quiet', 'origin', '--delete', branch], root)
-  if (deleted.code !== 0) io.say(`Could not remove the branch ${branch} from origin: git push origin --delete ${branch}`)
+  const deleted = io.run('git', ['push', '--quiet', `--force-with-lease=refs/heads/${branch}:${head}`, 'origin', `:refs/heads/${branch}`], root)
+  if (deleted.code !== 0) io.say(`Could not remove the branch ${branch} from origin (it may have moved since the merge): look at it, then git push origin --delete ${branch}`)
   io.say(`Merged #${number} and tagged ${tag} at ${merged}. Update your checkout of ${BASE} with git pull --ff-only.`)
   return { version, pr: number, merged: true, tagged: true }
 }
@@ -166,7 +196,10 @@ function verifyHead(io: ReleaseIo, root: string, branch: string, head: string, p
   const fetched = need(io.run('git', ['rev-parse', 'FETCH_HEAD^{commit}'], root), `reading ${branch}`)
   if (fetched !== head) throw new ReleaseError(`${branch} moved while it was read (${fetched}, the pull request says ${head}): run make release again`)
   const mergeBase = need(io.run('git', ['merge-base', `refs/remotes/origin/${BASE}`, head], root), 'finding where the pull request starts')
-  const changed = need(io.run('git', ['diff', '--name-only', '--no-ext-diff', mergeBase, head, '--'], root), 'listing what the pull request changes').split('\n').filter(Boolean).sort()
+  const raw = need(io.run('git', ['diff', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', mergeBase, head, '--'], root), 'listing what the pull request changes').split('\n').filter(Boolean)
+  const odd = raw.filter((line) => !line.startsWith(':100644 100644 ') || !/ M\t/.test(line))
+  if (odd.length > 0) throw new ReleaseError(`${branch} at ${head} is not the bump: it adds, removes or changes the mode of a file (${odd[0].slice(0, 120)}). Nothing was merged; look at ${branch}.`)
+  const changed = raw.map((line) => line.split('\t')[1]).sort()
   const wanted = [...VERSION_FILES].sort()
   if (JSON.stringify(changed) !== JSON.stringify(wanted)) throw new ReleaseError(`${branch} at ${head} is not the bump: it changes ${changed.join(', ') || 'nothing'}, and a release changes only ${wanted.join(', ')}. Nothing was merged; look at ${branch}.`)
   for (const file of planned) {
@@ -192,21 +225,22 @@ function findPr(result: RunResult): OpenPr | null {
 }
 
 /** The check of a new pull request may not be registered yet: "no checks reported" is waited out, a failed check is not. */
-async function waitForChecks(io: ReleaseIo, root: string, number: number): Promise<void> {
+async function waitForChecks(io: ReleaseIo, root: string, repo: string, number: number): Promise<void> {
   for (let i = 0; i < CHECK_WAIT_TRIES; i++) {
-    const r = io.run('gh', ['pr', 'checks', String(number), '--watch', '--interval', '10'], root, CHECK_TIMEOUT_MS)
+    const r = io.run('gh', ['pr', 'checks', String(number), '--watch', '--interval', '10', '--repo', repo], root, CHECK_TIMEOUT_MS)
     if (r.code === 0) return
     const text = `${r.stdout}\n${r.stderr}`
-    if (!/no checks reported/i.test(text)) throw new ReleaseError(`the check of #${number} did not pass:\n${text.trim().slice(0, 800)}`)
+    if (/ETIMEDOUT|timed out/i.test(text)) throw new ReleaseError(`the check of #${number} was still not finished after ${CHECK_TIMEOUT_MS / 60_000} minutes: look at it on GitHub, then run make release again`)
+    if (!/no checks reported/i.test(text)) throw new ReleaseError(`the check of #${number} did not pass:\n${text.trim().slice(-800)}`)
     await io.sleep(CHECK_WAIT_MS)
   }
   throw new ReleaseError(`#${number} has no check after ${(CHECK_WAIT_TRIES * CHECK_WAIT_MS) / 1000} seconds: look at it on GitHub`)
 }
 
 /** The merge commit, once the forge reports the pull request as merged. */
-async function mergeCommitOf(io: ReleaseIo, root: string, number: number): Promise<string> {
+async function mergeCommitOf(io: ReleaseIo, root: string, repo: string, number: number): Promise<string> {
   for (let i = 0; i < MERGE_READ_TRIES; i++) {
-    const r = io.run('gh', ['pr', 'view', String(number), '--json', 'state,mergeCommit'], root)
+    const r = io.run('gh', ['pr', 'view', String(number), '--json', 'state,mergeCommit', '--repo', repo], root)
     if (r.code === 0) {
       const view = parseJson(r.stdout, 'gh pr view') as { state?: string; mergeCommit?: { oid?: string } | null }
       const oid = view.mergeCommit?.oid
