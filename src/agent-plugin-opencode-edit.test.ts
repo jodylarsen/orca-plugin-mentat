@@ -6,7 +6,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { jsoncValue, parseJsonc } from './agent-plugin-jsonc'
 import { canonicalJson } from './agent-plugin-records'
-import { opencodeEntries, withMentat, withoutMentat, type OpencodeEdit, type OpencodeOwn, type OpencodeWant } from './agent-plugin-opencode-edit'
+import { NOT_MENTATS_SERVER, opencodeEntries, withMentat, withoutMentat, type OpencodeEdit, type OpencodeOwn, type OpencodeWant } from './agent-plugin-opencode-edit'
 
 const SKILLS = '/state/agent-plugin/mentat/skills'
 const SERVER = { type: 'local', command: ['node', '--use-system-ca', '/p/cli.ts', '--config', '/state/pr-review.json'] }
@@ -205,6 +205,58 @@ describe('opencode: taking Mentat\'s entries out', () => {
     assert.deepEqual([out.leftServer, valueOf(out.text).skills, valueOf(out.text).mcp.servers.mentat.command], [true, ['/mine'], ['python3']])
     const oldKey = good(withoutMentat('{ "mcp": { "mentat": { "type": "local", "command": ["node"] } } }', ownAfter([])))
     assert.deepEqual([oldKey.leftServer, oldKey.changed], [true, false])
+  })
+})
+
+describe('opencode: a key that is there twice', () => {
+  const twice = `{ "mcp": { "servers": { "mentat": { "command": ["python3", "mine.py"], "type": "local", "command": ${JSON.stringify(SERVER.command)} } } }, "skills": [${JSON.stringify(SKILLS)}] }`
+
+  it('takes an entry with a key twice inside it for another\'s, though it reads as what Mentat writes', () => {
+    // Read as JSON the later key wins, and the entry would compare as Mentat's own.
+    assert.equal(canonicalJson(valueOf(twice).mcp.servers.mentat), canonicalJson(SERVER))
+    assert.deepEqual(opencodeEntries(twice), { serverTwice: true, skills: [SKILLS] })
+    const out = good(withoutMentat(twice, ownAfter([])))
+    assert.equal(out.leftServer, true)
+    assert.equal(out.text.includes('"command": ["python3", "mine.py"], "type": "local"'), true)
+    assert.deepEqual(valueOf(out.text).skills, [])
+    assert.equal(withMentat(twice, WANT, ownAfter([])).problem, NOT_MENTATS_SERVER)
+    // At any depth.
+    const deep = `{ "mcp": { "servers": { "mentat": { "type": "local", "command": ["node"], "environment": { "A": "1", "A": "1" } } } } }`
+    const own: OpencodeOwn = { servers: [canonicalJson({ type: 'local', command: ['node'], environment: { A: '1' } })], skills: [], made: [] }
+    assert.equal(good(withoutMentat(deep, own)).leftServer, true)
+    assert.equal(good(withoutMentat(deep, own)).changed, false)
+  })
+
+  it('refuses a file in which a key on the way to its entries is there twice, and says which', () => {
+    const server = JSON.stringify(SERVER)
+    const files: Array<[string, string]> = [
+      ['mcp', `{ "mcp": { "servers": { "mentat": ${server} } }, "mcp": {} }`],
+      ['servers', `{ "mcp": { "servers": {}, "servers": { "mentat": ${server} } } }`],
+      ['mentat', `{ "mcp": { "servers": { "mentat": { "type": "local", "command": ["mine"] }, "mentat": ${server} } } }`],
+      ['skills', `{ "skills": ["/mine"], "skills": [${JSON.stringify(SKILLS)}] }`]
+    ]
+    for (const [key, text] of files) {
+      assert.throws(() => opencodeEntries(text), new RegExp(`"${key}" is there twice`), key)
+      assert.match(withMentat(text, WANT, ownAfter([])).problem ?? '', /is there twice/, key)
+      assert.match(withoutMentat(text, ownAfter([])).problem ?? '', /is there twice/, key)
+    }
+  })
+})
+
+describe('opencode: an entry under the old key beside Mentat\'s own', () => {
+  const legacy = '{ "type": "local", "command": ["mine"] }'
+  const both = `{ "mcp": { "mentat": ${legacy}, "servers": { "mentat": ${JSON.stringify(SERVER)} } }, "skills": ["/mine", ${JSON.stringify(SKILLS)}] }`
+
+  it('takes Mentat\'s own server and skills folder out, leaves the entry under the old key, and says that it did', () => {
+    const out = good(withoutMentat(both, ownAfter(['mcp.servers'])))
+    assert.deepEqual(valueOf(out.text), { mcp: { mentat: { type: 'local', command: ['mine'] } }, skills: ['/mine'] })
+    assert.equal(out.leftServer, true)
+    assert.deepEqual(opencodeEntries(out.text), { oldKeyServer: true, skills: ['/mine'] })
+  })
+
+  it('still refuses an install beside it', () => {
+    assert.equal(withMentat(both, WANT, ownAfter([])).problem, NOT_MENTATS_SERVER)
+    assert.equal(withMentat(`{ "mcp": { "mentat": ${legacy} } }`, WANT, NONE).problem, NOT_MENTATS_SERVER)
   })
 })
 

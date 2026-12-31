@@ -156,8 +156,34 @@ function readAll(io: OpencodeIo): { dir: string; seen: Seen[]; problem: string }
 
 /** Whether a file holds something of Mentat's own. */
 const holdsOwn = (entries: OpencodeEntries, own: OpencodeOwnAll): boolean => (entries.server !== undefined && own.servers.includes(entries.server)) || entries.skills.some((one) => own.skills.includes(one))
-/** Whether a file holds a server named `mentat` that is not Mentat's: at the old key, or another entry. */
-const holdsForeign = (entries: OpencodeEntries, own: OpencodeOwnAll): boolean => entries.oldKeyServer === true || (entries.server !== undefined && !own.servers.includes(entries.server))
+/** Whether the entry under the present key is there and not Mentat's: another entry, or one with a key twice inside it. */
+const foreignEntry = (entries: OpencodeEntries, own: OpencodeOwnAll): boolean => entries.serverTwice === true || (entries.server !== undefined && !own.servers.includes(entries.server))
+/** Whether a file holds a server named `mentat` that is not Mentat's, under either key. */
+const holdsForeign = (entries: OpencodeEntries, own: OpencodeOwnAll): boolean => entries.oldKeyServer === true || foreignEntry(entries, own)
+
+/** Which entries named `mentat` in a file are not Mentat's, and why each is not, for what the owner is told after a Remove. */
+function foreignIn(one: Seen, own: OpencodeOwnAll): string[] {
+  const old = one.entries.oldKeyServer ? [`mcp.mentat in ${one.file} (the old key, which Mentat never writes)`] : []
+  const why = one.entries.serverTwice ? 'a key is there twice inside it' : 'Mentat did not write it'
+  return [...old, ...(foreignEntry(one.entries, own) ? [`mcp.servers.mentat in ${one.file} (${why})`] : [])]
+}
+
+const BY_HAND_ARGS = '<args>'
+
+/**
+ * How the owner adds Mentat's entries to opencode's configuration by hand: a snippet in the
+ * nested form the file has (never a dotted key, which would be one property of that name), with
+ * the skills folder of the stable copy, and where the server's arguments are. They are not in
+ * the snippet: what the owner is shown has the home folder written as `~`. The text holds no
+ * brace outside the snippet.
+ */
+export function opencodeByHand(stableDir: string, withServer: boolean, pathApi: Pick<typeof path, 'join'> = path): string {
+  const skills = `"skills": [${JSON.stringify(pathApi.join(stableDir, AGENT_PLUGIN_NAME, 'skills'))}]`
+  const server = `"mcp": { "servers": { "mentat": { "type": "local", "command": ["node", "${BY_HAND_ARGS}"] } } }`
+  const args = ` In place of "${BY_HAND_ARGS}" put the args of "mentat" in ${pathApi.join(stableDir, AGENT_PLUGIN_NAME, '.mcp.json')}, each as a text of its own.`
+  const merge = withServer ? 'Where "mcp", "servers" or "skills" is there already, add only the member that is missing inside it.' : 'Where "skills" is there already, add only the member that is missing inside it.'
+  return `To add Mentat's entries to opencode by hand, merge this into opencode.json in its configuration folder: { ${withServer ? `${server}, ` : ''}${skills} }${withServer ? args : ''} ${merge}`
+}
 
 /**
  * Whether Mentat's entries are in opencode's configuration: `present` with its server or its
@@ -257,7 +283,7 @@ export function opencodeRemove(io: OpencodeIo, own: OpencodeOwnAll): PlaceResult
         problems.push(`${one.file} ${one.problem}, so Mentat cannot tell whether its entries are in it`)
         continue
       }
-      if (holdsForeign(one.entries, own)) left.push(one.file)
+      left.push(...foreignIn(one, own))
       if (one.data === null || !holdsOwn(one.entries, own)) continue
       const edit = withoutMentat(one.text, ownIn(own, one.file))
       if (edit.problem !== undefined) {
@@ -270,7 +296,7 @@ export function opencodeRemove(io: OpencodeIo, own: OpencodeOwnAll): PlaceResult
       if (failed) problems.push(`${one.file}: ${failed}`)
       else if (now.problem || holdsOwn(now.entries, own)) problems.push(`${one.file} still holds Mentat's entries, or cannot be read, right after Mentat took them out`)
     }
-    const note = left.length ? `A server named mentat in ${left.join(' and ')} is not Mentat's, so Mentat left it there` : ''
+    const note = left.length ? `A server named mentat that is not Mentat's was left where it is: ${left.join(' and ')}` : ''
     return { problem: problems.join('; '), acted: wrote || !problems.length, ...(note ? { note } : {}) }
   } catch (err: unknown) {
     return { problem: `opencode's configuration could not be changed (${errorText(err)})`, acted: true }

@@ -166,6 +166,35 @@ describe('agent plugins: Cursor', () => {
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(w.stateDir, 'agent-plugin-cursor-staging.json'), 'utf8')), { schema: 1, entries: [] })
   })
 
+  it('says in the row where the old folder is when it could not be deleted, after Install, after a start and after Remove', async () => {
+    const w = world({ found: ['cursor-agent'] })
+    await start(w)
+    // The folder that was set aside stays whatever is tried.
+    const sticky: World = { ...w, setup: { ...w.setup, io: { ...w.setup.io, fs: { ...nodeTreeFs, remove: (target) => (target.endsWith('.old') ? undefined : nodeTreeFs.remove(target)) } } } }
+    const local = path.dirname(w.cursorDir)
+    const kept = (): string[] => fs.readdirSync(local).filter((name) => name.endsWith('.old'))
+    newTree(w)
+    await installAgentPlugin(sticky.setup, 'cursor')
+    assert.equal(kept().length, 1)
+    const pressed = stored(w).cursor!
+    assert.deepEqual([pressed.status, pressed.fingerprint], ['installed', printOf(w)])
+    assert.equal(pressed.detail.includes(kept()[0]), true)
+    assert.match(pressed.detail, /delete it yourself/i)
+    assert.equal(rowOf(w, 'cursor').detail, pressed.detail)
+    // The same at a start that refreshes.
+    fs.writeFileSync(path.join(w.sourceDir, 'mentat', 'skills', 'tdd', 'SKILL.md'), '# tdd, changed again\n')
+    await start(sticky)
+    assert.equal(kept().length, 2)
+    const refreshed = stored(w).cursor!
+    assert.equal(refreshed.status, 'installed')
+    assert.equal(kept().some((name) => !pressed.detail.includes(name) && refreshed.detail.includes(name)), true)
+    // And a Remove that moved the folder out and could not delete it.
+    await removeAgentPlugin(sticky.setup, 'cursor')
+    assert.equal(kept().length, 3)
+    assert.equal(fs.existsSync(w.cursorDir), false)
+    assert.equal(kept().some((name) => !refreshed.detail.includes(name) && stored(w).cursor!.detail.includes(name)), true)
+  })
+
   it('leaves a folder the owner changed, at a refresh, at Reinstall and at Remove', async () => {
     const w = world({ found: ['cursor-agent'] })
     await start(w)
@@ -366,11 +395,32 @@ describe('agent plugins: opencode', () => {
     assert.match(record.detail, /server named mentat/i)
     assert.match(record.detail, /by hand/)
     assert.equal(fs.readFileSync(w.json, 'utf8'), theirs)
+    // The row has what to add by hand, in the nested form opencode reads; an installed row has none.
+    const hint = rowOf(w, 'opencode').byHand
+    const snippet = JSON.parse(hint.slice(hint.indexOf('{'), hint.lastIndexOf('}') + 1))
+    assert.deepEqual(snippet, { mcp: { servers: { mentat: { type: 'local', command: ['node', '<args>'] } } }, skills: [skillsOf(w)] })
+    assert.equal(rowOf(w, 'cursor').byHand, '')
+    const fine = world({ found: ['opencode'] })
+    await start(fine)
+    assert.equal(rowOf(fine, 'opencode').byHand, '')
     await removeAgentPlugin(w.setup, 'opencode')
     const after = stored(w).opencode!
     assert.deepEqual([after.status, after.removedByOwner], ['removed', true])
     assert.match(after.detail, /server named mentat/i)
     assert.equal(fs.readFileSync(w.json, 'utf8'), theirs)
+  })
+
+  it('says on Remove both what failed in one file and what was left in the other', async () => {
+    const w = world({ found: ['opencode'] })
+    await start(w)
+    fs.writeFileSync(path.join(w.opencodeDir, 'opencode.jsonc'), `{ "mcp": { "mentat": { "type": "local", "command": ["mine"] } }, "skills": [ /* kept */ ${JSON.stringify(skillsOf(w))} ] }`)
+    const held = fs.readFileSync(w.json, 'utf8').replace('"type"', '/* mine */ "type"')
+    fs.writeFileSync(w.json, held)
+    await removeAgentPlugin(w.setup, 'opencode')
+    const detail = stored(w).opencode!.detail
+    assert.match(detail, /^Not removed: .*holds a comment/)
+    assert.match(detail, /not Mentat's was left where it is: mcp\.mentat/)
+    assert.equal(fs.readFileSync(w.json, 'utf8'), held)
   })
 
   it('takes entries deleted by hand for the owner\'s removal, and leaves them out until Install', async () => {

@@ -5,24 +5,17 @@
  * them as the place step of a plan, behind the same gate and with the same record as a command.
  * Never throws.
  */
-import * as path from 'node:path'
-import { MCP_FILES } from './agent-plugin-copy'
 import { agentDef, type PlacedAgentId } from './agent-plugin-commands'
 import { cursorPut, cursorRemove, type CursorHow } from './agent-plugin-cursor'
 import { cursorLedger } from './agent-plugin-cursor-staging'
 import { opencodeOwn, opencodePut, opencodeRemove } from './agent-plugin-opencode'
 import type { PlaceResult } from './agent-plugin-run'
-import { stableCopyDir, type AgentPluginRecord } from './agent-plugin-state'
+import type { AgentPluginRecord } from './agent-plugin-state'
 import { cursorOwns, cursorWants, noteIdentity } from './agent-plugins-gate'
 import { errorText, load, opencodeIoOf, opencodeWantOf, toolRecordOf, type AgentPluginSetup } from './agent-plugins-setup'
 
-/** What the owner is told when Mentat does not edit opencode's file: where the entries are, and where they go. */
-function byHand(setup: AgentPluginSetup): string {
-  const want = opencodeWantOf(setup)
-  const entry = path.join(stableCopyDir(setup.stateDir), ...MCP_FILES[0].split('/'))
-  const server = want.server ? `"mcp.servers.mentat": { "type": "local", "command": ["node", then the args of "mentat" in ${entry}] } and ` : ''
-  return `To add Mentat's entries by hand: ${server}${want.skills} in the list "skills"`
-}
+/** What the owner is told when Mentat does not edit opencode's file. What to add is too long for a row's line, and is shown by the row itself (`opencodeByHand`, the view's `byHand`). */
+const BY_HAND = "Mentat's entries can be added by hand: the row shows what to add"
 
 function cursorStep(setup: AgentPluginSetup, what: 'put' | 'remove', prev: AgentPluginRecord | undefined): PlaceResult {
   // Where the folder is, as the gate saw it: the same read.
@@ -44,7 +37,7 @@ function opencodeStep(setup: AgentPluginSetup, what: 'put' | 'remove', executabl
   const want = opencodeWantOf(setup)
   const own = opencodeOwn(load(setup).state.opencode?.identity, want)
   if (what === 'remove') return opencodeRemove(io, own)
-  return opencodePut(io, want, own, { intent: (identity) => noteIdentity(setup, 'opencode', executable, identity), byHand: byHand(setup) })
+  return opencodePut(io, want, own, { intent: (identity) => noteIdentity(setup, 'opencode', executable, identity), byHand: BY_HAND })
 }
 
 /**

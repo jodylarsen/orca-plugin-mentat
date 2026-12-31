@@ -62,6 +62,8 @@ function agentRow(agent, ui, off, stateUnreadable) {
   const hints = []
   const placed = agent.placed === true && Object.hasOwn(PLACED, agent.id) ? PLACED[agent.id] : null
   if (placed) hints.push(armed ? placed.remove : placed.how)
+  // What to add by hand where Mentat could not edit the tool's file: the worker's text, with the paths of this machine.
+  if (typeof agent.byHand === 'string' && agent.byHand) hints.push(agent.byHand)
   if (installed && agent.stale) hints.push('This Mentat has a newer plugin. Press Reinstall to bring it up to date.')
   if (!agent.found && ['installed', 'failed', 'removed'].includes(agent.status)) hints.push('Its command is not on PATH now, so nothing can be changed here.')
   if (agent.status === 'not-found') hints.push('Mentat looks for it on PATH when it starts, and when you press Install.')

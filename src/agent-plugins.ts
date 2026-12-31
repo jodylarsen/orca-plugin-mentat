@@ -181,7 +181,9 @@ function installedIdentity(setup: AgentPluginSetup, id: AgentPluginAgentId, hasT
  */
 function afterRun(setup: AgentPluginSetup, id: AgentPluginAgentId, prev: AgentPluginRecord | undefined, good: AgentPluginRecord, bad: (detail: string) => AgentPluginRecord, done: InstallRun): AgentPluginRecord {
   const failed = (detail: string): AgentPluginRecord => failedWith(prev, bad(detail), done.removed, done.identity)
-  if (!FOLDER_PRINT.includes(id)) return withHeadless(setup, id, done.problem ? failed(done.problem) : withSeen(setup, id, good, undefined, done.identity))
+  // What a place step that went well left for the owner (a folder it could not delete) is said in the row, installed or not.
+  const told: AgentPluginRecord = done.note ? { ...good, detail: done.note } : good
+  if (!FOLDER_PRINT.includes(id)) return withHeadless(setup, id, done.problem ? failed(done.problem) : withSeen(setup, id, told, undefined, done.identity))
   const look = (): ToolRecord => toolRecordOf(setup, id)
   const installs = installedIdentity(setup, id, good.hasTools)
   // Cursor's folder is Mentat's own placing: it must be, file for file, what was placed.
@@ -191,8 +193,8 @@ function afterRun(setup: AgentPluginSetup, id: AgentPluginAgentId, prev: AgentPl
       : qwenReadBack(agentDef(id).command, look, (seen) => identityThere(id, seen), installs ?? [], (dir) => treeFingerprint(dir, setup.io.fs))
   const started = done.ran.length > 0
   const settled = qwenSettled({ started, problem: done.problem, fresh: done.fresh }, prev?.fingerprint, back, stillThere(setup, id))
-  if (!settled.problem) return withHeadless(setup, id, withSeen(setup, id, good, settled.fingerprint))
-  const record = failed(done.problem || say(setup, settled.problem))
+  if (!settled.problem) return withHeadless(setup, id, withSeen(setup, id, told, settled.fingerprint))
+  const record = failed(done.problem || say(setup, [settled.problem, done.note].filter(Boolean).join('. ')))
   const now = look()
   const there = now.state !== 'absent'
   // No command ran: what was on record stands, a run that is still in flight included. But the mark says that nothing is there: beside something that is, it goes, and a folder an unfinished first install left is on record by its place.
@@ -219,6 +221,8 @@ interface InstallRun {
   removed: boolean
   fresh: boolean
   identity?: readonly string[]
+  /** What a place step that went well left for the owner to know (`PlaceResult.note`), scrubbed: it goes into the row of the installed plugin. */
+  note?: string
 }
 
 /** What a plan runs through. `prev`: the record the gate judged by, for the step of a tool Mentat runs no command of, which asks the gate once more right before it removes or replaces anything. */
@@ -278,7 +282,7 @@ async function runInstall(setup: AgentPluginSetup, agent: AgentDef, executable: 
   // A difference after the last command is one more read-back that refused.
   const done = !ran.problem && ran.serverTouched && !written(true) ? { ...ran, refused: true, problem: say(setup, CHANGED) } : ran
   // What a removal of this run took out stays known when the commands went well: the read-back may still find nothing there.
-  if (!done.problem) return { problem: '', ran: done.ran, removed: done.removed, fresh: true, ...(done.identity ? { identity: done.identity } : {}) }
+  if (!done.problem) return { problem: '', ran: done.ran, removed: done.removed, fresh: true, ...(done.identity ? { identity: done.identity } : {}), ...(done.note ? { note: done.note } : {}) }
   // A removal that was started and failed may have taken effect: there before, gone now, is this run's doing.
   const wasThere = before.state === 'present' || before.state === 'disabled'
   const removed = done.removed || (done.removalFailed && wasThere && toolRecordOf(setup, agent.id).state === 'absent')
@@ -607,7 +611,8 @@ export async function removeAgentPlugin(setup: AgentPluginSetup, id: AgentPlugin
     const stuck = id === 'qwen-code' && done.ran.length > 0 && !done.problem && toolRecordOf(setup, id).state !== 'absent' ? `${agent.command} reported success, but the extension is still there` : ''
     const problem = done.problem || stuck || (bar.unknown ? scrubDetail(foreign, setup.io.home) : '')
     // What a step that went well left because it is not Mentat's (opencode: another's server named mentat) is told too.
-    const detail = problem ? `Not removed: ${problem}`.slice(0, MAX_DETAIL_CHARS) : foreign ? say(setup, foreign) : (done.note ?? '')
+    // With a problem too: one file may have failed while another's server was left in the other.
+    const detail = problem ? [`Not removed: ${problem}`, done.note].filter(Boolean).join(' ').slice(0, MAX_DETAIL_CHARS) : foreign ? say(setup, foreign) : (done.note ?? '')
     // The rule goes with the plugin, also when a command failed: the owner wants it out.
     // What was left there is still known for what it is: an Install pressed later goes by the same record.
     const left = (foreign || !done.ran.length) && known ? { ...(known.identity ? { identity: known.identity } : {}), ...(known.fingerprint ? { fingerprint: known.fingerprint } : {}), ...(known.inFlight ? { inFlight: true } : {}) } : {}

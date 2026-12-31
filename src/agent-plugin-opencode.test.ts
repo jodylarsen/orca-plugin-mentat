@@ -10,7 +10,7 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { nodeSettingsFiles, type SettingsFiles } from './agent-plugin-allow-rule'
 import { jsoncValue, parseJsonc } from './agent-plugin-jsonc'
-import { MAX_OPENCODE_BYTES, opencodeConfigDir, opencodeOwn, opencodePut, opencodeRecord, opencodeRemove, opencodeWant, type OpencodeIo } from './agent-plugin-opencode'
+import { MAX_OPENCODE_BYTES, opencodeByHand, opencodeConfigDir, opencodeOwn, opencodePut, opencodeRecord, opencodeRemove, opencodeWant, type OpencodeIo } from './agent-plugin-opencode'
 import { canonicalJson } from './agent-plugin-records'
 
 const tempDirs: string[] = []
@@ -90,6 +90,30 @@ describe('opencode: what Mentat writes', () => {
     const own = opencodeOwn([`s:${old}`, 'k:/old/skills', 'm:/c/opencode.json:mcp', 'm:/c/opencode.jsonc:skills', 'x:else'], WANT)
     assert.deepEqual(own, { servers: [old, canonicalJson(SERVER)], skills: ['/old/skills', SKILLS], made: ['/c/opencode.json:mcp', '/c/opencode.jsonc:skills'] })
     assert.deepEqual(none, { servers: [canonicalJson(SERVER)], skills: [SKILLS], made: [] })
+  })
+})
+
+describe('opencode: what is added by hand', () => {
+  const snippetOf = (text: string): string => text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)
+
+  it('is shown as a snippet in the nested form, which the installer reads as its own once the arguments are filled in', () => {
+    const text = opencodeByHand('/state/agent-plugin', true)
+    assert.deepEqual(JSON.parse(snippetOf(text)), { mcp: { servers: { mentat: { type: 'local', command: ['node', '<args>'] } } }, skills: [SKILLS] })
+    assert.equal(text.includes('"mcp.servers.mentat"'), false)
+    // How it goes into a file that has an "mcp" or "servers" already, and where the arguments are.
+    assert.match(text, /add only the member that is missing/)
+    assert.equal(text.includes(path.join('/state/agent-plugin', 'mentat', '.mcp.json')), true)
+    const w = world()
+    write(w.json, snippetOf(text).replace('"<args>"', ARGS.map((arg) => JSON.stringify(arg)).join(', ')))
+    const before = fs.readFileSync(w.json, 'utf8')
+    assert.equal(opencodeRecord(w.io, none).state, 'present')
+    assert.deepEqual([put(w).problem, fs.readFileSync(w.json, 'utf8')], ['', before])
+  })
+
+  it('has no server without the review tools', () => {
+    const text = opencodeByHand('/state/agent-plugin', false)
+    assert.deepEqual(JSON.parse(snippetOf(text)), { skills: [SKILLS] })
+    assert.equal(text.includes('<args>'), false)
   })
 })
 
@@ -348,6 +372,33 @@ describe('opencode: taking the entries out', () => {
     const done = opencodeRemove(w.io, opencodeOwn([`m:${w.json}:skills`, `m:${w.json}:mcp`, `m:${w.json}:mcp.servers`, `m:${w.jsonc}:skills`, `m:${w.jsonc}:mcp`, `m:${w.jsonc}:mcp.servers`], WANT))
     assert.equal(done.problem, '')
     assert.deepEqual([valueOf(w.json), valueOf(w.jsonc)], [{}, { skills: [], mcp: { servers: {} } }])
+  })
+
+  it('leaves an entry that has a key twice inside it: it is another\'s, whatever it reads as', () => {
+    const w = world()
+    const twice = `{ "mcp": { "servers": { "mentat": { "command": ["python3", "mine.py"], "type": "local", "command": ${JSON.stringify(SERVER.command)} } } }, "skills": [${JSON.stringify(SKILLS)}] }`
+    write(w.json, twice)
+    const installed = put(w)
+    assert.match(installed.problem, /did not write/)
+    assert.deepEqual([installed.acted, fs.readFileSync(w.json, 'utf8')], [false, twice])
+    const done = opencodeRemove(w.io, none)
+    assert.equal(done.problem, '')
+    assert.match(done.note ?? '', /server named mentat/i)
+    assert.equal(fs.readFileSync(w.json, 'utf8').includes('"command": ["python3", "mine.py"], "type": "local"'), true)
+    assert.deepEqual(valueOf(w.json).skills, [])
+  })
+
+  it('takes its own server out beside an entry under the old key, leaves that one, and says what it left and why', () => {
+    const w = world()
+    write(w.json, `{ "mcp": { "mentat": { "type": "local", "command": ["mine"] }, "servers": { "mentat": ${JSON.stringify(SERVER)} } }, "skills": [${JSON.stringify(SKILLS)}] }`)
+    const done = opencodeRemove(w.io, none)
+    assert.deepEqual([done.problem, done.acted], ['', true])
+    assert.deepEqual(valueOf(w.json), { mcp: { mentat: { type: 'local', command: ['mine'] }, servers: {} }, skills: [] })
+    assert.match(done.note ?? '', /mcp\.mentat/)
+    assert.match(done.note ?? '', /not Mentat's/)
+    assert.equal((done.note ?? '').includes(w.json), true)
+    assert.equal(opencodeRecord(w.io, none).state, 'absent')
+    assert.match(put(w).problem, /did not write/)
   })
 
   it('takes out of each file only the containers it made in that file', () => {

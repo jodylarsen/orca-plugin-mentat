@@ -3,6 +3,7 @@
  * plugin in each agent tool (`agent-plugins.ts`), in the card's terms. Pure.
  */
 import { HEADLESS_BY_DEFAULT, isPlaced } from './agent-plugin-commands'
+import { opencodeByHand } from './agent-plugin-opencode'
 import { AGENT_PLUGIN_AGENTS, stableCopyDir, type AgentPluginAgentId, type AgentPluginState, type AgentPluginStatus, type CurrentTree } from './agent-plugins'
 
 export interface AgentPluginAgentView {
@@ -36,6 +37,8 @@ export interface AgentPluginAgentView {
   headlessDetail: string
   /** Mentat runs no command of this tool (Cursor, opencode): it puts the plugin where the tool reads it. */
   placed: boolean
+  /** opencode, while the install failed: what the owner adds to its configuration by hand (`opencodeByHand`); else ''. */
+  byHand: string
 }
 
 export interface AgentPluginsView {
@@ -88,7 +91,8 @@ export function agentPluginsView(input: { state: AgentPluginState; tree: Current
         headless: headlessOf(record?.headless),
         headlessByDefault: byDefault,
         headlessDetail: record?.headless?.detail ?? '',
-        placed: isPlaced(agent.id)
+        placed: isPlaced(agent.id),
+        byHand: agent.id === 'opencode' && record?.status === 'failed' ? opencodeByHand(stableCopyDir(input.stateDir), tree?.hasTools ?? record.hasTools) : ''
       }
     })
   }

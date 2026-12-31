@@ -283,6 +283,10 @@ test('agent plugins: rows for Cursor and opencode say how the plugin gets there,
   const off = agentPluginsHtml(view({ agents: [agent({ id: 'cursor', label: 'Cursor', status: 'off', placed: true, headless: '' })] }), {})
   assert.match(row(off, 'cursor'), /Mentat runs no command of this tool/)
   assert.doesNotMatch(row(off, 'cursor'), /headless/)
+  // What to add by hand is shown as it is, escaped.
+  const failed = agentPluginsHtml(view({ agents: [agent({ id: 'opencode', label: 'opencode', status: 'failed', placed: true, headless: '', detail: 'It is too large.', byHand: 'Merge { "mcp": { "servers": { "mentat": ["<args>"] } } } into it.' })] }), {})
+  assert.match(row(failed, 'opencode'), /<div class="ins-k">Merge \{ &quot;mcp&quot;: \{ &quot;servers&quot;: \{ &quot;mentat&quot;: \[&quot;&lt;args&gt;&quot;\] \} \} \} into it\.<\/div>/)
+  assert.doesNotMatch(row(html, 'opencode'), /Merge/)
   // Removing the folder is said before the second press.
   assert.match(row(agentPluginsHtml(view({ agents }), { confirmRemove: 'cursor' }), 'cursor'), /deletes the folder/)
   assert.match(row(agentPluginsHtml(view({ agents }), { confirmRemove: 'opencode' }), 'opencode'), /takes Mentat&#39;s two entries out/)

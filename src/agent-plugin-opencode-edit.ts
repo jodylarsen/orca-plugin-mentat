@@ -5,7 +5,11 @@
  *   - the file is never written again from what was parsed;
  *   - a server named `mentat` that is not what Mentat wrote (`own.servers`, and what it writes
  *     now) is the owner's: never changed, never taken out, under the present key or the old one
- *     (`mcp.mentat`);
+ *     (`mcp.mentat`). The two keys are judged each by itself: an entry under the old key does
+ *     not make Mentat's own entry under the present key another's;
+ *   - an entry with a key twice inside it, at any depth, is another's whatever it reads as: read
+ *     as JSON the later key wins, so the entry would compare as Mentat's and be taken out with
+ *     the value the owner wrote before it;
  *   - a layout the edits do not cover is refused with what it is: a key that is there twice, a
  *     container of another kind, the older object form of `skills`, an entry of Mentat's own that
  *     holds a comment, Mentat's skills folder more than eight times in the list;
@@ -33,8 +37,10 @@ export interface OpencodeOwn {
 }
 
 export interface OpencodeEntries {
-  /** The server at `mcp.servers.mentat`, as `canonicalJson`. */
+  /** The server at `mcp.servers.mentat`, as `canonicalJson`. None for an entry with a key twice inside it (`serverTwice`). */
   server?: string
+  /** The entry at `mcp.servers.mentat` has a key twice inside it: it is nobody's that Mentat can tell, so not Mentat's. */
+  serverTwice?: true
   /** Something is at the old key `mcp.mentat`: a server of that name Mentat never writes. */
   oldKeyServer?: true
   skills: string[]
@@ -90,13 +96,17 @@ function layoutOf(text: string): Layout {
 }
 
 const valueAt = (doc: JsoncDoc, node: JsoncNode): unknown => jsoncValue(doc, node)
+/** Whether an object anywhere in the value has a key twice (`jsoncValue` keeps only the later one). */
+const keyTwiceIn = (node: JsoncNode): boolean => duplicateKey(node) !== '' || node.props.some((prop) => keyTwiceIn(prop.value)) || node.items.some((item) => keyTwiceIn(item.value))
 const skillsOf = (at: Layout): string[] => (at.skills ? (valueAt(at.doc, at.skills.value) as string[]) : [])
 
 /** What a file holds of a server named `mentat` and of skills folders. Throws like the edits refuse. */
 export function opencodeEntries(text: string): OpencodeEntries {
   const at = layoutOf(text)
+  const twice = at.mentat !== undefined && keyTwiceIn(at.mentat.value)
   return {
-    ...(at.mentat ? { server: canonicalJson(valueAt(at.doc, at.mentat.value)) } : {}),
+    ...(at.mentat && !twice ? { server: canonicalJson(valueAt(at.doc, at.mentat.value)) } : {}),
+    ...(twice ? { serverTwice: true as const } : {}),
     ...(at.oldKey ? { oldKeyServer: true as const } : {}),
     skills: skillsOf(at)
   }
@@ -244,10 +254,13 @@ function edited(text: string, work: (draft: Draft, at: Layout) => { expected: Se
   }
 }
 
-/** Whether the server named mentat that is there is not Mentat's: at the old key, or another entry than `mine`. */
-function foreignServer(at: Layout, mine: readonly string[]): boolean {
-  return Boolean(at.oldKey) || (at.mentat !== undefined && !mine.includes(canonicalJson(valueAt(at.doc, at.mentat.value))))
+/** Whether the entry at `mcp.servers.mentat` is there and not Mentat's: another entry than `mine`, or one with a key twice inside it. */
+function foreignEntry(at: Layout, mine: readonly string[]): boolean {
+  return at.mentat !== undefined && (keyTwiceIn(at.mentat.value) || !mine.includes(canonicalJson(valueAt(at.doc, at.mentat.value))))
 }
+
+/** Whether a server named mentat is there that is not Mentat's, under either key: beside one, Mentat installs nothing. */
+const foreignServer = (at: Layout, mine: readonly string[]): boolean => Boolean(at.oldKey) || foreignEntry(at, mine)
 
 /**
  * The text with Mentat's entries as `want` has them. `made`: the containers Mentat made, those of
@@ -285,7 +298,8 @@ export function withMentat(text: string, want: OpencodeWant, own: OpencodeOwn): 
 /** The text without Mentat's entries and without the empty containers it made. */
 export function withoutMentat(text: string, own: OpencodeOwn): OpencodeEdit {
   return edited(text, (draft, at) => {
-    const foreign = foreignServer(at, own.servers)
+    // Each key by itself: what is under the old key is never Mentat's and stays, and takes nothing from Mentat's own entry under the present key.
+    const foreign = foreignEntry(at, own.servers)
     const was = settingsOf(at)
     let expected = was
     if (at.mentat && !foreign) {
@@ -295,6 +309,6 @@ export function withoutMentat(text: string, own: OpencodeOwn): OpencodeEdit {
     }
     dropSkills(draft, (one) => own.skills.includes(one))
     if (at.skills) expected = { ...expected, skills: skillsOf(at).filter((one) => !own.skills.includes(one)) }
-    return { expected: withoutDropped(expected, dropMade(draft, own.made)), made: [], ...(foreign ? { leftServer: true as const } : {}) }
+    return { expected: withoutDropped(expected, dropMade(draft, own.made)), made: [], ...(foreign || at.oldKey ? { leftServer: true as const } : {}) }
   })
 }
