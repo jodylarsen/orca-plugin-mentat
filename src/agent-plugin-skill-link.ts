@@ -103,6 +103,31 @@ export function makeSkillLink(io: SkillLinkIo, stableDir: string): MadeLink {
   }
 }
 
+/** How a row starts that says the skills are not in Hermes while the plugin counts as installed. */
+export const SKILLS_NOT_LINKED = 'The skills of the plugin are not linked into Hermes: '
+
+/**
+ * At a start that runs no command for a tool that has this tree: a link that is missing is made
+ * again, and what else is under its name is left (`makeSkillLink`). `pluginSeen`: asked only for a
+ * missing link, whether the tool's own record still shows the plugin; when it does not, the owner
+ * may have taken the plugin out there, and no link is made. `note`: '' or what the row says.
+ */
+export function keptSkillLink(io: SkillLinkIo | undefined, stableDir: string, pluginSeen: () => boolean): { note: string; made: boolean } {
+  if (!io) return { note: '', made: false }
+  const at = skillLinkPath(io.place)
+  let missing = false
+  try {
+    missing = at !== '' && io.fs.look(at).kind === 'missing'
+  } catch {
+    // What cannot be looked at is told by `makeSkillLink`.
+  }
+  if (missing && !pluginSeen()) {
+    return { note: `${SKILLS_NOT_LINKED}the link ${at} is gone and Mentat does not see its server mentat in Hermes' configuration, so it cannot tell whether you took the plugin out there, and did not make the link again. Press Reinstall to have the plugin in Hermes, or Remove to leave it out`, made: false }
+  }
+  const done = makeSkillLink(io, stableDir)
+  return { note: done.problem ? `${SKILLS_NOT_LINKED}${done.problem}` : '', made: done.made }
+}
+
 /**
  * Removes the link when it is one that leads into the stable copy. Anything else under the name is
  * the owner's: it stays, and that counts as done. Returns '' or why the link is still there. Never throws.

@@ -69,6 +69,8 @@ function world(options: { found?: string[]; mcp?: boolean; links?: boolean; real
   const records: World['records'] = {}
   const stop = { now: false }
   const place = { env: { QWEN_HOME: qwenHome, HERMES_HOME: hermesHome }, home }
+  // The folder a record of Qwen Code that is not read from disk is in: what Mentat fingerprints after an install.
+  fs.mkdirSync(path.join(home, 'tool-config'), { recursive: true })
   // Without real records every tool shows what Mentat itself would have put there.
   const seenAsMentats = (id: AgentPluginAgentId): ToolRecord => {
     const at = path.join(home, 'tool-config', id)
@@ -159,6 +161,8 @@ describe('agent plugins: Qwen Code', () => {
     const record = path.join(w.qwenHome, 'extensions', 'mentat', '.qwen-extension-install.json')
     fs.mkdirSync(path.dirname(record), { recursive: true })
     fs.writeFileSync(record, JSON.stringify({ source: path.join(stableCopyDir(w.stateDir), 'mentat'), type: 'local' }))
+    // The stand-in writes nothing: the manifest Qwen Code would leave, which the read-back after the install asks for.
+    fs.writeFileSync(path.join(path.dirname(record), 'qwen-extension.json'), JSON.stringify({ name: 'mentat', mcpServers: { mentat: mcpFileEntry(mcpServerEntry(w.mcpCliPath, w.stateDir)) } }))
     await syncAgentPlugins(w.setup, { autoInstall: true })
     assert.equal(stored(w)['qwen-code']?.toolRecord, record)
     w.calls.length = 0

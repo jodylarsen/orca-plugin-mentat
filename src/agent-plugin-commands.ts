@@ -179,6 +179,8 @@ export const NAMED_MENTAT_ONLY: readonly AgentPluginAgentId[] = ['qwen-code', 'h
  * server entry, and a Hermes with the skills only has none. Its absence then says nothing.
  */
 export const RECORD_ONLY_WITH_TOOLS: readonly AgentPluginAgentId[] = ['hermes']
+/** The tools that read the plugin's skills through a link into the stable copy (`agent-plugin-skill-link.ts`). */
+export const LINKS_SKILLS: readonly AgentPluginAgentId[] = ['hermes']
 
 export interface RunResult {
   /** The exit code; null when the process did not end by itself. */

@@ -43,6 +43,8 @@ export interface ToolRecord {
   server?: string
   /** Qwen Code: why that server could not be read. */
   serverProblem?: string
+  /** Qwen Code: that manifest has a server under another name too, which is not Mentat's. */
+  otherServers?: true
   /** Qwen Code, `unreadable`: something has the extension's name and no install record. Not a record that could not be read: it is known not to be an install Mentat made. */
   noRecord?: true
   /** Qwen Code: where the extension was installed from, and the kind of install (`local` for a folder), as its install record says. */
@@ -218,14 +220,15 @@ export function canonicalJson(value: unknown): string {
  * the install, every key as it is, and reads them from there, not from the copied `.mcp.json` (seen
  * by hand). No file or no such server: none. A file that cannot be read is a problem, never "no server".
  */
-function qwenServer(folder: string): Pick<ToolRecord, 'server' | 'serverProblem'> {
+function qwenServer(folder: string): Pick<ToolRecord, 'server' | 'serverProblem' | 'otherServers'> {
   try {
     const text = boundedText(path.join(folder, 'qwen-extension.json'))
     if (text === null) return {}
     const parsed: unknown = JSON.parse(text)
     if (!isObject(parsed) || (parsed.mcpServers !== undefined && !isObject(parsed.mcpServers))) throw new Error('it is not the object Qwen Code writes')
-    const server = isObject(parsed.mcpServers) ? parsed.mcpServers[NAME] : undefined
-    return server === undefined ? {} : { server: canonicalJson(server) }
+    const servers = isObject(parsed.mcpServers) ? parsed.mcpServers : {}
+    const others = Object.keys(servers).some((name) => name !== NAME) ? { otherServers: true as const } : {}
+    return servers[NAME] === undefined ? others : { server: canonicalJson(servers[NAME]), ...others }
   } catch (err: unknown) {
     return { serverProblem: `qwen-extension.json cannot be read (${reasonOf(err)})` }
   }

@@ -8,6 +8,7 @@ import * as path from 'node:path'
 import { headlessFrom, type HeadlessReview } from './agent-plugin-allow-rule'
 import { AGENT_PLUGIN_AGENTS, type AgentPluginAgentId } from './agent-plugin-commands'
 import type { TreeFs } from './agent-plugin-copy'
+import { fingerprintFrom } from './agent-plugin-fingerprint'
 import { cleanText } from './driver-scrub'
 
 export const AGENT_PLUGIN_STATE_FILE = 'agent-plugins.json'
@@ -48,6 +49,8 @@ export interface AgentPluginRecord {
    * writes today; where the plugin was seen proves nothing.
    */
   identity?: string[]
+  /** Qwen Code: the hash of the installed extension's folder as Mentat's last install that went well left it, or `none` when it could not be read whole (`agent-plugin-fingerprint.ts`). A removing command runs only while the folder still has it. */
+  fingerprint?: string
   /** Written when the stored state was lost and the owner started it again for another tool: nothing is known of the plugin here. */
   recordLost?: boolean
   /**
@@ -95,6 +98,7 @@ function recordFrom(raw: unknown): AgentPluginRecord | null {
     ...(r.removedByOwner === true ? { removedByOwner: true } : {}),
     ...(text(r.toolRecord, 1024) ? { toolRecord: text(r.toolRecord, 1024) } : {}),
     ...identityFrom(r.identity),
+    ...fingerprintFrom(r.fingerprint),
     ...(r.recordLost === true ? { recordLost: true } : {}),
     ...(r.selfRemoved === true ? { selfRemoved: true } : {}),
     ...headlessFrom(r.headless)

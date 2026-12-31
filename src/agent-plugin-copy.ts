@@ -11,6 +11,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { readRegularFile } from './agent-plugin-bounded-read'
 import { renameWithRetry } from './driver-store'
 
 /** The plugin's folder inside the tree, and its name in every agent tool. */
@@ -36,9 +37,9 @@ const STAMP_DIGITS = 12
 const REVIEW_CONFIG_FILE = 'pr-review.json'
 
 /** A tree larger than this is not a plugin: the copy stops instead of filling the state folder. */
-const MAX_FILES = 2000
-const MAX_TREE_BYTES = 20 * 1024 * 1024
-const MAX_DEPTH = 12
+export const MAX_FILES = 2000
+export const MAX_TREE_BYTES = 20 * 1024 * 1024
+export const MAX_DEPTH = 12
 /** The copy is the owner's alone: whoever may write there decides what the agent tools load. */
 const FILE_MODE = 0o600
 const DIR_MODE = 0o700
@@ -58,6 +59,8 @@ export interface TreeFs {
   /** The entries of a folder, sorted by name. */
   list(dir: string): TreeEntry[]
   read(file: string): Buffer
+  /** The bytes of a regular file of at most `limit` bytes, read through one descriptor and never through a link. Throws for anything else. */
+  readBounded?(file: string, limit: number): Buffer
   /** Writes through a new temporary file in `how.tmpDir` and a rename; creates the folders, for the owner only. Never writes through a file or link that is already there. */
   write(file: string, data: Buffer, how: { tmpDir: string; mode: number }): void
   /** Removes a file, a link, or a folder with all it holds. */
@@ -321,6 +324,7 @@ export const nodeTreeFs: TreeFs = {
       .map((entry) => ({ name: entry.name, kind: kindOf(entry) }))
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
   read: (file) => fs.readFileSync(file),
+  readBounded: (file, limit) => readRegularFile(file, limit, { follow: false }),
   write: (file, data, how) => {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: DIR_MODE })
     fs.mkdirSync(how.tmpDir, { recursive: true, mode: DIR_MODE })
