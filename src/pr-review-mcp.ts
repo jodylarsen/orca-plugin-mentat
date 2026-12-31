@@ -10,7 +10,8 @@
  * A run lives in `<stateDir>/pr-review/mcp-runs/<run_id>/` (owner only): `run.json` (what was
  * started), `context.txt`, `output.log` (everything the review printed), `result.json` (written
  * by the review tool, `--result-file`, with the reviewers' answers of this run in it) and
- * `result.json.alive` (rewritten by it while it runs). `review_result` works from that folder
+ * `result.json.alive` (rewritten by it while it runs), `result.json.done` (written by it when it ends, right before
+ * the result) and `result.json.head` (the commit, written by it right before the reviewers start). `review_result` works from that folder
  * alone, so a run outlives the server that started it, and what it returns is this run's own:
  * the folder the tool keeps its verdict in is shared by every run on the same head.
  *
@@ -23,8 +24,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { renameWithRetry, repoPath, workBaseProblem } from './pr-review.ts'
 import { runGit, toplevel } from './pr-review-git.ts'
-import { HEARTBEAT_MS, lastHeartbeat, readResultFile, secretReason, type ResultAnswer, type ResultVerdict, type ReviewScopeKind } from './pr-review-result.ts'
-import { originKey } from './pr-review-work-git.ts'
+import { HEARTBEAT_MS, isReviewMode, lastHeartbeat, readResultFile, secretReason, type ResultAnswer, type ResultVerdict, type ReviewMode, type ReviewScopeKind } from './pr-review-result.ts'
+import { originUrl, ownerRepoOf, repositoryIdOf } from './pr-review-work-git.ts'
+import { TaskRefused } from './task-store.ts'
+import type { ToolDefinition, ToolGroup } from './tool-group.ts'
 
 export const MCP_SERVER_NAME = 'mentat'
 export const MCP_SERVER_VERSION = '1.0.0'
@@ -37,6 +40,7 @@ const META_VERSION = 'io.modelcontextprotocol/protocolVersion'
 /** Results that revision calls cacheable: each must carry `ttlMs` and `cacheScope`, or a strict client refuses the server. */
 const CACHEABLE_METHODS = ['server/discover', 'tools/list']
 const META_SERVER_INFO = 'io.modelcontextprotocol/serverInfo'
+const META_CLIENT_INFO = 'io.modelcontextprotocol/clientInfo'
 
 export const MCP_RUNS_FOLDER = 'mcp-runs'
 export const RUN_ID_RE = /^[0-9a-f]{32}$/
@@ -59,7 +63,14 @@ export const MAX_LINE_BYTES = 1024 * 1024
 const RUN_FILE = 'run.json'
 const CONTEXT_FILE = 'context.txt'
 const LOG_FILE = 'output.log'
-const RESULT_FILE = 'result.json'
+export const RESULT_FILE = 'result.json'
+
+export interface InspectedRepo {
+  top: string
+  origin: string | null
+  /** The repository of `origin` with its forge (`repositoryIdOf`), or null when the URL has no such shape. */
+  repository?: string | null
+}
 
 export interface McpIo {
   /** The state folder of Mentat: the folder that holds `pr-review.json`. */
@@ -71,39 +82,37 @@ export interface McpIo {
   /** 128 random bits in lowercase hex. */
   newRunId: () => string
   /** Start the review tool with these arguments, detached, its output appended to `logFile`. Returns its process id; throws when it cannot start. */
-  startReview: (args: string[], logFile: string) => number
+  startReview: (args: string[], logFile: string, mayPublish: boolean) => number
+  mayPublish?: (root: string) => Promise<boolean>
   isProcessAlive: (pid: number) => boolean
   /**
    * The top folder of the work tree `dir` lies in, and `OWNER/REPO` of its `origin` (null when the
    * URL has no such shape). Null when `dir` is in no work tree or git cannot say. Reads with the
    * hardened git only: the folder is written by the agent that calls.
    */
-  inspectRepo: (dir: string) => Promise<{ top: string; origin: string | null } | null>
+  inspectRepo: (dir: string) => Promise<InspectedRepo | null>
   /** A diagnostic line. Never standard output: that carries protocol messages only. */
   log: (line: string) => void
+  /** The tools offered beside the review tools (docs/tasks.md, docs/tickets-and-prs.md); none outside an Orca session. */
+  groups?: readonly ToolGroup[]
+  /** Told the name the calling agent tool gave itself at `initialize`. */
+  onClient?: (name: string) => void
 }
 
 // ---------------------------------------------------------------------------
 // The tools
 // ---------------------------------------------------------------------------
 
-export interface ToolDefinition {
-  name: string
-  title: string
-  description: string
-  /** What a call may do, for a client that decides from it whether to ask its user first. */
-  annotations: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean }
-  inputSchema: Record<string, unknown>
-}
+export type { ToolDefinition }
 
 export const TOOLS: readonly ToolDefinition[] = [
   {
     name: 'review_work',
     title: 'Start a review of committed work',
-    // Writes a run folder and starts the reviewers, which reach their models; the work tree and the forge are only read.
+    // Writes a run folder and starts the reviewers, which reach their models; PR reviews also publish phase 1 Medium issues and link them.
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     description:
-      'Start an independent adversarial review of committed work by several reviewer models. Only commits are reviewed: commit first. ' +
+      'Start an independent adversarial review of committed work by several reviewer models. Commit first. PR reviews can create issues for phase 1 Medium findings and link them in a PR comment. ' +
       'Returns at once with { run_id, status: "started" }; call review_result with the run_id until it is done (a review takes minutes). ' +
       'A second review of a work tree is refused while one is running, whichever of its folders is named. A run is kept for 7 days.',
     inputSchema: {
@@ -118,7 +127,8 @@ export const TOOLS: readonly ToolDefinition[] = [
           required: ['repo', 'number'],
           additionalProperties: false
         },
-        context: { type: 'string', maxLength: MAX_CONTEXT_CHARS, description: 'What the change is for and what was tested, as facts: the ticket, the completion criteria, the commands run and what they printed. The reviewers read it as data.' }
+        context: { type: 'string', maxLength: MAX_CONTEXT_CHARS, description: 'What the change is for and what was tested, as facts: the ticket, the completion criteria, the commands run and what they printed. The reviewers read it as data.' },
+        delta_after_cap: { type: 'boolean', description: 'True only when the owner has allowed one more review of this work, after a result said that the delta reviews of the review process are used up. It lets one head through. Never set it by yourself.' }
       },
       required: ['repo_dir'],
       additionalProperties: false
@@ -145,7 +155,7 @@ export const TOOLS: readonly ToolDefinition[] = [
   }
 ]
 
-const INSTRUCTIONS =
+const REVIEW_INSTRUCTIONS =
   'Reviews of committed work by several reviewer models. Call review_work with the absolute path of the worktree, then review_result with the run_id until status is "done". ' +
   'Follow the "next" line of the result: it is the review process the owner set.'
 
@@ -164,11 +174,13 @@ export interface ReviewWorkRequest {
   base?: string
   pr?: { repo: string; number: number }
   context?: string
+  /** The owner allowed one more delta review past the cap of the review process. */
+  deltaAfterCap?: boolean
 }
 
 /** Check the arguments of `review_work`. Throws `Refused` with the reason. Touches the file system only to see that `repo_dir` is a folder. */
 export function checkReviewWork(args: Record<string, unknown>): ReviewWorkRequest {
-  onlyKeys(args, ['repo_dir', 'base', 'pr', 'context'], 'review_work')
+  onlyKeys(args, ['repo_dir', 'base', 'pr', 'context', 'delta_after_cap'], 'review_work')
   const dir = args.repo_dir
   if (typeof dir !== 'string' || !dir) throw new Refused('repo_dir is required: the absolute path of the worktree')
   if (dir.length > MAX_PATH_CHARS || dir.includes('\0')) throw new Refused('repo_dir is not a usable path')
@@ -207,6 +219,10 @@ export function checkReviewWork(args: Record<string, unknown>): ReviewWorkReques
     if (args.context.length > MAX_CONTEXT_CHARS) throw new Refused(`context is ${args.context.length} characters; at most ${MAX_CONTEXT_CHARS} are taken`)
     if (args.context.trim()) out.context = args.context
   }
+  if (args.delta_after_cap !== undefined) {
+    if (typeof args.delta_after_cap !== 'boolean') throw new Refused('delta_after_cap must be true or false')
+    if (args.delta_after_cap) out.deltaAfterCap = true
+  }
   return out
 }
 
@@ -222,12 +238,20 @@ export function checkReviewResult(args: Record<string, unknown>): { runId: strin
 // Runs
 // ---------------------------------------------------------------------------
 
-interface RunRecord {
+export interface RunRecord {
   runId: string
   /** The top folder of the work tree under review, links resolved: what "the same work tree" is told by, whichever folder of it was named. */
   repoDir: string
   pid: number
   startedAt: number
+  /** What it was started to review. Missing in the runs of older versions: then it is not known whose `repository` is. */
+  mode?: ReviewMode
+  /**
+   * The repository `origin` named when a review of committed work was started (`InspectedRepo.repository`). Missing when it
+   * named none that can be told, in the runs of older versions, and for a pull request: that one is read from the forge of
+   * the settings, which can be another than origin's, and the run writes into its result which it was.
+   */
+  repository?: string
 }
 
 export const runsRoot = (stateDir: string): string => path.join(stateDir, 'pr-review', MCP_RUNS_FOLDER)
@@ -243,11 +267,11 @@ function writePrivate(file: string, text: string): void {
   renameWithRetry(tmp, file)
 }
 
-function readRun(runDir: string): RunRecord | null {
+export function readRun(runDir: string): RunRecord | null {
   try {
     const raw: unknown = JSON.parse(fs.readFileSync(path.join(runDir, RUN_FILE), 'utf8'))
     if (!isRecord(raw) || typeof raw.runId !== 'string' || typeof raw.repoDir !== 'string' || !Number.isInteger(raw.pid) || (raw.pid as number) <= 0 || typeof raw.startedAt !== 'number') return null
-    return { runId: raw.runId, repoDir: raw.repoDir, pid: raw.pid as number, startedAt: raw.startedAt }
+    return { runId: raw.runId, repoDir: raw.repoDir, pid: raw.pid as number, startedAt: raw.startedAt, ...(isReviewMode(raw.mode) ? { mode: raw.mode } : {}), ...(typeof raw.repository === 'string' ? { repository: raw.repository } : {}) }
   } catch {
     return null
   }
@@ -337,6 +361,7 @@ async function startRun(io: McpIo, started: Set<string>, request: ReviewWorkRequ
   }
   // From here to the written run record nothing is awaited, so two calls on one server cannot both pass the check.
   const repoDir = realPath(seen.top)
+  const mayPublish = !!request.pr && !!io.mayPublish && await io.mayPublish(repoDir)
   const busy = runningFor(io, repoDir)
   if (busy) throw new Refused(`a review of this work tree is already running (run_id ${busy}). Call review_result with that run_id; start no second one.`)
   const root = runsRoot(io.stateDir)
@@ -354,6 +379,7 @@ async function startRun(io: McpIo, started: Set<string>, request: ReviewWorkRequ
   fs.mkdirSync(runDir, { mode: 0o700 }) // fails if it exists: an id is never used twice
   const resultFile = path.join(runDir, RESULT_FILE)
   const args = request.pr ? [request.pr.repo, String(request.pr.number), '--auto-delta', '--repo-dir', request.repoDir] : ['--work', '--repo-dir', request.repoDir, ...(request.base ? ['--base', request.base] : [])]
+  if (request.deltaAfterCap) args.push('--delta-after-cap')
   if (request.context) {
     const contextFile = path.join(runDir, CONTEXT_FILE)
     fs.writeFileSync(contextFile, request.context, { mode: 0o600 })
@@ -362,12 +388,12 @@ async function startRun(io: McpIo, started: Set<string>, request: ReviewWorkRequ
   args.push('--config', io.configPath, '--result-file', resultFile)
   let pid: number
   try {
-    pid = io.startReview(args, path.join(runDir, LOG_FILE))
+    pid = io.startReview(args, path.join(runDir, LOG_FILE), mayPublish)
   } catch (err) {
     fs.rmSync(runDir, { recursive: true, force: true })
     throw new Refused(`the review could not be started: ${(err as Error).message}`)
   }
-  const run: RunRecord = { runId, repoDir, pid, startedAt: io.now() }
+  const run: RunRecord = { runId, repoDir, pid, startedAt: io.now(), mode: request.pr ? 'pr' : 'work', ...(seen.repository && !request.pr ? { repository: seen.repository } : {}) }
   writePrivate(path.join(runDir, RUN_FILE), JSON.stringify(run, null, 2) + '\n')
   started.add(runId)
   return { run_id: runId, status: 'started' }
@@ -554,35 +580,48 @@ export function createMcpServer(io: McpIo): McpServer {
     io.log(`could not clear old runs: ${(err as Error).message}`)
   }
 
+  const groups = io.groups ?? []
+  const instructions = (): string => [REVIEW_INSTRUCTIONS, ...groups.flatMap((g) => g.instructions ?? [])].join(' ')
+
   async function callTool(params: Record<string, unknown>): Promise<unknown> {
     const { name } = params
     if (typeof name !== 'string') throw new RpcError(RPC.invalidParams, 'tools/call needs the name of a tool')
-    if (!TOOLS.some((t) => t.name === name)) throw new RpcError(RPC.invalidParams, `Unknown tool: ${name.slice(0, 80)}`)
+    const group = groups.find((g) => g.definitions.some((t) => t.name === name))
+    if (!group && !TOOLS.some((t) => t.name === name)) throw new RpcError(RPC.invalidParams, `Unknown tool: ${name.slice(0, 80)}`)
     const args = params.arguments ?? {}
     if (!isRecord(args)) throw new RpcError(RPC.invalidParams, 'the arguments of a tool call must be an object')
     try {
+      if (group) return toolText(await group.call(name, args))
       if (name === 'review_work') return toolText(await startRun(io, started, checkReviewWork(args)))
       const { runId, waitSeconds } = checkReviewResult(args)
       return toolText(await reviewResult(io, runId, waitSeconds))
     } catch (err) {
-      if (err instanceof Refused) return toolText(err.message, true)
+      if (err instanceof Refused || err instanceof TaskRefused) return toolText(err.message, true)
       throw err
     }
   }
 
+  /** The client names itself at `initialize` (stateful protocol) or in the `_meta` of every request (stateless). */
+  function noteClient(params: Record<string, unknown>): void {
+    const meta = isRecord(params._meta) ? params._meta[META_CLIENT_INFO] : undefined
+    const info = isRecord(params.clientInfo) ? params.clientInfo : isRecord(meta) ? meta : null
+    if (info && typeof info.name === 'string' && info.name) io.onClient?.(info.name)
+  }
+
   async function dispatch(method: string, params: Record<string, unknown>): Promise<unknown> {
+    noteClient(params)
     switch (method) {
       case 'initialize': {
         const asked = params.protocolVersion
         const protocolVersion = typeof asked === 'string' && HANDSHAKE_VERSIONS.includes(asked) ? asked : HANDSHAKE_VERSIONS[0]
-        return { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION }, instructions: INSTRUCTIONS }
+        return { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION }, instructions: instructions() }
       }
       case 'server/discover':
-        return { supportedVersions: SUPPORTED_VERSIONS, capabilities: { tools: {} }, _meta: { [META_SERVER_INFO]: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION } }, instructions: INSTRUCTIONS }
+        return { supportedVersions: SUPPORTED_VERSIONS, capabilities: { tools: {} }, _meta: { [META_SERVER_INFO]: { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION } }, instructions: instructions() }
       case 'ping':
         return {}
       case 'tools/list':
-        return { tools: TOOLS }
+        return { tools: [...TOOLS, ...groups.flatMap((g) => g.definitions)] }
       case 'tools/call':
         return callTool(params)
       default:
@@ -634,15 +673,16 @@ export function createMcpServer(io: McpIo): McpServer {
 // The real process side
 // ---------------------------------------------------------------------------
 
-/** `McpIo.inspectRepo` on the real repository: the hardened git of pr-review-git.ts, and the configuration file read as text. */
-export async function inspectRepo(dir: string): Promise<{ top: string; origin: string | null } | null> {
+/** `McpIo.inspectRepo` on the real repository: the hardened git of pr-review-git.ts, and the configuration file read as text. `apiUrl` is that of `repositoryIdOf`. */
+export async function inspectRepo(dir: string, apiUrl: () => string = () => ''): Promise<InspectedRepo | null> {
   let top: string
   try {
     top = await toplevel(dir)
   } catch {
     return null
   }
-  return { top, origin: await originKey(runGit, top) }
+  const url = (await originUrl(runGit, top)) ?? ''
+  return { top, origin: ownerRepoOf(url), repository: repositoryIdOf(url, apiUrl) }
 }
 
 /** 128 random bits in lowercase hex. */
@@ -663,10 +703,10 @@ export function isProcessAlive(pid: number): boolean {
  * argument list, standard input closed and its output appended to the log file. It runs from the
  * temp folder, never from the folder under review.
  */
-export function startDetachedReview(cliPath: string, args: readonly string[], logFile: string): number {
+export function startDetachedReview(cliPath: string, args: readonly string[], logFile: string, mayPublish = false): number {
   const log = fs.openSync(logFile, 'a', 0o600)
   try {
-    const child = spawn(process.execPath, ['--use-system-ca', cliPath, ...args], { cwd: os.tmpdir(), detached: true, stdio: ['ignore', log, log], windowsHide: true })
+    const child = spawn(process.execPath, ['--use-system-ca', cliPath, ...args], { env: { ...process.env, MENTAT_REVIEW_PUBLISH: mayPublish ? 'yes' : 'no' }, cwd: os.tmpdir(), detached: true, stdio: ['ignore', log, log], windowsHide: true })
     child.on('error', () => {}) // a start that fails has no pid and is reported below; a later error is the child's own
     child.unref()
     if (!child.pid) throw new Error('the review process did not start')

@@ -7,7 +7,7 @@ import { MAX_KEPT_ANSWERS, createConflictMemory, createPrFactCache, findPrFact, 
 import { parseRemoteUrl } from './driver-git'
 import { createForgeMeter } from './driver-forge-reads'
 import type { PrFact } from './driver-types'
-import { writeVerdictFile, type FetchFn, type ProviderVerdict } from './pr-review'
+import { writeVerdictFile, type FetchFn, type ProviderVerdict, type WorkVerdictFile } from './pr-review'
 
 const TOKEN = 'MARKERTOKEN0123456789'
 const HEAD = 'a'.repeat(40)
@@ -715,6 +715,21 @@ describe('reviewFactFor', () => {
       const whole = reviewFactFor(dir, 'owner/repo', 7, D1).review as { basis: string; fromHead?: string }
       assert.deepEqual([whole.basis, 'fromHead' in whole], ['whole', false])
     })
+  })
+  it('counts no verdict of another kind as a whole review, wherever it lies', () => {
+    const dir = runs()
+    const [first, second, third] = ['1', '2', '3'].map((c) => c.repeat(40))
+    const at = '2026-01-01T02:00:00.000Z'
+    writeRun(dir, first, 'findings', 1)
+    writeRun(dir, second, 'findings', 2)
+    const work: WorkVerdictFile = { schema: 1, kind: 'work', repo: 'owner/repo', branch: 'feat/x', head: third, base: BASE, baseRef: 'origin/main', fromHead: null, diffHash: 'd'.repeat(64), round: 1, verdict: 'clean', errorKind: null, providers: [{ name: 'codex', verdict: 'clean', errorKind: null }], startedAt: at, finishedAt: at }
+    writeVerdictFile(path.join(dir, `owner__repo-7-${third.slice(0, 12)}`), work)
+    writeDelta(dir, HEAD, third, 3, '2026-01-01T03:00:00.000Z')
+    const review = reviewFactFor(dir, 'owner/repo', 7, HEAD).review as { basis: string; round: number }
+    assert.deepEqual([review.basis, review.round], ['delta-unanchored', 2])
+    assert.equal(reviewFactFor(dir, 'owner/repo', 7, third).review, 'none')
+    writeRun(dir, third, 'clean', 3, at)
+    assert.equal((reviewFactFor(dir, 'owner/repo', 7, HEAD).review as { basis: string }).basis, 'delta-chain', 'a whole review there does count')
   })
   it('takes the run that finished last on a head', () => {
     const dir = runs()

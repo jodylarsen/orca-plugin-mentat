@@ -37,14 +37,14 @@ export function serviceFake(dirs: string[], plugin: Partial<PluginSettings>, ...
   const world = new FakeWorld()
   world.add(...list)
   let settings = pluginSettings({ driverMode: 'act', driverActProjects: 'example', driverNudgeMerge: true, ...plugin })
-  const { cli, git, prLookup, forgeMeter, reviewLookup, roles, holds, excluded, sendNudge, senderProblem, worktreeExists, notify, requestKey } = passDeps(world, dir)
+  const { cli, git, prLookup, forgeMeter, reviewLookup, roles, holds, retirementProblem, excluded, sendNudge, senderProblem, worktreeExists, notify, requestKey } = passDeps(world, dir)
   const deps: DriverServiceDeps = {
     paths: driverPaths(dir),
     settings: () => driverSettingsFrom(settings, dir),
     now: () => world.now,
     uptime: () => 30 * 24 * 3600,
     pid: process.pid,
-    facts: { cli, git, prLookup, forgeMeter, reviewLookup, roles, holds, excluded },
+    facts: { cli, git, prLookup, forgeMeter, reviewLookup, roles, holds, retirementProblem, excluded },
     sendNudge,
     senderProblem,
     worktreeExists,

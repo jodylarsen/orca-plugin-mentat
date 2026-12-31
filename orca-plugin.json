@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "mentat",
   "name": "Mentat",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "license": "MIT",
   "repository": "https://github.com/jodylarsen/orca-plugin-mentat",
   "description": "Mentat: autonomous Orca agent supervision, expandable vertical mind-map, blocker triage, and Jira/Linear/OpenProject issue coverage.",
@@ -205,6 +205,22 @@
         "maximum": 200000
       },
       {
+        "key": "retireReviewEnabled",
+        "title": "Retire finished review worktrees by itself",
+        "description": "Every hour, retire detached worktrees that a review launcher recorded as review worktrees, once HEAD is on origin, nothing tracked changed, no agent or open question is on them and they were quiet for the hours set below. Their untracked and ignored files are moved to ~/reports/orca-review-queue first. Off by default. Never touches a worktree without a record.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "retireReviewQuietHours",
+        "title": "Review worktrees: quiet for N hours",
+        "description": "Hours a review worktree must be unchanged before the scheduled retirement may take it.",
+        "type": "integer",
+        "default": 24,
+        "minimum": 1,
+        "maximum": 720
+      },
+      {
         "key": "briefingEveryHours",
         "title": "Owner briefing every N hours",
         "description": "Hours between scheduled briefing runs of the briefing agent (24 is daily). 0 is off. The built-in clock starts them, so it must be enabled; the Briefings tab also has Run now.",
@@ -243,6 +259,23 @@
         "type": "string",
         "default": "",
         "maxLength": 400
+      },
+      {
+        "key": "prOpenForgeUser",
+        "title": "Pull requests and issues: forge account",
+        "description": "The login pr_open and tickets_publish must be signed in as on the Forgejo/Gitea forge of the forge API URL. They ask the forge whose token it is before they send anything, and refuse when the login is not exactly this one or cannot be read. Empty: no check. Does not apply to github.com, where gh uses its own sign-in.",
+        "type": "string",
+        "default": "",
+        "maxLength": 100
+      },
+      {
+        "key": "prOpenMaxOpenPrs",
+        "title": "Pull requests: most open ones",
+        "description": "pr_open opens no pull request on the Forgejo/Gitea forge when the account of the token has this many open ones in the repository, drafts included, or when they cannot be counted. 0: no limit. Does not apply to github.com.",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 1000
       },
       {
         "key": "prReviewCodexCommand",

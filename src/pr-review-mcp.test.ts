@@ -21,6 +21,7 @@ import {
   createLineReader,
   createMcpServer,
   inspectRepo,
+  readRun,
   randomRunId,
   type McpIo
 } from './pr-review-mcp'
@@ -125,7 +126,7 @@ async function startWork(f: Fake, server: Server, more: Record<string, unknown> 
 
 const HEAD = 'a'.repeat(40)
 const BASE = 'b'.repeat(40)
-const RANGE = { head: HEAD, base: BASE, baseRef: 'origin/main', fromHead: null, scope: 'whole' as const }
+const RANGE = { head: HEAD, base: BASE, baseRef: 'origin/main', fromHead: null, scope: 'whole' as const, mode: 'work' as const }
 const NO_RANGE = { head: null, base: null, base_ref: null, from_head: null, scope: null }
 const clean: RunResultFile = resultOf({ exitCode: 0, verdict: 'clean', round: 1, next: 'A new commit needs a new review.', reviewed: RANGE })
 /** The result of a run in which these reviewers answered; the first one found something. */
@@ -172,7 +173,8 @@ describe('mentat MCP server: JSON-RPC', () => {
       for (const required of t.inputSchema.required) assert.ok(required in t.inputSchema.properties)
     }
     assert.deepEqual(tools[0].inputSchema.required, ['repo_dir'])
-    assert.deepEqual(Object.keys(tools[0].inputSchema.properties), ['repo_dir', 'base', 'pr', 'context'])
+    assert.deepEqual(Object.keys(tools[0].inputSchema.properties), ['repo_dir', 'base', 'pr', 'context', 'delta_after_cap'])
+    assert.equal(tools[0].inputSchema.properties.delta_after_cap.type, 'boolean')
     assert.deepEqual(tools[1].inputSchema.required, ['run_id'])
     assert.deepEqual(Object.keys(tools[1].inputSchema.properties), ['run_id', 'wait_seconds'])
     assert.equal(tools[1].inputSchema.properties.wait_seconds.maximum, 50)
@@ -326,6 +328,8 @@ describe('mentat MCP server: review_work', () => {
       [{ repo_dir: dir, pr: { repo: 'o/r', number: 7 }, base: 'main' }, /base does not apply with pr/],
       [{ repo_dir: dir, context: 'x'.repeat(4001) }, /context is 4001 characters; at most 4000/],
       [{ repo_dir: dir, context: { text: 'x' } }, /context must be text/],
+      [{ repo_dir: dir, delta_after_cap: 'yes' }, /delta_after_cap must be true or false/],
+      [{ repo_dir: dir, delta_after_cap: 1 }, /delta_after_cap must be true or false/],
       [{ repo_dir: dir, delta_from: 'a'.repeat(40) }, /review_work has no argument "delta_from"/],
       [{ repo_dir: dir, out: '/tmp/x' }, /has no argument "out"/]
     ]
@@ -347,7 +351,7 @@ describe('mentat MCP server: review_work', () => {
     const run = f.runDir(id)
     assert.deepEqual(f.started, [{ args: ['--work', '--repo-dir', dir, '--base', 'origin/develop', '--context', path.join(run, 'context.txt'), '--config', f.io.configPath, '--result-file', path.join(run, 'result.json')], logFile: path.join(run, 'output.log'), pid: 4000 }])
     assert.equal(fs.readFileSync(path.join(run, 'context.txt'), 'utf8'), context)
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(run, 'run.json'), 'utf8')), { runId: id, repoDir: dir, pid: 4000, startedAt: START })
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(run, 'run.json'), 'utf8')), { runId: id, repoDir: dir, pid: 4000, startedAt: START, mode: 'work' })
     if (process.platform !== 'win32') {
       assert.equal(fs.statSync(run).mode & 0o777, 0o700)
       assert.equal(fs.statSync(f.runs).mode & 0o777, 0o700)
@@ -376,6 +380,42 @@ describe('mentat MCP server: review_work', () => {
     assert.deepEqual(f.started[0].args, ['owner/repo', '7', '--auto-delta', '--repo-dir', dir, '--config', f.io.configPath, '--result-file', path.join(f.runDir(id), 'result.json')])
   })
 
+  it('passes on that the owner allowed one more delta review past the cap, and only when it is said', async () => {
+    const f = fake()
+    const server = createMcpServer(f.io)
+    const dir = tempDir()
+    const id = await startWork(f, server, { delta_after_cap: true }, dir)
+    assert.deepEqual(f.started[0].args, ['--work', '--repo-dir', dir, '--delta-after-cap', '--config', f.io.configPath, '--result-file', path.join(f.runDir(id), 'result.json')])
+    const g = fake()
+    const other = tempDir()
+    g.repo.origin = 'owner/repo'
+    const pr = await startWork(g, createMcpServer(g.io), { pr: { repo: 'owner/repo', number: 7 }, delta_after_cap: true }, other)
+    assert.deepEqual(g.started[0].args, ['owner/repo', '7', '--auto-delta', '--repo-dir', other, '--delta-after-cap', '--config', g.io.configPath, '--result-file', path.join(g.runDir(pr), 'result.json')])
+    const h = fake()
+    const third = tempDir()
+    await startWork(h, createMcpServer(h.io), { delta_after_cap: false }, third)
+    assert.equal(h.started[0].args.includes('--delta-after-cap'), false)
+  })
+
+  it('only enables issue publication for a PR in the session worktree after outward checks', async () => {
+    const f = fake()
+    const own = tempDir()
+    const allowed: boolean[] = []
+    const start = f.io.startReview
+    f.io.startReview = (args, log, publish) => {
+      allowed.push(publish)
+      return start(args, log, publish)
+    }
+    f.io.mayPublish = async root => root === fs.realpathSync(own)
+    f.repo.origin = 'Owner/Repo'
+    const server = createMcpServer(f.io)
+    const pr = { repo: f.repo.origin, number: 7 }
+    await startWork(f, server, { pr }, own)
+    await startWork(f, server, { pr }, tempDir())
+    await startWork(f, server)
+    assert.deepEqual(allowed, [true, false, false])
+  })
+
   it('reviews a pull request only of the repository that origin of the folder names', async () => {
     const f = fake()
     const server = createMcpServer(f.io)
@@ -399,6 +439,19 @@ describe('mentat MCP server: review_work', () => {
     await startWork(f, server)
   })
 
+  it('records whether it reviews committed work or a pull request, and what origin named when it was started', async () => {
+    const f = fake()
+    f.io.inspectRepo = async (dir) => ({ top: dir, origin: 'Acme/app', repository: 'github.com/acme/app' })
+    const server = createMcpServer(f.io)
+    const id = await startWork(f, server)
+    assert.equal(readRun(f.runDir(id))?.repository, 'github.com/acme/app')
+    assert.equal(readRun(f.runDir(id))?.mode, 'work')
+    // A pull request is read from the forge of the settings, which origin does not name: the run itself says which it was.
+    const pr = await startWork(f, server, { pr: { repo: 'Acme/app', number: 7 } })
+    assert.equal(readRun(f.runDir(pr))?.repository, undefined)
+    assert.equal(readRun(f.runDir(pr))?.mode, 'pr')
+  })
+
   it('reads the repository of a real folder with no program of the repository run', { skip: process.platform === 'win32' }, async () => {
     const dir = tempDir()
     const marker = path.join(tempDir(), 'ran')
@@ -412,8 +465,11 @@ describe('mentat MCP server: review_work', () => {
     git('config', 'core.pager', script)
     git('config', 'include.path', path.join(tempDir(), 'missing'))
     fs.mkdirSync(path.join(dir, 'src', 'deep'), { recursive: true })
-    assert.deepEqual(await inspectRepo(path.join(dir, 'src', 'deep')), { top: dir, origin: 'Some-Owner/some.repo' })
-    assert.deepEqual(await inspectRepo(dir), { top: dir, origin: 'Some-Owner/some.repo' })
+    assert.deepEqual(await inspectRepo(path.join(dir, 'src', 'deep')), { top: dir, origin: 'Some-Owner/some.repo', repository: 'forge.example:443/some-owner/some.repo' })
+    assert.deepEqual(await inspectRepo(dir), { top: dir, origin: 'Some-Owner/some.repo', repository: 'forge.example:443/some-owner/some.repo' })
+    git('remote', 'set-url', 'origin', 'git@forge.example:Some-Owner/some.repo.git')
+    assert.equal((await inspectRepo(dir, () => 'http://forge.example:3000/api/v1/'))?.repository, 'forge.example:3000/some-owner/some.repo')
+    assert.equal((await inspectRepo(dir))?.repository, 'forge.example/some-owner/some.repo')
     assert.equal(await inspectRepo(tempDir()), null, 'a folder in no work tree')
     assert.equal(fs.existsSync(marker), false)
   })
@@ -789,7 +845,7 @@ describe('mentat MCP server: the skill that tells agents how to use it', () => {
   it('names only arguments the tools take', () => {
     const start = skill.slice(skill.indexOf('## 2. Start the review'), skill.indexOf('## 3. Wait for the result'))
     const listed = [...start.matchAll(/^- `([a-z_]+)` \(/gm)].map((m) => m[1])
-    assert.deepEqual(listed, ['repo_dir', 'base', 'pr', 'context'], 'the argument list of review_work in the skill')
+    assert.deepEqual(listed, ['repo_dir', 'base', 'pr', 'context', 'delta_after_cap'], 'the argument list of review_work in the skill')
     assert.deepEqual(byName.get('review_work'), listed)
     assert.ok(start.includes('`repo_dir` (required)'))
     assert.deepEqual((TOOLS[0].inputSchema as { required: string[] }).required, ['repo_dir'])
@@ -798,7 +854,7 @@ describe('mentat MCP server: the skill that tells agents how to use it', () => {
     const wait = skill.slice(skill.indexOf('## 3. Wait for the result'), skill.indexOf('## 4. Follow'))
     const snake = [...new Set([...skill.matchAll(/`([a-z]+(?:_[a-z]+)+)`/g)].map((m) => m[1]))].filter((n) => !byName.has(n))
     // Every such name in the skill is an argument of a tool or a field of the result it shows.
-    assert.deepEqual(snake.sort(), ['base_ref', 'from_head', 'repo_dir', 'run_id', 'wait_seconds'])
+    assert.deepEqual(snake.sort(), ['base_ref', 'delta_after_cap', 'from_head', 'repo_dir', 'run_id', 'wait_seconds'])
     const example = JSON.parse(/```json\n([^]*?)\n```/.exec(skill)![1])
     const all = new Set([...[...byName.values()].flat(), ...Object.keys(example)])
     for (const name of snake) assert.ok(all.has(name), name)

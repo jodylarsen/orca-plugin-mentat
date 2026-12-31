@@ -50,6 +50,7 @@ import { HANDLE_RE, isSupervisorTargetValue, parseSupervisorTarget, supervisorTa
 import { resolvePromptDirSetting, type PromptDirResolution } from './prompt-dir'
 import type { SettingValue } from './setting-change'
 import { createSettingRequests, manifestFile } from './setting-requests'
+import { createRecordService, createRetireService } from './worktree-retire-service'
 import {
   LEGACY_PROMPTS_SUBDIR,
   commitSupervisorHome,
@@ -71,7 +72,7 @@ import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } 
 import { bindShownHolds, noteAgentPause, noteProjectPause, pausesOf, readHeldSessions, unseenPauses } from './driver-held-sessions'
 import { isPausedAsWorker } from './driver-facts'
 import { withProjects } from './coordinator-links'
-import { changeDriverMode, holdsAsStored, registerDriverHandlers, setupDriver } from './driver-wiring'
+import { changeDriverMode, holdsAsStored, readHolds, retirementHolds, registerDriverHandlers, setupDriver } from './driver-wiring'
 import { workStateMachineView } from './work-states'
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
 import {
@@ -125,6 +126,9 @@ import {
   writeBuiltinPromptCopy
 } from './prompt-versions'
 
+/** How often the schedule looks for review worktrees to retire (only when the setting is on). */
+const REVIEW_RETIRE_INTERVAL_MS = 60 * 60 * 1000
+
 const DEFAULT_SETTINGS: PluginSettings = {
   supervisorTerminal: '',
   automationId: '',
@@ -133,6 +137,8 @@ const DEFAULT_SETTINGS: PluginSettings = {
   selfReviewEveryWakes: DEFAULT_SELF_REVIEW_EVERY_WAKES,
   checkTimeoutMinutes: DEFAULT_CHECK_TIMEOUT_MINUTES,
   supervisorBusyWarnMinutes: DEFAULT_BUSY_WARN_MINUTES,
+  retireReviewEnabled: false,
+  retireReviewQuietHours: 24,
   includePairedHosts: true,
   refreshSeconds: 15,
   excludedProjects: '',
@@ -407,9 +413,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
   let eventDebounce: ReturnType<typeof setTimeout> | null = null
   let clockLockHolder: ChildProcess | null = null
   let disposed = false
+  let reviewRetireTimer: ReturnType<typeof setInterval> | null = null
 
   const cleanup = () => {
     disposed = true
+    if (reviewRetireTimer) {
+      clearInterval(reviewRetireTimer)
+      reviewRetireTimer = null
+    }
     agentPlugins.stop()
     if (refreshTimer) {
       clearTimeout(refreshTimer)
@@ -472,6 +483,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
         selfReviewEveryWakes: clampInt(raw.selfReviewEveryWakes, DEFAULT_SELF_REVIEW_EVERY_WAKES, 1, MAX_SELF_REVIEW_EVERY_WAKES),
         checkTimeoutMinutes: clampInt(raw.checkTimeoutMinutes, DEFAULT_CHECK_TIMEOUT_MINUTES, MIN_CHECK_TIMEOUT_MINUTES, MAX_WAKE_LIMIT_MINUTES),
         supervisorBusyWarnMinutes: clampInt(raw.supervisorBusyWarnMinutes, DEFAULT_BUSY_WARN_MINUTES, MIN_BUSY_WARN_MINUTES, MAX_WAKE_LIMIT_MINUTES),
+        retireReviewEnabled: typeof raw.retireReviewEnabled === 'boolean' ? raw.retireReviewEnabled : DEFAULT_SETTINGS.retireReviewEnabled,
+        retireReviewQuietHours: clampInt(raw.retireReviewQuietHours, 24, 1, 720),
         includePairedHosts:
           typeof raw.includePairedHosts === 'boolean' ? raw.includePairedHosts : DEFAULT_SETTINGS.includePairedHosts,
         refreshSeconds: clampInt(raw.refreshSeconds, DEFAULT_SETTINGS.refreshSeconds, 5, 120),
@@ -647,13 +660,23 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     void orca.storage.set(WAKE_WARNING_STORAGE_KEY, '').catch(logFailure('Could not clear wake warning'))
   }
 
-  /** The session driver. It reads the worker's own state at each pass and starts after the first snapshot. */
-  const driver = setupDriver({
+  const sessionSources = {
     settings: () => settings,
     paths: () => paths,
     cli,
-    supervisorHandle: () => (supervisorKnown ? resolvedSupervisorHandle : null),
-    readStored: (key) => orca.storage.get(key),
+    supervisorHandle: () => !disposed && supervisorKnown ? resolvedSupervisorHandle : null,
+    readStored: (key: string) => orca.storage.get(key)
+  }
+  const retireWorktrees = createRetireService({
+    cli, paths: basePaths, logError, quietHours: () => settings.retireReviewQuietHours ?? 24,
+    supervisorHandle: sessionSources.supervisorHandle,
+    sessionHolds: (caller, repos) => caller === 'driver' ? readHolds(sessionSources, undefined, repos) : retirementHolds(sessionSources)
+  })
+
+  /** The session driver. It reads the worker's own state at each pass and starts after the first snapshot. */
+  const driver = setupDriver({
+    retirementProblem: retireWorktrees.retirementProblem,
+    ...sessionSources,
     notify: (title, body) => void showNotification(title, body),
     logError,
     onView: (changed) => {
@@ -2531,6 +2554,35 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
   // Panels and the editor can call these as well, so both refuse any caller but the command line.
   orca.panels.handle('mentat.getSettings', async (_input: unknown, context: unknown) => (await settingRequests.get(context)) as any)
   orca.panels.handle('mentat.setSetting', async (input: unknown, context: unknown) => (await settingQueue(() => settingRequests.set(input, context))) as any)
+  // The Settings tab. It reads and changes settings through the same judging as the command line, and answers only Mentat's own panel.
+  orca.panels.handle('settings.view', async (_input: unknown, context: unknown) => {
+    lastPanelPing = Date.now()
+    return (await settingRequests.view(context)) as any
+  })
+  orca.panels.handle('settings.save', async (input: unknown, context: unknown) => {
+    lastPanelPing = Date.now()
+    const answer = await settingQueue(() => settingRequests.setFromPanel(input, context))
+    return { answer, view: await settingRequests.view(context) } as any
+  })
+
+  // Retiring finished worker worktrees (docs/worktree-retire.md): dry run unless the request says apply; the command line only.
+  orca.panels.handle('mentat.retireWorktrees', async (input: unknown, context: unknown) => (await retireWorktrees(input, context)) as any)
+  // What a launcher calls after it made a worktree for a review; the record is what lets the retirement take it later.
+  const recordReviewWorktree = createRecordService({ cli, paths: basePaths, logError })
+  orca.panels.handle('mentat.recordReviewWorktree', async (input: unknown, context: unknown) => (await recordReviewWorktree(input, context)) as any)
+  // The schedule: review worktrees only, behind a setting that is off by default; a timer of its own, never the clock's.
+  if (!deps.disableTimers) {
+    reviewRetireTimer = setInterval(() => {
+      if (disposed || !settings.retireReviewEnabled) return
+      void retireWorktrees
+        .runScheduled(() => !disposed && settings.retireReviewEnabled === true)
+        .then((res) => {
+          if (res.retired > 0 || res.failures > 0) orca.log(`Review worktrees retired: ${res.retired}, failed: ${res.failures}`)
+        })
+        .catch(logFailure('Review worktree retirement failed'))
+    }, REVIEW_RETIRE_INTERVAL_MS)
+    reviewRetireTimer.unref?.()
+  }
 
   orca.commands.register('show', async () => {
     try {

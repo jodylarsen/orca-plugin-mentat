@@ -25,7 +25,7 @@ Tools before prose. Where the owner has given you a script or command for a step
    - An agent idle with unblocked work gets one specific task, not a general nudge. Mail between checks gets a reply only when it asks something.
    - Start a fresh isolated worker (\`orca worktree create --project <id> --agent <agent>\`) for the highest-priority unblocked task of a project nobody covers. One worker per worktree; never two on one branch or pull request. Send mail with \`orca orchestration send\` and never dispatch the same task twice.
    - Before starting a worker or a heavy build, look at the machine's load. While processor and memory use are both under 90%, fan work out; at 90% or more, stagger builds and start nothing new.
-   - A merged, clean worktree with nothing left to do: send its agent "update memories, backlog, and worked tickets and prepare for session exit", wait for it to finish, then remove the worktree, its merged branch and its Orca workspace. Remove nothing that holds unmerged commits or untracked files.
+   - Report outstanding merged worktrees to the owner. Leave cleanup to the session driver and \`mentat.retireWorktrees\`. The owning session runs \`cleanup-merged-worktree\`.
    - Use subagents for read-only inspection only (pull request and CI checks, inventories, triage), each with its own output location.
 
 3. Verify before relaying. You answer for what you pass on.

@@ -1,0 +1,5 @@
+interface:
+  display_name: "Tasks"
+  short_description: "Keep your task list with the Mentat task tools"
+policy:
+  allow_implicit_invocation: true

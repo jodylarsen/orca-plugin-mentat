@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { applyField, draftProblems, newLensId, reviewProcessHtml, statusParts } from './review-process.js'
 
 const XSS = '<img src=x onerror="alert(1)">'
-const LIMITS = { lenses: 8, lensTitleChars: 80, lensInstructionChars: 1200, extraInstructionChars: 2000, wholeRoundCap: 10, reviewers: 3 }
+const LIMITS = { lenses: 8, lensTitleChars: 80, lensInstructionChars: 1200, extraInstructionChars: 2000, wholeRoundCap: 10, deltaReviewCap: 20, reviewers: 3 }
 const process = (over = {}) => ({
   schema: 1,
   lenses: [
@@ -13,6 +13,7 @@ const process = (over = {}) => ({
   reviewers: { codex: true, claude: true, google: false },
   minReviewers: 2,
   wholeRoundCap: 3,
+  deltaReviewCap: 5,
   blocking: { beforeCap: ['critical', 'high', 'medium', 'low'], atCap: ['critical', 'high'], delta: ['critical', 'high'] },
   extraInstructions: '',
   ...over
@@ -141,6 +142,7 @@ test('applyField: returns a changed copy and never alters what it was given', ()
     [{ field: 'reviewer', key: 'google', value: true }, (n) => n.reviewers.google === true],
     [{ field: 'min-reviewers', value: '3' }, (n) => n.minReviewers === 3],
     [{ field: 'round-cap', value: '4' }, (n) => n.wholeRoundCap === 4],
+    [{ field: 'delta-cap', value: '7' }, (n) => n.deltaReviewCap === 7 && n.wholeRoundCap === 3],
     [{ field: 'extra', value: 'Be brief.' }, (n) => n.extraInstructions === 'Be brief.'],
     [{ field: 'blocking', key: 'atCap', severity: 'low', value: true }, (n) => n.blocking.atCap.join() === 'critical,high,low'],
     [{ field: 'blocking', key: 'beforeCap', severity: 'medium', value: false }, (n) => n.blocking.beforeCap.join() === 'critical,high,low']
@@ -181,4 +183,27 @@ test('draftProblems: names what cannot be saved', () => {
   const html = reviewProcessHtml(view(), { draft: bad })
   assert.match(html, /Stance 1 needs a name\./)
   assert.match(html, /data-review-action="save" disabled/)
+})
+
+test('the delta review cap: shown beside the whole-PR rounds, with its limits, and checked before a save', () => {
+  const html = reviewProcessHtml(view({ process: process({ deltaReviewCap: 4 }) }))
+  const rounds = html.slice(html.indexOf('data-review-field="round-cap"'), html.indexOf('What blocks'))
+  assert.match(rounds, /Delta reviews <input type="number" class="theme-input num-input" data-review-field="delta-cap" min="1" max="20" step="1" value="4">/)
+  assert.match(rounds, /the owner decides/)
+  assert.match(reviewProcessHtml(view(), { busy: 'save' }), /data-review-field="delta-cap"[^>]* disabled>/)
+  assert.deepEqual(draftProblems(process({ deltaReviewCap: 20 }), LIMITS), [])
+  for (const bad of [0, 21, 2.5, Number('')]) assert.deepEqual(draftProblems(process({ deltaReviewCap: bad }), LIMITS), ['Delta reviews must be a whole number from 1 to 20.'], String(bad))
+  assert.match(reviewProcessHtml(view(), { draft: process({ deltaReviewCap: 0 }) }), /data-review-action="save" disabled/)
+})
+
+test('edits the phase 1 cap and models independently of phase 2 and escapes the draft', () => {
+  const before = process({ fastModels: { codex: 'sol', claude: 'sonnet', google: 'helium' }, fastRounds: 10, phaseTwoClaude: 'opus' })
+  const draft = applyField(before, { field: 'fast-model', key: 'claude', value: XSS })
+  assert.equal(before.fastModels.claude, 'sonnet')
+  assert.equal(draftProblems(applyField(before, { field: 'phase-two-claude', value: 'a b' }), LIMITS).length, 1)
+  const html = reviewProcessHtml(view(), { draft })
+  assert.ok(!html.includes(XSS))
+  assert.match(html, /phase-two-claude" value="opus"/)
+  assert.match(html, /fast-model" data-key="claude" value="&lt;img/)
+  assert.equal(draftProblems(applyField(before, { field: 'fast-rounds', value: 11 }), LIMITS).length, 1)
 })

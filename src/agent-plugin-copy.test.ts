@@ -80,7 +80,7 @@ describe('agent plugin copy: the tree', () => {
     assert.deepEqual(res.written, ['.claude-plugin/marketplace.json', 'mentat/plugin.json', 'mentat/skills/tdd/SKILL.md', 'mentat/skills/tdd/agents/openai.yaml'])
     assert.deepEqual(res.removed, [])
     assert.equal(get(stable, 'mentat/skills/tdd/SKILL.md'), '# tdd\n')
-    assert.equal(res.version, '0.1.0')
+    assert.match(res.version, /^0\.1\.0-t[0-9a-f]{12}$/)
     assert.equal(res.hasTools, false)
   })
 
@@ -103,9 +103,64 @@ describe('agent plugin copy: the tree', () => {
     const first = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
     put(source, 'mentat/skills/tdd/SKILL.md', '# tdd, changed\n')
     const second = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
-    assert.deepEqual(second.written, ['mentat/skills/tdd/SKILL.md'])
+    assert.deepEqual(second.written, ['mentat/plugin.json', 'mentat/skills/tdd/SKILL.md'], 'the manifest too: its stamped version follows the tree')
     assert.equal(get(stable, 'mentat/skills/tdd/SKILL.md'), '# tdd, changed\n')
     assert.notEqual(second.treeHash, first.treeHash)
+  })
+
+  it('stamps every manifest of the copy with a version that follows the tree, and leaves the source alone', () => {
+    const source = sourceTree()
+    put(source, 'mentat/.claude-plugin/plugin.json', '{"name":"mentat","version":"0.1.0"}')
+    put(source, 'mentat/.codex-plugin/plugin.json', '{"name":"mentat","version":"0.1.0"}')
+    const a = wantedTree(source, null, nodeTreeFs)
+    const stamped = (rel: string): string => JSON.parse(a.files.get(rel)!.toString('utf8')).version
+    const manifests = ['mentat/plugin.json', 'mentat/.claude-plugin/plugin.json', 'mentat/.codex-plugin/plugin.json']
+    assert.deepEqual(new Set(manifests.map(stamped)).size, 1)
+    assert.equal(stamped('mentat/plugin.json'), a.version)
+    assert.match(a.version, /^0\.1\.0-t[0-9a-f]{12}$/)
+    assert.equal(get(source, 'mentat/plugin.json'), '{"name":"mentat","version":"0.1.0"}')
+    assert.equal(wantedTree(source, null, nodeTreeFs).version, a.version, 'the same tree, the same version')
+    put(source, 'mentat/skills/tdd/SKILL.md', '# tdd, edited\n')
+    const b = wantedTree(source, null, nodeTreeFs)
+    assert.notEqual(b.version, a.version, 'a change that leaves the source version alone is a new version in the copy')
+    assert.match(b.version, /^0\.1\.0-t/)
+  })
+
+  it('stamps a version with more digits, within the version length the copy reads back', () => {
+    const source = sourceTree()
+    put(source, 'mentat/plugin.json', '{"name":"mentat","version":"0.10.123"}')
+    const res = wantedTree(source, null, nodeTreeFs)
+    assert.match(res.version, /^0\.10\.123-t[0-9a-f]{12}$/)
+  })
+
+  it('refuses a source version it cannot stamp, with a message, instead of leaving the copy unstamped', () => {
+    const source = sourceTree()
+    put(source, 'mentat/plugin.json', `{"name":"mentat","version":"1.2.3-${'a'.repeat(30)}"}`)
+    assert.throws(() => wantedTree(source, null, nodeTreeFs), /is not 1 to 24 characters/)
+  })
+
+  it('stamps in place: nothing else in the manifest changes, not even a number JavaScript cannot hold', () => {
+    const source = sourceTree()
+    put(source, 'mentat/plugin.json', '{"name":"mentat","version":"0.1.0","metadata":{"id":9007199254740993},"description":"a  b"}')
+    const text = wantedTree(source, null, nodeTreeFs).files.get('mentat/plugin.json')!.toString('utf8')
+    assert.match(text, /"metadata":\{"id":9007199254740993\},"description":"a  b"\}$/)
+    assert.match(text, /^\{"name":"mentat","version":"0\.1\.0-t[0-9a-f]{12}"/)
+  })
+
+  it('stamps the top-level version when a nested one of the same value comes first', () => {
+    const source = sourceTree()
+    put(source, 'mentat/plugin.json', '{"name":"mentat","metadata":{"version":"0.1.0"},"version":"0.1.0"}')
+    const manifest = JSON.parse(wantedTree(source, null, nodeTreeFs).files.get('mentat/plugin.json')!.toString('utf8'))
+    assert.match(manifest.version, /^0\.1\.0-t[0-9a-f]{12}$/)
+    assert.equal(manifest.metadata.version, '0.1.0')
+  })
+
+  it('refuses a manifest whose version is not a string', () => {
+    for (const bad of ['123', 'null']) {
+      const source = sourceTree()
+      put(source, 'mentat/.claude-plugin/plugin.json', `{"name":"mentat","version":${bad}}`)
+      assert.throws(() => wantedTree(source, null, nodeTreeFs), /is not a string/, bad)
+    }
   })
 
   it('removes a file and a folder that are gone from the source', () => {
@@ -321,7 +376,7 @@ describe('agent plugin copy: the MCP entry', () => {
     const res = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: ENTRY }, nodeTreeFs)
     assert.equal(res.hasTools, true)
     assert.deepEqual(MCP_FILES, ['mentat/.mcp.json', 'mentat/mcp_config.json'])
-    for (const rel of MCP_FILES) assert.deepEqual(JSON.parse(get(stable, rel)), { mcpServers: { mentat: ENTRY } })
+    for (const rel of MCP_FILES) assert.deepEqual(JSON.parse(get(stable, rel)), { mcpServers: { mentat: { ...ENTRY, env_vars: ['ORCA_CLI_COMMAND', 'ORCA_USER_DATA_PATH', 'ORCA_WORKTREE_ID'] } } })
   })
 
   it('writes no entry without one, and removes an entry written before', () => {
@@ -356,7 +411,7 @@ describe('agent plugin copy: the repository tree', () => {
     const source = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'agent-plugin')
     const stable = path.join(tempDir(), 'agent-plugin')
     const res = prepareStableCopy({ sourceDir: source, stableDir: stable, mcp: null }, nodeTreeFs)
-    assert.match(res.version, /^\d+\.\d+\.\d+$/)
+    assert.match(res.version, /^\d+\.\d+\.\d+-t[0-9a-f]{12}$/)
     assert.ok(res.written.includes('mentat/skills/review-work/SKILL.md'))
     assert.ok(res.written.includes('.agents/plugins/marketplace.json'))
   })

@@ -6,9 +6,12 @@
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { cleanText, errorText } from './driver-scrub'
+import { isManaged } from './setting-groups'
+import { buildSettingsView, type SettingsView } from './settings-view'
 import {
   callerProblem,
   judgeSettingChange,
+  panelCallerProblem,
   loggedSetting,
   parseSettingDefinitions,
   settingReport,
@@ -56,10 +59,19 @@ export interface SettingRequestDeps {
   logError: (source: string, err: unknown) => void
 }
 
+export type SettingsViewAnswer = { ok: true; view: SettingsView } | Refusal
+
 export interface SettingRequests {
   /** `caller` is the context Orca passes to the handler; anybody but the command line is refused before anything is read. */
   get: (caller: unknown) => Promise<GetSettingsAnswer>
   set: (input: unknown, caller: unknown) => Promise<SetSettingAnswer>
+  /** The Settings tab's view of the settings. `caller` must be Mentat's own panel: the command line has `get`. */
+  view: (caller: unknown) => Promise<SettingsViewAnswer>
+  /**
+   * A change the Settings tab sends. It is judged as `set` judges it (the manifest, then the setting's own
+   * validator) and stored the same way. A setting Mentat manages itself is refused: it has its own control.
+   */
+  setFromPanel: (input: unknown, caller: unknown) => Promise<SetSettingAnswer>
 }
 
 /** orca-plugin.json next to `src/`, or null when Orca loads the worker from a non-file URL. */
@@ -72,10 +84,19 @@ export function manifestFile(): string | null {
   }
 }
 
-function readDefinitions(file: string | null): SettingDefinitions {
+function readManifest(file: string | null): unknown {
   try {
     if (file === null) throw new Error('its place is not known')
-    return parseSettingDefinitions(JSON.parse(fs.readFileSync(file, 'utf8')))
+    return JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch (err: unknown) {
+    throw new Error(`The settings in orca-plugin.json cannot be read, so none can be shown or changed: ${errorText(err)}`)
+  }
+}
+
+function readDefinitions(file: string | null): SettingDefinitions {
+  const manifest = readManifest(file)
+  try {
+    return parseSettingDefinitions(manifest)
   } catch (err: unknown) {
     throw new Error(`The settings in orca-plugin.json cannot be read, so none can be shown or changed: ${errorText(err)}`)
   }
@@ -143,6 +164,27 @@ export function createSettingRequests(deps: SettingRequestDeps): SettingRequests
       const stranger = callerProblem(caller)
       if (stranger) return refuse(stranger)
       try {
+        return await change(input)
+      } catch (err: unknown) {
+        return refuse(errorText(err))
+      }
+    },
+    async view(caller) {
+      const stranger = panelCallerProblem(caller)
+      if (stranger) return refuse(stranger)
+      try {
+        const manifest = readManifest(deps.manifest)
+        return { ok: true, view: buildSettingsView(manifest, settingReport(parseSettingDefinitions(manifest), await deps.context())) }
+      } catch (err: unknown) {
+        return refuse(errorText(err))
+      }
+    },
+    async setFromPanel(input, caller) {
+      const stranger = panelCallerProblem(caller)
+      if (stranger) return refuse(stranger)
+      try {
+        const named = (typeof input === 'object' && input !== null ? (input as { key?: unknown }).key : undefined)
+        if (typeof named === 'string' && isManaged(named)) return refuse(`${cleanText(named).slice(0, 80)} is set by Mentat, not here: use the control the tab names for it.`)
         return await change(input)
       } catch (err: unknown) {
         return refuse(errorText(err))

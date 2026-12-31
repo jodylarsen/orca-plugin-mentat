@@ -75,6 +75,9 @@ function actConfirmHtml(ui) {
   return confirmHtml({ message: where, action: 'confirm', label: 'Switch to Act', busy: ui.busy })
 }
 
+/** A fault: the driver cannot do its work at all. Told apart from a warning by its word and its role. */
+const faultHtml = (text) => (text ? `<div class="avviso driver-note driver-fault" role="alert">Fault: ${esc(text)}</div>` : '')
+
 const warningHtml = (text) => (text ? `<div class="avviso driver-note" role="status">Warning: ${esc(text)}</div>` : '')
 
 /** Whether chats are sent to; nothing when the view does not say. */
@@ -123,7 +126,7 @@ function statusHtml(view, nowMs) {
     ${warningHtml(beat.warning)}
     ${warningHtml(seen?.warning)}
     ${warningHtml(view.watchdog)}
-    ${warningHtml(view.noSender)}
+    ${faultHtml(view.noSender)}
     ${warningHtml(view.folder)}
     ${forgesHtml(view.forges)}`
 }

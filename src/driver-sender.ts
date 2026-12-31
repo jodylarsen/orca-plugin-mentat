@@ -22,6 +22,10 @@ export interface Stretch {
 export interface SenderHealth extends Stretch {
   /** Messages that waited in the last pass. */
   held: number
+  /** When the first message of this outage waited (ms); absent in a heartbeat stored before it was kept. */
+  since?: number
+  /** Messages that waited over the whole outage, each pass counted. */
+  total?: number
   /** The line for the owner; absent when nothing waited. */
   text?: string
 }
@@ -29,6 +33,8 @@ export interface SenderHealth extends Stretch {
 export interface SenderNews {
   health?: SenderHealth
   notify?: string
+  /** The first pass of an outage with messages waiting: the line for the error log, written once per outage. */
+  fault?: string
 }
 
 export interface StandstillNews {
@@ -57,17 +63,26 @@ const soLong = ({ passes }: Stretch): string => `It has been so for ${passes} pa
 /** `held` is of the pass that stored it, so it is not carried on. */
 export function storedSender(value: unknown): SenderHealth | undefined {
   const stretch = storedStretch(value)
-  return stretch && { held: 0, ...stretch }
+  if (!stretch) return undefined
+  const { since, total } = value as Record<string, unknown>
+  return { held: 0, ...stretch, ...(typeof since === 'number' && Number.isFinite(new Date(since).getTime()) ? { since } : {}), ...(isCount(total) ? { total } : {}) }
 }
 
-/** The stretch after a pass in `act` mode. `problem`: why there is no sender, or null; `held`: the messages that waited for one. */
-export function trackSender(stored: unknown, { problem, held }: { problem: string | null; held: number }): SenderNews {
+/** The stretch after a pass in `act` mode. `problem`: why there is no sender, or null; `held`: the messages that waited for one; `now`: the pass's time. */
+export function trackSender(stored: unknown, { problem, held, now }: { problem: string | null; held: number; now: number }): SenderNews {
   if (problem === null) return {}
   const before = storedSender(stored)
   if (held === 0) return { health: before ?? { held: 0, passes: 0 } }
   const { stretch, isDue } = onePassMore(before)
-  const text = `${held === 1 ? '1 message waits' : `${held} messages wait`}: ${problem}.`
-  return { health: { held, ...stretch, text }, ...(isDue ? { notify: `${text} ${soLong(stretch)} Pick a supervisor session in Mentat, or start its clock.` } : {}) }
+  const since = before?.since ?? now
+  const total = (before?.total ?? 0) + held
+  const text = `${held === 1 ? '1 message waits' : `${held} messages wait`}: ${problem}. ${total} delivery attempts withheld since ${new Date(since).toISOString()}.`
+  const health = { held, ...stretch, since, total, text }
+  return {
+    health,
+    ...(before?.since === undefined ? { fault: `Driver fault: ${text}` } : {}),
+    ...(isDue ? { notify: `${text} ${soLong(stretch)} Pick a supervisor session in Mentat, or start its clock.` } : {})
+  }
 }
 
 /** The reason as one line, redacted whole before it is cut. */

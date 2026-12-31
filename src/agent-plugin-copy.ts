@@ -11,23 +11,35 @@
 import { createHash, randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { readRegularFile } from './agent-plugin-bounded-read'
 import { renameWithRetry } from './driver-store'
 
 /** The plugin's folder inside the tree, and its name in every agent tool. */
 export const AGENT_PLUGIN_NAME = 'mentat'
 /** The name of the MCP server in the plugin. */
 export const MCP_SERVER_NAME = 'mentat'
+/**
+ * The variables the server needs to see that it runs in an Orca session and where (docs/tasks.md). Claude
+ * Code and Antigravity pass the whole environment; Codex passes only what `env_vars` names (checked with
+ * Codex 0.180 and Antigravity 1.6.5; Claude Code 2.1 accepts and ignores the key).
+ */
+export const MCP_ENV_VARS = ['ORCA_CLI_COMMAND', 'ORCA_USER_DATA_PATH', 'ORCA_WORKTREE_ID'] as const
+
 /** Where the MCP entry goes: `.mcp.json` is read by Claude Code and Codex, `mcp_config.json` by Antigravity. */
 export const MCP_FILES = [`${AGENT_PLUGIN_NAME}/.mcp.json`, `${AGENT_PLUGIN_NAME}/mcp_config.json`] as const
 /** The manifest the plugin's version is read from. */
 const VERSION_MANIFEST = `${AGENT_PLUGIN_NAME}/plugin.json`
+/** Every manifest that carries the version; the copy gets the same stamped version in each. */
+const MANIFESTS = [VERSION_MANIFEST, `${AGENT_PLUGIN_NAME}/.claude-plugin/plugin.json`, `${AGENT_PLUGIN_NAME}/.codex-plugin/plugin.json`] as const
+/** How many hex digits of the tree hash go into the stamped version. */
+const STAMP_DIGITS = 12
 /** The review tool's config in the state folder (`PR_REVIEW_CONFIG_FILE` of the review tool). */
 const REVIEW_CONFIG_FILE = 'pr-review.json'
 
 /** A tree larger than this is not a plugin: the copy stops instead of filling the state folder. */
-const MAX_FILES = 2000
-const MAX_TREE_BYTES = 20 * 1024 * 1024
-const MAX_DEPTH = 12
+export const MAX_FILES = 2000
+export const MAX_TREE_BYTES = 20 * 1024 * 1024
+export const MAX_DEPTH = 12
 /** The copy is the owner's alone: whoever may write there decides what the agent tools load. */
 const FILE_MODE = 0o600
 const DIR_MODE = 0o700
@@ -47,8 +59,14 @@ export interface TreeFs {
   /** The entries of a folder, sorted by name. */
   list(dir: string): TreeEntry[]
   read(file: string): Buffer
+  /** The bytes of a regular file of at most `limit` bytes, read through one descriptor and never through a link. Throws for anything else. */
+  readBounded?(file: string, limit: number): Buffer
+  /** The mode of a file or folder, a link not followed. */
+  mode?(target: string): number
   /** Writes through a new temporary file in `how.tmpDir` and a rename; creates the folders, for the owner only. Never writes through a file or link that is already there. */
   write(file: string, data: Buffer, how: { tmpDir: string; mode: number }): void
+  /** Makes a folder, and those above it, for the owner only; nothing where it is there. `write` makes the folders of a file itself: this is for a folder that holds no file. */
+  makeFolder?(dir: string): void
   /** Removes a file, a link, or a folder with all it holds. */
   remove(target: string): void
   /** Moves a file, link or folder to a name that is free. Throws when it is not, or when the move fails. */
@@ -102,7 +120,7 @@ export interface WantedTree {
   files: Map<string, Buffer>
   /** sha256 over the sorted paths and their contents. */
   treeHash: string
-  /** The plugin's version from its manifest; '' when it has none. */
+  /** The plugin's version from its manifest, with the stamp of this tree (`0.1.6-t0123456789ab`); '' when it has none. */
   version: string
   /** The tree carries the MCP entry of the review tool. */
   hasTools: boolean
@@ -119,6 +137,9 @@ export interface StableCopy extends Omit<WantedTree, 'files'> {
 export function mcpServerEntry(cliPath: string, stateDir: string, pathApi: Pick<typeof path, 'join'> = path): McpEntry {
   return { command: 'node', args: ['--use-system-ca', cliPath, '--config', pathApi.join(stateDir, REVIEW_CONFIG_FILE)] }
 }
+
+/** The server's entry as the copy's MCP files have it, and as an agent tool that copies it at its install has it afterwards. */
+export const mcpFileEntry = (mcp: McpEntry): Record<string, unknown> => ({ command: mcp.command, args: mcp.args, env_vars: [...MCP_ENV_VARS] })
 
 /** sha256 over the sorted relative paths and their contents; a length before each part keeps two trees from colliding. */
 export function hashTree(files: ReadonlyMap<string, Buffer>): string {
@@ -175,10 +196,51 @@ export function wantedTree(sourceDir: string, mcp: McpEntry | null, tfs: TreeFs)
   if (!files.has(VERSION_MANIFEST)) throw new Error(`the plugin tree ${sourceDir} has no ${VERSION_MANIFEST}: no plugin to install`)
   for (const rel of MCP_FILES) files.delete(rel)
   if (mcp) {
-    const text = Buffer.from(`${JSON.stringify({ mcpServers: { [MCP_SERVER_NAME]: { command: mcp.command, args: mcp.args } } }, null, 2)}\n`)
+    const text = Buffer.from(`${JSON.stringify({ mcpServers: { [MCP_SERVER_NAME]: mcpFileEntry(mcp) } }, null, 2)}\n`)
     for (const rel of MCP_FILES) files.set(rel, text)
   }
+  stampVersions(files)
   return { files, treeHash: hashTree(files), version: manifestVersion(files), hasTools: Boolean(mcp) }
+}
+
+/**
+ * Gives the copy a version that changes with its content: the source version and a suffix from the
+ * hash of the tree as it is without the stamp (`0.1.6-t0123456789ab`, a letter first so that no all-digit identifier can have a leading zero). An agent tool that keeps a
+ * versioned copy (Claude Code) takes a new one only for a new version, so a change that leaves the
+ * source version alone (a moved entry file, an edit before a release) would otherwise never reach it.
+ * A manifest that is not JSON or has no version is left as it is.
+ */
+/**
+ * The manifest text with its version replaced in place, so that nothing else in it is touched (a
+ * whole parse and write would round a number JavaScript cannot hold). The result is parsed again and
+ * must carry the new version at the top level, else the tree is refused.
+ */
+function withVersion(text: string, from: string, to: string, rel: string): string {
+  const pattern = new RegExp(`("version"\\s*:\\s*)"${from.replace(/[.+\\]/g, '\\$&')}"`, 'g')
+  // A version of the same value can sit in a nested object first: the match that makes the top-level version the new one is the right one.
+  for (const found of text.matchAll(pattern)) {
+    const out = `${text.slice(0, found.index)}${found[1]}"${to}"${text.slice(found.index + found[0].length)}`
+    if (JSON.parse(out).version === to) return out
+  }
+  throw new Error(`the plugin version in ${rel} could not be stamped`)
+}
+
+function stampVersions(files: Map<string, Buffer>): void {
+  const suffix = `t${hashTree(files).slice(0, STAMP_DIGITS)}`
+  for (const rel of MANIFESTS) {
+    const raw = files.get(rel)
+    if (!raw) continue
+    try {
+      const manifest = JSON.parse(raw.toString('utf8'))
+      if (manifest === null || typeof manifest !== 'object' || !('version' in manifest)) continue // no version to stamp
+      if (typeof manifest.version !== 'string') throw new Error(`the plugin version in ${rel} is not a string`)
+      if (!/^[\w.+-]{1,24}$/.test(manifest.version)) throw new Error(`the plugin version ${JSON.stringify(manifest.version.slice(0, 40))} in ${rel} is not 1 to 24 characters of letters, digits, . + - _`)
+      files.set(rel, Buffer.from(withVersion(raw.toString('utf8'), manifest.version, `${manifest.version}-${suffix}`, rel)))
+    } catch (err: unknown) {
+      if (err instanceof SyntaxError) continue // not JSON: the agent tool will say what is wrong with it
+      throw err
+    }
+  }
 }
 
 /** The folders that hold a wanted file, as relative paths. */
@@ -266,6 +328,11 @@ export const nodeTreeFs: TreeFs = {
       .map((entry) => ({ name: entry.name, kind: kindOf(entry) }))
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
   read: (file) => fs.readFileSync(file),
+  readBounded: (file, limit) => readRegularFile(file, limit, { follow: false }),
+  mode: (target) => fs.lstatSync(target).mode,
+  makeFolder: (dir) => {
+    fs.mkdirSync(dir, { recursive: true, mode: DIR_MODE })
+  },
   write: (file, data, how) => {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: DIR_MODE })
     fs.mkdirSync(how.tmpDir, { recursive: true, mode: DIR_MODE })

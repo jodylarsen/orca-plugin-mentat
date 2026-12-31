@@ -8,6 +8,9 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { nodeTreeFs } from './agent-plugin-copy'
+import { isCmdLauncher, launcherProblem } from './agent-plugin-launcher'
+import { nodeSettingsFiles } from './agent-plugin-allow-rule'
+import { nodeLinkFs } from './agent-plugin-skill-link'
 import { readToolRecord } from './agent-plugin-records'
 import type { AgentPluginIo, RunResult } from './agent-plugins'
 import { envValue, machinePaths, noTrustedFolder, trustedEnvironment, type Environment } from './driver-trusted-path'
@@ -61,13 +64,14 @@ export type SpawnPlan = { file: string; args: string[]; verbatim: boolean } | { 
  * What to start for an executable and its arguments. Windows cannot start a `.cmd` or `.bat`
  * launcher directly: it goes through `cmd.exe /d /s /c` with every part in double quotes and the
  * line passed on as written. Inside double quotes cmd.exe still expands `%NAME%` and ends the quote
- * at `"`, so an argument with either is refused instead of being run as something else.
+ * at `"`, so an argument with either is refused instead of being run as something else
+ * (`launcherProblem`, which the installer also asks before it runs a plan).
  */
 export function spawnPlan(executable: string, args: readonly string[], platform: NodeJS.Platform, comSpec: string | undefined): SpawnPlan {
-  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(executable)) return { file: executable, args: [...args], verbatim: false }
+  if (platform !== 'win32' || !isCmdLauncher(executable)) return { file: executable, args: [...args], verbatim: false }
+  const problem = launcherProblem(executable, args)
+  if (problem) return { problem }
   const parts = [executable, ...args]
-  const bad = parts.find((part) => /["%\r\n]/.test(part))
-  if (bad !== undefined) return { problem: `"${bad}" cannot be passed to a .cmd launcher safely` }
   // /d: no AutoRun commands; /v:off: no `!NAME!` expansion, whatever the machine's default is.
   return { file: comSpec || 'cmd.exe', args: ['/d', '/v:off', '/s', '/c', `"${parts.map((part) => `"${part}"`).join(' ')}"`], verbatim: true }
 }
@@ -149,6 +153,8 @@ export function runProcess(executable: string, args: string[], options: { timeou
  * found and nothing is run.
  */
 export function nodeAgentPluginIo(env: Environment = process.env, platform: NodeJS.Platform = process.platform): AgentPluginIo {
+  // The home folder the tools themselves will see, which is the worker's own unless the environment says otherwise.
+  const toolHome = (platform === 'win32' ? env.USERPROFILE : env.HOME) || os.homedir()
   const trusted = (): Environment | null => trustedEnvironment(env, { ...machinePaths(env, platform), worktree: null })
   return {
     fs: nodeTreeFs,
@@ -161,8 +167,10 @@ export function nodeAgentPluginIo(env: Environment = process.env, platform: Node
       if (!safe) return { code: null, stdout: '', stderr: '', timedOut: false, error: noTrustedFolder('an agent tool') }
       return runProcess(executable, args, { ...options, env: safe })
     },
-    // The home folder the tools themselves will see, which is the worker's own unless the environment says otherwise.
-    pluginRecord: (id) => readToolRecord(id, { env, home: (platform === 'win32' ? env.USERPROFILE : env.HOME) || os.homedir() }),
+    pluginRecord: (id) => readToolRecord(id, { env, home: toolHome }),
+    allowRule: { files: nodeSettingsFiles, place: { env, home: toolHome } },
+    links: { fs: nodeLinkFs, place: { env, home: toolHome } },
+    place: { env, home: toolHome },
     now: () => Date.now(),
     home: os.homedir()
   }

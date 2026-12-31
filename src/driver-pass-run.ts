@@ -78,6 +78,8 @@ export interface DriverPassDeps extends FactDeps {
   /** Why no message can be sent in the supervisor's name now, or null. */
   senderProblem: () => string | null
   notify: (title: string, body: string) => void
+  /** Writes a fault of the driver to the error log; optional so that a test needs none. */
+  logError?: (source: string, message: string) => void
   /** Why nothing may be sent or run in this project any more (stopped, lock lost, switched off meanwhile), or null. */
   mayAct: (project: string) => string | null
   requestKey: () => string
@@ -97,6 +99,8 @@ export interface Outcome {
   record: DriverRecord
   /** An earlier message to this session may or may not have left: none is sent in this pass. */
   recovered: boolean
+  /** A runner check that may hold the exit routine after the decision. */
+  retirementHold?: string
   /** Merges other sessions made in this worktree that wait for the owner. */
   worktreeMerges: WorktreeMerge[]
 }

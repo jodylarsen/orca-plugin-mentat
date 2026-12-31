@@ -1,8 +1,8 @@
 # Notice
 
-The skills in `skills/`, except `review-work`, are adapted from
+The skills in `skills/`, except `review-work`, `ask-question`, `cleanup-merged-worktree` and `tasks`, are adapted from
 [mattpocock/skills](https://github.com/mattpocock/skills), read at commit
-`558baad362af1352fb24c7998d758ba15ed8d581`. `review-work` is original to this plugin.
+`558baad362af1352fb24c7998d758ba15ed8d581`. `review-work`, `ask-question`, `cleanup-merged-worktree` and `tasks` are original to this plugin.
 
 Upstream writes its skills for a person at the keyboard. Every skill here was rewritten for an agent
 that works unattended: it states completion criteria as checks that can be run, looks facts up,
@@ -18,12 +18,12 @@ each `agents/openai.yaml` allows implicit invocation.
 | `tdd` | `skills/engineering/tdd` | Seams are chosen and recorded by the agent, no longer confirmed with the user. Added completion criteria, the rules for working unattended, and a close-out that commits and invokes `review-work`. `tests.md` and `mocking.md` are unchanged. |
 | `diagnosing-bugs` | `skills/engineering/diagnosing-bugs` | Removed the human-in-the-loop script and its two mentions. Where upstream asks the user (no loop can be built, redacted output is not enough, the ranked hypotheses), the agent looks for evidence itself and asks only for access or production instrumentation. Added completion criteria and the close-out with `review-work`. |
 | `code-review` | `skills/engineering/code-review` | Named as the agent's own self-review that does not replace `review-work`. A missing fixed point defaults to the merge-base with the default branch; a missing spec skips the Spec axis without asking. Added a step that fixes the findings. Removed the setup pointer. |
-| `implement` | `skills/engineering/implement` | An ambiguous ticket reference is resolved from evidence, not asked about. Added completion criteria, the rules for working unattended, and `review-work` as the last step. |
-| `pr` | `skills/engineering/pr` | The template gained the completion criteria, the review verdict and a Decisions section. "The user" became the reader. `review-work` runs before the pull request is opened. `CREDITS.md` is unchanged. |
+| `implement` | `skills/engineering/implement` | An ambiguous ticket reference is resolved from evidence, not asked about. The completion criteria are recorded with the `tasks` skill. Added completion criteria, the rules for working unattended, and `review-work` as the last step. |
+| `pr` | `skills/engineering/pr` | The template gained the completion criteria, the review verdict and a Decisions section. "The user" became the reader. `review-work` runs before the pull request is opened. The body is built and the pull request opened with the tools `pr_body` and `pr_open`; the template stays for use without them. `CREDITS.md` is unchanged. |
 | `research` | `skills/engineering/research` | Added completion criteria, a fallback when the tool has no background agents, "not established" in place of a guess, and a default place for the file. |
 | `codebase-design` | `skills/engineering/codebase-design` | Added a section on deciding a design unattended. `DESIGN-IT-TWICE.md` now ends with the agent choosing and recording a design, no longer with presenting the options to the user. `DEEPENING.md` is unchanged. |
 | `domain-modeling` | `skills/engineering/domain-modeling` | Conflicts between the source text, the glossary and the code are resolved from evidence and recorded, not put to the user. ADRs are written, not offered. Added completion criteria. One line each changed in `ADR-FORMAT.md` and `GLOSSARY-FORMAT.md`. |
-| `to-tickets` | `skills/engineering/to-tickets` | "Quiz the user" became a self-check of the breakdown, with no approval step. Tracker wording is generic and the setup pointer and triage label are gone. Acceptance criteria are checks that can be run. |
+| `to-tickets` | `skills/engineering/to-tickets` | "Quiz the user" became a self-check of the breakdown, with no approval step. Tracker wording is generic and the setup pointer and triage label are gone. Acceptance criteria are checks that can be run. The breakdown is checked and published with the tools `tickets_check` and `tickets_publish`; the templates stay for use without them. |
 | `to-spec` | `skills/engineering/to-spec` | Seams are decided, not checked with the user. The template gained Completion Criteria, Decisions and Open Questions. Tracker wording is generic, with a file in the repo as the fallback. Removed the setup pointer and the triage label. |
 | `handoff` | `skills/productivity/handoff` | The document also carries the completion criteria and their state, the decisions made, the open owner questions and the review state. |
 | `grilling` | `skills/productivity/grilling` | Became self-grilling: the agent puts the questions to its own plan and answers each as a fact with evidence, a recorded decision or an owner question, and acts when the frontier is empty without waiting for confirmation. |
@@ -93,6 +93,11 @@ The review tool's severity definitions and its "Silent failure" and "The other p
 (`src/pr-review-process.ts` in the Orca plugin) come from the same reading
 (`skills/issue-review`, `agents/code-reviewer.md`, `agents/silent-failure-hunter.md`,
 `skills/ai-regression-testing`).
+
+The command guard in `hooks/` (the `command-guard*.mjs` files) takes its idea, a hook
+that refuses commands which skip a repository's hooks or destroy work, from ECC's hooks as that
+reading listed them. ECC's hook was not read when the guard was written, and nothing of it is here:
+the rules and the code are this plugin's own.
 
 ECC is under the MIT License, Copyright (c) 2026 Affaan Mustafa; its terms are those of the
 MIT text above.

@@ -1251,6 +1251,29 @@ describe('Supervisor home as the default launch folder', () => {
     assert.equal(launched[0].includes(`path:${paths.home}`), false)
   })
 
+  it('launches Mentat\'s own session with the saved selection and keeps it out of what it tells the supervisor about task sessions', async () => {
+    const paths = makeTempPaths()
+    fs.mkdirSync(paths.supervisorHome, { recursive: true })
+    const launched: string[][] = []
+    const base = launchCli([{ repoId: 'sv', isMainWorktree: true, path: paths.supervisorHome }], launched)
+    const cli = async (args: string[]) => {
+      if (args[0] === 'agent' && args[1] === 'installed') return { agents: [{ id: 'codex', default: true }, { id: 'zeta', default: false }] }
+      if (args[0] === 'agent' && args[1] === 'models') return { models: [{ id: 'zeta/one', efforts: [{ value: 'high' }] }] }
+      return base(args)
+    }
+    await saveSelection(paths, cli, { agent: 'zeta', model: 'zeta/one', effort: 'high' })
+    const res = await executeWake(unset, 'auto', { paths, cli, skipLockCheck: true })
+    assert.equal(res.action, 'check', res.message)
+    assert.equal(launched.length, 1)
+    const args = launched[0]
+    // Mentat's own launch carries the saved selection.
+    assert.deepEqual(args.slice(args.indexOf('--agent'), args.indexOf('--agent') + 6), ['--agent', 'zeta', '--model', 'zeta/one', '--effort', 'high'])
+    // What the check tells the supervisor about the sessions it starts does not.
+    const prompt = args[args.indexOf('--prompt') + 1]
+    assert.match(prompt, /for each task/)
+    assert.doesNotMatch(prompt, /zeta/)
+  })
+
   it('finds it through a link, matching real paths and not names', async () => {
     const paths = makeTempPaths()
     fs.mkdirSync(paths.supervisorHome, { recursive: true })
@@ -3602,13 +3625,16 @@ describe('worker: review process', () => {
   it('saves what the owner set, where the review tool reads it, and shows it', async () => {
     const paths = makeTempPaths()
     const { w } = await mountWith(paths, worldCli(world(), []))
-    const wanted = { ...defaultReviewProcess(), wholeRoundCap: 2, minReviewers: 2, reviewers: { codex: true, claude: true, google: false } }
+    const wanted = { ...defaultReviewProcess(), wholeRoundCap: 2, deltaReviewCap: 7, minReviewers: 2, reviewers: { codex: true, claude: true, google: false } }
     const shown: any = await w.request('supervisor.snapshot')
     const snap: any = await w.request('review.saveProcess', { process: wanted, revision: shown.review.revision } as any)
     assert.notEqual(snap.review.revision, shown.review.revision)
     assert.deepEqual(snap.review.process, wanted)
     assert.equal(snap.review.stored, true)
     assert.deepEqual(readReviewProcessFile(paths.stateDir).process, wanted)
+    assert.equal(snap.review.limits.deltaReviewCap, 20)
+    await assert.rejects(w.request('review.saveProcess', { process: { ...wanted, deltaReviewCap: 21 }, revision: snap.review.revision } as any), /not saved: deltaReviewCap/)
+    assert.equal(readReviewProcessFile(paths.stateDir).process.deltaReviewCap, 7)
     await w.deactivate()
   })
 

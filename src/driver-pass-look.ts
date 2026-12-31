@@ -124,7 +124,7 @@ function contextNow(run: PassRun): { ctx: FactContext; policySha256: string } | 
  * earlier in the pass is used. The slow reads (git, the forge) come first; then who the session is and
  * what it does, with the owner's draft; last, in one step with the decision, what can be read at once.
  */
-async function lookAgain(run: PassRun, { o, real }: Plan): Promise<SecondLook | string> {
+async function lookAgain(run: PassRun, { o, real, decision: planned }: Plan): Promise<SecondLook | string> {
   const { deps } = run
   const judged = o.target.identity
   const moved = await relist(run, judged)
@@ -132,6 +132,23 @@ async function lookAgain(run: PassRun, { o, real }: Plan): Promise<SecondLook | 
   const context = contextNow(run)
   if (typeof context === 'string') return context
   const remote = await collectRemoteFacts(context.ctx, o.target, o.record, true)
+  // Retirement reads the live remote and then the terminal and worktree lists. Do it after the
+  // slow forge read and before the last look at the agent, draft, pauses and settings.
+  if (planned.rule === 'exit-routine') {
+    const { git } = o.facts
+    let problem: string | null
+    try {
+      problem = git && deps.retirementProblem
+        ? await deps.retirementProblem(judged, git.branch, git.tip)
+        : 'the retirement checks are unavailable'
+    } catch (err: unknown) {
+      problem = `the retirement checks failed: ${errorText(err)}`
+    }
+    if (problem !== null) {
+      o.retirementHold = problem
+      return problem
+    }
+  }
   const [read, draft] = await Promise.all([readWorld(deps, deps.now()), draftProblem(run, judged)])
   if (!read.ok) return read.reason
   if (draft) return draft
@@ -147,6 +164,7 @@ async function lookAgain(run: PassRun, { o, real }: Plan): Promise<SecondLook | 
   const entry = world.entries.find((e) => e.identity.key === judged.key)
   const movedNow = movedProblem(judged, entry?.identity)
   if (movedNow || !entry) return movedNow ?? 'Orca no longer lists the session'
+  if (planned.rule === 'exit-routine' && entry.identity.paneKey !== judged.paneKey) return 'the cleanup session moved to another pane'
   const settings = real ? deps.settingsNow() : asIfAllowed(deps.settingsNow(), judged.project)
   if (deps.readPolicy().approvedSha256 !== context.policySha256) return 'the approved project rules changed'
   // The facts were read by the rules that the names before this look gave.

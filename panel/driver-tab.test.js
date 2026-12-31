@@ -366,7 +366,7 @@ test('driver tab: says that the driver closed its folder', () => {
 })
 
 test('driver tab: says in one line that messages wait for a session to send them as', () => {
-  assert.match(render(view({ noSender: '2 messages wait: there is no supervisor session.' })), /Warning: 2 messages wait: there is no supervisor session\./)
+  assert.match(render(view({ noSender: '2 messages wait: there is no supervisor session.' })), /Fault: 2 messages wait: there is no supervisor session\./)
 })
 
 test('driver tab: says how the long messages of chats were read, escaped, and nothing without them', () => {

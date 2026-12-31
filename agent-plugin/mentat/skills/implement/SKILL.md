@@ -6,7 +6,7 @@ description: "Implement a piece of work from a spec, a ticket or a set of ticket
 Implement the work described in the spec or tickets you were given, and finish it without waiting for anyone.
 
 1. **Fetch the work.** If you were given a ticket reference, fetch it (and its spec, if any) from the project's issue tracker and state its title. If the reference is ambiguous, resolve it yourself from the branch name, recent commits and a search of the tracker, and record which one you took and why.
-2. **State the completion criteria** before changing anything: what will be true when the work is done, as checks that can be run (a test, a command, a file that exists). Take them from the ticket's acceptance criteria where it has them. Done means those checks pass, shown by their output.
+2. **State the completion criteria** before changing anything: what will be true when the work is done, as checks that can be run (a test, a command, a file that exists). Take them from the ticket's acceptance criteria where it has them. Done means those checks pass, shown by their output. Then use the `tasks` skill to record them: one `task_plan` with a step for each criterion and each stage below, the check in each step's description; mark steps `in_progress` and `completed` as you go, completed only with the output that shows the check passing.
 3. **Before you change behaviour, use the `tdd` skill.**
 4. Run type checking regularly, single test files regularly, and the full test suite once at the end.
 5. **Commit** the work to the current branch once the completion criteria pass.

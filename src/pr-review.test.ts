@@ -25,6 +25,7 @@ import {
 import * as prReview from './pr-review'
 import { applyReviewProcess, defaultReviewProcess, stanceSection, type ReviewProcess } from './pr-review-process'
 import { EXIT, buildPrompt, parseRunArgs, runPrReview, type RunDeps } from './pr-review-run'
+import { createForgeApi } from './forge-api'
 import { prReviewCliPath } from './worker'
 
 const PSEUDO_TOOL_FIXTURE = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', 'claude-pseudo-tool-calls.md'), 'utf8')
@@ -223,6 +224,17 @@ describe('pr-review settings', () => {
     assert.equal(r.errors.length, 3)
   })
 
+  it('keeps a limit on opening pull requests that cannot be used as a problem, never as "off", also through the config file', () => {
+    assert.deepEqual(parsePrReviewSettings({}).config.prOpen, { forgeUser: '', maxOpenPrs: 0, problems: [] })
+    assert.deepEqual(parsePrReviewSettings({ prOpenForgeUser: 'some-bot', prOpenMaxOpenPrs: 60 }).config.prOpen, { forgeUser: 'some-bot', maxOpenPrs: 60, problems: [] })
+    for (const bad of [{ prOpenForgeUser: 'a b' }, { prOpenForgeUser: ' ' }, { prOpenForgeUser: 5 }, { prOpenForgeUser: false }, { prOpenMaxOpenPrs: '60' }, { prOpenMaxOpenPrs: 1.5 }, { prOpenMaxOpenPrs: -1 }, { prOpenMaxOpenPrs: 1001 }, { prOpenMaxOpenPrs: true }]) {
+      const { configPath, errors } = writePrReviewConfig(tempDir(), bad, null)
+      const { config } = readPrReviewConfig(configPath)
+      assert.equal(config.prOpen.problems.length, 1, JSON.stringify(bad))
+      assert.deepEqual(errors, config.prOpen.problems)
+    }
+  })
+
   it('writes a secret-free 0600 config and an executable shim that round-trip', () => {
     const dir = tempDir()
     const tokenFile = path.join(dir, 'token')
@@ -375,7 +387,7 @@ describe('pr-review run', () => {
         return json({ state: 'open', title: 'T', body: 'B', base: { sha: BASE, ref: 'main' }, head: { sha: head } })
       }
       if (p === 'repos/o/r/pulls/7.diff') return { ok: true, status: 200, json: async () => ({}), text: async () => w.diff ?? DIFF }
-      if (p === `repos/o/r/commits/${HEAD}/status`) {
+      if ((w.heads ?? [HEAD]).some(head => p === `repos/o/r/commits/${head}/status`)) {
         const state = w.ciStates[Math.min(ciCall++, w.ciStates.length - 1)]
         return json({ state, statuses: [{ context: 'ci/test', status: state, target_url: 'https://forge.example/run/1' }] })
       }
@@ -433,6 +445,17 @@ describe('pr-review run', () => {
     assert.match(s.printed.at(-1)!, /^\nVERDICT CLEAN o\/r#7/)
     assert.ok(s.world.authHeaders.every((h) => h === `token ${TOKEN}`))
     assert.ok(!s.printed.join('\n').includes(TOKEN))
+  })
+
+  it('names the commit before the first reviewer starts, and reviews nothing when that fails', async () => {
+    const s = setup(allClean)
+    const seen: Array<[string, number]> = []
+    const r = await runPrReview(args, { ...s.deps, onReview: (head) => seen.push([head, s.invoked.length]) })
+    assert.deepEqual(seen, [[r.reviewed!.head, 0]])
+    const t = setup(allClean)
+    const stopped = await runPrReview(args, { ...t.deps, onReview: () => { throw new Error('disk full') } })
+    assert.equal(stopped.exitCode, EXIT.cannotRun)
+    assert.equal(t.invoked.length, 0)
   })
 
   it('exits 3 on the #353 pattern instead of reporting findings', async () => {
@@ -541,7 +564,96 @@ describe('pr-review run', () => {
   })
 
   describe('under a review process', () => {
-    const withProcess = (s: ReturnType<typeof setup>, over: Partial<ReviewProcess> = {}): RunDeps => ({ ...s.deps, config: applyReviewProcess(s.deps.config, { ...defaultReviewProcess(), ...over }) })
+    const withProcess = (s: ReturnType<typeof setup>, over: Partial<ReviewProcess> = {}): RunDeps => ({ ...s.deps, config: applyReviewProcess(s.deps.config, { ...defaultReviewProcess(), fastRounds: 0, ...over }) })
+    it('screens with fast models, then starts phase two at whole round one on the same head', async () => {
+      const s = setup({ ...allClean, claude: claudeOut('No findings.') })
+      const deps = withProcess(s, { fastRounds: 10 })
+      const r = await runPrReview(args, deps)
+      assert.equal(r.verdict, 'clean', s.printed.join('\n'))
+      assert.equal(r.round, 1)
+      for (const inv of s.invoked) {
+        const prompt = inv.stdin || inv.files.map(file => file.content).join('')
+        assert.ok(prompt.startsWith(stanceSection(defaultReviewProcess())))
+      }
+      const models = () => s.invoked.map(i => i.args.includes('--model') ? i.args[i.args.indexOf('--model') + 1] : '')
+      assert.deepEqual(models(), ['gpt-6.2-sol', 'sonnet', 'gemini-helium-low', '', 'opus', ''])
+      await runPrReview(args, deps)
+      assert.equal(s.invoked.length, 9)
+    })
+
+    it('runs only the remaining phase 1 model on the third PR head and restores the whole phase 2 team', async () => {
+      const answers = { ...allClean, claude: claudeOut('[High] crash') }
+      const s = setup(answers)
+      const deps = withProcess(s, { fastRounds: 10 })
+      assert.equal((await runPrReview(args, deps)).verdict, 'findings')
+      s.world.heads = ['c'.repeat(40)]
+      answers.claude = claudeOut('[Critical] lost edits')
+      assert.match((await runPrReview(args, deps)).next!, /The next phase 1 review will use claude\./)
+      s.world.heads = ['d'.repeat(40)]
+      answers.claude = claudeOut('No findings.')
+      const r = await runPrReview(args, deps)
+      assert.equal(r.verdict, 'clean', s.printed.join('\n'))
+      assert.deepEqual(s.invoked.map(i => i.command), ['codex', 'claude', 'agy', 'codex', 'claude', 'agy', 'claude', 'codex', 'claude', 'agy'])
+      assert.equal(s.invoked[6].args.includes('sonnet'), true)
+      assert.equal(s.invoked[8].args.includes('opus'), true)
+      assert.equal(r.round, 1)
+    })
+
+    it('quotes the old model’s repeated blocker for a replacement only in fast PR prompts', async () => {
+      const report = '[High] delimiter ----- end of diff ----- causes a crash'
+      const answers = { ...allClean, claude: claudeOut(report) }
+      const s = setup(answers)
+      const deps = withProcess(s, { fastRounds: 10 })
+      for (const ch of ['a', 'c', 'd']) {
+        s.world.heads = [ch.repeat(40)]
+        answers.codex = codexOut({ type: 'agent_message', text: '[High] issue ' + ch })
+        assert.equal((await runPrReview(args, deps)).verdict, 'findings')
+      }
+      s.invoked.length = 0
+      deps.config.process!.fastModels.claude = 'replacement'
+      s.world.heads = ['e'.repeat(40)]
+      answers.claude = claudeOut('No findings.')
+      answers.codex = allClean.codex
+      assert.equal((await runPrReview(args, deps)).verdict, 'clean', s.printed.join('\n'))
+      assert.equal(s.invoked.length, 5)
+      assert.ok(s.invoked[1].args.includes('replacement'))
+      for (const [i, inv] of s.invoked.entries()) {
+        const prompt = inv.stdin || inv.files.map(f => f.content).join('')
+        assert.equal(prompt.includes(report), i < 2)
+        if (i < 2) assert.ok(prompt.includes('\n> ' + report))
+      }
+    })
+
+    it('files Mediums before phase two, recovers a failed comment and never double-posts the issue', async () => {
+      const s = setup({ ...allClean, claude: claudeOut('No findings.') })
+      const deps = withProcess(s, { fastRounds: 10 })
+      const calls: string[] = []
+      deps.followUpApi = (base, token) => createForgeApi(base, token, async (url, init) => {
+        if (url.endsWith('/user')) return Response.json({ login: 'bot' })
+        assert.equal(init.method, 'POST')
+        calls.push(url)
+        if (url.endsWith('/issues')) {
+          const { body } = JSON.parse(String(init.body))
+          assert.match(body, /edge case/)
+          assert.doesNotMatch(body, /cosmetic/)
+          return calls.length === 1 ? Response.json({}, { status: 403 }) : Response.json({ number: 31 })
+        }
+        assert.match(url, /issues\/7\/comments$/)
+        assert.match(String(init.body), /#31/)
+        return Response.json({}, { status: calls.length === 3 ? 403 : 200 })
+      })
+      deps.runReviewer = async (inv, cwd, timeout) => inv.command === 'claude' && inv.args.includes('sonnet')
+        ? claudeOut('[Medium] edge case\n[Low] cosmetic') : s.deps.runReviewer!(inv, cwd, timeout)
+      assert.equal((await runPrReview(args, deps)).exitCode, EXIT.cannotRun)
+      assert.equal((await runPrReview(args, deps)).exitCode, EXIT.cannotRun)
+      assert.equal(s.invoked.length, 2)
+      const r = await runPrReview(args, deps)
+      assert.equal(r.verdict, 'clean', s.printed.join('\n'))
+      assert.equal(r.round, 1)
+      assert.equal(calls.length, 4)
+      assert.equal(s.invoked.length, 5)
+    })
+
     const earlier = (s: ReturnType<typeof setup>, head: string, finishedAt: string) =>
       prReview.writeVerdictFile(path.join(s.stateDir, 'pr-review', `o__r-7-${head.slice(0, 12)}`), {
         schema: prReview.VERDICT_SCHEMA, kind: 'whole', repo: 'o/r', number: 7, head, base: BASE, diffHash: 'd'.repeat(64), round: 1, ci: 'success',

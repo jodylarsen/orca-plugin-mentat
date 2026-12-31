@@ -582,7 +582,7 @@ export type GuardId =
   | 'renudge-time'
   | 'daily-limit'
   | 'nudge-cap'
-  | 'send-refused' | 'no-sender' | 'tree-not-clean'
+  | 'send-refused' | 'no-sender' | 'tree-not-clean' | 'retirement'
 
 /** The step the work itself needs next, also while something about the session hides it (a question, a cut-off turn). */
 export interface WorkStep {
@@ -677,6 +677,8 @@ export interface JournalEntry {
   stop?: StopNote
   /** `would` only: the action was due and something held it back, which `detail` names. Absent: it would have gone out now. */
   held?: boolean
+  /** A guard checked by the runner after the decision. */
+  guard?: GuardId
 }
 
 export type { OpenMerge, DriverSessionView, DriverGateView, DriverGateProjectView, DriverGatesView, DriverView, NoWorkCode, WithoutWorkView } from './driver-view-types'

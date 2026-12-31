@@ -1,6 +1,6 @@
 // Pure helpers shared by app.js / views.js / mindmap.js and the node:test suite.
 
-export const TABS = ['supervisor', 'driver', 'mindmap', 'tickets', 'briefings', 'review', 'coverage']
+export const TABS = ['supervisor', 'driver', 'mindmap', 'tickets', 'briefings', 'review', 'coverage', 'settings']
 export const LAYOUT_MODES = ['auto', 'graph', 'outline']
 export const ZOOM_MIN = 0.5
 export const ZOOM_MAX = 1.5

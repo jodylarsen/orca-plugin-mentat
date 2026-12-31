@@ -288,7 +288,7 @@ function finishedRules(ctx: WorkContext): Verdict | null {
   if (present && MERGE_KINDS.some((kind) => wants(ctx, kind))) {
     // The exit routine may remove the worktree.
     if (ctx.git.treeUnknown !== undefined) return treeUnknown(ctx.git.treeUnknown)
-    return nudge('merged', 'exit-routine', `The work is merged${ctx.unverified.length > 0 ? ` without ${ctx.unverified.join(', ')}` : ''} and its session is still open.`, exitRoutineStep())
+    return nudge('merged', 'exit-routine', `The work is merged${ctx.unverified.length > 0 ? ` without ${ctx.unverified.join(', ')}` : ''} and its session is still open.`, exitRoutineStep(ctx.git.tip))
   }
   const reason = ctx.unverified.length > 0 ? `The work is merged, without ${ctx.unverified.join(', ')}.` : 'Every completion criterion is met.'
   return { state: 'done', rule: 'done', reason }

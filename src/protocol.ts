@@ -1,4 +1,4 @@
-import type { AgentPluginsView } from './agent-plugins'
+import type { AgentPluginsView } from './agent-plugins-view'
 import type { DriverMode, DriverView } from './driver-types'
 import type { SupervisorTargetProject } from './supervisor-target'
 export type AgentState = 'working' | 'waiting' | 'blocked' | 'done' | 'idle' | 'error' | 'unknown'
@@ -388,6 +388,10 @@ export interface PluginSettings {
   checkTimeoutMinutes?: number
   /** Minutes the supervisor may be busy at every wake before the owner is warned (10-1440, default 60). */
   supervisorBusyWarnMinutes?: number
+  /** Whether Mentat retires finished review worktrees by itself, every hour (off by default). */
+  retireReviewEnabled?: boolean
+  /** Hours a review worktree must be unchanged before it is retired (1-720, default 24). */
+  retireReviewQuietHours?: number
   includePairedHosts: boolean
   refreshSeconds: number
   excludedProjects: string
@@ -541,5 +545,5 @@ export interface ReviewProcessView {
   /** Identifies the stored state this view shows; `review.saveProcess` takes it back and refuses when the stored state has changed since. */
   revision: string
   reviewers: { name: string; label: string; configured: boolean }[]
-  limits: { lenses: number; lensTitleChars: number; lensInstructionChars: number; extraInstructionChars: number; wholeRoundCap: number; reviewers: number }
+  limits: { lenses: number; lensTitleChars: number; lensInstructionChars: number; extraInstructionChars: number; wholeRoundCap: number; deltaReviewCap: number; reviewers: number }
 }

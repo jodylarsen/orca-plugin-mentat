@@ -111,7 +111,7 @@ describe('worker: agent plugins at start-up', () => {
     const fake = fakeDeps(paths)
     const first = await mount(paths, fake.deps)
     await settled(paths)
-    assert.equal(fake.calls.length, 5)
+    assert.equal(fake.calls.length, 7)
     assert.deepEqual([stored(paths).claude?.status, stored(paths).codex?.status, stored(paths).antigravity?.status], ['installed', 'installed', 'installed'])
     assert.ok(first.w.logs.some((l: string) => l.includes('Agent plugins: ran claude plugin install mentat@mentat --scope user --json')), first.w.logs.join('\n'))
     await first.w.deactivate()
@@ -140,12 +140,12 @@ describe('worker: agent plugins at start-up', () => {
     const snap: any = await w.request('supervisor.snapshot')
     assert.match(snap.agentPlugins.problem, /record of the agent plugins .* cannot be read, so it does not know what you removed/)
     assert.equal(snap.agentPlugins.stateUnreadable, true)
-    assert.deepEqual(snap.agentPlugins.agents.map((a: any) => a.status), ['unknown', 'unknown', 'unknown'])
+    assert.deepEqual(snap.agentPlugins.agents.map((a: any) => a.status), ['unknown', 'unknown', 'unknown', 'unknown', 'unknown', 'unknown', 'unknown'])
     // The owner's press starts the record again; the problem goes.
     const after: any = await w.request('agentPlugins.install', { agent: 'codex' })
     assert.equal(after.agentPlugins.problem, '')
-    assert.deepEqual([after.agentPlugins.stateUnreadable, after.agentPlugins.agents.map((a: any) => a.recordLost)], [false, [true, false, true]])
-    assert.deepEqual(after.agentPlugins.agents.map((a: any) => [a.status, a.removedByOwner]), [['removed', true], ['installed', false], ['removed', true]])
+    assert.deepEqual([after.agentPlugins.stateUnreadable, after.agentPlugins.agents.map((a: any) => a.recordLost)], [false, [true, false, true, true, true, true, true]])
+    assert.deepEqual(after.agentPlugins.agents.map((a: any) => [a.status, a.removedByOwner]), [['removed', true], ['installed', false], ['removed', true], ['removed', true], ['removed', true], ['removed', true], ['removed', true]])
     await w.deactivate()
   })
 
@@ -240,7 +240,7 @@ describe('worker: agent plugins at start-up', () => {
     assert.equal(fs.existsSync(stableCopyDir(paths.stateDir)), false)
     const snap: any = await w.request('supervisor.snapshot')
     assert.equal(snap.agentPlugins.autoInstall, false)
-    assert.deepEqual(snap.agentPlugins.agents.map((a: any) => a.status), ['not-found', 'off', 'not-found'])
+    assert.deepEqual(snap.agentPlugins.agents.map((a: any) => a.status), ['not-found', 'off', 'not-found', 'not-found', 'not-found', 'not-found', 'not-found'])
     await w.deactivate()
   })
 
@@ -285,7 +285,7 @@ describe('worker: agent plugins at start-up', () => {
     const { w } = await mount(paths, undefined)
     const snap: any = await w.request('supervisor.snapshot')
     assert.equal(snap.agentPlugins.available, false)
-    assert.deepEqual(snap.agentPlugins.agents.map((a: any) => a.status), ['unknown', 'unknown', 'unknown'])
+    assert.deepEqual(snap.agentPlugins.agents.map((a: any) => a.status), ['unknown', 'unknown', 'unknown', 'unknown', 'unknown', 'unknown', 'unknown'])
     assert.equal(fs.existsSync(path.join(paths.stateDir, AGENT_PLUGIN_STATE_FILE)), false)
     await assert.rejects(w.request('agentPlugins.install', { agent: 'claude' } as any), /not available in this Mentat/)
     assert.equal(fs.existsSync(path.join(paths.stateDir, AGENT_PLUGIN_STATE_FILE)), false)
@@ -329,10 +329,11 @@ describe('worker: the Agent plugins card', () => {
     await settled(paths)
     const snap: any = await w.request('supervisor.snapshot')
     assert.equal(snap.agentPlugins.stableDir, stableCopyDir(paths.stateDir))
-    assert.deepEqual([snap.agentPlugins.autoInstall, snap.agentPlugins.available, snap.agentPlugins.pluginVersion, snap.agentPlugins.hasTools, snap.agentPlugins.problem], [true, true, '0.1.0', false, ''])
+    assert.deepEqual([snap.agentPlugins.autoInstall, snap.agentPlugins.available, snap.agentPlugins.hasTools, snap.agentPlugins.problem], [true, true, false, ''])
+    assert.match(snap.agentPlugins.pluginVersion, /^0\.1\.0-t[0-9a-f]{12}$/)
     assert.deepEqual(
       snap.agentPlugins.agents.map((a: any) => [a.id, a.label, a.status, a.found]),
-      [['claude', 'Claude Code', 'installed', true], ['codex', 'Codex', 'not-found', false], ['antigravity', 'Antigravity', 'not-found', false]]
+      [['claude', 'Claude Code', 'installed', true], ['codex', 'Codex', 'not-found', false], ['antigravity', 'Antigravity', 'not-found', false], ['qwen-code', 'Qwen Code', 'not-found', false], ['hermes', 'Hermes', 'not-found', false], ['cursor', 'Cursor', 'not-found', false], ['opencode', 'opencode', 'not-found', false]]
     )
     await w.deactivate()
   })
@@ -360,7 +361,7 @@ describe('worker: the Agent plugins card', () => {
     await settled(paths)
     const installed: any = await w.request('agentPlugins.install', { agent: 'codex' } as any)
     assert.deepEqual(fake.calls, [`codex plugin marketplace add ${stableCopyDir(paths.stateDir)}`, 'codex plugin add mentat@mentat --json'])
-    assert.deepEqual(installed.agentPlugins.agents.map((a: any) => a.status), ['off', 'installed', 'off'])
+    assert.deepEqual(installed.agentPlugins.agents.map((a: any) => a.status), ['off', 'installed', 'off', 'not-found', 'not-found', 'not-found', 'not-found'])
     fake.calls.length = 0
     const removed: any = await w.request('agentPlugins.remove', { agent: 'codex' } as any)
     assert.deepEqual(fake.calls, ['codex plugin remove mentat@mentat --json', 'codex plugin marketplace remove mentat --json'])
@@ -394,7 +395,7 @@ describe('worker: the Agent plugins card', () => {
     // Every snapshot reads the settings again from the host, so what it shows is what was stored.
     const on: any = await w.request('agentPlugins.setAutoInstall', { enabled: true } as any)
     assert.equal(on.agentPlugins.autoInstall, true)
-    assert.equal(fake.calls.length, 2)
+    assert.equal(fake.calls.length, 4)
     assert.equal(on.agentPlugins.agents[0].status, 'installed')
     fake.calls.length = 0
     const off: any = await w.request('agentPlugins.setAutoInstall', { enabled: false } as any)

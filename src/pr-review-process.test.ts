@@ -9,6 +9,7 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { VERDICT_SCHEMA, parsePrReviewSettings, writeVerdictFile, type DeltaVerdictFile, type WholeVerdictFile } from './pr-review'
 import {
+  MAX_DELTA_REVIEW_CAP,
   MAX_LENSES,
   REVIEW_PROCESS_FILE,
   applyReviewProcess,
@@ -17,6 +18,7 @@ import {
   nextStep,
   parseReviewProcess,
   readReviewProcessFile,
+  reviewProcessView,
   reviewerShortfall,
   SEVERITY_RULES,
   stanceSection,
@@ -43,6 +45,7 @@ describe('review process: defaults', () => {
   it('carries the owner rules: three whole rounds, everything blocks before the cap, Critical and High after', () => {
     const d = defaultReviewProcess()
     assert.equal(d.wholeRoundCap, 3)
+    assert.equal(d.deltaReviewCap, 5)
     assert.deepEqual(d.blocking, { beforeCap: ['critical', 'high', 'medium', 'low'], atCap: ['critical', 'high'], delta: ['critical', 'high'] })
     assert.deepEqual(d.reviewers, { codex: true, claude: true, google: true })
     assert.ok(d.lenses.length >= 3 && d.lenses.every((l) => l.enabled))
@@ -94,6 +97,28 @@ describe('review process: validation', () => {
     assert.deepEqual(r.process.blocking.atCap, ['critical', 'high', 'medium'])
     assert.deepEqual(r.process.blocking.delta, ['critical', 'high'])
     assert.equal(r.process.extraInstructions, 'Be brief.')
+  })
+
+  it('takes a cap on delta reviews, and gives a stored process from before it the default without calling it broken', () => {
+    const kept = parseReviewProcess({ deltaReviewCap: 7 })
+    assert.deepEqual([kept.errors, kept.process.deltaReviewCap], [[], 7])
+    for (const edge of [1, MAX_DELTA_REVIEW_CAP]) assert.deepEqual(parseReviewProcess({ deltaReviewCap: edge }).errors, [], String(edge))
+    const { deltaReviewCap: _, ...older } = defaultReviewProcess()
+    const read = parseReviewProcess(JSON.parse(JSON.stringify({ ...older, wholeRoundCap: 2 })))
+    assert.deepEqual(read.errors, [])
+    assert.deepEqual(read.process, { ...defaultReviewProcess(), wholeRoundCap: 2 })
+    for (const bad of [0, MAX_DELTA_REVIEW_CAP + 1, 2.5, '5', null, -1]) {
+      const r = parseReviewProcess({ deltaReviewCap: bad })
+      assert.deepEqual(r.errors, [`deltaReviewCap must be a whole number from 1 to ${MAX_DELTA_REVIEW_CAP}; using 5`], String(bad))
+      assert.equal(r.process.deltaReviewCap, 5)
+    }
+    const dir = tempDir()
+    fs.writeFileSync(path.join(dir, REVIEW_PROCESS_FILE), JSON.stringify(older))
+    assert.deepEqual([readReviewProcessFile(dir).errors, readReviewProcessFile(dir).process.deltaReviewCap], [[], 5])
+    assert.throws(() => writeReviewProcessFile(dir, { ...defaultReviewProcess(), deltaReviewCap: 0 }), /not saved: deltaReviewCap/)
+    writeReviewProcessFile(dir, { ...defaultReviewProcess(), deltaReviewCap: 2 })
+    assert.equal(readReviewProcessFile(dir).process.deltaReviewCap, 2)
+    assert.equal(reviewProcessView(dir, threeReviewers()).limits.deltaReviewCap, MAX_DELTA_REVIEW_CAP)
   })
 
   it('an empty lens list is allowed: the owner may switch the stances off', () => {
@@ -384,6 +409,52 @@ describe('review process: rounds and the next step', () => {
     assert.match(next, /^Only Critical and High findings in the changed lines block\./)
     assert.match(next, /also a Critical or High one on unchanged code/)
     assert.ok(next.includes(`--delta-from ${HEAD.slice(0, 12)} --repo-dir DIR`))
+  })
+
+  it('the delta review at the cap, when it is not clean, hands the decision to the owner in every flow', () => {
+    const p = defaultReviewProcess()
+    for (const flow of ['pr', 'pr-auto', 'work'] as const) {
+      const below = nextStep(p, { kind: 'delta', verdict: 'findings', round: 4, deltaRound: 4, head: HEAD, flow })
+      assert.match(below, /^Only Critical and High findings in the changed lines block\. Fix each of those, /, flow)
+      assert.equal(/owner/.test(below), false, flow)
+      const last = nextStep(p, { kind: 'delta', verdict: 'findings', round: 4, deltaRound: 5, head: HEAD, flow })
+      assert.match(last, /^This was the last delta review \(5 of 5\)\. Only Critical and High findings in the changed lines block\. /, flow)
+      assert.match(last, /If there is one, do not fix it and review again by yourself: put the decision to the owner/, flow)
+      assert.match(last, /merge and file the finding as a follow-up, fix it and review once more, or hold the (pull request|work)/, flow)
+      assert.match(last, /Give the owner the finding, its failure scenario and whether it can occur in the shipped program/, flow)
+      assert.match(last, /File every other finding, also a Critical or High one on unchanged code, as a follow-up issue/, flow)
+      assert.equal(/Fix each of those/.test(last), false, `${flow}: it does not ask for another review by the session`)
+      // The command it names is one the tool takes, and the tool's argument is named beside it in every flow.
+      assert.ok(last.endsWith(flow === 'pr'
+        ? 'Only when the owner has chosen to fix and review once more: fix it, push, and review with --delta-from aaaaaaaaaaaa --repo-dir DIR --delta-after-cap (review_work: "delta_after_cap": true).'
+        : `Only when the owner has chosen to fix and review once more: fix it, ${flow === 'work' ? 'commit' : 'commit and push'}, and start the review with --delta-after-cap (review_work: "delta_after_cap": true).`), last)
+      assert.equal(last.includes('--delta-from'), flow === 'pr', flow)
+      const past = nextStep(p, { kind: 'delta', verdict: 'findings', round: 4, deltaRound: 7, head: HEAD, flow })
+      assert.match(past, /^This delta review was past the cap \(delta review 7, cap 5\)\. .*put the decision to the owner/, flow)
+      assert.equal(past.includes('7 of 5'), false, flow)
+      // A clean review needs no decision, at the cap or past it.
+      assert.match(nextStep(p, { kind: 'delta', verdict: 'clean', round: 4, deltaRound: 5, head: HEAD, flow }), /^The review is clean for head a{12} only.*merge rests on a delta review/, flow)
+      assert.match(nextStep(p, { kind: 'delta', verdict: 'error', round: 4, deltaRound: 5, head: HEAD, flow }), /neither clean nor a round/, flow)
+    }
+    assert.match(nextStep({ ...p, deltaReviewCap: 2, blocking: { ...p.blocking, delta: ['critical'] } }, { kind: 'delta', verdict: 'findings', round: 4, deltaRound: 2, head: HEAD }), /^This was the last delta review \(2 of 2\)\. Only Critical findings in the changed lines block\./)
+  })
+
+  it('a whole review with the delta reviews used up hands the decision to the owner too, and does not send the session on to a review that would be refused', () => {
+    const p = defaultReviewProcess()
+    for (const flow of ['pr', 'pr-auto', 'work'] as const) {
+      const unit = flow === 'work' ? 'line of work' : 'pull request'
+      const whole = nextStep(p, { kind: 'whole', verdict: 'findings', round: 3, deltaRound: 5, head: HEAD, flow })
+      assert.ok(whole.startsWith(`The delta reviews of this ${unit} are used up (5 of 5). Only Critical and High findings block. If there is one, do not fix it and review again by yourself: put the decision to the owner: merge and file the finding as a follow-up, fix it and review once more, or hold the `), whole)
+      assert.match(whole, /File each Medium or Low finding as a follow-up issue/, flow)
+      assert.equal(/the tool then reviews only the changes|Then push and review only the changes|Fix every/.test(whole), false, whole)
+      assert.match(whole, /--delta-after-cap \(review_work: "delta_after_cap": true\)\.$/, flow)
+      assert.ok(nextStep(p, { kind: 'whole', verdict: 'findings', round: 4, deltaRound: 6, head: HEAD, flow }).startsWith(`The delta reviews of this ${unit} are used up (6, cap 5). `), flow)
+      // Before the last whole round every severity blocks, as the process says for that stage.
+      assert.match(nextStep(p, { kind: 'whole', verdict: 'findings', round: 1, deltaRound: 5, head: HEAD, flow }), /are used up \(5 of 5\)\. Only Critical, High, Medium and Low findings block\. /, flow)
+      // With delta reviews left, a whole review is followed as before.
+      assert.equal(/owner/.test(nextStep(p, { kind: 'whole', verdict: 'findings', round: 3, deltaRound: 4, head: HEAD, flow })), false, flow)
+      assert.match(nextStep(p, { kind: 'whole', verdict: 'clean', round: 3, deltaRound: 5, head: HEAD, flow }), /^The review is clean for head a{12} only/, flow)
+    }
   })
 
   it('uses the severities the owner set', () => {

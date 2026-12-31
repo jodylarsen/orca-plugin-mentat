@@ -187,6 +187,8 @@ export class FakeWorld {
   readonly sent: NudgeRequest[] = []
   readonly started: GateRunRequest[] = []
   readonly notes: string[] = []
+  /** What went to the error log. */
+  readonly logged: string[] = []
   /** The messages that count for the hour, by request key. */
   readonly delivered = new Map<string, number>()
   get nudgeTimes(): number[] {
@@ -282,7 +284,7 @@ export function agentRow(s: FakeSession): Record<string, unknown> {
 
 export function terminalRow(s: FakeSession): Record<string, unknown> {
   const [tabId, leafId] = paneKey(s).split(':')
-  return { handle: s.handle, tabId, leafId, worktreePath: s.worktree, connected: s.connected, writable: s.connected }
+  return { handle: s.handle, tabId, leafId, title: s.title, worktreePath: s.worktree, connected: s.connected, writable: s.connected }
 }
 
 const tracksOf = (t: FakeTree): string | null => (t.tracks === undefined ? t.upstream : t.tracks)
@@ -354,6 +356,7 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
     reviewLookup: () => ({ review: null, source: 'unconfigured' }),
     roles: async (lists) => ({ ...world.roles, ...(lists.ambiguous ? { ambiguousSessions: lists.ambiguous } : {}) }),
     holds: (_lists, repoNames) => holdSources(world, (project) => isExcluded(project, repoNames)),
+    retirementProblem: async () => null,
     excluded: isExcluded,
     memory: createDriverMemory(),
     folderState: () => ({ problem: null, unsafe: false }),
@@ -382,6 +385,7 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
     },
     senderProblem: () => world.noSender,
     notify: (_title, body) => void world.notes.push(body),
+    logError: (_source, message) => void world.logged.push(message),
     mayAct: () => world.stopReason,
     requestKey: () => `key-${++requests}`,
     ...over
