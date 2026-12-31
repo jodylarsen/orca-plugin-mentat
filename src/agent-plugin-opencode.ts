@@ -355,7 +355,9 @@ export function opencodePut(io: OpencodeIo, wanted: OpencodeWant, own: OpencodeO
     const held = heldAtStart(seen, wanted, own, how.atStart)
     const want: OpencodeWant = { ...wanted, skip: held.skip }
     const said = held.note ? { note: held.note } : {}
-    const edit = withMentat(target.data === null ? NEW_FILE : target.text, want, ownIn(own, target.file))
+    // A container in a file that holds nothing of Mentat's is the owner's, whatever the record says Mentat once made there: such a mark is from before the file was written again.
+    const ownHere = mine ? ownIn(own, target.file) : { ...ownIn(own, target.file), made: [] }
+    const edit = withMentat(target.data === null ? NEW_FILE : target.text, want, ownHere)
     if (edit.problem !== undefined) return refused(`${target.file}: ${edit.problem}`)
     const strips = stripsFor(seen, target, want, own)
     const others = seen.filter((one) => one !== target && !strips.some((strip) => strip.one === one))
@@ -382,7 +384,9 @@ export function opencodePut(io: OpencodeIo, wanted: OpencodeWant, own: OpencodeO
  * Takes Mentat's entries out of every configuration file that holds one, with the containers it
  * made there. Another's server named `mentat` stays, and `note` says where. A file without
  * anything of Mentat's is not touched. `acted`: something was written, or nothing was wrong.
- * Never throws.
+ * `identity`, with a problem: what is Mentat's on record from now on, which is what it was
+ * without the containers of every file that is cleared or holds nothing of Mentat's. Such a
+ * file's containers are the owner's when it is written again. Never throws.
  */
 export function opencodeRemove(io: OpencodeIo, own: OpencodeOwnAll): PlaceResult {
   try {
@@ -390,10 +394,14 @@ export function opencodeRemove(io: OpencodeIo, own: OpencodeOwnAll): PlaceResult
     if (!dir) return { problem: `opencode's configuration cannot be found: ${problem}`, acted: false }
     const problems: string[] = []
     const left: string[] = []
+    /** The files that may still hold something of Mentat's. */
+    const unsettled: string[] = []
     let wrote = false
     for (const one of seen) {
+      const before = problems.length
       if (one.problem) {
         problems.push(`${one.file} ${one.problem}, so Mentat cannot tell whether its entries are in it`)
+        unsettled.push(one.file)
         continue
       }
       left.push(...foreignIn(one, own))
@@ -401,6 +409,7 @@ export function opencodeRemove(io: OpencodeIo, own: OpencodeOwnAll): PlaceResult
       const edit = withoutMentat(one.text, ownIn(own, one.file))
       if (edit.problem !== undefined) {
         problems.push(`${one.file}: ${edit.problem}`)
+        unsettled.push(one.file)
         continue
       }
       const failed = edit.changed ? writeOne(io.files, one, edit.text) : ''
@@ -408,9 +417,11 @@ export function opencodeRemove(io: OpencodeIo, own: OpencodeOwnAll): PlaceResult
       wrote = wrote || (edit.changed && !failed)
       if (failed) problems.push(`${one.file}: ${failed}`)
       else if (now.problem || holdsOwn(now.entries, own)) problems.push(`${one.file} still holds Mentat's entries, or cannot be read, right after Mentat took them out`)
+      if (problems.length > before) unsettled.push(one.file)
     }
     const note = left.length ? `A server named mentat that is not Mentat's was left where it is: ${left.join(' and ')}` : ''
-    return { problem: problems.join('; '), acted: wrote || !problems.length, ...(note ? { note } : {}) }
+    const identity = problems.length ? [...own.servers.map((one) => `${SERVER}${one}`), ...own.skills.map((one) => `${SKILLS}${one}`), ...unsettled.flatMap((file) => marksOf(file, madeIn(own, file)))] : undefined
+    return { problem: problems.join('; '), acted: wrote || !problems.length, ...(note ? { note } : {}), ...(identity ? { identity } : {}) }
   } catch (err: unknown) {
     return { problem: `opencode's configuration could not be changed (${errorText(err)})`, acted: true }
   }

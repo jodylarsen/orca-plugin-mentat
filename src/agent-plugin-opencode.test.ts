@@ -554,6 +554,46 @@ describe('opencode: taking the entries out', () => {
     assert.equal(not.acted, false)
   })
 
+  it('never takes for its own a container in a file that held nothing of Mentat\'s when it wrote there', () => {
+    // Mentat made the file and its three containers; the owner then replaced it with containers of their own.
+    const w = world()
+    const first = put(w)
+    assert.deepEqual(first.identity?.filter((part) => part.startsWith('m:')), [`m:${w.json}:mcp`, `m:${w.json}:mcp.servers`, `m:${w.json}:skills`])
+    const owners = '{ "mcp": {}, "skills": [] }'
+    write(w.json, owners)
+    const second = put(w, WANT, first.identity)
+    assert.equal(second.problem, '')
+    // Only what this install made is on record: `servers`, not the owner's `mcp` and `skills`.
+    assert.deepEqual(second.identity?.filter((part) => part.startsWith('m:')), [`m:${w.json}:mcp.servers`])
+    const out = opencodeRemove(w.io, opencodeOwn(second.identity, WANT))
+    assert.equal(out.problem, '')
+    // Empty as the owner had them (an edit that puts a member in and takes it out again may leave a line end inside).
+    assert.deepEqual(valueOf(w.json), { mcp: {}, skills: [] })
+  })
+
+  it('keeps on record, after a Remove that failed in one file, no container of a file it cleared', () => {
+    const w = world()
+    const first = put(w)
+    // The owner copied Mentat's server into the second file and put a comment in it: that one cannot be taken out.
+    const copied = `{ "mcp": { "servers": { "mentat": { "type": "local", /* mine */ "command": ${JSON.stringify(SERVER.command)} } } } }`
+    write(w.jsonc, copied)
+    const out = opencodeRemove(w.io, opencodeOwn(first.identity, WANT))
+    assert.match(out.problem, /holds a comment/)
+    assert.deepEqual(valueOf(w.json), {})
+    assert.deepEqual(out.identity, [`s:${canonicalJson(SERVER)}`, `k:${SKILLS}`])
+    // The owner's own containers in the cleared file stay through an Install and a Remove later.
+    const owners = '{ "mcp": {}, "skills": [] }'
+    write(w.json, owners)
+    fs.rmSync(w.jsonc)
+    const again = put(w, WANT, out.identity)
+    assert.equal(again.problem, '')
+    assert.equal(opencodeRemove(w.io, opencodeOwn(again.identity, WANT)).problem, '')
+    // Empty as the owner had them (an edit that puts a member in and takes it out again may leave a line end inside).
+    assert.deepEqual(valueOf(w.json), { mcp: {}, skills: [] })
+    // A Remove that went well has nothing to keep.
+    assert.equal(opencodeRemove(w.io, opencodeOwn(first.identity, WANT)).identity, undefined)
+  })
+
   it('does not write over what another saved between its read and its write', () => {
     let w: World
     const racing: SettingsFiles = {

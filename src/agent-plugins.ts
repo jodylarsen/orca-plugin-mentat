@@ -613,7 +613,7 @@ export async function removeAgentPlugin(setup: AgentPluginSetup, id: AgentPlugin
     const steps = removeSteps(id).filter((step) => (step.link ? skillLinkThere(setup.io.links) : !foreign && !noServer))
     const folder = FOLDER_PRINT.includes(id)
     const unstored = folder && steps.length ? noteIntent(setup, id, executable, false) : ''
-    const done: { problem: string; ran: string[]; note?: string } = unstored ? { problem: unstored, ran: [] } : await runPlan(hostOf(setup, id, executable, known), agent, executable, steps)
+    const done: { problem: string; ran: string[]; note?: string; identity?: readonly string[] } = unstored ? { problem: unstored, ran: [] } : await runPlan(hostOf(setup, id, executable, known), agent, executable, steps)
     ran.push(...done.ran)
     // Not told whose it is (a record or a manifest that cannot be read): nothing was removed, and the row says that it was not.
     // Qwen Code: an uninstall that reports success is not taken at its word, as an install is not.
@@ -634,7 +634,9 @@ export async function removeAgentPlugin(setup: AgentPluginSetup, id: AgentPlugin
     // With `none` nothing on record describes what is there: the identity goes too.
     const unsure = after === NO_FINGERPRINT ? { identity: undefined } : {}
     const { identity: stays, ...failedRecord } = { ...failedWith(kept, outcome), ...print, ...unsure }
-    const settled = withoutHeadless(setup, id, problem ? { ...failedRecord, ...(stays ? { identity: stays } : {}) } : outcome)
+    // A step that failed half way says itself what is still Mentat's in the tool (opencode: without the containers of a file it cleared).
+    const mine = done.identity ? [...done.identity] : stays
+    const settled = withoutHeadless(setup, id, problem ? { ...failedRecord, ...(mine ? { identity: mine } : {}) } : outcome)
     const record = id === 'cursor' ? withCursorLeft(setup, settled) : settled
     const stored = changeState(setup, (state) => ({ ...state, [id]: record }), id)
     return { state: stored.state, tree: currentTree(setup).tree, problem: '', stateProblem: stored.problem, ran }

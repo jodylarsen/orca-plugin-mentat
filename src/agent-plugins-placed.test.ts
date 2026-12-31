@@ -748,6 +748,26 @@ describe('agent plugins: opencode', () => {
     assert.deepEqual(valueOf(other.json).skills, ['/mine', skillsOf(other)])
   })
 
+  it('keeps on record after a Remove that failed in one file no container of the file it cleared', async () => {
+    const w = world({ found: ['opencode'] })
+    await begin(w)
+    assert.equal(stored(w).opencode!.identity?.some((part) => part.startsWith(`m:${w.json}:`)), true)
+    const jsonc = path.join(w.opencodeDir, 'opencode.jsonc')
+    fs.writeFileSync(jsonc, fs.readFileSync(w.json, 'utf8').replace('"type"', '/* mine */ "type"'))
+    await removeAgentPlugin(w.setup, 'opencode')
+    const record = stored(w).opencode!
+    assert.deepEqual([record.status, record.removedByOwner, valueOf(w.json)], ['failed', true, {}])
+    assert.deepEqual(record.identity?.filter((part) => part.startsWith('m:')), [])
+    assert.equal(record.identity?.some((part) => part.startsWith('s:')), true)
+    // So containers the owner makes in that file are the owner's through an Install and a Remove.
+    const owners = '{ "mcp": {}, "skills": [] }'
+    fs.writeFileSync(w.json, owners)
+    fs.rmSync(jsonc)
+    await installAgentPlugin(w.setup, 'opencode')
+    await removeAgentPlugin(w.setup, 'opencode')
+    assert.deepEqual([stored(w).opencode!.status, valueOf(w.json)], ['removed', { mcp: {}, skills: [] }])
+  })
+
   it('says on Remove both what failed in one file and what was left in the other', async () => {
     const w = world({ found: ['opencode'] })
     await begin(w)
