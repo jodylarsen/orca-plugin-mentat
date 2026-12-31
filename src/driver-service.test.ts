@@ -1624,7 +1624,7 @@ describe('paired worktrees', () => {
       return local(args, options)
     }
     await s.service.passNow()
-    assert.match(s.service.note(), /builder.*example.*fix-alert.*r::\/work\/s1/)
+    assert.match(s.service.note(), /Mac mini.*example.*fix-alert.*r::\/work\/s1/)
     const holds = s.deps.facts.holds
     s.deps.facts.holds = (lists, names) => lists ? holds(lists, names) : { error: 'unavailable' }
     assert.match(s.service.note(), /verify holds/)
@@ -1650,6 +1650,9 @@ describe('paired worktrees', () => {
     assert.doesNotMatch(s.service.note(), /fix-alert/)
     s.state.plugin.driverDriveChats = true
     assert.match(s.service.note(), /fix-alert/)
+    s.world.pausedAgents.add('agent:renamed:pane1')
+    assert.doesNotMatch(s.service.note(), /fix-alert/)
+    s.world.pausedAgents.clear()
     agent.address = 'term_1'
     hosts[0].name = 'Mac mini'
     s.deps.facts.holds = (lists, names) => {
@@ -1695,11 +1698,12 @@ describe('paired worktrees', () => {
     repos.pop()
     await s.service.passNow()
     assert.match(s.service.note(), /fix-alert/)
+    hosts[0].name = 'station'
     truncated = true
     await s.service.passNow()
     assert.deepEqual(s.service.view()?.paired, [])
     assert.doesNotMatch(s.service.note(), /fix-alert/)
     assert.match(s.service.view()?.pairedProblems?.join() ?? '', /truncated/)
-    assert.match(s.service.note(), /builder.*truncated/)
+    assert.match(s.service.note(), /station.*truncated/)
   })
 })

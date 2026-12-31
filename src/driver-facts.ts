@@ -332,7 +332,8 @@ export function holdFact(identity: SessionIdentity, sources: HoldSources): HoldF
   const handle = identity.handle && holdName(identity.host, identity.handle)
   // Explicit pauses and owner questions may already be stored under the Orca terminal UUID.
   // Only host-scoped bindings can follow a paired session across reconnects.
-  const pauseKeys = [identity.handle, handle, `agent:${identity.host}:${identity.paneKey ?? identity.sessionId}`]
+  const pane = identity.paneKey ?? identity.sessionId
+  const pauseKeys = [identity.handle, handle, `agent:${identity.host}:${pane}`, identity.hostLabel && `agent:${identity.hostLabel}:${pane}`]
   return {
     projectPaused: findProjectName(sources.pausedProjects, identity.project) !== undefined,
     agentPaused: sources.heldSessions?.paused.has(id) === true || pauseKeys.some((k) => k !== undefined && sources.pausedAgents.has(k)) || isPausedAsWorker(identity.handle, sources),
@@ -596,7 +597,7 @@ async function orNull<T>(read: () => T | Promise<T>): Promise<T | null> {
 /** What `listSessions` read, as far as roles need it. */
 export interface SessionLists {
   /** Additional names to bind to holds. Paired sessions are never local agent or terminal rows. */
-  paired?: readonly Pick<SessionIdentity, 'key' | 'host' | 'sessionId' | 'paneKey' | 'handle'>[]
+  paired?: readonly Pick<SessionIdentity, 'key' | 'host' | 'hostLabel' | 'sessionId' | 'paneKey' | 'handle'>[]
   agents: readonly unknown[]
   terminals: readonly unknown[]
   ambiguous?: ReadonlySet<string>

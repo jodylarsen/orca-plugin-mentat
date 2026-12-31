@@ -69,6 +69,8 @@ export const GATE_RETRY_MS = 30 * 60_000
 
 /** What the driver remembers between passes. Losing it costs a repeated journal line or a longer idle wait, nothing else. */
 export interface DriverMemory {
+  /** Session, work and tip absent from the last complete retirement check. */
+  absentRetirements?: ReadonlySet<string>
   /** Per session key: its status and since when. */
   statusSince: Map<string, { status: AgentState; since: number }>
   /** Per pane key: how the last turn ended. */

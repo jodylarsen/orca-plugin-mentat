@@ -49,6 +49,26 @@ describe('the work after its worktree moved', () => {
     assert.equal(result.record.work?.retirementTip, TIP)
   })
 
+  it('remembers a detached merge while paused beyond the retirement deadline', () => {
+    const record = first()
+    const paused = decide({ record, now: NOW + MIN, settings: settings({ verifyRetirement: true }),
+      facts: facts({ session: gone, worktreeOn: '', holds: holds({ projectPaused: true }), git: lastSeenGit(record, record.work!, TIP, HERE), ...merged }) })
+    assert.equal(paused.decision.state, 'paused')
+    assert.deepEqual(paused.decision.actions, [])
+    assert.equal(paused.record.work?.retirementTip, TIP)
+    const later = decide({ record: paused.record, now: NOW + 48 * 60 * MIN, settings: settings({ verifyRetirement: true }),
+      facts: facts({ session: gone, worktreeOn: '', git: lastSeenGit(paused.record, paused.record.work!, TIP, HERE), pr: null }) })
+    assert.equal(later.decision.rule, 'exit-routine')
+  })
+
+  it('keeps reused work settled when HEAD later detaches', () => {
+    const record = after(first(), merged).record
+    assert.equal(record.state, 'done')
+    const next = decide({ record, now: NOW + 2 * MIN, settings: settings({ verifyRetirement: true }),
+      facts: facts({ session: gone, worktreeOn: '', git: lastSeenGit(record, record.work!, TIP, HERE), ...merged }) })
+    assert.deepEqual([next.decision.state, next.decision.actions], ['done', []])
+  })
+
   it('never escalates cleanup of a reused worktree when the old work merges later', () => {
     const record = first()
     const { decision } = decide({

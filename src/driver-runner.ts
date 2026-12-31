@@ -6,6 +6,7 @@
  * job can come at any time without being lost.
  */
 import { isDeepStrictEqual } from 'node:util'
+import { resolveThroughLinks } from './open-target'
 import { chatReadsText, earlierReadsText } from './driver-chat-message'
 import type { ChatReadCounts } from './driver-chat-types'
 import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
@@ -224,7 +225,9 @@ async function registeredWorktrees(run: PassRun): Promise<Set<string> | null> {
     if (!entry || typeof entry !== 'object' || !('hostId' in entry) || typeof entry.hostId !== 'string' || !entry.hostId) return null
     if (entry.hostId !== LOCAL_HOST) continue
     if (!('path' in entry) || typeof entry.path !== 'string' || !entry.path) return null
-    paths.add(canonicalPath(entry.path))
+    const place = resolveThroughLinks(entry.path)
+    if (!('real' in place)) return null
+    paths.add(place.real)
   }
   return paths
 }
@@ -233,6 +236,9 @@ async function registeredWorktrees(run: PassRun): Promise<Set<string> | null> {
 async function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: ReadonlyMap<string, SessionIdentity>): Promise<{ targets: Target[]; over: DriverRecord[] }> {
   const { deps, now, world } = run
   const over: DriverRecord[] = []
+  const previous = deps.memory.absentRetirements
+  const removals = new Set<string>()
+  deps.memory.absentRetirements = removals
   const missing = records.filter((r) => r.host === LOCAL_HOST && !world.listed.has(r.sessionId))
   const absent = new Set(missing.filter((r) => !deps.worktreeExists(goneIdentity(r).worktreePath)))
   const verify = deps.settings.verifyRetirement
@@ -269,10 +275,18 @@ async function goneTargets(run: PassRun, records: readonly DriverRecord[], drive
     const other = driven.get(place)
     const target = { identity, entry: null, ...(other ? { shadowedBy: sessionLabel(other) } : {}) }
     if (checking && worktreeGone && (pending || now - record.lastSeenAt < ARCHIVE_AFTER_MS)) {
-      if (registered.has(place)) {
+      const resolved = resolveThroughLinks(identity.worktreePath)
+      if ('real' in resolved && registered.has(resolved.real)) {
         return [{ ...target, retirementProblem: 'Orca still lists the worktree after its folder disappeared.' }]
       }
-      if (!confirmed) return [{ ...target, retirementProblem: 'Mentat could not verify removal of the worktree in Orca.' }]
+      if (!confirmed || !('real' in resolved)) return [{ ...target, retirementProblem: 'Mentat could not verify removal of the worktree in Orca.' }]
+    }
+    if (pending && worktreeGone && !openMerges(record).length) {
+      // Agent and registration reads are separate. Require absence across passes too.
+      if (record.work?.retirementDirty || record.state === 'needs_commit') return [{ ...target, worktreeGone }]
+      const key = JSON.stringify([record.key, place, record.work?.key, record.lastTip])
+      removals.add(key)
+      if (!previous?.has(key)) return []
     }
     const settled = worktreeGone && (pending || (FINISHED.has(record.state) && !isLost(record)))
     const waitsForOwner = openMerges(record).length > 0

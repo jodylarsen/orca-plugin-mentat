@@ -74,12 +74,12 @@ export async function readPaired(cli: CliRunner, now: number): Promise<PairedRea
     const env = row(value)
     const host = pairedHost(env)
     if (!host) problems.push('Could not check a paired host with no usable name or ID.')
-    else if (host !== 'local') hosts.set(host, name(env.name) ? env.name : host)
+    else if (host !== 'local') hosts.set(host, displayName(env.name) ? env.name : host)
   }
   for (const [host, label] of hosts) {
     const result = await readList(cli, ['worktree', 'ps', '--environment', host, '--agent-wait', '--limit', '2000'], 'worktrees')
     if (!result.ok || result.items.length >= 2000) {
-      problems.push(`${host} could not be checked. Its worktree list was missing or truncated.`)
+      problems.push(`${label} could not be checked. Its worktree list was missing or truncated.`)
       continue
     }
     const trees = result.items.map(row)
@@ -92,10 +92,13 @@ export async function readPaired(cli: CliRunner, now: number): Promise<PairedRea
     }
     if (duplicates.size) problems.push(`${label} listed a worktree twice. Its activity could not be verified.`)
     const repos = await readRepoNames(cli, trees.flatMap(({ repo }) => displayName(repo) ? [repo] : []), host)
-    if (!repos.ok) problems.push(`${host} could not be checked. Its repository list is unavailable.`)
+    if (!repos.ok) problems.push(`${label} could not be checked. Its repository list is unavailable.`)
     for (const wt of trees) {
       if ((wt.hostId !== 'local' && wt.hostId !== host) || !Array.isArray(wt.agents)) continue
-      const owners = wt.agents.flatMap((agent) => ownerOf(host, wt, row(agent)) ?? [])
+      const owners = wt.agents.flatMap((agent) => {
+        const owner = ownerOf(host, wt, row(agent))
+        return owner ? [{ ...owner, hostLabel: label }] : []
+      })
       sessions.push(...owners)
       const work = repos.ok && typeof wt.worktreeId === 'string' && !duplicates.has(wt.worktreeId) && idleWorktree(label, wt, owners, repos.names, now)
       if (work) candidates.push(work)

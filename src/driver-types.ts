@@ -91,6 +91,8 @@ export interface WorkItem extends MergeHistory {
   exitAskedTip?: string
   /** The completed merge waiting for retirement, even before a cleanup message is allowed. */
   retirementTip?: string
+  /** Uncommitted work seen after a merge. Disappearance cannot prove a clean retirement. */
+  retirementDirty?: boolean
   /** Merges of this work that went ahead before its checks were met, one for each pull request, oldest first, capped. */
   uncheckedMerges?: UncheckedMerge[]
   uncheckedMerge?: UncheckedMerge // The one the previous version stored: only read, the next pass moves it.
@@ -360,6 +362,8 @@ export type MessageClass = 'question' | 'waiting-owner' | 'blocker' | 'none'
 
 /** Who a session is, from Orca. */
 export interface SessionIdentity {
+  /** Earlier paired pauses used the environment display name instead of the host ID. */
+  hostLabel?: string
   /** `${host}:${sessionId}`. */
   key: string
   host: string

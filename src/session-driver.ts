@@ -585,10 +585,18 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
     ...(unverified.length > 0 ? { unverified } : {})
   }
   const kept = ctx.work && resolved.kept?.key === ctx.work.key ? ctx.work : resolved.kept
-  const retiring = kept && retirementDue && input.settings.verifyRetirement && facts.git && !facts.worktreeOn
+  // An existing merge can predate verification. A failed registration check has no git
+  // facts and changes the verdict, so retain the earlier tip before that happens.
+  const previousMerge = kept && base.work?.key === kept.key && base.lastTip === tip &&
+    (base.state === 'merged' || base.rule === 'exit-routine' || kept.retirementTip === tip || kept.exitAskedTip === tip)
+  const retiring = kept && input.settings.verifyRetirement && tip && !facts.worktreeOn &&
+    (previousMerge || (retirementDue && facts.git))
+  const dirty = facts.git && facts.worktreeOn === undefined && facts.git.treeUnknown === undefined
+    ? facts.git.dirty + facts.git.untracked > 0
+    : kept?.retirementDirty || base.state === 'needs_commit'
   const record = nextRecord(input, base, {
     ctx,
-    kept: kept && retiring ? { ...kept, retirementTip: tip } : kept,
+    kept: kept && retiring ? { ...kept, retirementTip: tip, retirementDirty: dirty } : kept,
     pastWork: resolved.pastWork,
     decision,
     stateSince,

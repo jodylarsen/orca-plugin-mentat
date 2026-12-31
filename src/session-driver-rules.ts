@@ -225,7 +225,7 @@ function worktreeMoved(ctx: Context): Verdict | null {
   if (on === undefined || !work) return null
   const where = `The session is gone, and the worktree is now on ${on === '' ? 'no branch' : `another branch (${quoteName(on)})`}`
   const prior = finishedBefore(record, record?.lastTip)
-  const detachedMerge = on === '' && ctx.input.settings.verifyRetirement &&
+  const detachedMerge = on === '' && prior !== 'done' && ctx.input.settings.verifyRetirement &&
     (prior === 'merged' || (work.retirementTip && work.retirementTip === record?.lastTip) ||
       (isFinished(ctx) && MERGE_KINDS.some((kind) => wants(ctx, kind))))
   if (detachedMerge) {
@@ -279,6 +279,12 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   const carrier = carriedBy(ctx.input)
   const { doubleHeld }: SessionFact & SiblingListing = ctx.input.facts.session
   if (carrier !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${quoteName(carrier, 80)}.`)
+  if (ctx.input.settings.verifyRetirement && ctx.input.facts.worktreeGone && ctx.work?.retirementDirty) {
+    return pausedRule(ctx) ?? {
+      state: 'session_lost', rule: 'session-lost', reason: 'The merged worktree disappeared with uncommitted changes at the last check.',
+      next: 'look for the lost edits', escalate: true, newsKey: newsAbout('lost-edits', ctx.work, git)
+    }
+  }
   if (ctx.input.facts.retirementProblem) {
     return pausedRule(ctx) ?? {
       state: 'blocked', rule: 'session-lost', reason: ctx.input.facts.retirementProblem, next: 'verify the branch and its registration in Orca',
@@ -682,7 +688,11 @@ export interface Judged {
 export function applyRules(ctx: Context): Judged {
   const alone = leaveAloneRules(ctx)
   const keep = ctx.roundCap ? { roundCap: ctx.roundCap } : {}
-  if (alone) return { verdict: alone, retirementDue: alone.rule === 'exit-routine', ...keep }
+  if (alone) {
+    // A pause suppresses the action, but must not erase a merge first seen during the pause.
+    const pausedMerge = alone.rule === 'paused' && !!ctx.work && isFinished(ctx) && MERGE_KINDS.some((kind) => wants(ctx, kind))
+    return { verdict: alone, retirementDue: alone.rule === 'exit-routine' || pausedMerge, ...keep }
+  }
   const { git } = ctx.input.facts
   if (!git || !ctx.work) return { verdict: gitUnknown(ctx.input.facts), ...keep }
   const withWork: WorkContext = { ...ctx, git, work: ctx.work }

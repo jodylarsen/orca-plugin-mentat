@@ -140,6 +140,24 @@ describe('a paused session', () => {
     assert.deepEqual(pausesOf({ ...node, host: 'local' }, new Set(['builder:term_1']), new Map()).keys, [])
   })
 
+  it('rebinds a paired pane pause under its former display key and a raw session after reconnect', () => {
+    const { home, wiring, pause } = setup()
+    const pane = 'agent:station:pane1'
+    const row = { key: 'builder:s1', sessionId: 's1', host: 'builder', hostLabel: 'station', paneKey: 'pane1', handle: 'term_new' }
+    const read = () => readHolds(wiring, { agents: [], terminals: [], paired: [row] })
+    pause(pane)
+    const byName = read()
+    assert.ok('sources' in byName && byName.sources.heldSessions?.paused.has(row.key))
+    pause(pane)
+    pause('term_old')
+    noteAgentPause(home, 'term_old', true, [], { sessionId: 's1', wasPaused: false })
+    const reconnect = read()
+    assert.ok('sources' in reconnect && reconnect.sources.heldSessions?.paused.has(row.key))
+    assert.ok(reconnect.sources.pausedAgents.has('builder:term_new'))
+    assert.deepEqual(pausesOf({ id: 'agent:station:pane1', host: 'station', holdHost: 'builder', sessionId: 's1' },
+      new Set(['term_old']), readHeldSessions(home)).keys, ['term_old'])
+  })
+
   it('binds a paired session to its pause while busy and after a handle change, only on its host', () => {
     const { wiring, pause } = setup()
     const row = (handle: string) => ({

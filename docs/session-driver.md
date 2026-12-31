@@ -528,8 +528,11 @@ At a cap in 5 or 6 the state becomes `blocked` with rule `nudge-cap`. With retir
 routine at the cap leaves the work merged. With it on, a cleanup that reaches this cap or loses
 its owning session while the worktree remains is escalated. The driver retains the outstanding
 work beyond the usual archive deadline. After Orca stops listing the session and the folder
-disappears, a complete local worktree list must also confirm removal. A missing or truncated list
-keeps cleanup open. A worktree reused on another branch is never a target for the old cleanup.
+disappears, two successive passes must confirm removal from Orca. Each pass checks both lists
+twice. A return or an incomplete read cancels the earlier observation. Orca supplies separate
+snapshots, so changes after the last observation can still go unseen. Uncommitted edits seen
+after the merge keep lost work visible. A worktree reused on another branch is never a target
+for the old cleanup.
 These checks verify the worktree’s removal. They cannot prove that the agent updated its notes
 or removed a local branch.
 
@@ -1341,7 +1344,9 @@ and from files in the state folder, and the worker runs as the same user as the 
 - Only local sessions receive nudges and gate runs. With both paired host settings on, a pass reads
   each paired host’s worktree list. The Driver tab shows non-default branches where every listed
   session has been idle long enough. A busy sibling, a hold or an incomplete listing keeps a
-  worktree out. Only act projects are included in the supervisor check, subject to the chat switch.
+  worktree out. Pauses use stable environment IDs. Older pane names and unscoped session
+  bindings remain effective, including all possible matches of an ambiguous legacy pause.
+  Only act projects are included in the supervisor check, subject to the chat switch.
   These entries need verification on their host. A branch name cannot establish whether a tree is
   clean, a pull request has merged or cleanup is safe. No remote path is passed to local git.
 - A nudge is sent as the supervisor session, as every mail from Mentat is. With no supervisor session

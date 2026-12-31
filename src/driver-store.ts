@@ -231,6 +231,7 @@ const isWork = shape({
   marksRev: optional(isCount),
   exitAskedTip: optional(isText),
   retirementTip: optional(isText),
+  retirementDirty: optional(isFlag),
   uncheckedMerge: optional(isUncheckedMerge),
   uncheckedMerges: optional(listOf(isUncheckedMerge, MAX_UNCHECKED_MERGES))
 })
