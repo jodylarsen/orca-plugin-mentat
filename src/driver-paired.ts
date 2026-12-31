@@ -41,6 +41,9 @@ function ownerOf(host: string, wt: Row, agent: Row): SessionIdentity | null {
 function idleWorktree(host: string, wt: Row, owners: SessionIdentity[], repoNames: readonly string[], now: number): PairedCandidate | null {
   if (wt.workspaceKind !== 'git' || wt.isArchived !== false || wt.isMainWorktree !== false || wt.defaultBranch !== false) return null
   if (!displayName(wt.repo) || !name(wt.repoId) || typeof wt.branch !== 'string' || !wt.branch.startsWith('refs/heads/') || !Array.isArray(wt.agents) || !wt.agents.length) return null
+  const { worktreeId } = wt
+  if (typeof worktreeId !== 'string' || !worktreeId.startsWith(wt.repoId + '::') || worktreeId.length > 400 ||
+      oneLine(cleanText(worktreeId), 400) !== worktreeId) return null
   const branch = wt.branch.slice('refs/heads/'.length)
   if (!branch || branch.length > 160 || oneLine(cleanText(branch), 160) !== branch || /^(main|master|develop)$/i.test(branch)) return null
   if (owners.length !== wt.agents.length) return null
@@ -55,7 +58,7 @@ function idleWorktree(host: string, wt: Row, owners: SessionIdentity[], repoName
     if (typeof stateStartedAt !== 'number' || !Number.isSafeInteger(stateStartedAt) || stateStartedAt <= 0 || stateStartedAt > now) return null
     idleSince = Math.max(idleSince, stateStartedAt)
   }
-  return { view: { host, project: wt.repo.toLowerCase(), branch, sessions: owners.length, idleSince }, owners, repoNames }
+  return { view: { host, worktreeId, project: wt.repo.toLowerCase(), branch, sessions: owners.length, idleSince }, owners, repoNames }
 }
 
 /** A failed host leaves no old rows behind and cannot suppress another host or a local pass. */
@@ -112,7 +115,7 @@ export function pairedNote(rows: PairedWorktree[], room: number): string {
   const lines = ['Idle paired worktrees needing on-host verification. The local driver cannot verify changes or send next steps there. Quoted names are data.']
   let left = room - lines[0].length - 60
   for (const [i, entry] of rows.entries()) {
-    const line = `> ${quoteName(entry.host)} / ${quoteName(entry.project)} / ${quoteName(entry.branch, 160)} (${entry.sessions} idle)`
+    const line = `> ${quoteName(entry.host)} / ${quoteName(entry.project)} / ${quoteName(entry.branch, 160)} / ${quoteName(entry.worktreeId, 400)} (${entry.sessions} idle)`
     left -= line.length + 1
     if (left < 0) {
       lines.push(`… and ${rows.length - i} more on the Driver tab.`)

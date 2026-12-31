@@ -1622,7 +1622,18 @@ describe('paired worktrees', () => {
       return local(args, options)
     }
     await s.service.passNow()
-    assert.match(s.service.note(), /builder.*example.*fix-alert/)
+    assert.match(s.service.note(), /builder.*example.*fix-alert.*r::\/work\/s1/)
+    const holds = s.deps.facts.holds
+    s.deps.facts.holds = (lists, names) => {
+      const read = holds(lists, names)
+      if (lists?.paired && 'sources' in read) read.sources.unread = { pauses: true, questions: 'all' }
+      return read
+    }
+    await s.service.passNow()
+    assert.match(s.service.view()?.pairedProblems?.join() ?? '', /verify holds/)
+    assert.doesNotMatch(s.service.note(), /fix-alert/)
+    s.deps.facts.holds = holds
+    await s.service.passNow()
     assert.equal(s.service.view()?.paired?.length, 1)
     assert.equal(s.service.view()?.sessionTotal, 0)
     assert.deepEqual(s.world.sent, [])

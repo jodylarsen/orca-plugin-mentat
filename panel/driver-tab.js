@@ -255,7 +255,7 @@ function recentHtml(view, machine) {
 function pairedHtml(view) {
   if (!view.paired && !view.pairedProblems?.length) return ''
   const rows = (view.paired || []).map((w) =>
-    `<li><strong>${esc(w.host)} / ${esc(w.project)}</strong> · ${esc(w.branch)} · ${esc(String(w.sessions))} idle</li>`)
+    `<li><strong>${esc(w.host)} / ${esc(w.project)}</strong> · ${esc(w.branch)} · ${esc(String(w.sessions))} idle<br><code>${esc(w.worktreeId)}</code></li>`)
   return `<section class="card" aria-label="Paired worktrees">
     <h3>Paired worktrees</h3>
     <p class="ins-k">Idle branches need verification on their own host. In act mode, the supervisor receives those in enabled projects. The local driver sends no remote nudges.</p>

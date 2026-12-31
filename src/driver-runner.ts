@@ -215,7 +215,7 @@ function retirementPending(record: DriverRecord): boolean {
     (lastTip !== undefined && (work.exitAskedTip === lastTip || work.retirementTip === lastTip)))
 }
 
-/** Read once, only when a merged session and its folder have both disappeared. */
+/** Each read covers all missing worktrees in the pass. */
 async function registeredWorktrees(run: PassRun): Promise<Set<string> | null> {
   const result = await readList(run.deps.cli, ['worktree', 'list', '--environment', 'local', '--limit', '2000'], 'worktrees')
   if (!result.ok || result.items.length >= 2000) return null
@@ -244,19 +244,22 @@ async function goneTargets(run: PassRun, records: readonly DriverRecord[], drive
   const fresh = check.size ? await listSessions(deps.cli) : null
   if (fresh && !fresh.ok) run.errors.push(`Could not recheck session removal: ${fresh.reason}`)
   const back = new Set(fresh?.ok ? fresh.agents.flatMap((a) => a && typeof a === 'object' && 'orcaSessionId' in a ? [a.orcaSessionId] : []) : [])
+  const confirmed = listed && fresh?.ok && [...check].some((r) => !back.has(r.sessionId) && !listed.has(canonicalPath(goneIdentity(r).worktreePath)))
+    ? await registeredWorktrees(run) : null
   const targets = missing.flatMap((record): Target[] => {
     const identity = goneIdentity(record)
     const pending = verify && retirementPending(record)
     const checking = check.has(record)
-    if (checking && (!fresh?.ok || back.has(record.sessionId))) return []
+    if (checking && back.has(record.sessionId)) return []
     const worktreeGone = absent.has(record) && (!checking || !deps.worktreeExists(identity.worktreePath))
     const place = canonicalPath(identity.worktreePath)
     const other = driven.get(place)
     const target = { identity, entry: null, ...(other ? { shadowedBy: sessionLabel(other) } : {}) }
-    if (checking && worktreeGone && (!listed || listed.has(place)) && (pending || now - record.lastSeenAt < ARCHIVE_AFTER_MS)) {
-      return [{ ...target, retirementProblem: listed
-        ? 'Orca still lists the worktree after its folder disappeared.'
-        : 'Mentat could not verify removal of the worktree in Orca.' }]
+    if (checking && worktreeGone && (pending || now - record.lastSeenAt < ARCHIVE_AFTER_MS)) {
+      if (listed?.has(place) || confirmed?.has(place)) {
+        return [{ ...target, retirementProblem: 'Orca still lists the worktree after its folder disappeared.' }]
+      }
+      if (!confirmed) return [{ ...target, retirementProblem: 'Mentat could not verify removal of the worktree in Orca.' }]
     }
     const settled = worktreeGone && (pending || (FINISHED.has(record.state) && !isLost(record)))
     const waitsForOwner = openMerges(record).length > 0

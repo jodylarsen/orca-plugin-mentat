@@ -4,7 +4,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { MAX_SESSIONS_PER_HOLD, pausesOf } from './driver-held-sessions'
+import { MAX_SESSIONS_PER_HOLD, noteAgentPause, pauseHoldKey, pausesOf, readHeldSessions } from './driver-held-sessions'
 import { runDriverPass, type DriverPassResult } from './driver-runner'
 import { driverPaths, readJournalTail } from './driver-store'
 import type { JournalEntry } from './driver-types'
@@ -122,6 +122,12 @@ describe('a paused session', () => {
     await pass()
     world.sessions.push({ ...s1, handle: 'term_2' })
     assert.equal((await pass()).sent, 0)
+  })
+
+  it('keeps a paired pause click scoped when the clicked row is no longer shown', () => {
+    const { home } = setup()
+    noteAgentPause(home, 'builder:term_9', true, [], { sessionId: 's1', wasPaused: false })
+    assert.deepEqual(readHeldSessions(home).get(pauseHoldKey('builder:term_9'))?.sessions, ['builder:s1'])
   })
 
   it('scopes a paired pause button to its own host while still offering to lift a legacy pause', () => {

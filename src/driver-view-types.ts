@@ -142,6 +142,7 @@ export interface WithoutWorkView {
 
 export interface PairedWorktree {
   host: string
+  worktreeId: string
   project: string
   branch: string
   idleSince: number

@@ -317,7 +317,10 @@ export function isPausedAsWorker(handle: string | undefined, sources: HoldSource
   if (handle === undefined || !sources.coordinators) return false
   // An excluded project is not supervised, so a pause of it says nothing.
   const isPausedProject = (project: string): boolean => findProjectName(sources.pausedProjects, project) !== undefined && !isExcludedProject(project, sources)
-  return isPausedWithCoordinator(handle, sources.coordinators, (c) => sources.pausedAgents.has(c.handle) || c.projects.some(isPausedProject))
+  // Orchestration gives only the terminal UUID, including when the coordinator is on a paired host.
+  const paused = (id: string): boolean => sources.pausedAgents.has(id) ||
+    [...sources.pausedAgents].some((key) => key.slice(key.indexOf(':') + 1) === id)
+  return isPausedWithCoordinator(handle, sources.coordinators, (c) => paused(c.handle) || c.projects.some(isPausedProject))
 }
 
 export function holdName(host: string | undefined, name: string): string {

@@ -156,6 +156,23 @@ describe('what a pass sends', () => {
     assert.equal(recordOf(dir, 's1').state, 'blocked')
   })
 
+  it('rechecks registration when a worktree returns during the retirement session read', async () => {
+    const { world, pass, deps } = setup([session('s1'), tree()])
+    const settings = actSettings({ driverVerifyRetirement: true })
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    await pass({ settings })
+    world.sessions = []
+    world.trees.clear()
+    let checked = false
+    const result = await pass({ settings, cli: async (args, opts) => {
+      const command = args.slice(0, 2).join(' ')
+      if (command === 'worktree list') checked = true
+      if (checked && command === 'agent list') world.worktrees = [{ hostId: 'local', path: '/work/s1' }]
+      return deps.cli(args, opts)
+    } })
+    assert.match(result.view.escalations[0]?.reason ?? '', /still lists/)
+  })
+
   it('rechecks the session before retirement and keeps the work if the list fails or the session returns', async () => {
     for (const back of [true, false]) {
       const { world, pass, dir, deps } = setup([session('s1'), tree()])
@@ -165,7 +182,7 @@ describe('what a pass sends', () => {
       world.sessions = []
       world.trees.clear()
       let checked = false
-      await pass({ settings, cli: async (args, opts) => {
+      const result = await pass({ settings, cli: async (args, opts) => {
         const command = args.slice(0, 2).join(' ')
         if (command === 'worktree list') checked = true
         if (checked && command === 'agent list') {
@@ -175,6 +192,7 @@ describe('what a pass sends', () => {
         return deps.cli(args, opts)
       } })
       assert.ok(checked)
+      if (!back) assert.match(result.view.escalations[0]?.reason ?? '', /could not verify/)
       assert.ok(recordOf(dir, 's1').work)
     }
   })

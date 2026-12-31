@@ -301,7 +301,8 @@ export function noteAgentPause(stateDir: string, name: string, paused: boolean, 
   const before = click?.wasPaused ? known.get(key) : undefined
   const clicked = click?.sessionId
   const node = clicked && shown.find((n) => n.sessionId === clicked && pauseNamesOf(n).includes(name))
-  const session = clicked && node ? holdName(node.host, clicked) : clicked
+  const host = node ? node.host : /^(?:agent:)?([^:]+):/.exec(name)?.[1]
+  const session = clicked && holdName(host, clicked)
   const entry = paused ? [[key, bind(session ? withClicked(before, session, shown) : before, name, seenOnMap(shown))] as const] : []
   if (known.has(key) || entry.length > 0) writeMemory(stateDir, { ...memory, holds: new Map([...others, ...entry]) })
 }
