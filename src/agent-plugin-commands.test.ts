@@ -124,48 +124,70 @@ describe('agent plugin commands: Hermes', () => {
 })
 
 describe('agent plugin commands: a removal that found nothing to remove', () => {
-  // The words each tool gave in a throwaway configuration: Claude Code 2.1.358, Codex 0.180.0, Antigravity 1.6.7, Qwen Code 0.35.0.
-  const CLAUDE_PLUGIN = '{"command":"uninstall","outcome":"failed","plugin":"mentat@mentat","scope":"user","message":"Plugin \\"mentat@mentat\\" not found in installed plugins","failureCode":"not_installed"}\n'
-  const CLAUDE_MARKET = '{"command":"marketplace-remove","marketplace":"mentat","outcome":"failed","message":"Marketplace \'mentat\' not found","failureCode":"not_configured"}\n'
-  const CODEX_MARKET = 'Error: marketplace `mentat` is not configured or installed\n'
-  const AGY = 'Error: error uninstalling plugin: plugin "mentat" is not installed\n'
-  const QWEN = 'Extension not found. Use uninstall --slot to target another installed version.\n'
+  // The whole answer each tool gave in a throwaway configuration, by stream: Claude Code 2.1.358, Codex 0.180.0, Antigravity 1.6.7, Qwen Code 0.35.1.
+  const out = (stdout: string, stderr: string): RunResult => ({ code: 1, stdout, stderr, timedOut: false })
+  const CLAUDE_PLUGIN = out(
+    '{"command":"uninstall","outcome":"failed","plugin":"mentat@mentat","scope":"user","message":"Plugin \\"mentat@mentat\\" not found in installed plugins","failureCode":"not_installed"}\n',
+    '✘ Failed to uninstall plugin "mentat@mentat": Plugin "mentat@mentat" not found in installed plugins\n'
+  )
+  const CLAUDE_MARKET = out(
+    '{"command":"marketplace-remove","marketplace":"mentat","outcome":"failed","message":"Marketplace \'mentat\' not found","failureCode":"not_configured"}\n',
+    "✘ Failed to remove marketplace: Marketplace 'mentat' not found\n"
+  )
+  const CODEX_MARKET = out('', 'Error: marketplace `mentat` is not configured or installed\n')
+  const AGY = out('', 'Error: error uninstalling plugin: plugin "mentat" is not installed\n')
+  const QWEN = out('', 'Extension not found. Use uninstall --slot to target another installed version.\n')
   const [claudePlugin, claudeMarket] = removeSteps('claude')
   const [codexPlugin, codexMarket] = removeSteps('codex')
   const [agy] = removeSteps('antigravity')
   const [qwen] = removeSteps('qwen-code')
   const [hermes] = removeSteps('hermes')
-  const gone = (step: CommandStep, stdout: string, stderr = ''): boolean => stepProblem(step, said(stdout, 1, stderr)) === ''
+  const gone = (step: CommandStep, res: RunResult): boolean => stepProblem(step, res) === ''
+  const answers: Array<[string, CommandStep, RunResult]> = [
+    ['claude plugin', claudePlugin, CLAUDE_PLUGIN],
+    ['claude marketplace', claudeMarket, CLAUDE_MARKET],
+    ['codex marketplace', codexMarket, CODEX_MARKET],
+    ['antigravity', agy, AGY],
+    ['qwen', qwen, QWEN]
+  ]
 
-  it('counts as done only in the words of that tool for that operation', () => {
-    assert.deepEqual(
-      [gone(claudePlugin, CLAUDE_PLUGIN), gone(claudeMarket, CLAUDE_MARKET), gone(codexMarket, '', CODEX_MARKET), gone(agy, '', AGY), gone(qwen, '', QWEN), gone(installSteps('qwen-code', stable)[0], '', QWEN)],
-      [true, true, true, true, true, true]
-    )
-    // Another operation's or another tool's answer is a failure.
-    assert.deepEqual(
-      [gone(claudePlugin, CLAUDE_MARKET), gone(claudeMarket, CLAUDE_PLUGIN), gone(codexMarket, '', AGY), gone(agy, '', CODEX_MARKET), gone(qwen, '', AGY), gone(codexPlugin, '', CODEX_MARKET), gone(agy, '', QWEN)],
-      [false, false, false, false, false, false, false]
-    )
+  it('counts as done only for the whole answer of that tool for that operation', () => {
+    for (const [what, step, res] of answers) {
+      assert.equal(gone(step, res), true, what)
+      // Line ends as Windows writes them, and a missing last one.
+      assert.equal(gone(step, out(res.stdout.replaceAll('\n', '\r\n'), res.stderr.trimEnd().replaceAll('\n', '\r\n'))), true, what)
+      for (const [other, , otherRes] of answers) if (other !== what) assert.equal(gone(step, otherRes), false, `${what} with the answer of ${other}`)
+    }
+    assert.equal(gone(installSteps('qwen-code', stable)[0], QWEN), true)
+    assert.equal(gone(codexPlugin, CODEX_MARKET), false)
+    assert.equal(gone(installSteps('qwen-code', stable)[1], QWEN), false, 'a step that is no removal has no such answer')
   })
 
-  it('never for Hermes, whose removal exits 0 either way, and never for words that only resemble them', () => {
-    for (const words of ['Error: Required dependency is not installed', "✗ Server 'mentat' not found in config.", AGY, QWEN, 'not_installed', 'not_configured']) {
-      assert.match(stepProblem(hermes, said('', 1, words)), /^failed \(exit 1\)/, words)
-      assert.match(stepProblem(hermes, said(words, 1)), /^failed \(exit 1\)/, words)
+  it('with any other text beside it is a failure, for every tool that has an answer', () => {
+    for (const [what, step, res] of answers) {
+      const mixed: RunResult[] = [
+        out(res.stdout, `${res.stderr}Error: Failed to read the registry: EACCES\n`),
+        out(res.stdout, `Error: EACCES\n${res.stderr}`),
+        out(`${res.stdout}removed nothing\n`, res.stderr),
+        out(res.stdout, res.stderr.replace('\n', ' Failed to read the registry: EACCES\n')),
+        out(res.stdout, res.stderr.replace(/^/, 'Error: ')),
+        out(res.stdout, ''),
+        out(res.stderr, res.stdout)
+      ]
+      for (const [index, one] of mixed.entries()) assert.match(stepProblem(step, one), /^failed \(exit 1\)/, `${what} ${index}`)
     }
-    const near: Array<[CommandStep, string]> = [
-      [agy, 'Error: Required dependency is not installed'],
-      [agy, 'Error: plugin "other" is not installed'],
-      [qwen, 'Error: extension not found in registry'],
-      [qwen, '/usr/bin/env: node: not found'],
-      [codexMarket, 'Error: codex is not configured or installed'],
-      [claudePlugin, 'Plugin "mentat@mentat" not found in installed plugins'],
-      [claudePlugin, 'not_installed'],
-      [claudeMarket, '{"outcome":"failed","failureCode":"not_installed"}']
-    ]
-    for (const [step, words] of near) assert.equal(gone(step, words) || gone(step, '', words), false, words)
-    // A step that is no removal has no such answer.
-    assert.equal(gone(installSteps('qwen-code', stable)[1], '', QWEN), false)
+    // Claude Code: the JSON answer must be the whole of what it printed, and say that it failed.
+    assert.equal(gone(claudePlugin, out('{"outcome":"ok","failureCode":"not_installed"}\n', CLAUDE_PLUGIN.stderr)), false)
+    assert.equal(gone(claudePlugin, out(`note\n${CLAUDE_PLUGIN.stdout}`, CLAUDE_PLUGIN.stderr)), false)
+    assert.equal(gone(claudePlugin, out('not_installed\n', CLAUDE_PLUGIN.stderr)), false)
+    assert.equal(gone(qwen, out('', 'Error: Extension not found. Failed to read extension registry: EACCES\n')), false)
+    assert.equal(gone(qwen, out('', 'Extension not found.\n')), false)
+  })
+
+  it('never for Hermes, whose removal exits 0 either way', () => {
+    for (const words of ['Error: Required dependency is not installed', "✗ Server 'mentat' not found in config.", AGY.stderr, QWEN.stderr]) {
+      assert.match(stepProblem(hermes, out('', words)), /^failed \(exit 1\)/, words)
+      assert.match(stepProblem(hermes, out(words, '')), /^failed \(exit 1\)/, words)
+    }
   })
 })

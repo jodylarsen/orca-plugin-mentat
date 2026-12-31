@@ -63,6 +63,8 @@ function world(options: { found?: string[]; mcp?: boolean; state?: string } = {}
   const skillFile = path.join(sourceDir, 'mentat', 'skills', 'tdd', 'SKILL.md')
   fs.mkdirSync(path.dirname(skillFile), { recursive: true })
   fs.writeFileSync(path.join(sourceDir, 'mentat', 'plugin.json'), '{"name":"mentat","version":"0.1.0"}')
+  fs.mkdirSync(path.join(sourceDir, 'mentat', '.claude-plugin'))
+  fs.writeFileSync(path.join(sourceDir, 'mentat', '.claude-plugin', 'plugin.json'), '{\n  "name": "mentat",\n  "version": "0.1.0",\n  "description": "Skills",\n  "license": "MIT",\n  "author": { "name": "Mentat" }\n}\n')
   fs.writeFileSync(skillFile, '# tdd\n')
   fs.mkdirSync(path.join(hermesHome, 'skills'), { recursive: true })
   fs.mkdirSync(qwenHome, { recursive: true })
@@ -85,7 +87,11 @@ function world(options: { found?: string[]; mcp?: boolean; state?: string } = {}
     fs.writeFileSync(qwenRecord, JSON.stringify({ source: args[2], type: 'local', originSource: 'Claude', externalContent: false }, null, 2))
     // Qwen Code 0.35.0 puts the servers of the folder's `.mcp.json` into its own `qwen-extension.json`, and reads them from there.
     const servers = fs.existsSync(path.join(args[2], '.mcp.json')) ? JSON.parse(fs.readFileSync(path.join(args[2], '.mcp.json'), 'utf8')).mcpServers : undefined
-    fs.writeFileSync(path.join(path.dirname(qwenRecord), 'qwen-extension.json'), JSON.stringify({ name: 'mentat', version: '0.1.0', ...(servers ? { mcpServers: servers } : {}) }, null, 2))
+    // Seen by hand (0.35.1): its manifest is name, version and description of the Claude manifest with the servers, and the Claude manifest gets the servers too.
+    const claude = JSON.parse(fs.readFileSync(path.join(args[2], '.claude-plugin', 'plugin.json'), 'utf8'))
+    const more = servers ? { mcpServers: servers } : {}
+    fs.writeFileSync(path.join(path.dirname(qwenRecord), 'qwen-extension.json'), JSON.stringify({ name: claude.name, version: claude.version, description: claude.description, ...more }, null, 2))
+    fs.writeFileSync(path.join(path.dirname(qwenRecord), '.claude-plugin', 'plugin.json'), JSON.stringify({ ...claude, ...more }, null, 2))
     return ok('Extension "mentat" installed successfully and enabled.\n')
   }
   const hermes = (args: string[]): RunResult => {
@@ -2161,11 +2167,11 @@ describe('phase 2, round 1: the life of the fingerprint, one row per event', () 
     fs.writeFileSync(file, JSON.stringify(state))
   }
   /** No command of Mentat's goes over what is there, by a start, an Install or a Remove; and the owner's file is still there. */
-  const untouched = async (w: World, why: RegExp): Promise<void> => {
+  const untouched = async (w: World, why: RegExp, newTree = true): Promise<void> => {
     w.answer.fn = () => undefined
     w.calls.length = 0
     addMine(w)
-    changeTree(w)
+    if (newTree) changeTree(w)
     await start(w)
     assert.match(row(w)!.detail, why)
     await installAgentPlugin(w.setup, 'qwen-code')
@@ -2266,7 +2272,8 @@ describe('phase 2, round 1: the life of the fingerprint, one row per event', () 
       changeTree(w)
       w.answer.fn = (exe, args) => (args[1] === 'install' ? (w.tool(exe, args), timedOut) : undefined)
       await start(w)
-      assert.deepEqual([row(w)?.status, row(w)?.selfRemoved, HASH.test(row(w)?.fingerprint ?? ''), row(w)?.fingerprint === old], ['failed', true, true, false], then)
+      // Round 2: the folder that landed was verified, so nothing of Mentat's own removal is left to mark.
+      assert.deepEqual([row(w)?.status, row(w)?.selfRemoved, HASH.test(row(w)?.fingerprint ?? ''), row(w)?.fingerprint === old], ['failed', undefined, true, false], then)
       assert.match(row(w)!.detail, /did not finish/)
       w.answer.fn = () => undefined
       w.calls.length = 0
@@ -2333,26 +2340,200 @@ describe('phase 2, round 1: the life of the fingerprint, one row per event', () 
     assert.deepEqual([w.calls.length, row(w)?.status], [2, 'installed'])
   })
 
-  it('a worker stopped behind the mark of its own removal: the folder as it was is refreshed; another folder is one Mentat cannot tell', async () => {
-    const same = await installed()
-    restore(same, (record) => (record.selfRemoved = true))
-    changeTree(same)
+  /** A run that is cut right after the command `at`: the stand-in did what the command does, and nothing is stored after it. */
+  const cutAfter = async (w: World, at: 'uninstall' | 'install', press = false): Promise<void> => {
+    w.answer.fn = (exe, args) => {
+      const done = w.tool(exe, args)
+      if (args[1] === at) w.stop.now = true
+      return done
+    }
+    await (press ? installAgentPlugin(w.setup, 'qwen-code') : start(w))
+    w.stop.now = false
+    w.answer.fn = () => undefined
+    w.calls.length = 0
+  }
+  const IN_FLIGHT = /cannot tell .*a run of Mentat's that put the extension there was not finished/
+
+  it('the intent is on record before the first command of a plan: none for a first install, the old fingerprint for a refresh, and in flight', async () => {
+    const first = world({ found: ['qwen'] })
+    const seen: unknown[] = []
+    first.answer.fn = (_exe, args) => (seen.push([args[1], row(first)?.fingerprint, row(first)?.inFlight, row(first)?.status]), undefined)
+    await start(first)
+    assert.deepEqual(seen, [['uninstall', 'none', true, 'failed'], ['install', 'none', true, 'failed']])
+    assert.deepEqual([row(first)?.status, row(first)?.inFlight, HASH.test(row(first)?.fingerprint ?? '')], ['installed', undefined, true])
+    const old = row(first)?.fingerprint
+    seen.length = 0
+    changeTree(first)
+    await start(first)
+    assert.deepEqual(seen, [['uninstall', old, true, 'installed'], ['install', old, true, 'installed']])
+    assert.deepEqual([row(first)?.status, row(first)?.inFlight], ['installed', undefined])
+    // The owner's Install and a run that fails end the flight too.
+    seen.length = 0
+    first.answer.fn = (_exe, args) => (seen.push(row(first)?.inFlight), args[1] === 'install' ? fail('disk full') : undefined)
+    await installAgentPlugin(first.setup, 'qwen-code')
+    assert.deepEqual([seen, row(first)?.status, row(first)?.inFlight], [[true, true], 'failed', undefined])
+  })
+
+  it('a first install cut after its install command: with an owner\'s file added no command runs; unedited it is verified against the copy and tried again', async () => {
+    const edited = world({ found: ['qwen'] })
+    await cutAfter(edited, 'install')
+    assert.deepEqual([row(edited)?.fingerprint, row(edited)?.inFlight, row(edited)?.identity, fs.existsSync(edited.qwenRecord)], ['none', true, undefined, true])
+    await untouched(edited, IN_FLIGHT, false)
+    const plain = world({ found: ['qwen'] })
+    await cutAfter(plain, 'install')
+    await start(plain)
+    assert.deepEqual([plain.calls.length, row(plain)?.status, row(plain)?.inFlight, HASH.test(row(plain)?.fingerprint ?? '')], [2, 'installed', undefined, true])
+    // Remove of what landed and was never read back works the same way.
+    const out = world({ found: ['qwen'] })
+    await cutAfter(out, 'install')
+    await removeAgentPlugin(out.setup, 'qwen-code')
+    assert.deepEqual([out.calls, fs.existsSync(folder(out)), row(out)?.status, row(out)?.fingerprint, row(out)?.inFlight], [['qwen extensions uninstall mentat'], false, 'removed', 'none', undefined])
+    // Cut before the install command: nothing there, and the install runs.
+    const none = world({ found: ['qwen'] })
+    await cutAfter(none, 'uninstall')
+    assert.deepEqual([row(none)?.fingerprint, row(none)?.inFlight, fs.existsSync(folder(none))], ['none', true, false])
+    await start(none)
+    assert.deepEqual([none.calls.length, row(none)?.status], [2, 'installed'])
+  })
+
+  it('a first install cut after its install command: every other change of the owner\'s is seen too', async () => {
+    const changes: Array<[string, (w: World) => void]> = [
+      ['a changed skill', (w) => fs.appendFileSync(path.join(folder(w), 'skills', 'tdd', 'SKILL.md'), 'mine\n')],
+      ['a removed file', (w) => fs.rmSync(path.join(folder(w), 'plugin.json'))],
+      ['an added folder', (w) => fs.mkdirSync(path.join(folder(w), 'notes'))],
+      ['a second server in the manifest', (w) => fs.writeFileSync(manifest(w), JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest(w), 'utf8')), mcpServers: { ...JSON.parse(fs.readFileSync(manifest(w), 'utf8')).mcpServers, github: { command: 'npx' } } }))],
+      ['another key in the manifest', (w) => fs.writeFileSync(manifest(w), JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest(w), 'utf8')), contextFileName: 'MINE.md' }))],
+      ['a changed Claude manifest', (w) => fs.writeFileSync(path.join(folder(w), '.claude-plugin', 'plugin.json'), '{"name":"mentat","hooks":"./mine.json"}')],
+      ['another key in the install record', (w) => fs.writeFileSync(w.qwenRecord, JSON.stringify({ ...JSON.parse(fs.readFileSync(w.qwenRecord, 'utf8')), autoUpdate: true }))]
+    ]
+    for (const [what, change] of changes) {
+      const w = world({ found: ['qwen'] })
+      await cutAfter(w, 'install')
+      change(w)
+      const kept = fs.readdirSync(folder(w), { recursive: true }).sort()
+      await start(w)
+      await removeAgentPlugin(w.setup, 'qwen-code')
+      assert.deepEqual([w.calls, fs.readdirSync(folder(w), { recursive: true }).sort()], [[], kept], what)
+      assert.match(row(w)!.detail, /^Not removed: .*cannot tell/, what)
+    }
+    // Written another way with the same content is no change.
+    const same = world({ found: ['qwen'] })
+    await cutAfter(same, 'install')
+    fs.writeFileSync(manifest(same), JSON.stringify(JSON.parse(fs.readFileSync(manifest(same), 'utf8'))))
     await start(same)
-    assert.deepEqual([same.calls.length, row(same)?.status, row(same)?.selfRemoved], [2, 'installed', undefined])
-    // The uninstall and the install both ran, and the worker was stopped before the read-back.
-    const other = await installed()
-    restore(other, (record) => (record.selfRemoved = true))
-    changeTree(other)
-    other.tool(BIN.qwen, ['extensions', 'uninstall', 'mentat'])
-    fs.writeFileSync(path.join(other.stateDir, 'agent-plugin', 'mentat', 'skills', 'tdd', 'SKILL.md'), '# newer\n')
-    other.tool(BIN.qwen, ['extensions', 'install', path.join(other.stateDir, 'agent-plugin', 'mentat'), '--consent'])
-    await untouched(other, /cannot tell .*Mentat's record says it was taking the extension out to put it in again/)
-    // Gone by the uninstall alone: nothing there, and the install is due.
+    assert.deepEqual([same.calls.length, row(same)?.status], [2, 'installed'])
+  })
+
+  it('a refresh cut by a stop: before the uninstall the old folder is refreshed; after the uninstall the install runs; after the install what landed is verified or left', async () => {
+    const before = await installed()
+    const old = row(before)?.fingerprint
+    changeTree(before)
+    before.stop.now = true
+    await start(before)
+    before.stop.now = false
+    restore(before, (record) => Object.assign(record, { inFlight: true, selfRemoved: true }))
+    assert.equal(row(before)?.fingerprint, old)
+    await start(before)
+    assert.deepEqual([before.calls.length, row(before)?.status, row(before)?.inFlight, row(before)?.selfRemoved], [2, 'installed', undefined, undefined])
     const gone = await installed()
-    restore(gone, (record) => (record.selfRemoved = true))
-    gone.tool(BIN.qwen, ['extensions', 'uninstall', 'mentat'])
+    changeTree(gone)
+    await cutAfter(gone, 'uninstall')
+    assert.deepEqual([row(gone)?.inFlight, row(gone)?.selfRemoved, fs.existsSync(folder(gone))], [true, true, false])
     await start(gone)
-    assert.deepEqual([gone.calls.length, row(gone)?.status, row(gone)?.selfRemoved], [2, 'installed', undefined])
+    assert.deepEqual([gone.calls.length, row(gone)?.status, row(gone)?.removedByOwner], [2, 'installed', undefined])
+    const landed = await installed()
+    changeTree(landed)
+    await cutAfter(landed, 'install')
+    assert.deepEqual([row(landed)?.inFlight, row(landed)?.status], [true, 'installed'])
+    await start(landed)
+    assert.deepEqual([landed.calls.length, row(landed)?.status, row(landed)?.inFlight], [2, 'installed', undefined])
+    const edited = await installed()
+    changeTree(edited)
+    await cutAfter(edited, 'install')
+    await untouched(edited, IN_FLIGHT, false)
+    // The owner's Reinstall cut the same way, with the same tree.
+    const pressed = await installed()
+    await cutAfter(pressed, 'install', true)
+    await untouched(pressed, IN_FLIGHT, false)
+  })
+
+  /** Another version of Mentat: another tree and another server. */
+  const version = (w: World, name: string): void => {
+    const cli = path.join(path.dirname(w.mcpCliPath), `cli-${name}.ts`)
+    fs.writeFileSync(cli, '// server\n')
+    w.setup.mcpCliPath = cli
+    changeTree(w)
+  }
+  /** A refresh to version B whose install landed and counted as failed. */
+  const landedFailed = async (): Promise<World> => {
+    const w = await installed()
+    version(w, 'b')
+    w.answer.fn = (exe, args) => (args[1] === 'install' ? (w.tool(exe, args), timedOut) : undefined)
+    await start(w)
+    w.answer.fn = () => undefined
+    w.calls.length = 0
+    return w
+  }
+
+  it('three versions: a refresh from A to B that landed and counted as failed has B\'s fingerprint, identity and place, and no mark; the refresh to C and Remove both run', async () => {
+    for (const then of ['refresh', 'remove'] as const) {
+      const w = await landedFailed()
+      const b = row(w)!
+      assert.deepEqual([b.status, HASH.test(b.fingerprint ?? ''), b.selfRemoved, b.toolRecord, b.inFlight], ['failed', true, undefined, w.qwenRecord, undefined], then)
+      assert.match(b.identity?.[2] ?? '', /cli-b\.ts/, then)
+      version(w, 'c')
+      if (then === 'refresh') {
+        await start(w)
+        assert.deepEqual([w.calls.length, row(w)?.status], [2, 'installed'])
+        assert.match(row(w)?.identity?.[2] ?? '', /cli-c\.ts/)
+      } else {
+        await removeAgentPlugin(w.setup, 'qwen-code')
+        assert.deepEqual([w.calls, fs.existsSync(folder(w)), row(w)?.status], [['qwen extensions uninstall mentat'], false, 'removed'])
+      }
+    }
+  })
+
+  it('after a refresh that landed and counted as failed, the owner\'s uninstall in Qwen Code is the owner\'s: the next start runs nothing', async () => {
+    const w = await landedFailed()
+    w.tool(BIN.qwen, ['extensions', 'uninstall', 'mentat'])
+    await start(w)
+    assert.deepEqual([w.calls, row(w)?.status, row(w)?.removedByOwner, row(w)?.fingerprint], [[], 'removed', true, 'none'])
+  })
+
+  it('the fingerprint, the identity and the mark of a failed record are about the same folder', async () => {
+    const after = async (answer: (w: World, exe: string, args: string[]) => RunResult | undefined): Promise<[World, string[] | undefined]> => {
+      const w = await installed()
+      const identity = row(w)?.identity
+      changeTree(w)
+      w.answer.fn = (exe, args) => answer(w, exe, args)
+      await start(w)
+      return [w, identity]
+    }
+    const shape = (w: World) => [row(w)?.status, row(w)?.fingerprint, row(w)?.identity, row(w)?.selfRemoved, row(w)?.inFlight]
+    // Nothing there after Mentat's own uninstall: none, no identity, the mark.
+    const [nothing] = await after((_w, _exe, args) => (args[1] === 'install' ? fail('disk full') : undefined))
+    assert.deepEqual(shape(nothing), ['failed', 'none', undefined, true, undefined])
+    const [silent] = await after((_w, _exe, args) => (args[1] === 'install' ? ok(SAID) : undefined))
+    assert.deepEqual(shape(silent), ['failed', 'none', undefined, true, undefined])
+    // Something there that is not verified: none, no identity, and no mark, so that its absence later is the owner's doing.
+    const [other] = await after((w, exe, args) => {
+      if (args[1] !== 'install') return undefined
+      w.tool(exe, args)
+      fs.symlinkSync(w.skillFile, path.join(folder(w), 'linked.md'))
+      return fail('disk full')
+    })
+    assert.deepEqual(shape(other), ['failed', 'none', undefined, undefined, undefined])
+    const [half] = await after((w, _exe, args) => (args[1] === 'uninstall' ? (fs.rmSync(path.join(folder(w), 'skills'), { recursive: true }), fail('EBUSY')) : undefined))
+    assert.deepEqual(shape(half), ['failed', 'none', undefined, undefined, undefined])
+    // The old folder as it was: all three as they were.
+    const [same, identity] = await after((_w, _exe, args) => (args[1] === 'uninstall' ? fail('EBUSY') : undefined))
+    assert.deepEqual([row(same)?.status, HASH.test(row(same)?.fingerprint ?? ''), row(same)?.identity, row(same)?.selfRemoved, row(same)?.inFlight], ['failed', true, identity, undefined, undefined])
+    // An older mark does not outlive a folder that is there.
+    const marked = await installed()
+    restore(marked, (record) => (record.selfRemoved = true))
+    marked.answer.fn = (_exe, args) => (args[1] === 'uninstall' ? fail('EBUSY') : undefined)
+    await start(marked)
+    assert.deepEqual([row(marked)?.status, row(marked)?.selfRemoved], ['failed', undefined])
   })
 
   it('a Remove that leaves the extension keeps the fingerprint and the identity, each by itself', async () => {
@@ -2520,5 +2701,73 @@ describe('phase 2, round 1: after the extension is gone, what appears under the 
     half.answer.fn = () => (fs.rmSync(path.join(folder(half), 'skills'), { recursive: true }), fail('EBUSY'))
     await removeAgentPlugin(half.setup, 'qwen-code')
     assert.deepEqual([row(half)?.status, row(half)?.fingerprint], ['failed', 'none'])
+  })
+})
+
+describe('phase 2, round 2: Hermes', () => {
+  const copySkills = (w: World): string => path.join(w.stateDir, 'agent-plugin', 'mentat', 'skills')
+  const stale = (w: World): string => path.join(w.stateDir, 'agent-plugin', 'mentat', 'skills-of-an-older-version')
+  /** Counts what is done to the link. */
+  const counted = (w: World): { writes: string[] } => {
+    const real = w.setup.io.links!.fs
+    const writes: string[] = []
+    w.setup.io.links = { ...w.setup.io.links!, fs: { ...real, link: (to, at) => (writes.push('link'), real.link(to, at)), unlink: (at) => (writes.push('unlink'), real.unlink(at)) } }
+    return { writes }
+  }
+
+  it('same tree: a link of Mentat\'s that leads to an obsolete folder is not replaced beside a server that is another\'s, and is beside Mentat\'s own', async () => {
+    const foreign = world({ found: ['hermes'] })
+    await start(foreign)
+    fs.rmSync(link(foreign))
+    fs.symlinkSync(stale(foreign), link(foreign))
+    fs.writeFileSync(foreign.hermesConfig, FOREIGN_SERVER)
+    const spy = counted(foreign)
+    foreign.calls.length = 0
+    await start(foreign)
+    assert.deepEqual([foreign.calls, spy.writes, fs.readlinkSync(link(foreign))], [[], [], stale(foreign)])
+    assert.match(stored(foreign).hermes!.detail, /^The skills of the plugin are not linked into Hermes: .*does not see its own server mentat/)
+    const own = world({ found: ['hermes'] })
+    await start(own)
+    fs.rmSync(link(own))
+    fs.symlinkSync(stale(own), link(own))
+    own.calls.length = 0
+    await start(own)
+    assert.deepEqual([own.calls, fs.readlinkSync(link(own)), stored(own).hermes?.detail], [[], copySkills(own), ''])
+  })
+
+  it('same tree: a link that is right is left without any write, whatever the server is', async () => {
+    for (const server of [null, FOREIGN_SERVER, '_config_version: 52\n']) {
+      const w = world({ found: ['hermes'] })
+      await start(w)
+      if (server !== null) fs.writeFileSync(w.hermesConfig, server)
+      const spy = counted(w)
+      w.calls.length = 0
+      await start(w)
+      assert.deepEqual([w.calls, spy.writes, fs.readlinkSync(link(w))], [[], [], copySkills(w)], String(server))
+    }
+  })
+
+  it('Remove on a Hermes that never ran (no configuration, no skills folder) runs no command: the server step would be its first run', async () => {
+    const w = world({ found: ['hermes'] })
+    fs.rmSync(path.dirname(w.hermesConfig), { recursive: true })
+    await start(w)
+    assert.deepEqual([w.calls, stored(w).hermes?.status], [[], 'failed'])
+    assert.match(stored(w).hermes!.detail, /Start Hermes once/)
+    const out = await removeAgentPlugin(w.setup, 'hermes')
+    assert.deepEqual([w.calls, out.ran, stored(w).hermes?.status, stored(w).hermes?.removedByOwner, stored(w).hermes?.detail, fs.existsSync(path.dirname(w.hermesConfig))], [[], [], 'removed', true, '', false])
+    // With a link of Mentat's and no server entry: the link goes, and still no command.
+    const linkOnly = world({ found: ['hermes'], mcp: false })
+    await start(linkOnly)
+    assert.equal(linked(linkOnly), true)
+    fs.rmSync(linkOnly.hermesConfig, { force: true })
+    linkOnly.calls.length = 0
+    const done = await removeAgentPlugin(linkOnly.setup, 'hermes')
+    assert.deepEqual([linkOnly.calls, done.ran, linked(linkOnly), stored(linkOnly).hermes?.status], [[], ['hermes: remove the link skills/mentat'], false, 'removed'])
+    // With a server entry the command runs as before.
+    const both = world({ found: ['hermes'] })
+    await start(both)
+    both.calls.length = 0
+    await removeAgentPlugin(both.setup, 'hermes')
+    assert.deepEqual([both.calls, linked(both)], [['hermes mcp remove mentat'], false])
   })
 })

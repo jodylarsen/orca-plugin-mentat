@@ -51,6 +51,14 @@ export interface AgentPluginRecord {
   identity?: string[]
   /** Qwen Code: the hash of the installed extension's folder as Mentat's last install that went well left it, or `none` when it could not be read whole (`agent-plugin-fingerprint.ts`). A removing command runs only while the folder still has it. */
   fingerprint?: string
+  /**
+   * Qwen Code: a plan that can put the extension there or take it out was started and is not
+   * settled. Stored before its first command, with the fingerprint of the folder as it was (`none`
+   * when there is none); gone with what the run settles. Still there at a start, the worker was
+   * stopped in between, and what is there is Mentat's only when it is the folder on record or, file
+   * for file, what an install of the copy leaves (`agent-plugin-qwen-landed.ts`).
+   */
+  inFlight?: boolean
   /** Written when the stored state was lost and the owner started it again for another tool: nothing is known of the plugin here. */
   recordLost?: boolean
   /**
@@ -99,6 +107,7 @@ function recordFrom(raw: unknown): AgentPluginRecord | null {
     ...(text(r.toolRecord, 1024) ? { toolRecord: text(r.toolRecord, 1024) } : {}),
     ...identityFrom(r.identity),
     ...fingerprintFrom(r.fingerprint),
+    ...(r.inFlight === true ? { inFlight: true } : {}),
     ...(r.recordLost === true ? { recordLost: true } : {}),
     ...(r.selfRemoved === true ? { selfRemoved: true } : {}),
     ...headlessFrom(r.headless)

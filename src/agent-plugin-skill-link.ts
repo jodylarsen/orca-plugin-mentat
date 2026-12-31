@@ -109,23 +109,39 @@ export const SKILLS_NOT_LINKED = 'The skills of the plugin are not linked into H
 /**
  * At a start that runs no command for a tool that has this tree: a link that is missing is made
  * again, and what else is under its name is left (`makeSkillLink`). `pluginSeen`: asked only for a
- * missing link, whether the tool's own record still shows the plugin; when it does not, the owner
- * may have taken the plugin out there, and no link is made. `note`: '' or what the row says.
+ * link that would be made or replaced, whether the tool's own record still shows Mentat's own
+ * plugin; when it does not, the owner may have taken the plugin out there, and nothing is written. `note`: '' or what the row says.
  */
 export function keptSkillLink(io: SkillLinkIo | undefined, stableDir: string, pluginSeen: () => boolean): { note: string; made: boolean } {
   if (!io) return { note: '', made: false }
+  const p = apiOf(io.place)
   const at = skillLinkPath(io.place)
-  let missing = false
+  let seen: LinkLook | null = null
   try {
-    missing = at !== '' && io.fs.look(at).kind === 'missing'
+    seen = at ? io.fs.look(at) : null
   } catch {
     // What cannot be looked at is told by `makeSkillLink`.
   }
-  if (missing && !pluginSeen()) {
-    return { note: `${SKILLS_NOT_LINKED}the link ${at} is gone and Mentat does not see its own server mentat in Hermes' configuration, so it cannot tell whether you took the plugin out there, and did not make the link again. Press Reinstall to have the plugin in Hermes, or Remove to leave it out`, made: false }
+  // The link that is right is left as it is: nothing is written, whatever the server is.
+  if (seen?.kind === 'link' && p.resolve(p.dirname(at), seen.to) === p.resolve(skillLinkTarget(stableDir, p))) return { note: '', made: false }
+  // Making a link and replacing one of Mentat's that leads elsewhere in the copy both write: only beside Mentat's own plugin. Anything else under the name is left by `makeSkillLink` without a write.
+  const writes = seen?.kind === 'missing' || (seen?.kind === 'link' && leadsIntoCopy(p, at, seen.to, stableDir))
+  if (writes && !pluginSeen()) {
+    const what = seen?.kind === 'missing' ? 'is gone' : 'leads to a folder of the copy that is not its skills'
+    return { note: `${SKILLS_NOT_LINKED}the link ${at} ${what} and Mentat does not see its own server mentat in Hermes' configuration, so it cannot tell whether you took the plugin out there, and left the link as it is. Press Reinstall to have the plugin in Hermes, or Remove to leave it out`, made: false }
   }
   const done = makeSkillLink(io, stableDir)
   return { note: done.problem ? `${SKILLS_NOT_LINKED}${done.problem}` : '', made: done.made }
+}
+
+/** Whether anything is under the link's name; true when that cannot be told. */
+export function skillLinkThere(io: SkillLinkIo | undefined): boolean {
+  try {
+    const at = io ? skillLinkPath(io.place) : ''
+    return !io || !at || io.fs.look(at).kind !== 'missing'
+  } catch {
+    return true
+  }
 }
 
 /**

@@ -596,3 +596,27 @@ describe('phase 2, round 1: Codex, a Unicode space in a line of the plugin\'s ta
     }
   })
 })
+
+describe('phase 2, round 2: Codex, a Unicode space in the dotted and the inline form', () => {
+  const NBSP = '\u00a0'
+
+  it('is not followed where TOML reads structure, in every form the reader knows', () => {
+    const lines = [
+      `plugins."mentat@mentat".enabled${NBSP}= false`,
+      `plugins."mentat@mentat".enabled =${NBSP}false`,
+      `plugins."mentat@mentat"${NBSP}.enabled = false`,
+      `plugins."mentat@mentat" = { enabled${NBSP}= false }`,
+      `plugins."mentat@mentat" = {${NBSP}enabled = false }`,
+      `[plugins]\n"mentat@mentat" = { enabled${NBSP}= false }`,
+      `[plugins]\n"mentat@mentat".enabled =${NBSP}false`,
+      `[plugins]\n"mentat@mentat"${NBSP}= { enabled = false }`
+    ]
+    for (const line of lines) assert.equal(codexRecordState(`${line}\n`), 'unreadable', JSON.stringify(line))
+  })
+
+  it('is a character like any other in a comment and in a string of those forms', () => {
+    assert.equal(codexRecordState(`plugins."mentat@mentat".enabled = false # off${NBSP}now\n`), 'disabled')
+    assert.equal(codexRecordState(`plugins."mentat@mentat" = { enabled = true, note = "a${NBSP}b" }\n`), 'present')
+    assert.equal(codexRecordState(`[plugins]\n"mentat@mentat" = { enabled = false } #${NBSP}mine\n`), 'disabled')
+  })
+})

@@ -138,7 +138,9 @@ export function codexRecordState(text: string): 'present' | 'absent' | 'disabled
     const mine = TABLE.test(table)
     const named = (PLUGINS_TABLE.test(table) && IN_PLUGINS.test(line)) || (table === '' && AT_ROOT.test(line))
     if (named) present = true
-    else if (NAMED.test(line) || (mine && oddSpaceInStructure(line))) unknownForm = true
+    else if (NAMED.test(line)) unknownForm = true
+    // In every form that is followed: the line of the table, the dotted key and the inline table.
+    if ((mine || named) && oddSpaceInStructure(line)) unknownForm = true
     if ((mine && OFF_LINE.test(line)) || (named && OFF_INLINE.test(line))) off = true
   }
   if (unknownForm) return 'unreadable'

@@ -7,7 +7,8 @@
  * runs a removing command only while the folder still has that hash.
  *
  * What is stored (`docs/agent-plugins.md` has the table of every event):
- *   `2:<hash>`  the folder as Mentat's own run left it, and verified it
+ *   `2:<hash>`  the folder as Mentat's own run left it, and verified it; or, with `inFlight` on
+ *               the record, the folder as it was before a run that was started and not settled
  *   `<hash>`    the same from the first version, without the permission bits; compared in its own
  *               version and replaced at the next install that goes well
  *   `none`      a run of Mentat's may have put or left a folder there that it could not verify,
@@ -93,6 +94,9 @@ function entriesOf(dir: string, tfs: FingerprintFs, version: FingerprintVersion)
   return found
 }
 
+/** Every folder (`d:<name>`) and file (`f:<name>`, with its bytes) under a folder, no link followed and within the bounds. Throws for anything it cannot tell whole. */
+export const treeEntries = (dir: string, tfs: FingerprintFs): Map<string, Buffer> => entriesOf(dir, tfs, 1)
+
 /** The fingerprint of a folder as it is now, in the form it is stored in, or why there is none. Never throws. */
 export function treeFingerprint(dir: string, tfs: FingerprintFs, version: FingerprintVersion = 2): Fingerprint {
   try {
@@ -125,17 +129,21 @@ const unknown = (why: string): CommandBar => ({ problem: cannotTell(why), unknow
  * so before), is still what Mentat's own run left. `stored`: the fingerprint of Mentat's record,
  * compared in the version it was made in (`now`). A record from before fingerprints has none:
  * then the manifest must hold no server but `mentat`, and what else was changed in the folder is
- * not seen. `selfRemoved`: Mentat's record says it was taking the extension out to put it in
- * again; a folder that is another then may be what that run put there and never read back.
+ * not seen. `inFlight`: Mentat's record says a run that could put the extension there was started
+ * and never settled (the worker stopped). What is there then, when it is not the folder on record,
+ * is Mentat's only when it is file for file what an install of the copy leaves (`landed`: '' or why not).
  */
-export function qwenFolderBar(stored: string | undefined, seen: ToolRecord, now: (version: FingerprintVersion) => Fingerprint, selfRemoved = false): CommandBar {
+export function qwenFolderBar(stored: string | undefined, seen: ToolRecord, now: (version: FingerprintVersion) => Fingerprint, inFlight?: { landed: () => string }): CommandBar {
   if (seen.state === 'absent') return FREE
   if (stored === undefined) return seen.otherServers ? { problem: QWEN_FOLDER_CHANGED, unknown: false } : FREE
-  if (stored === NO_FINGERPRINT) return unknown('Mentat has no verified install of its own on record for what is there')
-  const print = now(versionOf(stored))
-  if (print.hash === undefined) return unknown(print.problem)
-  if (print.hash === stored) return FREE
-  return selfRemoved ? unknown("it is not what Mentat last verified there, and Mentat's record says it was taking the extension out to put it in again: this may be its own unfinished install or your change") : { problem: QWEN_FOLDER_CHANGED, unknown: false }
+  if (stored !== NO_FINGERPRINT) {
+    const print = now(versionOf(stored))
+    if (print.hash === undefined) return unknown(print.problem)
+    if (print.hash === stored) return FREE
+    if (!inFlight) return { problem: QWEN_FOLDER_CHANGED, unknown: false }
+  } else if (!inFlight) return unknown('Mentat has no verified install of its own on record for what is there')
+  const why = inFlight.landed()
+  return why ? unknown(`a run of Mentat's that put the extension there was not finished, and ${why}: this may be its own unfinished install or your change`) : FREE
 }
 
 export interface ReadBack {
@@ -178,6 +186,14 @@ export interface QwenRun {
   fresh: boolean
 }
 
+/** `verified`: the read-back showed what this run installs, so the identity and the place on record are this run's too. `untouched`: the old folder is exactly there, and what was on record still describes it. With neither after a run that started, nothing on record describes what is there. */
+export interface Settled {
+  problem: string
+  fingerprint?: string
+  verified?: true
+  untouched?: true
+}
+
 /**
  * The fingerprint to store after a run, and why the record is a failed one ('' for `installed`).
  *   no command was started         what was stored stays, also nothing
@@ -187,11 +203,11 @@ export interface QwenRun {
  *   not verified, still `stored`    the old folder is untouched: its fingerprint stays
  *   anything else                   `none`: what is there, if anything, is not verified
  */
-export function qwenSettled(run: QwenRun, stored: string | undefined, back: () => ReadBack, still: (stored: string) => boolean): { problem: string; fingerprint?: string } {
+export function qwenSettled(run: QwenRun, stored: string | undefined, back: () => ReadBack, still: (stored: string) => boolean): Settled {
   if (!run.started) return { problem: run.problem, ...(stored === undefined ? {} : { fingerprint: stored }) }
   // Commands that failed over a folder that was there before prove nothing about it by its origin and server.
   const read = !run.problem || run.fresh ? back() : { problem: 'not read back' }
-  if (!read.problem) return { problem: run.problem, fingerprint: read.fingerprint }
+  if (!read.problem) return { problem: run.problem, fingerprint: read.fingerprint, verified: true }
   const untouched = stored !== undefined && stored !== NO_FINGERPRINT && still(stored)
-  return { problem: run.problem || read.problem, fingerprint: untouched ? stored : NO_FINGERPRINT }
+  return { problem: run.problem || read.problem, fingerprint: untouched ? stored : NO_FINGERPRINT, ...(untouched ? { untouched: true as const } : {}) }
 }

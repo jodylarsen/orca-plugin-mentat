@@ -692,7 +692,9 @@ describe('agent plugins: the owner installs and removes', () => {
   it('counts a removal that finds nothing to remove as done', async () => {
     const w = world()
     w.answer.fn = (executable, args) => {
-      if (executable === BIN.claude) return { code: 1, stdout: `${JSON.stringify({ outcome: 'failed', failureCode: args[1] === 'uninstall' ? 'not_installed' : 'not_configured' })}\n`, stderr: '', timedOut: false }
+      // The whole answers of Claude Code 2.1.358.
+      if (executable === BIN.claude && args[1] === 'uninstall') return { code: 1, stdout: '{"command":"uninstall","outcome":"failed","plugin":"mentat@mentat","scope":"user","message":"Plugin \\"mentat@mentat\\" not found in installed plugins","failureCode":"not_installed"}\n', stderr: '✘ Failed to uninstall plugin "mentat@mentat": Plugin "mentat@mentat" not found in installed plugins\n', timedOut: false }
+      if (executable === BIN.claude) return { code: 1, stdout: '{"command":"marketplace-remove","marketplace":"mentat","outcome":"failed","message":"Marketplace \'mentat\' not found","failureCode":"not_configured"}\n', stderr: "✘ Failed to remove marketplace: Marketplace 'mentat' not found\n", timedOut: false }
       // Codex 0.180.0 exits 0 for a plugin that is not there, and 1 for the marketplace.
       if (executable === BIN.codex) return args[1] === 'marketplace' ? fail('Error: marketplace `mentat` is not configured or installed') : undefined
       return fail('Error: error uninstalling plugin: plugin "mentat" is not installed')

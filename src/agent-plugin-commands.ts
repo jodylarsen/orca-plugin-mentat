@@ -77,30 +77,55 @@ export function stepLine(command: string, step: CommandStep): string {
 }
 
 /**
- * A failed removal that only says there was nothing to remove, for one tool and one operation, in
- * the exact words that tool gives; any other failure of a removal is a failure. Tried by hand in a
- * throwaway configuration (`docs/agent-plugins.md`): Claude Code 2.1.358 answers in JSON with a
- * `failureCode`, Codex 0.180.0, Antigravity 1.6.7 and Qwen Code 0.35.0 with one sentence. Codex's
- * `plugin remove` exits 0 when there is nothing, and so does Hermes' `mcp remove` (its
- * `cmd_mcp_remove` in `hermes_cli/mcp_config.py` returns after printing; read, since Hermes cannot
- * be run here): neither has a failure that means "already gone". Narrow on purpose: a launcher that
- * fails with "node: not found", or a tool that says a dependency "is not installed", has removed nothing.
+ * A failed removal that only says there was nothing to remove, for one tool and one operation: the
+ * whole answer that tool gave, on both streams, and nothing beside it. Each was seen by hand in a
+ * throwaway configuration, in one version of each tool (`docs/agent-plugins.md` has them stream by
+ * stream): Claude Code 2.1.358 prints one JSON object with a `failureCode` and one line on its
+ * error stream, Codex 0.180.0, Antigravity 1.6.7 and Qwen Code 0.35.1 one line on the error stream
+ * and nothing else. Only blanks and line ends around a line are taken off; no prefix, suffix or
+ * further line is allowed, since none was seen. Another version that words it otherwise is
+ * therefore a failed removal: the step stops, the record is failed with the tool's words, and
+ * nothing counts as removed (fail closed). Codex's `plugin remove` exits 0 when there is nothing,
+ * and so does Hermes' `mcp remove` (its `cmd_mcp_remove` in `hermes_cli/mcp_config.py` returns
+ * after printing; read, since Hermes cannot be run here): neither has a failure that means
+ * "already gone".
  */
-export type AlreadyGone = { failureCode: string } | { says: string }
+export interface AlreadyGone {
+  /** The whole of what the tool prints on its error stream: this one line. */
+  stderr: string
+  /** Claude Code: its output is one JSON object that says it failed, with this `failureCode`. Without it the output is empty. */
+  failureCode?: string
+}
 const GONE = {
-  claudePlugin: { failureCode: 'not_installed' },
-  claudeMarketplace: { failureCode: 'not_configured' },
-  codexMarketplace: { says: `marketplace \`${MARKETPLACE}\` is not configured or installed` },
-  antigravity: { says: `plugin "${AGENT_PLUGIN_NAME}" is not installed` },
-  qwen: { says: 'Extension not found.' }
+  claudePlugin: { failureCode: 'not_installed', stderr: `✘ Failed to uninstall plugin "${PLUGIN_ID}": Plugin "${PLUGIN_ID}" not found in installed plugins` },
+  claudeMarketplace: { failureCode: 'not_configured', stderr: `✘ Failed to remove marketplace: Marketplace '${MARKETPLACE}' not found` },
+  codexMarketplace: { stderr: `Error: marketplace \`${MARKETPLACE}\` is not configured or installed` },
+  antigravity: { stderr: `Error: error uninstalling plugin: plugin "${AGENT_PLUGIN_NAME}" is not installed` },
+  qwen: { stderr: 'Extension not found. Use uninstall --slot to target another installed version.' }
 } as const satisfies Record<string, AlreadyGone>
 
-/** Whether a removal that failed gave the step's own "nothing to remove" answer. */
+/** The lines of a tool's output that hold anything, without the blanks and line ends around them. */
+const linesOf = (text: string): string[] => text.split('\n').map((line) => line.replace(/^[ \t\r]+/, '').replace(/[ \t\r]+$/, '')).filter(Boolean)
+
+/**
+ * Whether a removal that failed gave the step's own "nothing to remove" answer, and nothing else:
+ * the whole of both streams is compared, so that the sentence inside a larger failure, or beside
+ * another line, is a failure.
+ */
 function alreadyGone(step: CommandStep, res: RunResult): boolean {
   const gone = step.gone
   if (!step.removal || !gone) return false
-  if ('failureCode' in gone) return jsonAnswer(res.stdout)?.failureCode === gone.failureCode
-  return `${res.stdout}\n${res.stderr}`.split(/\r?\n/).some((line) => line.includes(gone.says))
+  const [said, ...more] = linesOf(res.stderr)
+  if (said !== gone.stderr || more.length) return false
+  const printed = linesOf(res.stdout)
+  if (gone.failureCode === undefined) return printed.length === 0
+  if (printed.length !== 1) return false
+  try {
+    const answer: unknown = JSON.parse(printed[0])
+    return Boolean(answer) && typeof answer === 'object' && (answer as Record<string, unknown>).outcome === 'failed' && (answer as Record<string, unknown>).failureCode === gone.failureCode
+  } catch {
+    return false
+  }
 }
 
 /**

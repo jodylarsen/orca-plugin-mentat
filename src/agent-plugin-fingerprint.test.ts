@@ -147,11 +147,18 @@ describe('what authorises a removing command of Qwen Code', () => {
     qwenFolderBar(HASH, seen, (version) => (asked.push(version), { hash: HASH }))
     qwenFolderBar('b'.repeat(64), seen, (version) => (asked.push(version), { hash: 'b'.repeat(64) }))
     assert.deepEqual(asked, [2, 1])
-    // Behind the mark of Mentat's own removal another folder may be its own unfinished install: not known.
-    const stopped = qwenFolderBar(HASH, seen, () => ({ hash: OTHER }), true)
-    assert.equal(stopped.unknown, true)
-    assert.match(stopped.problem, /cannot tell .*taking the extension out to put it in again/)
-    assert.deepEqual(qwenFolderBar(HASH, seen, () => ({ hash: HASH }), true), { problem: '', unknown: false })
+    // A run that was started and never settled: the folder on record runs without a look at the copy; another folder only when it is what an install of the copy leaves.
+    const asLanded = (why: string) => ({ landed: () => why })
+    assert.deepEqual(qwenFolderBar(HASH, seen, () => ({ hash: HASH }), { landed: () => assert.fail('compared') }), { problem: '', unknown: false })
+    assert.deepEqual(qwenFolderBar(HASH, seen, () => ({ hash: OTHER }), asLanded('')), { problem: '', unknown: false })
+    assert.deepEqual(qwenFolderBar(NO_FINGERPRINT, seen, never, asLanded('')), { problem: '', unknown: false })
+    for (const stored of [HASH, NO_FINGERPRINT]) {
+      const stopped = qwenFolderBar(stored, seen, () => ({ hash: OTHER }), asLanded('mine.md is not in what Mentat installs'))
+      assert.equal(stopped.unknown, true)
+      assert.match(stopped.problem, /cannot tell .*a run of Mentat's that put the extension there was not finished, and mine\.md is not in what Mentat installs/)
+    }
+    assert.equal(qwenFolderBar(HASH, seen, () => ({ problem: 'EACCES' }), asLanded('')).unknown, true)
+    assert.deepEqual(qwenFolderBar(NO_FINGERPRINT, { state: 'absent', path: seen.path }, never, { landed: () => assert.fail('compared') }), { problem: '', unknown: false })
     const unknown = qwenFolderBar(HASH, seen, () => ({ problem: 'x is a link or a special file' }))
     assert.equal(unknown.unknown, true)
     assert.match(unknown.problem, /cannot tell whether the installed extension is still what Mentat installed \(x is a link or a special file\)/)
@@ -211,14 +218,14 @@ describe('what authorises a removing command of Qwen Code', () => {
     const rows: Array<[string, Parameters<typeof qwenSettled>, ReturnType<typeof qwenSettled>]> = [
       ['no command, a stored one', [{ started: false, problem: 'refused', fresh: false }, HASH, never, never], { problem: 'refused', fingerprint: HASH }],
       ['no command, none stored', [{ started: false, problem: 'refused', fresh: false }, undefined, never, never], { problem: 'refused' }],
-      ['went well, verified', [{ started: true, problem: '', fresh: true }, HASH, () => verified, never], { problem: '', fingerprint: OTHER }],
-      ['went well, first install, verified', [{ started: true, problem: '', fresh: true }, undefined, () => verified, never], { problem: '', fingerprint: OTHER }],
+      ['went well, verified', [{ started: true, problem: '', fresh: true }, HASH, () => verified, never], { problem: '', fingerprint: OTHER, verified: true }],
+      ['went well, first install, verified', [{ started: true, problem: '', fresh: true }, undefined, () => verified, never], { problem: '', fingerprint: OTHER, verified: true }],
       ['went well, not verified', [{ started: true, problem: '', fresh: true }, HASH, () => not, () => false], { problem: not.problem, fingerprint: NO_FINGERPRINT }],
       ['went well, not verified, first install', [{ started: true, problem: '', fresh: true }, undefined, () => not, never], { problem: not.problem, fingerprint: NO_FINGERPRINT }],
-      ['went well, not verified, the old folder untouched', [{ started: true, problem: '', fresh: true }, HASH, () => not, () => true], { problem: not.problem, fingerprint: HASH }],
-      ['failed behind an empty place, verified', [{ started: true, problem: 'timed out', fresh: true }, HASH, () => verified, never], { problem: 'timed out', fingerprint: OTHER }],
+      ['went well, not verified, the old folder untouched', [{ started: true, problem: '', fresh: true }, HASH, () => not, () => true], { problem: not.problem, fingerprint: HASH, untouched: true }],
+      ['failed behind an empty place, verified', [{ started: true, problem: 'timed out', fresh: true }, HASH, () => verified, never], { problem: 'timed out', fingerprint: OTHER, verified: true }],
       ['failed behind an empty place, not verified', [{ started: true, problem: 'timed out', fresh: true }, HASH, () => not, () => false], { problem: 'timed out', fingerprint: NO_FINGERPRINT }],
-      ['failed over the old folder, untouched', [{ started: true, problem: 'EBUSY', fresh: false }, HASH, never, () => true], { problem: 'EBUSY', fingerprint: HASH }],
+      ['failed over the old folder, untouched', [{ started: true, problem: 'EBUSY', fresh: false }, HASH, never, () => true], { problem: 'EBUSY', fingerprint: HASH, untouched: true }],
       ['failed over the old folder, changed', [{ started: true, problem: 'EBUSY', fresh: false }, HASH, never, () => false], { problem: 'EBUSY', fingerprint: NO_FINGERPRINT }],
       ['failed over a folder from before fingerprints', [{ started: true, problem: 'EBUSY', fresh: false }, undefined, never, never], { problem: 'EBUSY', fingerprint: NO_FINGERPRINT }],
       ['failed, none stored before', [{ started: true, problem: 'EBUSY', fresh: false }, NO_FINGERPRINT, never, never], { problem: 'EBUSY', fingerprint: NO_FINGERPRINT }]
