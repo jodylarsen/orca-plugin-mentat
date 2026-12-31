@@ -73,7 +73,8 @@ jobs:
   bump:
     name: Bump version
     needs: plugin
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    # Off unless the repository variable VERSION_BUMP is 'on' (Settings > Secrets and variables > Actions > Variables).
+    if: ${{ vars.VERSION_BUMP == 'on' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
