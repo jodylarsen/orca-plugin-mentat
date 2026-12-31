@@ -1216,24 +1216,11 @@ How a dispatch runs:
    The launch args come from the existing launch selection (`launch.ts`). The brief contains
    the exact head, `failingCiReport` output or the reviewer answer files, the rules above,
    the forge identity rules for that forge and a `worker_done` instruction.
-3. The engine records the returned request ID and dispatch ID when Orca reports them. If the response is lost (crash
-   or timeout), the next pass **reads and never repeats**: it reads the Task and its latest dispatch (`dispatch-show --task`),
-   finding the Task by the step key in its spec, and calls `request-show` only when it holds an ID Orca reported.
-   Check these cases **in this order**; the first that matches decides:
-   1. The Task shows a dispatch **that no earlier attempt of the series recorded** (its dispatch id is not among the
-      `dispatchId`s of the record's `attempts` list; `dispatch-show --task` answers the latest dispatch, which may be an earlier attempt's),
-      or `request-show` says `completed` for the ID of this attempt: the engine adopts it.
-   2. The Task and its latest dispatch were read successfully and case 1 did not match, and `request-show` says
-      `absent` for an ID Orca reported (Orca says the request never existed): the engine may
-      start a new attempt, once, with the attempt counters of §8.1 applying, and only if the head still equals the
-      dispatch's head (if it moved, the record is re-evaluated from `ci_pending` instead).
-   3. Anything else (`pending`, a lost response with no reported ID, a failed read, a Task with no dispatch yet):
-      the original call may still take effect, so the engine **starts nothing** and keeps the reservation. After
-      the ambiguity window (`docs/orchestration.md` §5 step 4) it follows the hold and the owner's "release" of
-      `docs/orchestration.md` §5; only after the release may the next series start, on a new Task.
-
-   The "one retry" of the dispatch timeout (step 5 and §10) applies only to a dispatch that **started** (case 1)
-   and pushed no new head; an ambiguous start (case 3) is never retried automatically.
+3. The engine records the request ID and dispatch ID when Orca reports them. If the response is lost (crash or
+   timeout), the next pass **reads and never repeats**: how a dispatch is found again, adopted, held or released,
+   and when a new attempt or series may start, is defined once, in `docs/orchestration.md` §4 and §5 (step keys in
+   the task spec, the attempt and series counters, the hold and the owner's "release"). This document does not
+   repeat those rules; `request-show` and `--retry-request` serve only an ID that Orca itself reported.
 4. The engine does not wait on the agent. It watches the forge. A new `head` that is a
    descendant of the old one ends the dispatch and returns the record to `ci_pending`. A head
    that is **not** a descendant means a rewritten history: hold `history-rewritten` and
@@ -1369,7 +1356,7 @@ the ledger. Losing a record therefore loses only history.
                                              // "red-receipt" | "red-ci" | "n/a" | "skipped" | "missing"
   "resolutions": [ { "finding": "codex-3@<head12>", "kind": "filed", "ref": "owner/repo#45", "by": "supervisor", "at": "…" } ],
   "intent": null,                            // { action, head, requestKey, startedAt }: §6.4
-  "dispatch": null,                          // { kind, head, requestKey (Mentat's step key), requestId (Orca's, null until reported), dispatchId, startedAt, attempts: [{ attempt, requestId, dispatchId, startedAt }] }
+  "dispatch": null,                          // { kind, head, requestKey (Mentat's step key), requestId (Orca's, null until reported), dispatchId, startedAt, attempts }
   "gates": [ { "id": "PRL-NOCI-3f9a2c", "kind": "no-ci", "boundTo": "<head>", "raisedAt": "…" } ],
   "alarms": [ { "kind": "stall", "state": "ci_pending", "head": "<sha>", "raisedAt": "…" } ],
   "lastProgressAt": "…",
