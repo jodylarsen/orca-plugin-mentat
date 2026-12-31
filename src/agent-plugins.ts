@@ -18,8 +18,8 @@ import { MCP_FILES, mcpFileEntry, mcpServerEntry, prepareStableCopy, wantedTree,
 import { headlessAfterInstall, headlessAfterRemove, headlessIfForbidden, headlessSettled, keepHeadless, toldWrote, type AllowRuleIo, type HeadlessReview, type RuleLedger } from './agent-plugin-allow-rule'
 import { canonicalJson, type ToolRecord } from './agent-plugin-records'
 import { AGENT_PLUGIN_AGENTS, HEADLESS_BY_DEFAULT, NAMED_MENTAT_ONLY, RECORD_ONLY_WITH_TOOLS, agentDef, installSteps, refreshSteps, removeSteps, type AgentDef, type AgentPluginAgentId, type CommandStep, type McpArgs, type RunResult } from './agent-plugin-commands'
-import { headlessVerdict } from './agent-plugin-headless-order'
-import { expectedEntry, headlessWithoutRule, identityWritten, notMentatsProblem, qwenServerProblem, showsEntry, type OwnershipFacts } from './agent-plugin-ownership'
+import { headlessVerdict, type HeadlessVerdict } from './agent-plugin-headless-order'
+import { expectedEntry, headlessWithoutRule, identityWritten, knownForeign, notMentatsProblem, qwenServerProblem, showsEntry, type OwnershipFacts } from './agent-plugin-ownership'
 import { launcherBlocked, launcherRefusal, leftByWrites, runPlan, takeBack, writesServer, type PlanHost, type Shows } from './agent-plugin-run'
 import type { SkillLinkIo } from './agent-plugin-skill-link'
 import { MAX_DETAIL_CHARS, STATE_FILE_MODE, loadAgentPluginState, readAgentPluginState, scrubDetail, stableCopyDir, stateFile, type AgentPluginRecord, type AgentPluginState, type StoredAgentPluginState } from './agent-plugin-state'
@@ -377,6 +377,29 @@ function takenOut(setup: AgentPluginSetup, id: AgentPluginAgentId, bare: AgentPl
   return { ...bare, headless: { ...left, allowed: false, detail } }
 }
 
+/** The verdict of the ordered list (`headlessVerdict`) on what the tool's own record and the extension's manifest hold now: read here, at every call. */
+function verdictNow(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentPluginRecord): { verdict: HeadlessVerdict; seen: ToolRecord } {
+  // Asked whatever the record is (a failed one, one without the tools) and also at a start that runs no command.
+  const seen = ownedRecord(setup, id)
+  const facts = { ...ownershipFacts(setup), stored: record.identity }
+  // The install record says where the extension came from, not what runs as `mentat` in it now: its own manifest does.
+  const altered = id === 'qwen-code' ? qwenServerProblem(seen, generatedServer(setup)) : null
+  const verdict = headlessVerdict({ id, label: agentDef(id).label, seen, foreign: foreignProblem(setup, id, seen, record.identity), foreignKnown: knownForeign(id, seen, facts), altered, installed: record.status === 'installed', hasTools: record.hasTools, found: record.found })
+  return { verdict, seen }
+}
+
+/**
+ * Right after this run wrote the rule: what the rule is for is looked at once more, and when it is
+ * no longer exactly Mentat's own, or cannot be read, the rule goes out again at once. Mentat wrote
+ * it a moment ago for what it saw then and cannot stand behind it. Null when all is as it was.
+ */
+function afterAdd(setup: AgentPluginSetup, id: AgentPluginAgentId, bare: AgentPluginRecord, record: AgentPluginRecord): AgentPluginRecord | null {
+  const { verdict } = verdictNow(setup, id, record)
+  if (verdict.act === 'look') return null
+  if (verdict.act === 'take-out-quiet') return withoutHeadless(setup, id, bare)
+  return takenOut(setup, id, bare, verdict.act === 'take-out' ? verdict.why : `right after Mentat wrote its allow rule it could not make sure that what is named mentat in ${agentDef(id).label} is still its own, so it took the rule out again`)
+}
+
 /**
  * What a record says of headless reviews, and the allow rule with it, by the one ordered list of
  * `headlessVerdict` (`agent-plugin-headless-order.ts`): what is known to make the rule wrong takes
@@ -384,18 +407,14 @@ function takenOut(setup: AgentPluginSetup, id: AgentPluginAgentId, bare: AgentPl
  * is the record's `headless.detail` and never a failed install. Nothing for a tool the owner
  * removed, also while this run was under way, nothing once the worker is stopping, and nothing
  * while Mentat's own record cannot be read: it may say what the owner removed and what Mentat wrote.
+ * `again`: decided once more after the tool's record changed under the look; not a third time.
  */
-function withHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentPluginRecord): AgentPluginRecord {
+function withHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentPluginRecord, again = false): AgentPluginRecord {
   if (record.removedByOwner || halted(setup)) return record
   const stored = load(setup)
   const live = stored.state[id]
   if (stored.problem || live?.removedByOwner) return record
-  const label = agentDef(id).label
-  // Asked whatever the record is (a failed one, one without the tools) and also at a start that runs no command.
-  const seen = ownedRecord(setup, id)
-  // The install record says where the extension came from, not what runs as `mentat` in it now: its own manifest does.
-  const altered = id === 'qwen-code' ? qwenServerProblem(seen, generatedServer(setup)) : null
-  const verdict = headlessVerdict({ id, label, seen, foreign: foreignProblem(setup, id, seen, record.identity), altered, installed: record.status === 'installed', hasTools: record.hasTools, found: record.found })
+  const { verdict, seen } = verdictNow(setup, id, record)
   // What the record said before came along from an older one: it is said again below, or not at all.
   const { headless: _earlier, ...bare } = record
   if (verdict.act === 'take-out') return takenOut(setup, id, bare, verdict.why)
@@ -409,10 +428,21 @@ function withHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record: A
   }
   if (HEADLESS_BY_DEFAULT.includes(id)) {
     // No rule to write: what the tool's own record says of the server is all there is to tell.
-    const said = headlessWithoutRule(label, seen)
+    const said = headlessWithoutRule(agentDef(id).label, seen)
     return { ...record, headless: { ...said, detail: scrubDetail(said.detail, setup.io.home) } }
   }
-  return { ...record, ...toldWrote(headlessAfterInstall(setup.io, id, scrubDetail, live?.headless, ruleLedger(setup, id, record))) }
+  // The tool has no permission bound to what a server is, and no way to check and grant in one step: for a tool whose thing is known by name alone, the record is read again right before the rule is written, and once more right after.
+  const watched = NAMED_MENTAT_ONLY.includes(id)
+  const lastLook = watched ? (): string => (verdictNow(setup, id, record).verdict.act === 'look' ? '' : `what is named mentat in ${agentDef(id).label} changed while Mentat was looking at it`) : undefined
+  // The ledger hears `allowed` only from a look that wrote the rule.
+  let added = false
+  const base = ruleLedger(setup, id, record)
+  const ledger: RuleLedger = { note: (wrote, allowed) => ((added = added || allowed), base.note(wrote, allowed)) }
+  const out = toldWrote(headlessAfterInstall(setup.io, id, scrubDetail, live?.headless, ledger, lastLook))
+  // Changed before the write: nothing was written, and what is there now is judged from the top.
+  if (out.headless?.refused) return again ? { ...bare, ...out } : withHeadless(setup, id, record, true)
+  const undone = watched && added ? afterAdd(setup, id, bare, record) : null
+  return undone ?? { ...record, ...out }
 }
 
 /** A tool whose plugin is out, by the owner's Remove or in the tool itself: a rule Mentat wrote goes too. Nothing once the worker is stopping, or while Mentat's own record cannot be read. */

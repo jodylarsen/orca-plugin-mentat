@@ -24,6 +24,8 @@ export interface HeadlessFacts {
   seen: ToolRecord
   /** Why what is there is not Mentat's, or cannot be told to be (`notMentatsProblem`); '' when it is, or nothing is there. */
   foreign: string
+  /** What is there is known not to be Mentat's (`knownForeign`), as opposed to not told. */
+  foreignKnown: boolean
   /** Why the installed extension's own server is not Mentat's (`qwenServerProblem`); null when it is. */
   altered: { why: string; unreadable: boolean } | null
   /** Mentat's record says installed, with the review tools, and the tool is on PATH. */
@@ -49,15 +51,13 @@ const cannotTell = (facts: HeadlessFacts, why: string): HeadlessVerdict => ({
   said: { allowed: 'unknown', detail: `Mentat cannot tell whether headless ${facts.label} sessions may start a review: ${why}` }
 })
 
-/** The tool's record was read, or is known to hold something Mentat did not install (a folder with no install record). */
-const recordKnown = (seen: ToolRecord): boolean => seen.state !== 'unreadable' || seen.noRecord === true
 /** A server entry the reader cannot decode has no identity to compare: whose it is, is not known. */
 const undecoded = (facts: HeadlessFacts): boolean => HEADLESS_BY_DEFAULT.includes(facts.id) && facts.seen.state === 'present' && !facts.seen.entry?.plain
 const named = (facts: HeadlessFacts): boolean => NAMED_MENTAT_ONLY.includes(facts.id)
 
 /** The rows, certainties first. Each returns its verdict, or null when it does not apply. */
 export const HEADLESS_ORDER: ReadonlyArray<readonly [name: string, row: (facts: HeadlessFacts) => HeadlessVerdict | null]> = [
-  ['not Mentat\'s', (facts) => (facts.foreign && recordKnown(facts.seen) && !undecoded(facts) ? { act: 'take-out', why: facts.foreign } : null)],
+  ['not Mentat\'s', (facts) => (facts.foreign && facts.foreignKnown && !undecoded(facts) ? { act: 'take-out', why: facts.foreign } : null)],
   ['the extension\'s server differs', (facts) => (facts.altered && !facts.altered.unreadable ? { act: 'take-out', why: facts.altered.why } : null)],
   ['not in the tool', (facts) => (named(facts) && facts.seen.state === 'absent' ? { act: 'take-out-quiet' } : null)],
   ['installed without the review tools', (facts) => (named(facts) && facts.installed && !facts.hasTools ? { act: 'take-out-quiet' } : null)],

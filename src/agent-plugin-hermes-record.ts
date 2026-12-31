@@ -58,7 +58,19 @@ const FOREIGN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u0085\u2028\u2029
  * file, since JavaScript counts U+00A0, U+2003, U+3000, U+FEFF and more as white space, which
  * PyYAML keeps as characters of a key or a value.
  */
-const blankEnds = (raw: string): string => raw.replace(/^[ \t]+|[ \t]+$/g, '')
+const isBlank = (ch: string | undefined): boolean => ch === ' ' || ch === '\t'
+/**
+ * `raw` without the spaces and tabs at its two ends. One scan from each end and no regular
+ * expression: an unanchored `[ \t]+$` is tried again at every blank of a run inside the text, the
+ * square of its length. `step` is called for every blank passed over: a test counts the work with it.
+ */
+export function blankEnds(raw: string, step: () => void = () => undefined): string {
+  let start = 0
+  let end = raw.length
+  for (; start < end && isBlank(raw[start]); start += 1) step()
+  for (; end > start && isBlank(raw[end - 1]); end -= 1) step()
+  return raw.slice(start, end)
+}
 const B = '[ \\t]'
 
 const NAME = 'mentat'
@@ -96,7 +108,9 @@ function* linesOf(text: string, visit: () => void): Generator<Line, void, undefi
     const foreign = FOREIGN.test(raw)
     // A line that says nothing is passed over, but not what it holds that this reader cannot place.
     if (!foreign && (!trimmed || trimmed.startsWith('#'))) continue
-    const lead = raw.slice(0, raw.length - raw.replace(/^[ \t]+/, '').length)
+    let indent = 0
+    while (isBlank(raw[indent])) indent += 1
+    const lead = raw.slice(0, indent)
     yield { indent: lead.length, text: trimmed, tab: lead.includes('\t'), foreign }
   }
 }
@@ -148,8 +162,29 @@ function entryOf(inline: string, lines: readonly Line[]): HermesEntry | null {
   return args ? { ...entry, args } : entry
 }
 
-/** Another key at the left margin with nothing after its colon: what follows is its value, which may be a list at the margin. */
-const OPEN_KEY = /^(?:[^ \t"'#:-][^:]*|"[^"\\]*"|'[^']*')[ \t]*:(?:[ \t]+#.*)?$/
+/**
+ * Another key at the left margin with nothing after its colon but a comment: what follows is its
+ * value, which may be a list at the margin. Plain (to its first colon) or quoted without an
+ * escape. Read by position, with no regular expression: a key pattern that may give back what it
+ * took, before blanks and a colon, is tried again at every blank of a long run.
+ */
+function opensKey(text: string): boolean {
+  const first = text[0]
+  let colon: number
+  if (first === '"' || first === "'") {
+    const close = text.indexOf(first, 1)
+    if (close < 0 || (first === '"' && text.slice(1, close).includes('\\'))) return false
+    colon = close + 1
+    while (isBlank(text[colon])) colon += 1
+  } else {
+    if (first === undefined || ' \t#:-'.includes(first)) return false
+    colon = text.indexOf(':')
+  }
+  if (colon < 0 || text[colon] !== ':') return false
+  let rest = colon + 1
+  while (isBlank(text[rest])) rest += 1
+  return rest === text.length || (rest > colon + 1 && text[rest] === '#')
+}
 /** An item of such a list: `- value`, or a bare `-`. Never the document mark `---`. */
 const MARGIN_ITEM = /^-(?:[ \t]|$)/
 
@@ -161,7 +196,7 @@ function marginLine(text: string): 'block' | 'none' | 'open' | 'other' | 'unknow
     return value === '' ? 'block' : ['{}', 'null', '~'].includes(value) ? 'none' : 'unknown'
   }
   if (text.startsWith('{') || text === '...' || ODD.test(text) || ESCAPED_KEY.test(text) || /^["']?mcp_servers\b/.test(text)) return 'unknown'
-  return OPEN_KEY.test(text) ? 'open' : 'other'
+  return opensKey(text) ? 'open' : 'other'
 }
 
 /** One pass from the first line on, which ends at the second server of the name. `visit` is called once for every line taken from the text: a test counts the work with it. */

@@ -8,7 +8,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { scanToml } from './agent-plugin-allow-rule-toml'
-import { MAX_ENTRY_ARGS, hermesRecord } from './agent-plugin-hermes-record'
+import { MAX_ENTRY_ARGS, blankEnds, hermesRecord } from './agent-plugin-hermes-record'
 import { MAX_RECORD_BYTES, claudeRecordState, codexRecordState, hermesRecordState, qwenRecordState, readToolRecord, toolRecordPath } from './agent-plugin-records'
 
 const tempDirs: string[] = []
@@ -533,5 +533,47 @@ describe('agent tool records, review of the whole diff, round 5', () => {
       assert.equal(codexRecordState(`[plugins."mentat@mentat"]\nenabled${sp}= false\n`), 'unreadable', JSON.stringify(sp))
     }
     assert.equal(codexRecordState('\t[ plugins . "mentat@mentat" ]\t# mine\n enabled\t=  false\n'), 'disabled')
+  })
+})
+
+describe('agent tool records, review of the whole diff, round 7', () => {
+  it('blankEnds looks only at the blanks at the two ends, however long a run of blanks is inside', () => {
+    const count = (raw: string): [string, number] => {
+      let steps = 0
+      return [blankEnds(raw, () => { steps += 1 }), steps]
+    }
+    assert.deepEqual(count('  a   b \t'), ['a   b', 4])
+    assert.deepEqual(count(`a${' '.repeat(200_000)}b`), [`a${' '.repeat(200_000)}b`, 0])
+    assert.deepEqual(count(`a${' \t'.repeat(1000)}`), ['a', 2000])
+    assert.deepEqual(count(' \t '), ['', 3])
+    assert.deepEqual(count(''), ['', 0])
+    assert.deepEqual(count('\u00A0a\u00A0'), ['\u00A0a\u00A0', 0])
+  })
+
+  it('Hermes: a key with a long run of blanks before its colon, or inside its value, is read as before', () => {
+    const run = ' '.repeat(100_000)
+    assert.equal(hermesRecordState(`toolsets${run}: web\n- x\n`), 'unreadable', 'a key with a value, then a list at the margin')
+    assert.equal(hermesRecordState(`toolsets${run}:\n- web\nmodel: a${run}b\n`), 'absent')
+    assert.equal(hermesRecordState(`"toolsets"${run}:${run}# mine\n- web\n`), 'absent')
+    assert.equal(hermesRecordState(`a${run}b${run}c: d\nmcp_servers${run}:\n  mentat${run}:\n    command: node${run}\n`), 'present')
+  })
+
+  it('Qwen Code: the origin, the server and the switch are told each by itself', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-records-'))
+    try {
+      const dir = path.join(home, 'extensions', 'mentat')
+      fs.mkdirSync(dir, { recursive: true })
+      const place = { env: { QWEN_HOME: home }, home }
+      fs.writeFileSync(path.join(dir, '.qwen-extension-install.json'), '{"source":"https://github.com/someone/mentat","type":"git"}')
+      fs.writeFileSync(path.join(dir, 'qwen-extension.json'), '{"name":"mentat","mcpServers":{"mentat":{"command":"python3"}}}')
+      fs.writeFileSync(path.join(home, 'extensions', 'extension-enablement.json'), 'not json')
+      const foreign = readToolRecord('qwen-code', place)
+      assert.deepEqual([foreign.state, foreign.source, foreign.kind, foreign.server], ['unreadable', 'https://github.com/someone/mentat', 'git', '{"command":"python3"}'])
+      fs.writeFileSync(path.join(dir, '.qwen-extension-install.json'), 'not json')
+      const noOrigin = readToolRecord('qwen-code', place)
+      assert.deepEqual([noOrigin.state, noOrigin.source, noOrigin.server], ['unreadable', undefined, '{"command":"python3"}'])
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true })
+    }
   })
 })

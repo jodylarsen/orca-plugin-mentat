@@ -21,7 +21,7 @@
 import { readRegularFile } from './agent-plugin-bounded-read'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import { hermesRecord, type HermesEntry } from './agent-plugin-hermes-record'
+import { blankEnds, hermesRecord, type HermesEntry } from './agent-plugin-hermes-record'
 
 export type { HermesEntry } from './agent-plugin-hermes-record'
 
@@ -67,7 +67,6 @@ export function claudeRecordState(text: string): 'present' | 'absent' {
 
 /** TOML's white space is the space and the tab, and nothing else: no `trim()` and no `\s` in this reader, which in JavaScript also take U+00A0 and other Unicode spaces. */
 const T = '[ \\t]'
-const blankEnds = (raw: string): string => raw.replace(/^[ \t]+|[ \t]+$/g, '')
 /** A Unicode space that is none in TOML: a line of the plugin's table with one is not followed. */
 const ODD_SPACE = /[^\S \t]/
 /** A TOML key as Codex writes it, or quoted either way. */
@@ -234,14 +233,20 @@ function qwenServer(folder: string): Pick<ToolRecord, 'server' | 'serverProblem'
 
 function stateOf(id: Exclude<ToolRecordAgent, 'antigravity'>, file: string, text: string): ToolRecord {
   if (id === 'qwen-code') {
-    const enablement = path.join(path.dirname(path.dirname(file)), 'extension-enablement.json')
-    let switches: string | null
+    // Three facts, each told by itself: where the extension came from, what runs as `mentat` in it, and whether it is switched off. One that cannot be read does not take the others along.
+    const server = qwenServer(path.dirname(file))
+    let origin: { source: string; kind: string }
     try {
-      switches = boundedText(enablement)
+      origin = qwenRecordOrigin(text)
     } catch (err: unknown) {
-      return { state: 'unreadable', path: file, reason: `${enablement}: ${reasonOf(err)}` }
+      return { state: 'unreadable', path: file, reason: reasonOf(err), ...server }
     }
-    return { state: qwenRecordState(text, switches), path: file, ...qwenRecordOrigin(text), ...qwenServer(path.dirname(file)) }
+    const enablement = path.join(path.dirname(path.dirname(file)), 'extension-enablement.json')
+    try {
+      return { state: qwenRecordState(text, boundedText(enablement)), path: file, ...origin, ...server }
+    } catch (err: unknown) {
+      return { state: 'unreadable', path: file, reason: `${enablement}: ${reasonOf(err)}`, ...origin, ...server }
+    }
   }
   if (id === 'hermes') {
     const read = hermesRecord(text)

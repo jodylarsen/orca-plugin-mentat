@@ -154,11 +154,13 @@ export interface HeadlessReview {
   told?: true
   /** In memory only, never stored: the settings file in which the rule Mentat wrote was seen and could not be taken out, so that it still allows the tool. */
   active?: string
+  /** In memory only, never stored: `lastLook` refused the write, with this reason; nothing was changed. */
+  refused?: string
 }
 
 /**
  * Where what Mentat wrote is stored at once, outside the answer: before a settings file is changed
- * (the last entry `pending`, `allowed` false), after it (`allowed` true), and when a rule is out.
+ * (the last entry `pending`, `allowed` false), after it (`allowed` true: said only by a look that wrote the rule), and when a rule is out.
  * `note` throws when it cannot be stored; then nothing is written.
  */
 export interface RuleLedger {
@@ -312,9 +314,11 @@ export function removeIfForbidden(id: AllowRuleAgent, io: AllowRuleIo, prev?: He
  * taken out. A record that is switched off or cannot be read changes nothing, and nothing is called
  * allowed without the plugin seen. `prev` is what the installer recorded last; what it says Mentat
  * wrote in a file that was not read now is carried on. `ledger` is told before the file changes.
- * Run again it writes nothing. Never throws.
+ * Run again it writes nothing. Never throws. `lastLook` is asked right before a rule is written,
+ * after everything else was decided: '' to go on, or why what the rule is for is not there any
+ * more (the caller reads the tool's record again); then nothing is written (`refused`).
  */
-export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: ToolRecord, prev?: HeadlessReview, ledger?: RuleLedger): HeadlessReview {
+export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: ToolRecord, prev?: HeadlessReview, ledger?: RuleLedger, lastLook?: () => string): HeadlessReview {
   const all = prev?.wrote ?? []
   try {
     if (plugin.state === 'absent') return removeAllowRule(id, io, prev, ledger, false)
@@ -361,6 +365,8 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: Too
     if (kept.length >= MAX_OWNED_RULES) return cannot(id, `Mentat has rules on record in ${kept.length} other settings files and keeps track of no more`, kept)
     const unsafe = editProblem(id, opened, next, 'present')
     if (unsafe) return cannot(id, unsafe, kept)
+    const changed = lastLook?.() ?? ''
+    if (changed) return { ...cannot(id, changed, kept, false), refused: changed }
     const entry: OwnedRule = { file: opened.file, ...(made.length ? { made } : {}) }
     const intent = [...kept, { ...entry, pending: true as const }]
     try {
@@ -528,9 +534,9 @@ function pluginOf(io: AllowRuleHost, id: AllowRuleAgent): ToolRecord {
  * `scrub` is the installer's `scrubDetail`, `prev` what its record holds, `ledger` where it stores
  * what Mentat is about to write.
  */
-export function headlessAfterInstall(io: AllowRuleHost, id: string, scrub: Scrub, prev?: HeadlessReview, ledger?: RuleLedger): { headless?: HeadlessReview } {
+export function headlessAfterInstall(io: AllowRuleHost, id: string, scrub: Scrub, prev?: HeadlessReview, ledger?: RuleLedger, lastLook?: () => string): { headless?: HeadlessReview } {
   if (!io.allowRule || !isAllowRuleAgent(id)) return {}
-  return recorded(io, ensureAllowRule(id, io.allowRule, pluginOf(io, id), prev, ledger), scrub)
+  return recorded(io, ensureAllowRule(id, io.allowRule, pluginOf(io, id), prev, ledger, lastLook), scrub)
 }
 
 /** For a tool whose rule is otherwise left as it is: what `removeIfForbidden` took out and says, or null when the settings forbid nothing. */
@@ -594,7 +600,7 @@ export function keepHeadless<R extends { headless?: HeadlessReview }, S extends 
   const kept: Partial<Record<string, R>> = { ...next }
   for (const [id, record] of Object.entries(next)) {
     if (!record) continue
-    const { told, active: _active, wrote: said, ...rest } = record.headless ?? ({} as Partial<HeadlessReview>)
+    const { told, active: _active, refused: _refused, wrote: said, ...rest } = record.headless ?? ({} as Partial<HeadlessReview>)
     // The allow-rule code's word (`toldWrote`) is what Mentat has written now. Anything else, a list that came along with an older record included, says nothing: what is stored stands.
     const wrote = told ? said : before[id]?.headless?.wrote
     // Rebuilt only to carry the list: the rule was not looked at for this record, so nothing is said of what it allows.

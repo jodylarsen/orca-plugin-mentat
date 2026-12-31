@@ -1631,3 +1631,130 @@ describe('review of the whole diff, round 6', () => {
     })
   }
 })
+
+describe('review of the whole diff, round 7', () => {
+  const settings = (w: World): string => path.join(path.dirname(path.dirname(path.dirname(w.qwenRecord))), 'settings.json')
+  const json = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`
+  const allowOf = (w: World): unknown => JSON.parse(fs.readFileSync(settings(w), 'utf8')).permissions?.allow ?? []
+  const headless = (w: World) => stored(w)['qwen-code']?.headless
+  const RULE = 'mcp__mentat__review_work'
+  const manifest = (w: World): string => path.join(path.dirname(w.qwenRecord), 'qwen-extension.json')
+  const enablement = (w: World): string => path.join(path.dirname(path.dirname(w.qwenRecord)), 'extension-enablement.json')
+  const replaceServer = (w: World): void => fs.writeFileSync(manifest(w), fs.readFileSync(manifest(w), 'utf8').replace('"command": "node"', '"command": "python3"'))
+  /** A world in which something happens to the extension at one moment of the rule's edit: right after the settings were read, or right after they were replaced. */
+  const during = (when: 'read' | 'replace', act: (w: World) => void): World => {
+    const w = world({ found: ['qwen'] })
+    fs.writeFileSync(settings(w), json({ $version: 3 }))
+    const files = w.setup.io.allowRule!.files
+    let done = false
+    const once = (): void => {
+      if (done) return
+      done = true
+      act(w)
+    }
+    w.setup.io.allowRule = {
+      ...w.setup.io.allowRule!,
+      files: {
+        ...files,
+        read: (file) => {
+          const data = files.read(file)
+          if (when === 'read' && file === settings(w)) once()
+          return data
+        },
+        replace: (file, data, how) => {
+          files.replace(file, data, how)
+          if (when === 'replace') once()
+        }
+      }
+    }
+    return w
+  }
+
+  it('Qwen Code: a server replaced in the extension between Mentat\'s look at it and the write of the rule gets no rule', async () => {
+    const w = during('read', replaceServer)
+    await start(w)
+    assert.deepEqual([allowOf(w), headless(w)?.allowed, headless(w)?.wrote], [[], false, undefined])
+    assert.match(headless(w).detail, /is not the one Mentat installed/)
+  })
+
+  it('Qwen Code: a server replaced right after the rule was written loses the rule again, and the row says why', async () => {
+    const w = during('replace', replaceServer)
+    await start(w)
+    assert.deepEqual([allowOf(w), headless(w)?.allowed, headless(w)?.wrote], [[], false, undefined])
+    assert.match(headless(w).detail, /is not the one Mentat installed/)
+    // And it stays out.
+    await start(w)
+    assert.deepEqual([allowOf(w), headless(w)?.wrote], [[], undefined])
+  })
+
+  for (const [what, act] of Object.entries<(w: World) => void>({
+    'a manifest that cannot be read': (w) => fs.writeFileSync(manifest(w), 'not json'),
+    'an install record that cannot be read': (w) => fs.writeFileSync(w.qwenRecord, 'not json'),
+    'another extension under the name': (w) => foreignExtension(w),
+    'no extension': (w) => fs.rmSync(path.dirname(w.qwenRecord), { recursive: true })
+  })) {
+    it(`Qwen Code: ${what} right after the rule was written takes the rule Mentat just added out again`, async () => {
+      const w = during('replace', act)
+      await start(w)
+      assert.deepEqual([allowOf(w), headless(w)?.wrote], [[], undefined])
+      assert.notEqual(headless(w)?.allowed, true)
+    })
+  }
+
+  it('Qwen Code: a rule that was there before the run stays through a manifest that cannot be read, by the table', async () => {
+    const w = world({ found: ['qwen'] })
+    fs.writeFileSync(settings(w), json({ $version: 3 }))
+    await start(w)
+    fs.writeFileSync(manifest(w), 'not json')
+    await start(w)
+    assert.deepEqual([allowOf(w), headless(w)?.allowed, headless(w)?.wrote?.length], [[RULE], 'unknown', 1])
+  })
+
+  const withRule = async (): Promise<World> => {
+    const w = world({ found: ['qwen'] })
+    fs.writeFileSync(settings(w), json({ $version: 3 }))
+    await start(w)
+    assert.deepEqual(allowOf(w), [RULE])
+    w.calls.length = 0
+    return w
+  }
+
+  it('Qwen Code: a foreign origin is not Mentat\'s whatever the enablement file is: the rule goes, and no command runs', async () => {
+    for (const switches of ['not json', '[]', '{"mentat":{"overrides":["!/home/u/*"]}}']) {
+      const w = await withRule()
+      foreignExtension(w)
+      fs.writeFileSync(enablement(w), switches)
+      await start(w)
+      assert.deepEqual([w.calls, allowOf(w), headless(w)?.allowed, headless(w)?.wrote], [[], [], false, undefined], switches)
+      assert.match(headless(w).detail, /is not Mentat's/, switches)
+      await installAgentPlugin(w.setup, 'qwen-code')
+      await removeAgentPlugin(w.setup, 'qwen-code')
+      assert.deepEqual([w.calls, fs.existsSync(w.qwenRecord)], [[], true], switches)
+    }
+  })
+
+  it('Qwen Code: another server in the manifest is known whatever the install record or the enablement file is: the rule goes', async () => {
+    for (const hide of [(w: World) => fs.writeFileSync(w.qwenRecord, 'not json'), (w: World) => fs.writeFileSync(enablement(w), 'not json')]) {
+      const w = await withRule()
+      replaceServer(w)
+      hide(w)
+      await start(w)
+      assert.deepEqual([w.calls, allowOf(w), headless(w)?.allowed, headless(w)?.wrote], [[], [], false, undefined])
+      assert.match(headless(w).detail, /is not the one Mentat installed/)
+    }
+  })
+
+  it('Qwen Code: with nothing known to be wrong, an origin or an enablement file that cannot be read keeps the rule, switched off or not', async () => {
+    const hides: Array<(w: World) => void> = [
+      (w) => fs.writeFileSync(enablement(w), 'not json'),
+      (w) => { fs.writeFileSync(w.qwenRecord, 'not json'); fs.writeFileSync(enablement(w), '{"mentat":{"overrides":["!/home/u/*"]}}') },
+      (w) => { fs.writeFileSync(w.qwenRecord, 'not json'); fs.writeFileSync(manifest(w), 'not json') }
+    ]
+    for (const hide of hides) {
+      const w = await withRule()
+      hide(w)
+      await start(w)
+      assert.deepEqual([w.calls, allowOf(w), headless(w)?.allowed, headless(w)?.wrote?.length], [[], [RULE], 'unknown', 1])
+    }
+  })
+})
