@@ -719,16 +719,22 @@ unknown leave things as they are**, and the row then says `unknown`.
 |---|---|---|---|---|
 | 0 | The owner removed the plugin (Remove, or found removed in the tool) | certain | taken out by Remove; tried again at every start while it is still on record | removed |
 | 0 | Mentat's own record cannot be read, or the worker is stopping | (nothing is done) | untouched: what Mentat wrote is not known | as before |
-| 1 | What is named `mentat` in the tool is not Mentat's (another source or kind; a folder with no install record) | certain | taken out | cannot start a review with Mentat's tools, and why |
-| 2 | The installed extension's own server is not the one Mentat installed (Qwen Code) | certain | taken out | the same |
+| 1 | What is named `mentat` in the tool is not Mentat's (another source or kind in a readable install record, whatever the enablement file is, readable or not; a folder with no install record) | certain | taken out | cannot start a review with Mentat's tools, and why |
+| 2 | The installed extension's own server is not the one Mentat installed (Qwen Code); also a server that is there and is another behind an install record or an enablement file that cannot be read | certain | taken out | the same |
 | 3 | The plugin is not in the tool's record (Qwen Code, Hermes) | certain | taken out | nothing of headless reviews |
 | 4 | The plugin is installed without the review tools (Qwen Code, Hermes) | certain | taken out | nothing |
 | S | The settings file defines a server `mentat` itself (Qwen Code) | certain | taken out, in rows 5 to 9 alike | cannot start a review with Mentat's tools, and why |
 | 5 | Hermes' entry is in a form the reader does not decode | unknown | (Hermes has none) | cannot tell |
-| 6 | The tool's own record cannot be read | unknown | left | cannot tell, and why |
+| 6 | The tool's own record cannot be read: for Qwen Code the install record (the origin), with or without an enablement file that says switched off, or the enablement file behind an origin that is Mentat's | unknown | left | cannot tell, and why |
 | 7 | The installed extension's manifest cannot be read (Qwen Code) | unknown | left | cannot tell, and why |
 | 8 | Not installed with the tools by Mentat's record (a failed install: a tree that cannot be read, a copy that cannot be made, a refused run), or the tool is off PATH | not looked at | left, none written | cannot tell: Mentat wrote a rule and did not look at it this time (nothing, when it wrote none) |
 | 9 | None of the above | all as installed | looked at; written when missing; with `mcpServers` not understood (S, unknown): left, cannot tell | may start, or why not |
+
+Qwen Code's record is three facts, each told by itself (`stateOf` in
+`src/agent-plugin-records.ts`): the origin (the install record), what runs as `mentat` (the
+manifest) and the switch (the enablement file). One that cannot be read makes the record
+`unreadable` and does not take the others along: a readable origin that is another's is row 1,
+a readable server that is another's is row 2.
 
 Row S is read with the settings file and so cannot stand in the list with the others: it is
 judged inside the allow-rule code on the text the rule is edited in, and applied in every row
@@ -1173,6 +1179,24 @@ that names a file never made the look-up fail; the test for it is kept.
 
 ## Limits
 
+- **Qwen Code's rule and what it is for are two files, checked and written in two steps.** Qwen
+  Code has no permission bound to what a server is, and no way to check and grant in one step,
+  so this is narrowed, not closed, like Hermes' two commands. The tool's record and the
+  extension's manifest are read when the decision is made, again right before the rule is
+  written (after the settings were read and everything else was decided; with a change found
+  there nothing is written and what is there is judged again from the top of the table), and
+  once more right after a rule was written in this run: if what is there is then no longer
+  exactly Mentat's own extension with its own server, or cannot be read, the rule goes out
+  again at once and the row says why. A rule that was there before the run follows the table
+  as it is. **The window that stays:** a change to the extension after that last read, and one
+  between the read before the write and the write itself (a record of the intent is stored in
+  between). Every start with automatic installation on, and every Install, checks again and
+  takes the rule out when the server is not Mentat's.
+- **Hermes' server entry is written by two commands**, and Hermes has no lock: the entry is read
+  back before the second command and after the last (see "Hermes" above). The window that
+  stays: what another session saves between the ownership test and the first command, and
+  between a read-back and the command after it.
+
 - A record of an agent tool and a settings file are read through one descriptor
   (`readRegularFile` in `src/agent-plugin-bounded-read.ts`): one open that does not wait
   (`O_NONBLOCK`), `fstat` on what was opened (a regular file, at most 4 MiB), and a read of at
@@ -1212,6 +1236,18 @@ that names a file never made the look-up fail; the test for it is kept.
   between the two is not noticed. The removal itself removes a link only, never a folder.
 
 ## Code
+
+Patterns in the readers: the readers by line (`src/agent-plugin-hermes-record.ts`,
+`codexRecordState`) use no pattern in which an unanchored, repeated class is followed by
+something that can fail and is then tried again at every position of a long run. `blankEnds`
+(both readers) scans once from each end, `opensKey` reads a key by position, and the
+indentation is counted by a loop. Looked at and left, since each is anchored at the start of
+the line with classes that cannot give back to each other, or does a fixed amount of work at
+each position: the key patterns (`SERVERS`, `SERVER`, `SERVER_LIKE`, `ENTRY_KEY`), the scalar
+patterns, the comment cut `(^|[ \t])#.*$`, the list item, `ODD`, `ESCAPED_KEY`, Codex's table and
+key patterns, its header comment cut `\][ \t]*#.*$` and `OFF_INLINE` (their runs of blanks do not
+overlap), and the launcher's `\.(cmd|bat)$` and its character class. The skill-link code has no
+pattern.
 
 - `src/agent-plugin-copy.ts`: the copy, the hash, the MCP entry.
 - `src/agent-plugin-commands.ts`: the fixed list of agent tools, the command plan of each, what a
