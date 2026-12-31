@@ -1,7 +1,7 @@
 /** Shell entry of the version bump: `node src/version-bump-cli.ts --part minor [--steps <n>] [--root <dir>]` prints the new version. */
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { applyBump, BumpError, isBumpPart } from './version-bump.ts'
+import { applyBump, BUMP_PART, BumpError, isBumpPart } from './version-bump.ts'
 
 function argument(name: string, fallback: string): string {
   const index = process.argv.indexOf(name)
@@ -14,7 +14,7 @@ function argument(name: string, fallback: string): string {
   return value
 }
 
-const part = argument('--part', 'minor')
+const part = argument('--part', BUMP_PART)
 if (!isBumpPart(part)) {
   console.error(`--part must be major, minor or patch, not ${JSON.stringify(part)}`)
   process.exit(2)

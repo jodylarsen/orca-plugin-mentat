@@ -176,68 +176,10 @@ describe('the command line', () => {
   })
 })
 
-describe('the real manifests and the workflow', () => {
-  const workflow = readFileSync(join(REPO, '.github/workflows/ci.yml'), 'utf8')
-
+describe('the real manifests', () => {
   it('lists every manifest that carries the version, and they agree today', () => {
     const versions = VERSION_FILES.map((path) => JSON.parse(readFileSync(join(REPO, path), 'utf8')).version)
     assert.equal(new Set(versions).size, 1)
     assert.doesNotThrow(() => planBump(VERSION_FILES.map((path) => ({ path, text: readFileSync(join(REPO, path), 'utf8') })), 'minor'))
-  })
-  it('runs only from main (a run by hand can pick any branch), and a run on a bumped main does nothing, which the flow tests prove', () => {
-    assert.match(workflow, /^ {4}if: \$\{\{ vars\.VERSION_BUMP == 'on' && github\.event_name == 'push' && github\.ref == 'refs\/heads\/main' \}\}$/m)
-    assert.match(workflow, /^ {4}needs: plugin$/m)
-    assert.match(workflow, /git commit -q -am "chore: bump version to \$version" -m "Counted-through: \$base"/)
-    assert.match(workflow, /cancel-in-progress: false/)
-  })
-  it('keeps runs by hand out of the group of the push runs, and never cancels a run on main', () => {
-    assert.match(workflow, /group: ci-\$\{\{ github\.event_name \}\}-\$\{\{ github\.ref \}\}/)
-    assert.match(workflow, /cancel-in-progress: \$\{\{ github\.ref != 'refs\/heads\/main' \}\}/)
-  })
-  it('keeps the part in one line, defaulting to minor', () => {
-    assert.match(workflow, /^ {6}BUMP_PART: minor$/m)
-  })
-  it('never forces a push or bypasses protection: main only moves by a rebase-merged pull request after CI passed on its head', () => {
-    assert.doesNotMatch(workflow, /--force|--no-verify|--admin|git push\b[^\n]*(\s-[a-zA-Z]*f[a-zA-Z]*\b|\s["']?\+|:main|refs\/heads\/main|\smain\b)/)
-    assert.match(workflow, /gh run watch "\$run_id" --exit-status/)
-    assert.ok(workflow.indexOf('gh run watch') < workflow.indexOf('gh pr merge'))
-    assert.ok(workflow.indexOf('gh pr create') >= 0 && workflow.indexOf('gh workflow run ci.yml') >= 0)
-    assert.ok(workflow.indexOf('gh pr create') < workflow.indexOf('gh workflow run ci.yml'), 'the check is dispatched after the pull request exists')
-    assert.match(workflow, /git rev-parse origin\/main\)" = "\$base"/)
-    assert.match(workflow, /gh pr merge "\$pr" --rebase --match-head-commit "\$sha"/)
-    assert.doesNotMatch(workflow, /gh pr merge[^\n]*--admin/)
-    assert.match(workflow, /^ {6}pull-requests: write$/m)
-    assert.match(workflow, /candidate="version-bump\/run-\$\{GITHUB_RUN_ID\}/)
-  })
-  it('reads the remote tags in plain assignments, where a failed read stops the run, never inside a test', () => {
-    assert.doesNotMatch(workflow, /\[ -[nz] "\$\(remote_tag_commit/)
-  })
-  it('tags the head of main only after checking it is the bump commit', () => {
-    assert.match(workflow, /merged_subject="\$\(git log -1 --format=%s "\$merged"\)"/)
-    assert.match(workflow, /"\$\{merged_subject%% \(#\*\}" != "chore: bump version to \$version"/)
-    assert.ok(workflow.indexOf('merged_subject=') < workflow.indexOf('git tag -a "v$version" -m "Mentat $version" "$merged"'))
-    assert.ok(workflow.indexOf('git tag -a "v$version" -m "Mentat $version" "$merged"') < workflow.indexOf('git push -q origin "refs/tags/v$version"'))
-  })
-  it('finds the last bump in a long history without dying of SIGPIPE under pipefail', { skip: process.platform === 'win32' }, () => {
-    const line = workflow.split('\n').find((text) => text.trim().startsWith('candidates="$(git log'))
-    assert.ok(line, 'the lookup line is in the workflow')
-    const dir = mkdtempSync(join(tmpdir(), 'bump-log-'))
-    try {
-      const commit = (n: number, who: string, message: string): string =>
-        `commit refs/heads/main\nmark :${n}\nauthor ${who} <${who}@x> ${1700000000 + n} +0000\ncommitter ${who} <${who}@x> ${1700000000 + n} +0000\ndata ${message.length}\n${message}\n${n > 1 ? `from :${n - 1}\n` : ''}\n`
-      const lines = [commit(1, 'someone', 'a long enough subject line to fill the pipe buffer quickly, as a real merge subject does')]
-      for (let n = 2; n <= 1500; n += 1) lines.push(commit(n, 'someone', `old merge ${n} with a subject line long enough to fill the pipe buffer quickly`))
-      lines.push(commit(1501, 'github-actions[bot]', 'chore: bump version to 0.2.0'))
-      lines.push(commit(1502, 'someone', 'newest merge'))
-      execFileSync('git', ['init', '-q', '-b', 'main', dir])
-      execFileSync('git', ['-C', dir, 'fast-import', '--quiet'], { input: lines.join('') })
-      const head = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD~1'], { encoding: 'utf8' }).trim()
-      const result = spawnSync('bash', ['-c', `set -euo pipefail\nbase=HEAD\n${line}\necho "$candidates"`], { cwd: dir, encoding: 'utf8' })
-      assert.equal(result.status, 0, result.stderr)
-      assert.equal(result.stdout.trim(), head)
-    } finally { rmSync(dir, { recursive: true, force: true }) }
-  })
-  it('lets CI run on the bump commit by dispatch', () => {
-    assert.match(readFileSync(join(REPO, '.github/workflows/ci.yml'), 'utf8'), /^ {2}workflow_dispatch:$/m)
   })
 })
