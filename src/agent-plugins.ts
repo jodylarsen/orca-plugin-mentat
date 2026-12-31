@@ -122,17 +122,29 @@ export interface AgentPluginOutcome {
   ran: string[]
 }
 
+/**
+ * What is known of the plugin in a tool, which no start and no press replaces by a blank record:
+ * every record but one that only says the tool was not found or installation is off. A record with
+ * the intent of a run (`inFlight`) or a fingerprint, also `none`, is known whatever its status says,
+ * and is a failed one then: a folder may be there that only that record tells from the owner's.
+ */
+function knownRecord(prev: AgentPluginRecord | undefined): AgentPluginRecord | null {
+  if (!prev) return null
+  if (prev.status !== 'not-found' && prev.status !== 'off') return prev
+  return prev.inFlight || prev.fingerprint !== undefined ? { ...prev, status: 'failed' } : null
+}
+
 type Decision = { record: AgentPluginRecord; steps?: CommandStep[]; executable?: string; refresh?: boolean }
 
 /** What start-up does about one agent tool, before any command runs. */
 function decideAtStart(prev: AgentPluginRecord | undefined, executable: string | null, tree: CurrentTree, autoInstall: boolean, stableDir: string, at: string, id: AgentPluginAgentId, mcp: McpArgs = null): Decision {
   const none = { treeHash: '', pluginVersion: '', hasTools: false, detail: '' }
   /** What is known of the plugin in this tool, which a tool gone from PATH for a while does not lose. */
-  const known = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
+  const known = knownRecord(prev)
   // The owner removed it, also while the tool was not on PATH: it stays out, whatever the setting says.
   if (prev?.removedByOwner) {
     if (!executable) return { record: { ...prev, found: false, executable: '' } }
-    return { record: { ...prev, found: true, executable, status: known ? prev.status : 'removed' } }
+    return { record: { ...prev, found: true, executable, status: known ? known.status : 'removed' } }
   }
   if (!executable) return { record: known ? { ...known, found: false, executable: '' } : { ...none, found: false, executable: '', status: 'not-found', at } }
   if (!autoInstall) return { record: known ? { ...known, found: true, executable } : { ...none, found: true, executable, status: 'off', at } }
@@ -185,15 +197,22 @@ function afterRun(setup: AgentPluginSetup, id: AgentPluginAgentId, prev: AgentPl
   const settled = qwenSettled({ started, problem: done.problem, fresh: done.fresh }, prev?.fingerprint, back, stillThere(setup, id))
   if (!settled.problem) return withHeadless(setup, id, withSeen(setup, id, good, settled.fingerprint))
   const record = failed(done.problem || say(setup, settled.problem))
-  // No command ran: what was on record stands, a run that is still in flight included.
-  if (!started) return withHeadless(setup, id, record)
+  const now = look()
+  const there = now.state !== 'absent'
+  // No command ran: what was on record stands, a run that is still in flight included. But the mark says that nothing is there: beside something that is, it goes, and a folder an unfinished first install left is on record by its place.
+  if (!started) {
+    const { selfRemoved: _stale, ...calm } = record
+    const where = prev?.inFlight && !record.toolRecord && now.path ? { toolRecord: now.path } : {}
+    return withHeadless(setup, id, there ? { ...calm, ...where } : record)
+  }
   // The fingerprint, the identity, the place and the mark are about one folder: the one this run verified, the old one that is untouched, or none of them.
   const { identity: _was, toolRecord: _seen, selfRemoved: _mark, inFlight: _settled, fingerprint: _print, ...rest } = record
   const identity = settled.verified ? installs : settled.untouched ? (prev?.identity ?? null) : null
-  const place = settled.verified ? seenIn(setup, id, prev?.toolRecord) : prev?.toolRecord ? { toolRecord: prev.toolRecord } : {}
+  // A folder that is there and not verified is on record by its place too, so that its absence later is asked about (`heldBack`).
+  const place = settled.verified ? seenIn(setup, id, prev?.toolRecord) : prev?.toolRecord ? { toolRecord: prev.toolRecord } : there && now.path ? { toolRecord: now.path } : {}
   // The mark says that Mentat took the extension out and nothing is there: with something there, its absence later is the owner's doing.
   // A record that cannot be read just now does not show that: the mark goes, and an absence later holds the install back until the owner presses Install.
-  const mark = (done.removed || prev?.selfRemoved === true) && look().state === 'absent'
+  const mark = (done.removed || prev?.selfRemoved === true) && !there
   return withHeadless(setup, id, { ...rest, ...place, ...(identity ? { identity: [...identity] } : {}), ...(settled.fingerprint ? { fingerprint: settled.fingerprint } : {}), ...(mark ? { selfRemoved: true } : {}) })
 }
 
@@ -255,7 +274,8 @@ function noteIntent(setup: AgentPluginSetup, id: AgentPluginAgentId, executable:
     const print = live?.fingerprint
     const flight = id === 'qwen-code' && !live?.inFlight ? { inFlight: true, fingerprint: print === undefined ? NO_FINGERPRINT : print } : {}
     if (!Object.keys(mark).length && !Object.keys(flight).length) return ''
-    const base: AgentPluginRecord = live ?? { found: true, executable, status: 'failed', treeHash: '', pluginVersion: '', hasTools: false, detail: IN_FLIGHT, at: stamp(setup.io) }
+    // A row that only said "not found" or "off" says nothing of a plugin, and a start would replace it: the intent goes into a failed record, which every start keeps.
+    const base: AgentPluginRecord = live && live.status !== 'not-found' && live.status !== 'off' ? live : { found: true, executable, status: 'failed', treeHash: '', pluginVersion: '', hasTools: false, detail: IN_FLIGHT, at: stamp(setup.io) }
     writeAgentPluginState(setup.stateDir, { ...stored.state, [id]: { ...base, ...mark, ...flight } }, setup.io.fs)
     return ''
   } catch (err: unknown) {
@@ -514,7 +534,7 @@ export async function installAgentPlugin(setup: AgentPluginSetup, id: AgentPlugi
       const detail = `${agent.command} was not found on PATH`
       // Whose the thing in the tool is, and the rule Mentat wrote for it, are looked at all the same.
       const prev = load(setup).state[id]
-      const known = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
+      const known = knownRecord(prev)
       const record: AgentPluginRecord = known ? withHeadless(setup, id, { ...known, found: false, executable: '', detail, at }) : { ...blank, found: false, executable: '', status: 'not-found', detail, at }
       const stored = changeState(setup, (state) => ({ ...state, [id]: record }), id)
       return { state: stored.state, tree: currentTree(setup).tree, problem: '', stateProblem: stored.problem, ran }
@@ -585,7 +605,7 @@ export function noteRemoveWish(setup: AgentPluginSetup, id: AgentPluginAgentId):
   const at = stamp(setup.io)
   return changeState(setup, (state) => {
     const prev = state[id]
-    const known = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
+    const known = knownRecord(prev)
     const fresh: AgentPluginRecord = { found: Boolean(executable), executable: executable ?? '', status: executable ? 'removed' : 'not-found', treeHash: '', pluginVersion: '', hasTools: false, detail: '', at }
     // What is in the tool is still there until the commands have run: only the wish is new.
     const record: AgentPluginRecord = known ? { ...known, detail: known.status === 'removed' ? known.detail : REMOVE_PENDING } : fresh
@@ -611,7 +631,7 @@ export async function removeAgentPlugin(setup: AgentPluginSetup, id: AgentPlugin
       const rule = withoutHeadless(setup, id, { ...blank, found: false, executable: '', status: 'not-found', detail, at })
       const stored = changeState(setup, (state) => {
         const prev = state[id]
-        const known = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
+        const known = knownRecord(prev)
         const record: AgentPluginRecord = known ? { ...known, found: false, executable: '', detail, at, removedByOwner: true } : { ...blank, found: false, executable: '', status: 'not-found', detail, at }
         return { ...state, [id]: { ...record, ...rule.headless ? { headless: rule.headless } : {} } }
       }, id)
@@ -629,13 +649,15 @@ export async function removeAgentPlugin(setup: AgentPluginSetup, id: AgentPlugin
     const done = unstored ? { problem: unstored, ran: [] } : await runPlan(hostOf(setup), agent, executable, steps)
     ran.push(...done.ran)
     // Not told whose it is (a record or a manifest that cannot be read): nothing was removed, and the row says that it was not.
-    const problem = done.problem || (bar.unknown ? scrubDetail(foreign, setup.io.home) : '')
+    // Qwen Code: an uninstall that reports success is not taken at its word, as an install is not.
+    const stuck = id === 'qwen-code' && done.ran.length > 0 && !done.problem && toolRecordOf(setup, id).state !== 'absent' ? `${agent.command} reported success, but the extension is still there` : ''
+    const problem = done.problem || stuck || (bar.unknown ? scrubDetail(foreign, setup.io.home) : '')
     const detail = problem ? `Not removed: ${problem}`.slice(0, MAX_DETAIL_CHARS) : foreign ? say(setup, foreign) : ''
     // The rule goes with the plugin, also when a command failed: the owner wants it out.
     // What was left there is still known for what it is: an Install pressed later goes by the same record.
-    const left = foreign && known ? { ...(known.identity ? { identity: known.identity } : {}), ...(known.fingerprint ? { fingerprint: known.fingerprint } : {}) } : {}
+    const left = (foreign || !done.ran.length) && known ? { ...(known.identity ? { identity: known.identity } : {}), ...(known.fingerprint ? { fingerprint: known.fingerprint } : {}), ...(known.inFlight ? { inFlight: true } : {}) } : {}
     // Qwen Code, after a removal that ran: the folder is gone, or it is the one on record, or it is one Mentat cannot stand behind. Never nothing: only a record from before fingerprints has none.
-    const after = id === 'qwen-code' && done.ran.length ? qwenSettled({ started: true, problem: done.problem || 'gone', fresh: false }, known?.fingerprint, () => ({ problem: 'not installed' }), stillThere(setup, id)).fingerprint : undefined
+    const after = id === 'qwen-code' && done.ran.length ? qwenSettled({ started: true, problem: done.problem || stuck || 'gone', fresh: false }, known?.fingerprint, () => ({ problem: 'not installed' }), stillThere(setup, id)).fingerprint : undefined
     const print = after ? { fingerprint: after } : {}
     const outcome: AgentPluginRecord = { ...blank, found: true, executable, status: 'removed', detail, at, ...left, ...print }
     // A removal that failed keeps what is known of the plugin, but for a removal of Mentat's own once a command ran: the owner's Remove settles that.

@@ -145,6 +145,8 @@ describe('agent plugins: Qwen Code', () => {
     assert.deepEqual(JSON.parse(fs.readFileSync(settings, 'utf8')).permissions, { allow: [QWEN_RULE] })
     assert.deepEqual(stored(w)['qwen-code']?.headless, { allowed: true, detail: '', wrote: [{ file: settings, made: ['permissions', 'allow'] }] })
     w.calls.length = 0
+    // The uninstall takes the extension out of the tool's record: one that stays is not removed.
+    w.answer.fn = (_exe, args) => (args[1] === 'uninstall' ? ((w.records['qwen-code'] = { state: 'absent', path: path.join(w.home, 'tool-config', 'qwen-code') }), undefined) : undefined)
     const out = await removeAgentPlugin(w.setup, 'qwen-code')
     assert.deepEqual(w.calls, ['qwen extensions uninstall mentat'])
     assert.deepEqual(out.ran, w.calls)

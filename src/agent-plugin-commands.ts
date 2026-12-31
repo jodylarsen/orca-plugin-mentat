@@ -91,17 +91,19 @@ export function stepLine(command: string, step: CommandStep): string {
  * "already gone".
  */
 export interface AlreadyGone {
+  /** The exit code the answer came with. */
+  code: number
   /** The whole of what the tool prints on its error stream: this one line. */
   stderr: string
   /** Claude Code: its output is one JSON object that says it failed, with this `failureCode`. Without it the output is empty. */
   failureCode?: string
 }
 const GONE = {
-  claudePlugin: { failureCode: 'not_installed', stderr: `✘ Failed to uninstall plugin "${PLUGIN_ID}": Plugin "${PLUGIN_ID}" not found in installed plugins` },
-  claudeMarketplace: { failureCode: 'not_configured', stderr: `✘ Failed to remove marketplace: Marketplace '${MARKETPLACE}' not found` },
-  codexMarketplace: { stderr: `Error: marketplace \`${MARKETPLACE}\` is not configured or installed` },
-  antigravity: { stderr: `Error: error uninstalling plugin: plugin "${AGENT_PLUGIN_NAME}" is not installed` },
-  qwen: { stderr: 'Extension not found. Use uninstall --slot to target another installed version.' }
+  claudePlugin: { code: 1, failureCode: 'not_installed', stderr: `✘ Failed to uninstall plugin "${PLUGIN_ID}": Plugin "${PLUGIN_ID}" not found in installed plugins` },
+  claudeMarketplace: { code: 1, failureCode: 'not_configured', stderr: `✘ Failed to remove marketplace: Marketplace '${MARKETPLACE}' not found` },
+  codexMarketplace: { code: 1, stderr: `Error: marketplace \`${MARKETPLACE}\` is not configured or installed` },
+  antigravity: { code: 1, stderr: `Error: error uninstalling plugin: plugin "${AGENT_PLUGIN_NAME}" is not installed` },
+  qwen: { code: 1, stderr: 'Extension not found. Use uninstall --slot to target another installed version.' }
 } as const satisfies Record<string, AlreadyGone>
 
 /** The lines of a tool's output that hold anything, without the blanks and line ends around them. */
@@ -115,6 +117,7 @@ const linesOf = (text: string): string[] => text.split('\n').map((line) => line.
 function alreadyGone(step: CommandStep, res: RunResult): boolean {
   const gone = step.gone
   if (!step.removal || !gone) return false
+  if (res.code !== gone.code || res.timedOut || res.error !== undefined) return false
   const [said, ...more] = linesOf(res.stderr)
   if (said !== gone.stderr || more.length) return false
   const printed = linesOf(res.stdout)

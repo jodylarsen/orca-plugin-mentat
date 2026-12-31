@@ -163,6 +163,13 @@ describe('agent plugin commands: a removal that found nothing to remove', () => 
     assert.equal(gone(installSteps('qwen-code', stable)[1], QWEN), false, 'a step that is no removal has no such answer')
   })
 
+  it('counts as done only with the exit code that answer came with', () => {
+    for (const [what, step, res] of answers) {
+      for (const code of [null, 2, 137]) assert.equal(gone(step, { ...res, code }), false, `${what} with exit ${code}`)
+      assert.equal(gone(step, { ...res, timedOut: true }), false, `${what} ended by the time limit`)
+    }
+  })
+
   it('with any other text beside it is a failure, for every tool that has an answer', () => {
     for (const [what, step, res] of answers) {
       const mixed: RunResult[] = [

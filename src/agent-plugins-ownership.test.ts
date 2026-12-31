@@ -2500,6 +2500,98 @@ describe('phase 2, round 1: the life of the fingerprint, one row per event', () 
     assert.deepEqual([w.calls, row(w)?.status, row(w)?.removedByOwner, row(w)?.fingerprint], [[], 'removed', true, 'none'])
   })
 
+  it('round 3: a row that said not found or off keeps the intent of an install that was cut, through a start with the tool off PATH and one with automatic installation off', async () => {
+    for (const status of ['not-found', 'off'] as const) {
+      for (const between of ['off PATH', 'automatic installation off'] as const) {
+        for (const legacy of [false, true]) {
+          const what = `${status}, ${between}${legacy ? ', a record as the last version stored it' : ''}`
+          const w = world({ found: ['qwen'] })
+          const which = w.setup.io.which
+          const gone = async (run: () => Promise<unknown>): Promise<void> => {
+            w.setup.io.which = () => null
+            await run()
+            w.setup.io.which = which
+          }
+          if (status === 'not-found') await gone(() => start(w))
+          else await syncAgentPlugins(w.setup, { autoInstall: false })
+          assert.equal(row(w)?.status, status, what)
+          await cutAfter(w, 'install')
+          assert.deepEqual([row(w)?.status, row(w)?.inFlight, row(w)?.fingerprint, fs.existsSync(w.qwenRecord)], ['failed', true, 'none', true], what)
+          if (legacy) restore(w, (record) => (record.status = status))
+          addMine(w)
+          if (between === 'off PATH') await gone(() => start(w))
+          else await syncAgentPlugins(w.setup, { autoInstall: false })
+          assert.deepEqual([w.calls, row(w)?.inFlight, row(w)?.fingerprint], [[], true, 'none'], what)
+          // The owner's presses with the tool off PATH keep it too.
+          await gone(() => installAgentPlugin(w.setup, 'qwen-code'))
+          assert.deepEqual([w.calls, row(w)?.inFlight, row(w)?.fingerprint], [[], true, 'none'], `${what}, Install off PATH`)
+          await untouched(w, IN_FLIGHT, false)
+          await gone(() => removeAgentPlugin(w.setup, 'qwen-code'))
+          assert.deepEqual([w.calls, row(w)?.inFlight, row(w)?.fingerprint, fs.existsSync(mine(w))], [[], true, 'none', true], `${what}, Remove off PATH`)
+        }
+      }
+    }
+  })
+
+  it('round 3: a refresh cut after its install command, then edited and refused: no mark beside a folder that is there, so the owner\'s uninstall is the owner\'s', async () => {
+    const w = await installed()
+    changeTree(w)
+    await cutAfter(w, 'install')
+    assert.deepEqual([row(w)?.selfRemoved, row(w)?.inFlight], [true, true])
+    addMine(w)
+    await start(w)
+    assert.match(row(w)!.detail, IN_FLIGHT)
+    assert.deepEqual([w.calls, row(w)?.selfRemoved, row(w)?.inFlight], [[], undefined, true])
+    fs.rmSync(folder(w), { recursive: true })
+    await start(w)
+    assert.deepEqual([w.calls, row(w)?.status, row(w)?.removedByOwner], [[], 'removed', true])
+  })
+
+  it('round 3: a first install that leaves a folder Mentat cannot verify stores where it was seen, so the owner\'s uninstall is the owner\'s', async () => {
+    const seenAt = row(await installed())?.toolRecord
+    const ended = async (w: World): Promise<void> => {
+      w.answer.fn = () => undefined
+      w.calls.length = 0
+      assert.equal(row(w)?.toolRecord, w.qwenRecord)
+      fs.rmSync(folder(w), { recursive: true })
+      await start(w)
+      assert.deepEqual([w.calls, row(w)?.status, row(w)?.removedByOwner], [[], 'removed', true])
+    }
+    const failed = world({ found: ['qwen'] })
+    assert.equal(path.basename(seenAt ?? ''), path.basename(failed.qwenRecord))
+    failed.answer.fn = (exe, args) => {
+      if (args[1] !== 'install') return undefined
+      failed.tool(exe, args)
+      fs.symlinkSync(failed.skillFile, path.join(folder(failed), 'linked.md'))
+      return fail('disk full')
+    }
+    await start(failed)
+    assert.deepEqual([row(failed)?.status, row(failed)?.fingerprint], ['failed', 'none'])
+    await ended(failed)
+    // The same for a first install that was cut and then edited: the refused start stores the place.
+    const cut = world({ found: ['qwen'] })
+    await cutAfter(cut, 'install')
+    addMine(cut)
+    await start(cut)
+    assert.match(row(cut)!.detail, IN_FLIGHT)
+    await ended(cut)
+  })
+
+  it('round 3: a Remove whose uninstall reports success and leaves the folder is not removed, and keeps the fingerprint and the identity of the folder that remains', async () => {
+    const w = await installed()
+    const { fingerprint, identity } = row(w)!
+    w.answer.fn = (_exe, args) => (args[1] === 'uninstall' ? ok('Extension "mentat" successfully uninstalled.\n') : undefined)
+    await removeAgentPlugin(w.setup, 'qwen-code')
+    assert.deepEqual([w.calls, row(w)?.status, row(w)?.fingerprint, row(w)?.identity, row(w)?.removedByOwner, fs.existsSync(w.qwenRecord)], [['qwen extensions uninstall mentat'], 'failed', fingerprint, identity, true, true])
+    assert.match(row(w)!.detail, /^Not removed: qwen reported success, but the extension is still there/)
+    // Half of it left: nothing on record describes what is there.
+    const half = await installed()
+    half.answer.fn = (_exe, args) => (args[1] === 'uninstall' ? (fs.rmSync(path.join(folder(half), 'skills'), { recursive: true }), ok('Extension "mentat" successfully uninstalled.\n')) : undefined)
+    await removeAgentPlugin(half.setup, 'qwen-code')
+    assert.deepEqual([row(half)?.status, row(half)?.fingerprint, row(half)?.identity], ['failed', 'none', undefined])
+    assert.match(row(half)!.detail, /^Not removed: qwen reported success, but the extension is still there/)
+  })
+
   it('the fingerprint, the identity and the mark of a failed record are about the same folder', async () => {
     const after = async (answer: (w: World, exe: string, args: string[]) => RunResult | undefined): Promise<[World, string[] | undefined]> => {
       const w = await installed()
