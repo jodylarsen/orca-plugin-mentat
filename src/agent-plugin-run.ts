@@ -11,6 +11,8 @@ import { makeSkillLink, removeSkillLink, type SkillLinkIo } from './agent-plugin
 export interface PlanHost {
   run(executable: string, args: string[], options: { timeoutMs: number; cwd: string }): Promise<RunResult>
   links?: SkillLinkIo
+  /** A step of a tool Mentat runs no command of (`isPlaced`): puts Mentat's folder or entries in place, or takes them out. Never throws. */
+  place?(what: 'put' | 'remove'): PlaceResult
   /** Where the commands run. */
   stateDir: string
   stableDir: string
@@ -19,6 +21,20 @@ export interface PlanHost {
   scrub(text: string): string
   /** Asked right before a command step, with what was tried so far: '' to go on, or why the plan stops here with nothing more written. */
   guard?(step: CommandStep, soFar: PlanResult): string
+}
+
+/** What a place step did. */
+export interface PlaceResult {
+  /** '' or why it did not do what it was for. */
+  problem: string
+  /** False when nothing in the tool was changed and nothing was tried: the step is then not among those that ran. */
+  acted: boolean
+  /** It took Mentat's own thing out and did not put it back. */
+  removed?: boolean
+  /** What is Mentat's in the tool now, for the record (`identity`); none when nothing was written. */
+  identity?: readonly string[]
+  /** What the owner should know of a step that went well: what was left because it is not Mentat's. */
+  note?: string
 }
 
 export interface PlanResult {
@@ -39,6 +55,10 @@ export interface PlanResult {
   refused: boolean
   /** This run put the skills link where nothing was. */
   linkMade: boolean
+  /** What a place step says is Mentat's in the tool now (`PlaceResult.identity`). */
+  identity?: readonly string[]
+  /** What a place step that went well left for the owner to know (`PlaceResult.note`). */
+  note?: string
 }
 
 const STOPPING = 'Mentat is stopping, so the command was not run'
@@ -51,6 +71,17 @@ function linkStep(host: PlanHost, what: 'make' | 'remove'): { problem: string; m
     return what === 'make' ? makeSkillLink(host.links, host.stableDir) : { problem: removeSkillLink(host.links, host.stableDir), made: false }
   } catch (err: unknown) {
     return { problem: errorText(err), made: false }
+  }
+}
+
+/** A step of a tool Mentat runs no command of. */
+function placeStep(host: PlanHost, what: 'put' | 'remove'): PlaceResult {
+  if (!host.place) return { problem: 'this Mentat cannot place the plugin for this tool', acted: false }
+  try {
+    return host.place(what)
+  } catch (err: unknown) {
+    // What it did before it threw is not known: it counts as tried.
+    return { problem: errorText(err), acted: true }
   }
 }
 
@@ -77,7 +108,7 @@ export const leftByWrites = <Seen>(done: Pick<PlanResult, 'serverTried' | 'serve
   [done.serverDone, done.serverTried].some((count) => (count === 1 && shows(seen, false)) || (count === 2 && shows(seen, true)))
 
 /** The commands of a plan that the tool's launcher would refuse (`launcherProblem`): a plan with one is not started. */
-export const launcherBlocked = (executable: string, steps: readonly CommandStep[]): CommandStep[] => steps.filter((step) => !step.link && launcherProblem(executable, step.args) !== '')
+export const launcherBlocked = (executable: string, steps: readonly CommandStep[]): CommandStep[] => steps.filter((step) => !step.link && !step.place && launcherProblem(executable, step.args) !== '')
 
 /** What the owner is told of a plan that is not started for its launcher. */
 export const launcherRefusal = (agent: AgentDef, executable: string, blocked: CommandStep): string =>
@@ -96,6 +127,14 @@ export async function runPlan(host: PlanHost, agent: AgentDef, executable: strin
       const done = linkStep(host, step.link)
       if (done.problem) return { ...result, problem: host.scrub(`${line} failed: ${done.problem}`) }
       result = { ...result, linkMade: result.linkMade || done.made }
+      continue
+    }
+    if (step.place) {
+      const done = placeStep(host, step.place)
+      // A step that changed and tried nothing did not run.
+      const ran = done.acted ? result.ran : result.ran.slice(0, -1)
+      result = { ...result, ran, removed: result.removed || done.removed === true, ...(done.identity ? { identity: done.identity } : {}), ...(done.note ? { note: host.scrub(done.note) } : {}) }
+      if (done.problem) return { ...result, problem: host.scrub(done.problem.charAt(0).toUpperCase() + done.problem.slice(1)) }
       continue
     }
     const halt = host.guard?.(step, result) ?? ''

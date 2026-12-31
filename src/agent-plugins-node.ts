@@ -170,6 +170,7 @@ export function nodeAgentPluginIo(env: Environment = process.env, platform: Node
     pluginRecord: (id) => readToolRecord(id, { env, home: toolHome }),
     allowRule: { files: nodeSettingsFiles, place: { env, home: toolHome } },
     links: { fs: nodeLinkFs, place: { env, home: toolHome } },
+    place: { env, home: toolHome },
     now: () => Date.now(),
     home: os.homedir()
   }

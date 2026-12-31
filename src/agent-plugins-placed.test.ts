@@ -1,0 +1,413 @@
+/**
+ * The installer for Cursor and opencode, the tools Mentat runs no command of: what start-up,
+ * Install and Remove put in place and take out, what is recorded, and what is left alone. Files
+ * are real ones in a temporary folder; the process runner is a fake that must never be called.
+ */
+import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import { nodeSettingsFiles } from './agent-plugin-allow-rule'
+import { nodeTreeFs } from './agent-plugin-copy'
+import { NO_FINGERPRINT, treeFingerprint } from './agent-plugin-fingerprint'
+import { jsoncValue, parseJsonc } from './agent-plugin-jsonc'
+import { installAgentPlugin, noteRemoveWish, readAgentPluginState, removeAgentPlugin, stableCopyDir, syncAgentPlugins, type AgentPluginAgentId, type AgentPluginSetup } from './agent-plugins'
+import { writeAgentPluginState } from './agent-plugins-setup'
+import { agentPluginsView } from './agent-plugins-view'
+
+const tempDirs: string[] = []
+afterEach(() => {
+  while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
+
+const NOW = Date.UTC(2026, 11, 31, 12, 0, 0)
+const BIN: Record<string, string> = { 'cursor-agent': '/opt/bin/cursor-agent', opencode: '/opt/bin/opencode' }
+
+interface World {
+  setup: AgentPluginSetup
+  calls: string[]
+  home: string
+  stateDir: string
+  sourceDir: string
+  cursorDir: string
+  opencodeDir: string
+  json: string
+  stop: { now: boolean }
+}
+
+function world(options: { found?: string[]; mcp?: boolean } = {}): World {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-placed-'))
+  tempDirs.push(home)
+  const stateDir = path.join(home, 'state')
+  const sourceDir = path.join(home, 'plugin', 'agent-plugin')
+  fs.mkdirSync(path.join(sourceDir, 'mentat', 'skills', 'tdd'), { recursive: true })
+  fs.mkdirSync(path.join(sourceDir, 'mentat', 'hooks'), { recursive: true })
+  fs.writeFileSync(path.join(sourceDir, 'mentat', 'plugin.json'), '{"name":"mentat","version":"0.1.0"}')
+  fs.writeFileSync(path.join(sourceDir, 'mentat', 'skills', 'tdd', 'SKILL.md'), '# tdd\n')
+  fs.writeFileSync(path.join(sourceDir, 'mentat', 'hooks', 'hooks.json'), '{}')
+  const mcpCliPath = path.join(home, 'plugin', 'src', 'pr-review-mcp-cli.ts')
+  if (options.mcp !== false) {
+    fs.mkdirSync(path.dirname(mcpCliPath), { recursive: true })
+    fs.writeFileSync(mcpCliPath, '// server\n')
+  }
+  const calls: string[] = []
+  const found: Record<string, string | null> = Object.fromEntries((options.found ?? ['cursor-agent', 'opencode']).map((name) => [name, BIN[name]]))
+  const stop = { now: false }
+  const place = { env: {}, home }
+  const setup: AgentPluginSetup = {
+    sourceDir,
+    stateDir,
+    mcpCliPath,
+    stopped: () => stop.now,
+    io: {
+      // The tools of this file have no record that is read here: asking is a mistake.
+      pluginRecord: (id) => ({ state: 'unreadable', path: '', reason: `asked for ${id}` }),
+      fs: nodeTreeFs,
+      which: (command) => found[command] ?? null,
+      run: async (executable, args) => {
+        calls.push(`${path.basename(executable)} ${args.join(' ')}`)
+        return { code: 1, stdout: '', stderr: 'no command may run', timedOut: false }
+      },
+      allowRule: { files: nodeSettingsFiles, place },
+      place,
+      now: () => NOW,
+      home
+    }
+  }
+  const opencodeDir = path.join(home, '.config', 'opencode')
+  return { setup, calls, home, stateDir, sourceDir, cursorDir: path.join(home, '.cursor', 'plugins', 'local', 'mentat'), opencodeDir, json: path.join(opencodeDir, 'opencode.json'), stop }
+}
+
+const stored = (w: World) => readAgentPluginState(w.stateDir, nodeTreeFs)
+const start = (w: World) => syncAgentPlugins(w.setup, { autoInstall: true })
+const valueOf = (file: string): any => {
+  const doc = parseJsonc(fs.readFileSync(file, 'utf8'))
+  return jsoncValue(doc, doc.root)
+}
+const filesOf = (dir: string): string[] => {
+  const out: string[] = []
+  const walk = (at: string, rel: string): void => {
+    for (const entry of fs.readdirSync(at, { withFileTypes: true })) {
+      const child = rel ? `${rel}/${entry.name}` : entry.name
+      if (entry.isDirectory()) walk(path.join(at, entry.name), child)
+      else out.push(child)
+    }
+  }
+  walk(dir, '')
+  return out.sort()
+}
+const newTree = (w: World): void => fs.writeFileSync(path.join(w.sourceDir, 'mentat', 'skills', 'tdd', 'SKILL.md'), '# tdd, changed\n')
+const printOf = (w: World): string => treeFingerprint(w.cursorDir, nodeTreeFs).hash!
+const skillsOf = (w: World): string => path.join(stableCopyDir(w.stateDir), 'mentat', 'skills')
+const rowOf = (w: World, id: AgentPluginAgentId) => agentPluginsView({ state: stored(w), tree: null, problem: '', autoInstall: true, stateDir: w.stateDir, available: true }).agents.find((agent) => agent.id === id)!
+
+describe('agent plugins: Cursor', () => {
+  it('gets a copy of the plugin without its hooks at start-up, with no command run', async () => {
+    const w = world({ found: ['cursor-agent'] })
+    const out = await start(w)
+    assert.deepEqual(w.calls, [])
+    assert.deepEqual(out.ran, ["cursor-agent: put Mentat's plugin where the tool reads it (no command)"])
+    assert.deepEqual(filesOf(w.cursorDir), ['.mcp.json', 'mcp_config.json', 'plugin.json', 'skills/tdd/SKILL.md'])
+    const record = stored(w).cursor!
+    assert.deepEqual([record.status, record.found, record.hasTools, record.detail, record.executable], ['installed', true, true, '', BIN['cursor-agent']])
+    assert.deepEqual([record.toolRecord, record.fingerprint, record.inFlight, record.selfRemoved, record.identity], [w.cursorDir, printOf(w), undefined, undefined, undefined])
+    assert.equal(stored(w).opencode?.status, 'not-found')
+    // The same tree again: nothing is run and nothing is written in Cursor's folder.
+    const mtime = fs.statSync(w.cursorDir).mtimeMs
+    const again = await start(w)
+    assert.deepEqual([again.ran, fs.statSync(w.cursorDir).mtimeMs], [[], mtime])
+  })
+
+  it('says that it cannot tell whether headless sessions may start a review, and writes no rule', async () => {
+    const w = world({ found: ['cursor-agent'] })
+    await start(w)
+    const headless = stored(w).cursor!.headless!
+    assert.equal(headless.allowed, 'unknown')
+    assert.match(headless.detail, /Mentat writes no allow rule for Cursor/)
+    assert.equal(headless.wrote, undefined)
+    assert.deepEqual([rowOf(w, 'cursor').headless, rowOf(w, 'cursor').headlessByDefault], ['unknown', false])
+    // Nothing of Cursor's own configuration was made.
+    assert.deepEqual(fs.readdirSync(path.join(w.home, '.cursor')), ['plugins'])
+    const bare = world({ found: ['cursor-agent'], mcp: false })
+    await start(bare)
+    assert.deepEqual([stored(bare).cursor!.status, stored(bare).cursor!.hasTools, stored(bare).cursor!.headless], ['installed', false, undefined])
+  })
+
+  it('brings its folder up to date when the plugin changed', async () => {
+    const w = world({ found: ['cursor-agent'] })
+    await start(w)
+    const before = stored(w).cursor!.fingerprint
+    newTree(w)
+    await start(w)
+    assert.equal(fs.readFileSync(path.join(w.cursorDir, 'skills', 'tdd', 'SKILL.md'), 'utf8'), '# tdd, changed\n')
+    const record = stored(w).cursor!
+    assert.deepEqual([record.status, record.fingerprint === printOf(w), record.fingerprint !== before, record.selfRemoved, record.inFlight], ['installed', true, true, undefined, undefined])
+    assert.deepEqual(fs.readdirSync(path.dirname(w.cursorDir)), ['mentat'])
+  })
+
+  it('leaves a folder the owner changed, at a refresh, at Reinstall and at Remove', async () => {
+    const w = world({ found: ['cursor-agent'] })
+    await start(w)
+    const print = stored(w).cursor!.fingerprint
+    fs.writeFileSync(path.join(w.cursorDir, 'mine.md'), 'the owner\'s\n')
+    newTree(w)
+    await start(w)
+    const record = stored(w).cursor!
+    assert.equal(record.status, 'failed')
+    assert.match(record.detail, /changed since Mentat placed it/)
+    assert.deepEqual([record.fingerprint, record.toolRecord], [print, w.cursorDir])
+    await installAgentPlugin(w.setup, 'cursor')
+    assert.match(stored(w).cursor!.detail, /changed since Mentat placed it/)
+    await removeAgentPlugin(w.setup, 'cursor')
+    const after = stored(w).cursor!
+    assert.deepEqual([after.removedByOwner, after.fingerprint], [true, print])
+    assert.match(after.detail, /changed since Mentat placed it/)
+    assert.equal(fs.readFileSync(path.join(w.cursorDir, 'mine.md'), 'utf8'), 'the owner\'s\n')
+    assert.equal(fs.readFileSync(path.join(w.cursorDir, 'skills', 'tdd', 'SKILL.md'), 'utf8'), '# tdd\n')
+    assert.deepEqual(w.calls, [])
+  })
+
+  it('never touches a folder named mentat that it did not place', async () => {
+    const w = world({ found: ['cursor-agent'] })
+    fs.mkdirSync(w.cursorDir, { recursive: true })
+    fs.writeFileSync(path.join(w.cursorDir, 'plugin.json'), '{"name":"mentat","mine":true}')
+    await start(w)
+    assert.equal(stored(w).cursor!.status, 'failed')
+    assert.match(stored(w).cursor!.detail, /not Mentat's/)
+    assert.equal(stored(w).cursor!.fingerprint, undefined)
+    await installAgentPlugin(w.setup, 'cursor')
+    assert.match(stored(w).cursor!.detail, /not Mentat's/)
+    await removeAgentPlugin(w.setup, 'cursor')
+    assert.match(stored(w).cursor!.detail, /not Mentat's/)
+    assert.deepEqual(filesOf(w.cursorDir), ['plugin.json'])
+    assert.equal(fs.readFileSync(path.join(w.cursorDir, 'plugin.json'), 'utf8'), '{"name":"mentat","mine":true}')
+    // A link under the name is the owner's too.
+    const linked = world({ found: ['cursor-agent'] })
+    fs.mkdirSync(path.dirname(linked.cursorDir), { recursive: true })
+    fs.symlinkSync(linked.sourceDir, linked.cursorDir)
+    await installAgentPlugin(linked.setup, 'cursor')
+    assert.equal(stored(linked).cursor!.status, 'failed')
+    await removeAgentPlugin(linked.setup, 'cursor')
+    assert.equal(fs.lstatSync(linked.cursorDir).isSymbolicLink(), true)
+  })
+
+  it('takes a folder deleted by hand for the owner\'s removal, and leaves it out until Install', async () => {
+    const w = world({ found: ['cursor-agent'] })
+    await start(w)
+    fs.rmSync(w.cursorDir, { recursive: true })
+    newTree(w)
+    await start(w)
+    const record = stored(w).cursor!
+    assert.deepEqual([record.status, record.removedByOwner, record.fingerprint], ['removed', true, NO_FINGERPRINT])
+    assert.equal(fs.existsSync(w.cursorDir), false)
+    await start(w)
+    assert.equal(fs.existsSync(w.cursorDir), false)
+    await installAgentPlugin(w.setup, 'cursor')
+    assert.deepEqual([stored(w).cursor!.status, stored(w).cursor!.fingerprint, stored(w).cursor!.removedByOwner], ['installed', printOf(w), undefined])
+  })
+
+  it('removes its folder on Remove, keeps it out at the next start, and puts it back on Install', async () => {
+    const w = world({ found: ['cursor-agent'] })
+    await start(w)
+    const out = await removeAgentPlugin(w.setup, 'cursor')
+    assert.deepEqual(out.ran, ["cursor-agent: take Mentat's plugin out (no command)"])
+    assert.equal(fs.existsSync(w.cursorDir), false)
+    const record = stored(w).cursor!
+    assert.deepEqual([record.status, record.removedByOwner, record.detail, record.fingerprint, record.headless], ['removed', true, '', NO_FINGERPRINT, undefined])
+    await start(w)
+    assert.equal(fs.existsSync(w.cursorDir), false)
+    await installAgentPlugin(w.setup, 'cursor')
+    assert.equal(stored(w).cursor!.status, 'installed')
+    assert.deepEqual(w.calls, [])
+  })
+
+  it('knows the folder of a run that was stopped for its own only when it is what that run places', async () => {
+    const w = world({ found: ['cursor-agent'] })
+    await start(w)
+    const whole = stored(w)
+    // As the intent leaves the record: a first install that was started and never settled.
+    const flight = { ...whole.cursor!, status: 'failed' as const, treeHash: '', fingerprint: NO_FINGERPRINT, inFlight: true, toolRecord: undefined }
+    writeAgentPluginState(w.stateDir, { ...whole, cursor: flight }, nodeTreeFs)
+    await start(w)
+    assert.deepEqual([stored(w).cursor!.status, stored(w).cursor!.fingerprint, stored(w).cursor!.inFlight], ['installed', printOf(w), undefined])
+    // With a file more in it, it may be the owner's change.
+    writeAgentPluginState(w.stateDir, { ...whole, cursor: flight }, nodeTreeFs)
+    fs.writeFileSync(path.join(w.cursorDir, 'more.md'), 'x')
+    await start(w)
+    const record = stored(w).cursor!
+    assert.equal(record.status, 'failed')
+    assert.match(record.detail, /cannot tell/)
+    assert.deepEqual([record.inFlight, record.fingerprint], [true, NO_FINGERPRINT])
+    assert.equal(fs.existsSync(path.join(w.cursorDir, 'more.md')), true)
+  })
+
+  it('puts the intent on record before it touches the folder, and nothing in place once Mentat is stopping', async () => {
+    const w = world({ found: ['cursor-agent'] })
+    w.stop.now = true
+    const out = await installAgentPlugin(w.setup, 'cursor')
+    assert.deepEqual(out.ran, [])
+    assert.equal(fs.existsSync(w.cursorDir), false)
+    // A record that cannot be written: nothing is placed.
+    const blocked = world({ found: ['cursor-agent'] })
+    fs.mkdirSync(path.join(blocked.stateDir, 'agent-plugins.json', 'x'), { recursive: true })
+    await start(blocked)
+    assert.equal(fs.existsSync(blocked.cursorDir), false)
+  })
+
+  it('keeps what is known of the plugin while cursor-agent is not on PATH', async () => {
+    const w = world({ found: ['cursor-agent'] })
+    await start(w)
+    const print = stored(w).cursor!.fingerprint
+    const gone: World = { ...w, setup: { ...w.setup, io: { ...w.setup.io, which: () => null } } }
+    await start(gone)
+    assert.deepEqual([stored(w).cursor!.status, stored(w).cursor!.found, stored(w).cursor!.fingerprint], ['installed', false, print])
+    await removeAgentPlugin(gone.setup, 'cursor')
+    assert.equal(fs.existsSync(w.cursorDir), true)
+    assert.deepEqual([stored(w).cursor!.removedByOwner, stored(w).cursor!.fingerprint], [true, print])
+  })
+})
+
+describe('agent plugins: opencode', () => {
+  const server = (w: World) => ({ type: 'local', command: ['node', '--use-system-ca', w.setup.mcpCliPath, '--config', path.join(w.stateDir, 'pr-review.json')] })
+
+  it('gets the server and the skills folder of the copy in its configuration at start-up, with no command run', async () => {
+    const w = world({ found: ['opencode'] })
+    const out = await start(w)
+    assert.deepEqual(w.calls, [])
+    assert.deepEqual(out.ran, ["opencode: put Mentat's plugin where the tool reads it (no command)"])
+    assert.deepEqual(valueOf(w.json), { mcp: { servers: { mentat: server(w) } }, skills: [skillsOf(w)] })
+    assert.equal(fs.existsSync(path.join(skillsOf(w), 'tdd', 'SKILL.md')), true)
+    const record = stored(w).opencode!
+    assert.deepEqual([record.status, record.found, record.hasTools, record.detail, record.toolRecord], ['installed', true, true, '', w.opencodeDir])
+    assert.deepEqual(record.identity?.filter((part) => part.startsWith('m:')), ['m:mcp', 'm:mcp.servers', 'm:skills'])
+    assert.deepEqual([record.fingerprint, record.inFlight], [undefined, undefined])
+    assert.equal(stored(w).cursor?.status, 'not-found')
+    const mtime = fs.statSync(w.json).mtimeMs
+    const again = await start(w)
+    assert.deepEqual([again.ran, fs.statSync(w.json).mtimeMs], [[], mtime])
+  })
+
+  it('says that it cannot tell whether headless sessions may start a review, and writes no permission', async () => {
+    const w = world({ found: ['opencode'] })
+    await start(w)
+    const headless = stored(w).opencode!.headless!
+    assert.equal(headless.allowed, 'unknown')
+    assert.match(headless.detail, /Mentat writes no allow rule for opencode/)
+    assert.equal(valueOf(w.json).permissions, undefined)
+    const bare = world({ found: ['opencode'], mcp: false })
+    await start(bare)
+    assert.deepEqual(valueOf(bare.json), { skills: [skillsOf(bare)] })
+    assert.deepEqual([stored(bare).opencode!.status, stored(bare).opencode!.hasTools, stored(bare).opencode!.headless], ['installed', false, undefined])
+  })
+
+  it('keeps the owner\'s file as it is around its entries, and gives it back on Remove', async () => {
+    const w = world({ found: ['opencode'] })
+    const before = '{\n  // my settings\n  "$schema": "https://opencode.ai/config.json",\n  "theme": "x", /* keep */\n}\n'
+    const jsonc = path.join(w.opencodeDir, 'opencode.jsonc')
+    fs.mkdirSync(w.opencodeDir, { recursive: true })
+    fs.writeFileSync(jsonc, before)
+    await start(w)
+    assert.equal(fs.existsSync(w.json), false)
+    assert.deepEqual(valueOf(jsonc).mcp.servers.mentat, server(w))
+    const out = await removeAgentPlugin(w.setup, 'opencode')
+    assert.deepEqual(out.ran, ["opencode: take Mentat's plugin out (no command)"])
+    assert.equal(fs.readFileSync(jsonc, 'utf8'), before)
+    const record = stored(w).opencode!
+    assert.deepEqual([record.status, record.removedByOwner, record.detail, record.identity], ['removed', true, '', undefined])
+    await start(w)
+    assert.equal(fs.readFileSync(jsonc, 'utf8'), before)
+    assert.deepEqual(w.calls, [])
+  })
+
+  it('replaces its own server when the plugin changed, and nothing else', async () => {
+    const w = world({ found: ['opencode'] })
+    fs.mkdirSync(w.opencodeDir, { recursive: true })
+    fs.writeFileSync(w.json, '{\n  "theme": "x"\n}\n')
+    await start(w)
+    const moved = path.join(w.home, 'plugin', 'src', 'moved-cli.ts')
+    fs.writeFileSync(moved, '// server\n')
+    const later: World = { ...w, setup: { ...w.setup, mcpCliPath: moved } }
+    await start(later)
+    assert.deepEqual(valueOf(w.json), { theme: 'x', mcp: { servers: { mentat: server(later) } }, skills: [skillsOf(w)] })
+    const record = stored(w).opencode!
+    assert.equal(record.status, 'installed')
+    assert.deepEqual(record.identity?.filter((part) => part.startsWith('s:')).length, 1)
+  })
+
+  it('never changes a server named mentat that is another\'s: Install says so, Remove leaves it', async () => {
+    const w = world({ found: ['opencode'] })
+    const theirs = `{ "skills": ["/mine"], "mcp": { "servers": { "mentat": { "type": "local", "command": ["python3", "mine.py"] } } } }`
+    fs.mkdirSync(w.opencodeDir, { recursive: true })
+    fs.writeFileSync(w.json, theirs)
+    await start(w)
+    const record = stored(w).opencode!
+    assert.equal(record.status, 'failed')
+    assert.match(record.detail, /server named mentat/i)
+    assert.match(record.detail, /by hand/)
+    assert.equal(fs.readFileSync(w.json, 'utf8'), theirs)
+    await removeAgentPlugin(w.setup, 'opencode')
+    const after = stored(w).opencode!
+    assert.deepEqual([after.status, after.removedByOwner], ['removed', true])
+    assert.match(after.detail, /server named mentat/i)
+    assert.equal(fs.readFileSync(w.json, 'utf8'), theirs)
+  })
+
+  it('takes entries deleted by hand for the owner\'s removal, and leaves them out until Install', async () => {
+    const w = world({ found: ['opencode'] })
+    await start(w)
+    fs.writeFileSync(w.json, '{}\n')
+    newTree(w)
+    await start(w)
+    assert.deepEqual([stored(w).opencode!.status, stored(w).opencode!.removedByOwner], ['removed', true])
+    assert.equal(fs.readFileSync(w.json, 'utf8'), '{}\n')
+    await installAgentPlugin(w.setup, 'opencode')
+    assert.equal(stored(w).opencode!.status, 'installed')
+    assert.deepEqual(valueOf(w.json).skills, [skillsOf(w)])
+  })
+
+  it('holds back while the configuration cannot be read, and says why', async () => {
+    const w = world({ found: ['opencode'] })
+    await start(w)
+    fs.writeFileSync(w.json, '{ "theme": ')
+    newTree(w)
+    await start(w)
+    const record = stored(w).opencode!
+    assert.match(record.detail, /cannot be read/)
+    assert.equal(fs.readFileSync(w.json, 'utf8'), '{ "theme": ')
+    await removeAgentPlugin(w.setup, 'opencode')
+    const after = stored(w).opencode!
+    assert.equal(after.status, 'failed')
+    assert.match(after.detail, /^Not removed: /)
+    assert.equal(after.identity !== undefined, true)
+  })
+
+  it('stores the Remove wish before anything, and keeps what is known while opencode is not on PATH', async () => {
+    const w = world({ found: ['opencode'] })
+    await start(w)
+    const identity = stored(w).opencode!.identity
+    assert.equal(noteRemoveWish(w.setup, 'opencode').state.opencode?.removedByOwner, true)
+    const gone: World = { ...w, setup: { ...w.setup, io: { ...w.setup.io, which: () => null } } }
+    await removeAgentPlugin(gone.setup, 'opencode')
+    assert.deepEqual([stored(w).opencode!.identity, stored(w).opencode!.found], [identity, false])
+    assert.deepEqual(valueOf(w.json).skills, [skillsOf(w)])
+  })
+})
+
+describe('agent plugins: the tools Mentat runs no command of', () => {
+  it('are rows of the card like the others', () => {
+    const w = world({ found: [] })
+    const view = agentPluginsView({ state: {}, tree: null, problem: '', autoInstall: true, stateDir: w.stateDir, available: true })
+    assert.deepEqual(view.agents.map((agent) => [agent.id, agent.label, agent.placed]).slice(-2), [['cursor', 'Cursor', true], ['opencode', 'opencode', true]])
+    assert.deepEqual(view.agents.slice(0, 5).map((agent) => agent.placed), [false, false, false, false, false])
+  })
+
+  it('install nothing without a place to look in', async () => {
+    const w = world()
+    const { place: _place, allowRule: _rule, ...io } = w.setup.io
+    const lost: AgentPluginSetup = { ...w.setup, io }
+    await syncAgentPlugins(lost, { autoInstall: true })
+    assert.deepEqual([stored(w).cursor!.status, stored(w).opencode!.status], ['failed', 'failed'])
+    assert.deepEqual([fs.existsSync(w.cursorDir), fs.existsSync(w.opencodeDir), w.calls.length], [false, false, 0])
+  })
+})

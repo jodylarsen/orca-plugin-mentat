@@ -7,7 +7,8 @@
 import assert from 'node:assert/strict'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
-import { AGENT_PLUGIN_AGENTS, installSteps, isAgentPluginAgentId, refreshSteps, removeSteps, stepLine, stepProblem, tookOut, type CommandStep, type RunResult } from './agent-plugin-commands'
+import { AGENT_PLUGIN_AGENTS, FOLDER_PRINT, installSteps, isAgentPluginAgentId, isPlaced, refreshSteps, removeSteps, stepLine, stepProblem, tookOut, type CommandStep, type RunResult } from './agent-plugin-commands'
+import { runPlan, type PlanHost } from './agent-plugin-run'
 
 const stable = '/state/agent-plugin'
 const MCP = { command: 'node', args: ['--use-system-ca', '/plugin/src/pr-review-mcp-cli.ts', '--config', '/state/pr-review.json'] }
@@ -21,10 +22,69 @@ describe('agent plugin commands: the list', () => {
       ['codex', 'Codex', 'codex'],
       ['antigravity', 'Antigravity', 'agy'],
       ['qwen-code', 'Qwen Code', 'qwen'],
-      ['hermes', 'Hermes', 'hermes']
+      ['hermes', 'Hermes', 'hermes'],
+      ['cursor', 'Cursor', 'cursor-agent'],
+      ['opencode', 'opencode', 'opencode']
     ])
-    for (const id of ['qwen-code', 'hermes']) assert.equal(isAgentPluginAgentId(id), true, id)
-    for (const bad of ['qwen', 'qwen_code', 'Hermes', 'hermes ', 'cursor', 'opencode', 'opencode2']) assert.equal(isAgentPluginAgentId(bad), false, bad)
+    for (const id of ['qwen-code', 'hermes', 'cursor', 'opencode']) assert.equal(isAgentPluginAgentId(id), true, id)
+    for (const bad of ['qwen', 'qwen_code', 'Hermes', 'hermes ', 'cursor-agent', 'Cursor', 'opencode2', 'open-code']) assert.equal(isAgentPluginAgentId(bad), false, bad)
+  })
+})
+
+describe('agent plugins: Cursor and opencode get no command', () => {
+  it('has one step that places and one that takes out, with no arguments, and never the command of another tool', () => {
+    for (const id of ['cursor', 'opencode'] as const) {
+      assert.equal(isPlaced(id), true)
+      for (const mcp of [null, { args: ['x'] }]) {
+        assert.deepEqual(installSteps(id, '/state/agent-plugin', path, mcp), [{ args: [], place: 'put' }], id)
+        assert.deepEqual(refreshSteps(id, '/state/agent-plugin', path, mcp), [{ args: [], place: 'put' }], id)
+      }
+      assert.deepEqual(removeSteps(id), [{ args: [], place: 'remove' }], id)
+    }
+    for (const id of ['claude', 'codex', 'antigravity', 'qwen-code', 'hermes'] as const) {
+      assert.equal(isPlaced(id), false)
+      for (const step of [...installSteps(id, '/s', path, { args: ['x'] }), ...removeSteps(id)]) assert.equal(step.place, undefined, id)
+    }
+    assert.deepEqual(FOLDER_PRINT, ['qwen-code', 'cursor'])
+  })
+
+  it('names such a step in the log without a command line', () => {
+    assert.equal(stepLine('cursor-agent', { args: [], place: 'put' }), "cursor-agent: put Mentat's plugin where the tool reads it (no command)")
+    assert.equal(stepLine('opencode', { args: [], place: 'remove' }), "opencode: take Mentat's plugin out (no command)")
+  })
+})
+
+describe('agent plugins: a plan with a place step', () => {
+  const agent = AGENT_PLUGIN_AGENTS.find((one) => one.id === 'cursor')!
+  const calls: string[] = []
+  const host = (place?: PlanHost['place']): PlanHost => ({
+    run: async (executable, args) => (calls.push(`${executable} ${args.join(' ')}`), { code: 0, stdout: '', stderr: '', timedOut: false }),
+    ...(place ? { place } : {}),
+    stateDir: '/state',
+    stableDir: '/state/agent-plugin',
+    stopped: () => false,
+    scrub: (text) => text
+  })
+
+  it('runs no command for it, and takes what the step says', async () => {
+    const done = await runPlan(host(() => ({ problem: '', acted: true, removed: true, identity: ['a'], note: 'left one' })), agent, '/bin/cursor-agent', [{ args: [], place: 'remove' }])
+    assert.deepEqual(calls, [])
+    assert.deepEqual([done.problem, done.ran, done.removed, done.identity, done.note], ['', ["cursor-agent: take Mentat's plugin out (no command)"], true, ['a'], 'left one'])
+  })
+
+  it('fails closed: no step without the host for it, a step that throws counts as tried, and one that did nothing did not run', async () => {
+    const none = await runPlan(host(), agent, '/bin/cursor-agent', [{ args: [], place: 'put' }])
+    assert.deepEqual([none.problem !== '', none.ran], [true, []])
+    const threw = await runPlan(host(() => { throw new Error('boom') }), agent, '/bin/cursor-agent', [{ args: [], place: 'put' }])
+    assert.deepEqual([threw.problem, threw.ran.length], ['Boom', 1])
+    const idle = await runPlan(host(() => ({ problem: 'it is not Mentat\'s', acted: false })), agent, '/bin/cursor-agent', [{ args: [], place: 'put' }])
+    assert.deepEqual([idle.problem, idle.ran], ['It is not Mentat\'s', []])
+    assert.deepEqual(calls, [])
+  })
+
+  it('does not ask the launcher about a step that is no command', async () => {
+    const done = await runPlan(host(() => ({ problem: '', acted: true })), agent, 'C:\\bin\\cursor-agent.cmd', [{ args: [], place: 'put' }])
+    assert.equal(done.problem, '')
   })
 })
 

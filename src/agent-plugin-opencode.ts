@@ -1,0 +1,241 @@
+/**
+ * The plugin in opencode. opencode has no plugin of this kind and no command to take one out:
+ * Mentat's part is two entries in opencode's global configuration file, the MCP server
+ * `mcp.servers.mentat` and the folder of the plugin's skills in the list `skills`, both pointing
+ * at the stable copy (opencode 2.7.0, `docs/agent-plugins.md`). No opencode command is run: some
+ * of them start a background service.
+ *
+ * The file is the owner's, edited by hand and by opencode itself, with comments:
+ *   - it is read once, bounded, never through a link, and must be UTF-8;
+ *   - what is changed is worked out by `agent-plugin-opencode-edit.ts`, which keeps every other
+ *     byte, proves each result and refuses what it cannot edit safely;
+ *   - it is written only in the place of the very bytes that were read (`SettingsFiles.replace`),
+ *     or made where nothing was (`create`), and read back afterwards;
+ *   - a server named `mentat` that Mentat did not write is the owner's: an install beside it is
+ *     refused, a removal leaves it and says so.
+ * What is Mentat's own is told by its record (`identity`: the servers and skills folders it wrote,
+ * and the containers it made) and by what it writes today.
+ */
+import * as path from 'node:path'
+import type { SettingsFiles } from './agent-plugin-allow-rule'
+import { AGENT_PLUGIN_NAME } from './agent-plugin-copy'
+import { opencodeEntries, withMentat, withoutMentat, type OpencodeEntries, type OpencodeOwn, type OpencodeWant } from './agent-plugin-opencode-edit'
+import { canonicalJson, type ToolRecord, type ToolRecordPlace } from './agent-plugin-records'
+import type { PlaceResult } from './agent-plugin-run'
+
+export interface OpencodeIo {
+  files: SettingsFiles
+  place: ToolRecordPlace
+}
+
+/** opencode reads both from its configuration folder; Mentat writes into the first that is there. */
+const FILES = ['opencode.json', 'opencode.jsonc'] as const
+/** Far larger than a configuration file; a larger one is not read. */
+export const MAX_OPENCODE_BYTES = 1024 * 1024
+/** A file Mentat makes is the owner's alone, and holds only what Mentat puts into it. */
+const NEW_FILE_MODE = 0o600
+const NEW_FILE = '{}\n'
+
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+
+/**
+ * opencode's global configuration folder: `OPENCODE_CONFIG_DIR`, else `opencode` under
+ * `XDG_CONFIG_HOME`, else under `.config` in the home folder. A variable or a home folder that is
+ * no absolute path gives no folder, and why.
+ */
+export function opencodeConfigDir(place: ToolRecordPlace): { dir: string; problem: string } {
+  const p = place.pathApi ?? path
+  for (const [variable, under] of [['OPENCODE_CONFIG_DIR', ''], ['XDG_CONFIG_HOME', 'opencode']] as const) {
+    const moved = place.env[variable]
+    if (!moved) continue
+    if (!p.isAbsolute(moved)) return { dir: '', problem: `${variable} is not an absolute path` }
+    return { dir: under ? p.join(moved, under) : moved, problem: '' }
+  }
+  if (!place.home || !p.isAbsolute(place.home)) return { dir: '', problem: 'the home folder is not an absolute path' }
+  return { dir: p.join(place.home, '.config', 'opencode'), problem: '' }
+}
+
+/** What Mentat writes: a local server that starts node with the review tool's arguments (none without the review tools), and the skills folder of the stable copy. */
+export function opencodeWant(stableDir: string, mcp: { readonly args: readonly string[] } | null, pathApi: Pick<typeof path, 'join'> = path): OpencodeWant {
+  return { server: mcp ? { type: 'local', command: ['node', ...mcp.args] } : null, skills: pathApi.join(stableDir, AGENT_PLUGIN_NAME, 'skills') }
+}
+
+const SERVER = 's:'
+const SKILLS = 'k:'
+const MADE = 'm:'
+const parts = (identity: readonly string[], mark: string): string[] => identity.filter((part) => part.startsWith(mark)).map((part) => part.slice(mark.length))
+const unique = (list: readonly string[]): string[] => [...new Set(list)]
+
+/**
+ * What counts as Mentat's own in the file: what its record says it wrote (`identity`), and what
+ * it writes today. The containers it made are told by the record alone.
+ */
+export function opencodeOwn(identity: readonly string[] | undefined, want: OpencodeWant): OpencodeOwn {
+  const stored = identity ?? []
+  return {
+    servers: unique([...parts(stored, SERVER), ...(want.server ? [canonicalJson(want.server)] : [])]),
+    skills: unique([...parts(stored, SKILLS), want.skills]),
+    made: unique(parts(stored, MADE))
+  }
+}
+
+/** The record of what is in the file after an edit that was read back: exactly `want`, and the containers made for it. */
+const identityOf = (want: OpencodeWant, made: readonly string[]): string[] => [...(want.server ? [`${SERVER}${canonicalJson(want.server)}`] : []), `${SKILLS}${want.skills}`, ...unique(made).map((one) => `${MADE}${one}`)]
+/** The record before a write: what was Mentat's and what it is about to write, either of which may be in the file when the worker stops. The containers are those known so far: one more is on record only once it was read back. */
+const intentOf = (own: OpencodeOwn): string[] => [...own.servers.map((one) => `${SERVER}${one}`), ...own.skills.map((one) => `${SKILLS}${one}`), ...own.made.map((one) => `${MADE}${one}`)]
+
+/** One configuration file as read now. */
+interface Seen {
+  file: string
+  /** The bytes that were read; null when there is no file. */
+  data: Buffer | null
+  text: string
+  mode: number
+  entries: OpencodeEntries
+  /** Why the file cannot be used; then nothing else here counts. */
+  problem: string
+}
+
+const NOTHING: OpencodeEntries = { skills: [] }
+
+/** A regular file of the user's own, of bounded size, in UTF-8, that reads as a configuration the edits cover; else why not. Never throws. */
+function readOne(files: SettingsFiles, file: string): Seen {
+  const bad = (problem: string): Seen => ({ file, data: null, text: '', mode: 0, entries: NOTHING, problem })
+  try {
+    const looked = files.look(file)
+    if (looked.kind === 'missing') return { file, data: null, text: '', mode: 0, entries: NOTHING, problem: '' }
+    if (looked.kind !== 'file') return bad('is a link, a folder or a file of another user')
+    if (looked.size > MAX_OPENCODE_BYTES) return bad('is too large')
+    const data = files.read(file)
+    if (data.length > MAX_OPENCODE_BYTES) return bad('is too large')
+    let text: string
+    try {
+      // The byte order mark stays in the text, so that the text is the file's bytes and nothing else.
+      text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data)
+    } catch {
+      return bad('is not UTF-8')
+    }
+    return { file, data, text, mode: looked.mode, entries: opencodeEntries(text), problem: '' }
+  } catch (err: unknown) {
+    return bad(errorText(err).startsWith('it ') ? errorText(err).slice(3) : `cannot be read (${errorText(err)})`)
+  }
+}
+
+function readAll(io: OpencodeIo): { dir: string; seen: Seen[]; problem: string } {
+  const { dir, problem } = opencodeConfigDir(io.place)
+  if (problem) return { dir: '', seen: [], problem }
+  const p = io.place.pathApi ?? path
+  const seen = FILES.map((name) => readOne(io.files, p.join(dir, name)))
+  const broken = seen.find((one) => one.problem)
+  return { dir, seen, problem: broken ? `${broken.file} ${broken.problem}` : '' }
+}
+
+/** Whether a file holds something of Mentat's own. */
+const holdsOwn = (entries: OpencodeEntries, own: OpencodeOwn): boolean => (entries.server !== undefined && own.servers.includes(entries.server)) || entries.skills.some((one) => own.skills.includes(one))
+/** Whether a file holds a server named `mentat` that is not Mentat's: at the old key, or another entry. */
+const holdsForeign = (entries: OpencodeEntries, own: OpencodeOwn): boolean => entries.oldKeyServer === true || (entries.server !== undefined && !own.servers.includes(entries.server))
+
+/**
+ * Whether Mentat's entries are in opencode's configuration: `present` with its server or its
+ * skills folder in either file, `absent` with neither (also beside another's server), and
+ * `unreadable` when a file cannot be read as described above. `path`: the configuration folder.
+ */
+export function opencodeRecord(io: OpencodeIo, own: OpencodeOwn): ToolRecord {
+  const { dir, seen, problem } = readAll(io)
+  if (problem) return { state: 'unreadable', path: dir, reason: problem }
+  return { state: seen.some((one) => holdsOwn(one.entries, own)) ? 'present' : 'absent', path: dir }
+}
+
+/** Whether the file shows exactly what was wanted of Mentat's entries. */
+function shows(entries: OpencodeEntries, want: OpencodeWant): boolean {
+  const server = want.server ? entries.server === canonicalJson(want.server) : entries.server === undefined
+  return server && entries.skills.includes(want.skills)
+}
+
+/** Writes `text` in the place of what was read, or makes the file where none was. Returns '' or why it was not written. */
+function writeOne(files: SettingsFiles, target: Seen, text: string): string {
+  try {
+    const data = Buffer.from(text, 'utf8')
+    if (target.data !== null) files.replace(target.file, data, { mode: target.mode, was: target.data })
+    else if (files.create) files.create(target.file, data, NEW_FILE_MODE)
+    else return 'this Mentat cannot make a settings file'
+    return ''
+  } catch (err: unknown) {
+    return errorText(err)
+  }
+}
+
+/**
+ * Puts Mentat's entries into the configuration: into the file that holds them already, else the
+ * first that is there, else a new `opencode.json`. `how.intent`: puts on record what may be
+ * Mentat's from now on, right before the write ('' or why it could not: then nothing is written).
+ * `how.byHand`: what the owner is told to add where Mentat does not edit. Never throws.
+ */
+export function opencodePut(io: OpencodeIo, want: OpencodeWant, own: OpencodeOwn, how: { intent(identity: string[]): string; byHand: string }): PlaceResult {
+  const refused = (why: string): PlaceResult => ({ problem: `${why}. ${how.byHand}`, acted: false })
+  try {
+    const { dir, seen, problem } = readAll(io)
+    if (!dir) return { problem: `opencode's configuration cannot be found: ${problem}`, acted: false }
+    if (problem) return refused(`${problem}, so Mentat left opencode's configuration as it is`)
+    const foreign = seen.find((one) => holdsForeign(one.entries, own))
+    if (foreign) return refused(`a server named mentat is in ${foreign.file} that Mentat did not write, so Mentat changed nothing. Rename or remove it and press Install`)
+    const target = seen.find((one) => one.data !== null && holdsOwn(one.entries, own)) ?? seen.find((one) => one.data !== null) ?? seen[0]
+    const edit = withMentat(target.data === null ? NEW_FILE : target.text, want, own)
+    if (edit.problem !== undefined) return refused(`${target.file}: ${edit.problem}`)
+    const identity = identityOf(want, edit.made)
+    if (target.data !== null && !edit.changed) return { problem: '', acted: true, identity }
+    const intent = intentOf(own)
+    const unstored = how.intent(intent)
+    if (unstored) return { problem: unstored, acted: false }
+    const failed = writeOne(io.files, target, edit.text)
+    const now = readOne(io.files, target.file)
+    const there = !now.problem && now.data !== null && shows(now.entries, want)
+    if (there && !failed) return { problem: '', acted: true, identity }
+    // The entries are there all the same: what went wrong is told, and they are on record as Mentat's.
+    if (there) return { problem: `${target.file} has Mentat's entries, but: ${failed}`, acted: true, identity }
+    // The write was refused and the file, read again, does not show it: nothing of this run is in it, and the record stays as it was.
+    if (failed && !now.problem) return { problem: `${target.file} was not changed: ${failed}`, acted: false }
+    const why = failed ? `could not be written (${failed}) and cannot be read now` : 'was changed by another right after Mentat wrote it'
+    return { problem: `${target.file} ${why}, so Mentat cannot tell whether its entries are there`, acted: true, identity: intent }
+  } catch (err: unknown) {
+    return { problem: `opencode's configuration could not be changed (${errorText(err)})`, acted: true }
+  }
+}
+
+/**
+ * Takes Mentat's entries out of every configuration file that holds one, with the containers it
+ * made there. Another's server named `mentat` stays, and `note` says where. A file without
+ * anything of Mentat's is not touched. `acted`: something was written, or nothing was wrong.
+ * Never throws.
+ */
+export function opencodeRemove(io: OpencodeIo, own: OpencodeOwn): PlaceResult {
+  try {
+    const { dir, seen, problem } = readAll(io)
+    if (!dir) return { problem: `opencode's configuration cannot be found: ${problem}`, acted: false }
+    const problems: string[] = []
+    const left: string[] = []
+    let wrote = false
+    for (const one of seen) {
+      if (one.problem) {
+        problems.push(`${one.file} ${one.problem}, so Mentat cannot tell whether its entries are in it`)
+        continue
+      }
+      if (holdsForeign(one.entries, own)) left.push(one.file)
+      if (one.data === null || !holdsOwn(one.entries, own)) continue
+      const edit = withoutMentat(one.text, own)
+      if (edit.problem !== undefined) {
+        problems.push(`${one.file}: ${edit.problem}`)
+        continue
+      }
+      const failed = edit.changed ? writeOne(io.files, one, edit.text) : ''
+      const now = readOne(io.files, one.file)
+      wrote = wrote || (edit.changed && !failed)
+      if (failed) problems.push(`${one.file}: ${failed}`)
+      else if (now.problem || holdsOwn(now.entries, own)) problems.push(`${one.file} still holds Mentat's entries, or cannot be read, right after Mentat took them out`)
+    }
+    const note = left.length ? `A server named mentat in ${left.join(' and ')} is not Mentat's, so Mentat left it there` : ''
+    return { problem: problems.join('; '), acted: wrote || !problems.length, ...(note ? { note } : {}) }
+  } catch (err: unknown) {
+    return { problem: `opencode's configuration could not be changed (${errorText(err)})`, acted: true }
+  }
+}

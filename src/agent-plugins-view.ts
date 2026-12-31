@@ -2,7 +2,7 @@
  * The Review tab's Agent plugins card, as the snapshot carries it: what is stored of the Mentat
  * plugin in each agent tool (`agent-plugins.ts`), in the card's terms. Pure.
  */
-import { HEADLESS_BY_DEFAULT } from './agent-plugin-commands'
+import { HEADLESS_BY_DEFAULT, isPlaced } from './agent-plugin-commands'
 import { AGENT_PLUGIN_AGENTS, stableCopyDir, type AgentPluginAgentId, type AgentPluginState, type AgentPluginStatus, type CurrentTree } from './agent-plugins'
 
 export interface AgentPluginAgentView {
@@ -26,12 +26,16 @@ export interface AgentPluginAgentView {
    * Codex, Antigravity and Qwen Code: whether headless sessions may start a review, `unknown` when
    * Mentat cannot tell; '' where Mentat writes no rule or has not looked. Hermes gets no rule
    * (`headlessByDefault`): `allowed` while its server is there and switched on, as last looked at.
+   * Cursor and opencode get no rule either, and are `unknown` while the plugin is there with the
+   * review tools: what their headless sessions do without one could not be established.
    */
   headless: 'allowed' | 'not-allowed' | 'unknown' | ''
   /** The tool's headless sessions ask for no approval, so Mentat writes no allow rule for it. */
   headlessByDefault: boolean
-  /** Why Mentat could not write the rule, or could not take it out. */
+  /** Why Mentat could not write the rule, or could not take it out; for a tool of `placed`, why it writes none. */
   headlessDetail: string
+  /** Mentat runs no command of this tool (Cursor, opencode): it puts the plugin where the tool reads it. */
+  placed: boolean
 }
 
 export interface AgentPluginsView {
@@ -83,7 +87,8 @@ export function agentPluginsView(input: { state: AgentPluginState; tree: Current
         at: record?.at ?? '',
         headless: headlessOf(record?.headless),
         headlessByDefault: byDefault,
-        headlessDetail: record?.headless?.detail ?? ''
+        headlessDetail: record?.headless?.detail ?? '',
+        placed: isPlaced(agent.id)
       }
     })
   }

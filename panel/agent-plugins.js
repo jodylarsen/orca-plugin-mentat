@@ -18,7 +18,9 @@ export function agentStateText(agent) {
  * Whether headless sessions of the tool may start a review: Mentat writes an allow rule for the
  * review tool into Codex's, Antigravity's and Qwen Code's settings. `unknown`: Mentat cannot tell
  * (a file or a record it cannot read). Hermes asks for no approval, so it gets no rule, and the row
- * says so while its server is there and switched on. Nothing for a tool that gets no rule otherwise, has no plugin or has it without the
+ * says so while its server is there and switched on. Cursor and opencode get no rule and are
+ * `unknown`: what their headless sessions do without one could not be established, and the row
+ * says why below. Nothing for a tool that gets no rule otherwise, has no plugin or has it without the
  * review tools.
  */
 export function headlessText(agent) {
@@ -31,6 +33,18 @@ export function headlessText(agent) {
 }
 
 const STATE_CLASS = { installed: 'c-done', failed: 'c-error' }
+
+/** How the plugin gets into a tool Mentat runs no command of (`agent.placed`), and what Remove does there. */
+const PLACED = {
+  cursor: {
+    how: 'Mentat runs no command of this tool: it keeps a copy of the plugin in the folder plugins/local/mentat of Cursor, without the plugin\'s hooks.',
+    remove: 'Removing deletes the folder plugins/local/mentat of Cursor, as long as it is still what Mentat placed there.'
+  },
+  opencode: {
+    how: "Mentat runs no command of this tool: it keeps its server and its skills folder in opencode's configuration file, and changes nothing else in it.",
+    remove: "Removing takes Mentat's two entries out of opencode's configuration file; a server named mentat that Mentat did not write stays."
+  }
+}
 
 function agentRow(agent, ui, off, stateUnreadable) {
   const id = esc(agent.id)
@@ -46,6 +60,8 @@ function agentRow(agent, ui, off, stateUnreadable) {
     ? [agent.pluginVersion ? `version ${esc(agent.pluginVersion)}` : '', agent.hasTools ? 'with the review tools' : 'skills only, without the review tools', headlessText(agent)].filter(Boolean)
     : []
   const hints = []
+  const placed = agent.placed === true && Object.hasOwn(PLACED, agent.id) ? PLACED[agent.id] : null
+  if (placed) hints.push(armed ? placed.remove : placed.how)
   if (installed && agent.stale) hints.push('This Mentat has a newer plugin. Press Reinstall to bring it up to date.')
   if (!agent.found && ['installed', 'failed', 'removed'].includes(agent.status)) hints.push('Its command is not on PATH now, so nothing can be changed here.')
   if (agent.status === 'not-found') hints.push('Mentat looks for it on PATH when it starts, and when you press Install.')
@@ -70,7 +86,7 @@ function agentRow(agent, ui, off, stateUnreadable) {
         ${agent.executable ? `<div class="ins-k agent-plugin-path">${esc(agent.executable)}</div>` : ''}
         ${hints.map((h) => `<div class="ins-k">${esc(h)}</div>`).join('')}
         ${agent.detail ? `<div class="ins-k c-error">${esc(agent.detail)}</div>` : ''}
-        ${agent.headlessDetail ? `<div class="ins-k c-error">${esc(agent.headlessDetail)}</div>` : ''}
+        ${agent.headlessDetail ? `<div class="ins-k${placed ? '' : ' c-error'}">${esc(agent.headlessDetail)}</div>` : ''}
       </div>`
 }
 
