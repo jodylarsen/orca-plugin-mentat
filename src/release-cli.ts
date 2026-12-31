@@ -23,7 +23,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const io: ReleaseIo = {
   run: (command, args, cwd, timeoutMs = 120_000) => {
     const r = spawnSync(command, [...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs })
-    return { code: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.error ? String(r.error.message) : (r.stderr ?? '') }
+    return { code: r.error ? 1 : (r.status ?? 1), stdout: r.stdout ?? '', stderr: r.error ? String(r.error.message) : (r.stderr ?? '') }
   },
   ask: async (question) => {
     if (!process.stdin.isTTY) return false

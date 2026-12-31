@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, it } from 'node:test'
 import { ReleaseError, release, repositoryOf, type ReleaseIo, type RunResult } from './release.ts'
 import { VERSION_FILES } from './version-bump.ts'
@@ -20,7 +21,7 @@ interface Sim {
   gh: string[][]
   answer: boolean
   /** Failures to inject: `checks` (a failed check), `merge` (a refused merge), `nocheckyet` (n times "no checks reported"). */
-  fail: { checks?: boolean; merge?: boolean; mergeLost?: boolean; mergeLostAndUnreadable?: boolean; mergeLostClosed?: boolean; badJson?: boolean; createFails?: boolean; nocheckyet?: number; onAsk?: () => void }
+  fail: { checks?: boolean; merge?: boolean; mergeLost?: boolean; mergeLostAndUnreadable?: boolean; mergeLostClosed?: boolean; badJson?: boolean; tagAnswerLost?: boolean; createFails?: boolean; nocheckyet?: number; onAsk?: () => void }
   lostMerge?: boolean
   checksBeforeAsk?: number
   git: string[][]
@@ -74,6 +75,7 @@ function sim(): Sim {
     if (a === 'pr' && b === 'merge') {
       if (s.fail.merge) return { code: 1, stdout: '', stderr: 'not mergeable: the base branch policy prohibits the merge' }
       const pr = prs[Number(args[2]) - 1]
+      if (s.fail.mergeLostClosed) { pr.state = 'CLOSED'; return { code: 1, stdout: '', stderr: 'timed out' } }
       assert.equal(flag('--match-head-commit'), sh(bare, 'rev-parse', pr.branch), 'the merge names the head it was shown')
       const helper = join(dir, 'helper')
       if (!existsSync(helper)) execFileSync('git', ['clone', '-q', bare, helper], { stdio: 'ignore' })
@@ -83,7 +85,7 @@ function sim(): Sim {
       sh(helper, 'push', '-q', 'origin', 'main')
       pr.state = 'MERGED'
       pr.merge = sh(helper, 'rev-parse', 'HEAD')
-      if (s.fail.mergeLostAndUnreadable || s.fail.mergeLostClosed) { pr.state = s.fail.mergeLostClosed ? 'CLOSED' : 'OPEN'; s.lostMerge = true; return { code: 1, stdout: '', stderr: 'timed out' } }
+      if (s.fail.mergeLostAndUnreadable) { s.lostMerge = true; return { code: 1, stdout: '', stderr: 'timed out' } }
       return s.fail.mergeLost ? { code: 1, stdout: '', stderr: 'timed out' } : ok()
     }
     if (a === 'pr' && b === 'view') {
@@ -100,7 +102,9 @@ function sim(): Sim {
       // What git would print for the rewritten addresses: the fixture reaches its bare repository through insteadOf.
       if (args[0] === 'remote' && args[1] === 'get-url') return ok((args.includes('--push') ? s.pushUrls : s.fetchUrls).join('\n'))
       try {
-        return ok(raw(cwd, ...args))
+        const out = raw(cwd, ...args)
+        if (s.fail.tagAnswerLost && args[0] === 'push' && args.some((a) => a.startsWith('refs/tags/'))) return { code: 1, stdout: '', stderr: 'connection reset' }
+        return ok(out)
       } catch (error) {
         const e = error as { status: number; stderr?: Buffer | string }
         return { code: e.status ?? 1, stdout: '', stderr: String(e.stderr ?? '') }
@@ -242,15 +246,31 @@ describe('make release (src/release.ts)', () => {
       await release(s.io, s.root)
       sh(s.root, 'fetch', '-q', 'origin', 'release/v0.2.0')
       sh(s.root, 'switch', '-q', '--detach', 'FETCH_HEAD')
+      sh(s.root, 'reset', '-q', '--soft', 'HEAD')
       writeFileSync(join(s.root, 'evil.txt'), 'x')
       sh(s.root, 'add', '-A')
-      sh(s.root, 'commit', '-q', '-m', 'sneak')
-      sh(s.root, 'push', '-q', 'origin', 'HEAD:refs/heads/release/v0.2.0')
+      sh(s.root, 'commit', '-q', '--amend', '-m', 'sneak')
+      sh(s.root, 'push', '-q', '-f', 'origin', 'HEAD:refs/heads/release/v0.2.0')
       sh(s.root, 'switch', '-q', 'main')
       s.answer = true
       await assert.rejects(release(s.io, s.root), /is not the bump: .*evil\.txt/)
       assert.ok(!s.gh.some((a) => a[1] === 'merge'))
       assert.equal(sh(s.bare, 'tag', '-l', 'v0.2.0'), '')
+    } finally { done(s) }
+  })
+  it('refuses a head that is not one commit directly on main (more commits, or a merge), whatever its files', async () => {
+    const s = sim()
+    try {
+      s.answer = false
+      await release(s.io, s.root)
+      sh(s.root, 'fetch', '-q', 'origin', 'release/v0.2.0')
+      sh(s.root, 'switch', '-q', '--detach', 'FETCH_HEAD')
+      sh(s.root, 'commit', '-q', '--allow-empty', '-m', 'second commit')
+      sh(s.root, 'push', '-q', 'origin', 'HEAD:refs/heads/release/v0.2.0')
+      sh(s.root, 'switch', '-q', 'main')
+      s.answer = true
+      await assert.rejects(release(s.io, s.root), /not one commit directly on a commit of main/)
+      assert.ok(!s.gh.some((a) => a[1] === 'merge'))
     } finally { done(s) }
   })
   it('refuses a head that also moves a submodule, whatever diff.ignoreSubmodules says', async () => {
@@ -262,8 +282,8 @@ describe('make release (src/release.ts)', () => {
       sh(s.root, 'fetch', '-q', 'origin', 'release/v0.2.0')
       sh(s.root, 'switch', '-q', '--detach', 'FETCH_HEAD')
       sh(s.root, 'update-index', '--add', '--cacheinfo', `160000,${sh(s.root, 'rev-parse', 'HEAD')},dep`)
-      sh(s.root, 'commit', '-q', '-m', 'dependency')
-      sh(s.root, 'push', '-q', 'origin', 'HEAD:refs/heads/release/v0.2.0')
+      sh(s.root, 'commit', '-q', '--amend', '-m', 'dependency')
+      sh(s.root, 'push', '-q', '-f', 'origin', 'HEAD:refs/heads/release/v0.2.0')
       sh(s.root, 'switch', '-q', 'main')
       s.answer = true
       await assert.rejects(release(s.io, s.root), /is not the bump:.*dep/s)
@@ -278,8 +298,8 @@ describe('make release (src/release.ts)', () => {
       sh(s.root, 'fetch', '-q', 'origin', 'release/v0.2.0')
       sh(s.root, 'switch', '-q', '--detach', 'FETCH_HEAD')
       writeFileSync(join(s.root, VERSION_FILES[0]), '{\n  "name": "x",\n  "version": "9.9.9"\n}\n')
-      sh(s.root, 'commit', '-q', '-am', 'other version')
-      sh(s.root, 'push', '-q', 'origin', 'HEAD:refs/heads/release/v0.2.0')
+      sh(s.root, 'commit', '-q', '--amend', '-am', 'other version')
+      sh(s.root, 'push', '-q', '-f', 'origin', 'HEAD:refs/heads/release/v0.2.0')
       sh(s.root, 'switch', '-q', 'main')
       s.answer = true
       await assert.rejects(release(s.io, s.root), /is not the planned bump/)
@@ -317,11 +337,14 @@ describe('make release (src/release.ts)', () => {
       sh(s.root, 'push', '-q', 'origin', ':refs/tags/v0.2.0')
       s.asked.length = 0
       s.answer = true
-      await release(s.io, s.root)
+      const recovered = await release(s.io, s.root)
+      assert.deepEqual(recovered, { version: '0.2.0', pr: 0, merged: true, tagged: true })
       assert.match(s.asked[0], /v0\.2\.0 \(the version of main\) has no tag/)
+      assert.equal(s.asked.length, 1, 'recovering a tag does not start the next release')
       assert.equal(sh(s.bare, 'cat-file', '-t', 'v0.2.0'), 'tag')
-      assert.equal(sh(s.bare, 'cat-file', '-t', 'v0.3.0'), 'tag')
+      assert.equal(sh(s.bare, 'tag', '-l', 'v0.3.*'), '')
       assert.match(sh(s.bare, 'log', '-1', '--format=%s', 'v0.2.0'), /Merge pull request/)
+      assert.equal((await release(s.io, s.root)).version, '0.3.0')
     } finally { done(s) }
   })
   it('refuses when the tag exists only in the local repository, before opening anything', async () => {
@@ -405,11 +428,21 @@ describe('make release (src/release.ts)', () => {
     } finally { done(t) }
   })
   it('the command line takes exactly --part <value> or nothing', () => {
-    const cli = new URL('./release-cli.ts', import.meta.url).pathname
-    for (const args of [['--part=patch'], ['--part'], ['x'], ['--part', 'nope', 'extra']]) {
+    const cli = fileURLToPath(new URL('./release-cli.ts', import.meta.url))
+    for (const args of [['--part=patch'], ['--part'], ['x'], ['--part', 'nope', 'extra'], ['--part', 'nope']]) {
       const r = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8' })
       assert.equal(r.status, 2, args.join(' '))
     }
+  })
+  it('counts a tag push whose answer was lost as done when origin has the tag at the merge commit', async () => {
+    const s = sim()
+    try {
+      s.fail.tagAnswerLost = true
+      const result = await release(s.io, s.root)
+      assert.equal(result.tagged, true)
+      assert.equal(sh(s.bare, 'rev-list', '-n1', 'v0.2.0'), sh(s.bare, 'rev-parse', 'main'))
+      assert.match(s.said.join('\n'), /reported an error, but v0\.2\.0 is on origin/)
+    } finally { done(s) }
   })
   it('never forces a push, bypasses protection, or merges without naming the head the owner was shown', () => {
     const text = readFileSync(new URL('./release.ts', import.meta.url), 'utf8')
