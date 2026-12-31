@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { lastMergeBase, lastSeenFiles, lastSeenGit } from './driver-moved-worktree'
 import type { CriterionKind, DriverRecord, GateReceipt, SessionFacts } from './driver-types'
-import { MIN, NOW, OTHER, TIP, decide, facts, gates, git, holds, pr, review, session, sha, withKinds } from './session-driver-fixtures'
+import { MIN, NOW, OTHER, TIP, decide, facts, gates, git, holds, pr, review, session, settings, sha, withKinds } from './session-driver-fixtures'
 
 const KINDS: CriterionKind[] = ['committed', 'pushed', 'gates-pass', 'pr-open', 'ci-green', 'review-clean', 'pr-merged']
 const HERE = git({ branch: 'other', tip: OTHER, dirty: 3 })
@@ -31,6 +31,15 @@ describe('lastSeenGit', () => {
 })
 
 describe('the work after its worktree moved', () => {
+  it('never escalates cleanup of a reused worktree when the old work merges later', () => {
+    const record = first()
+    const { decision } = decide({
+      record, now: NOW + MIN, settings: settings({ verifyRetirement: true }),
+      facts: facts({ session: gone, worktreeOn: 'other', git: lastSeenGit(record, record.work!, TIP, HERE), ...merged })
+    })
+    assert.deepEqual([decision.state, decision.actions], ['done', []])
+  })
+
   it('is finished by a merge of its last tip, and marked with the checks that were missing', () => {
     const clean = after(first(), merged)
     assert.deepEqual([clean.decision.state, clean.record.work?.uncheckedMerges], ['done', undefined])

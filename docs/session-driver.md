@@ -466,7 +466,9 @@ reason and, once per facts key, the journal gets a `would` entry.
    the step it names: once both went out it is held, inside their waiting time too. By default the exit routine is requested once per work item and tip. With
    `driverVerifyRetirement` on, the same budget allows one retry, only for a confirmed delivery on
    that step. An unknown delivery, a missing receipt or a marker inherited without the corresponding
-   delivery holds the request for attention. Every retry repeats all retirement and driver checks.
+   delivery holds the request for attention. The owner can clear an uncertain delivery through the
+   existing control. Without a matching receipt there is no reset to offer. Every retry repeats all
+   retirement and driver checks.
 6. Fewer than `driverMaxNudgesPerDay` (8) nudges went to this session in 24 hours.
 7. Runner caps: at most 3 nudges per pass and 12 per hour over all sessions, oldest idle first.
 8. Just before sending, the session, its git facts and its pull request are read again and decided

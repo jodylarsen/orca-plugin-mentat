@@ -23,8 +23,8 @@ interface ProjectNameInput {
 export type RepoNamesRead = { ok: true; names: string[] } | { ok: false; reason: string }
 
 /** The names of Orca's repositories in lower case, one for each repository. `seen`: the projects of the sessions, of which one may be missing in the list. */
-export async function readRepoNames(cli: CliRunner, seen: readonly string[]): Promise<RepoNamesRead> {
-  const read = await readList(cli, ['repo', 'list', '--environment', 'local'], 'repos')
+export async function readRepoNames(cli: CliRunner, seen: readonly string[], host = 'local'): Promise<RepoNamesRead> {
+  const read = await readList(cli, ['repo', 'list', '--environment', host], 'repos')
   if (!read.ok) return { ok: false, reason: cleanText(read.reason) }
   const listed = new Map(read.items.flatMap((repo, i): Array<[unknown, string]> => {
     const { id, name } = repoOf(repo)

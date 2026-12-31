@@ -124,6 +124,19 @@ describe('a paused session', () => {
     assert.equal((await pass()).sent, 0)
   })
 
+  it('binds a paired session to its pause while busy and after a handle change, only on its host', () => {
+    const { wiring, pause } = setup()
+    const row = (handle: string) => ({
+      agents: [], terminals: [], paired: [{ key: 'builder:s1', sessionId: 's1', host: 'builder', paneKey: 'pane1', handle }]
+    })
+    pause('term_1')
+    readHolds(wiring, row('term_1'))
+    const after = readHolds(wiring, row('term_2'))
+    assert.ok('sources' in after && after.sources.pausedAgents.has('term_2'))
+    assert.ok(after.sources.heldSessions?.paused.has('builder:s1'))
+    assert.ok(!after.sources.heldSessions?.paused.has('s1'))
+  })
+
   it('that is a chat stays paused in another pane', async () => {
     const { wiring, pause } = setup()
     const row = (paneKey: string) => ({ agents: [{ orcaSessionId: 'c1', kind: 'chat', paneKey }], terminals: [] })

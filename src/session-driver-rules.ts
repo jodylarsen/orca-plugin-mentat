@@ -292,7 +292,7 @@ function finishedRules(ctx: WorkContext): Verdict | null {
     return unacknowledgedMerge(ctx)
   }
   const merged = MERGE_KINDS.some((kind) => wants(ctx, kind))
-  if (merged && ctx.input.settings.verifyRetirement) {
+  if (merged && ctx.input.settings.verifyRetirement && ctx.input.facts.worktreeOn === undefined) {
     const gone = goneText(ctx.input.facts.session)
     if (gone) return {
       state: 'blocked', rule: 'exit-routine', reason: `${gone} and the merged worktree remains.`,

@@ -271,9 +271,13 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     const world = result.look?.world
     if (settings.pairedHosts && world?.holds && !result.blocked && !result.look?.unsafeFolder) {
       const seen = await readPaired(deps.facts.cli, began)
-      result.view.paired = pairedRows(seen, settings, world.holds, world.roles, began, false)
+      const holds = deps.facts.holds({ agents: [], terminals: [], paired: seen.sessions }, memory.repoNames ?? undefined)
+      if ('sources' in holds) {
+        const views = pairedRows(seen, settings, holds.sources, world.roles, began, false)
+        result.view.paired = views
+        paired = { ...seen, sessions: [], candidates: seen.candidates.filter(({ view }) => views.includes(view)) }
+      } else seen.problems.push('Could not verify holds for paired worktrees.')
       result.view.pairedProblems = seen.problems
-      paired = { ...seen, candidates: seen.candidates.filter(({ view }) => result.view.paired?.includes(view)) }
     }
     lastEndedAt = deps.now()
     lastMs = lastEndedAt - began

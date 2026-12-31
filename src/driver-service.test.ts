@@ -1611,8 +1611,10 @@ describe('paired worktrees', () => {
     const agent = { state: 'done', stateStartedAt: T0 - HOUR, address: 'term_1', orcaSessionId: 'remote1', paneKey: 'pane1', agentWait: null }
     const tree = { repo: 'example', repoId: 'r', worktreeId: 'r::/work/s1', workspaceKind: 'git', branch: 'refs/heads/fix-alert', isMainWorktree: false, defaultBranch: false, isArchived: false, hostId: 'local', agents: [agent] }
     let truncated = false
+    const repos = [{ id: 'r', displayName: 'example' }]
     s.deps.facts.cli = async (args, options) => {
       if (args.join(' ') === 'environment list') return { environments: [{ name: 'builder' }] }
+      if (args[0] === 'repo' && args.includes('builder')) return { repos }
       if (args.includes('builder')) {
         assert.deepEqual(args, ['worktree', 'ps', '--environment', 'builder', '--agent-wait', '--limit', '2000'])
         return { worktrees: [tree], truncated }
@@ -1641,7 +1643,11 @@ describe('paired worktrees', () => {
     assert.match(s.service.note(), /fix-alert/)
     s.state.plugin.driverActProjects = 'other'
     assert.doesNotMatch(s.service.note(), /fix-alert/)
-    s.state.plugin.driverActProjects = 'example'
+    s.state.plugin.driverActProjects = 'app-web'
+    tree.repo = repos[0].displayName = 'app.web'
+    repos.push({ id: 'r2', displayName: 'app-web' })
+    await s.service.passNow()
+    assert.doesNotMatch(s.service.note(), /fix-alert/)
     truncated = true
     await s.service.passNow()
     assert.doesNotMatch(s.service.note(), /fix-alert/)

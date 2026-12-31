@@ -231,9 +231,9 @@ export function nudgeBudget({ settings, now, record }: GuardInput, step: BudgetS
   if (refused.count >= MAX_REFUSED_IN_ROW && now - refused.lastAt < DAY_MS) {
     return { sent, max, capped: { rule: 'send-refused', reason: `Orca refused ${refused.count} messages about this step in a row` } }
   }
-  // An inherited marker, a cleared receipt or lost history never grants another cleanup request.
-  if (step.exitAsked && verify && !same.some((n) => n.rule === step.rule && n.progressKey === step.progressKey && n.result === 'sent')) {
-    return { sent, max, uncertain: true, held: { guard: 'uncertain', reason: 'cleanup was requested but delivery is unconfirmed for this work and tip' } }
+  // The owner can clear a specific receipt. A marker alone gives no permission to retry.
+  if (step.exitAsked && verify && !all.some((n) => n.rule === step.rule && n.progressKey === step.progressKey && (n.result === 'sent' || n.result === 'unknown'))) {
+    return { sent, max, held: { guard: 'exit-asked', reason: 'the cleanup request has no matching delivery record' } }
   }
   if (step.exitAsked && !verify) return { sent, max, held: { guard: 'exit-asked', reason: 'the exit routine was already asked for' } }
   const today = countedNudges(record).filter((n) => now - n.at < DAY_MS).length

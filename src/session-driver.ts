@@ -165,6 +165,11 @@ function applyGuards(ctx: Context, ruled: Verdict, factsKey: string): Guarded {
   // Before the caps: a nudge that is not wanted does not block the work.
   if (off.length > 0) return { verdict, actions: [], ...heldBy([...off, ...held]), step }
   const budget = budgetOf(ctx, verdict, step)
+  if (budget.held?.guard === 'exit-asked' && ctx.input.settings.verifyRetirement) {
+    return { verdict: { state: 'blocked', rule: 'exit-routine', reason: budget.held.reason,
+      next: 'check cleanup in the owning session', escalate: true, newsKey: `receipt:${step.progressKey}` },
+      actions: [], ...heldBy([budget.held]), step }
+  }
   if (budget.capped) return atNudgeCap(verdict, budget.capped, step, afterTree(tree, due.step.short), ctx.input.settings.verifyRetirement)
   // An uncertain message is the reason to tell: the other holds pass by themselves.
   const own = budget.held ? [budget.held] : []

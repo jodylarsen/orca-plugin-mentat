@@ -211,8 +211,8 @@ const keptForMs = (record: DriverRecord, worktreeGone: boolean): number => (!wor
 
 function retirementPending(record: DriverRecord): boolean {
   const { work, lastTip, rule, state } = record
-  return !!work && (state === 'merged' || rule === 'exit-routine' ||
-    (lastTip !== undefined && (work.exitAskedTip === lastTip || work.mergeRead?.tip === lastTip)))
+  return !!work && state !== 'done' && (state === 'merged' || rule === 'exit-routine' ||
+    (lastTip !== undefined && work.exitAskedTip === lastTip))
 }
 
 /** Read once, only when a merged session and its folder have both disappeared. */
@@ -245,7 +245,7 @@ async function goneTargets(run: PassRun, records: readonly DriverRecord[], drive
         ? 'Orca still lists the merged worktree after its folder disappeared.'
         : 'Mentat could not verify removal of the merged worktree in Orca.' }]
     }
-    const settled = FINISHED.has(record.state) && !isLost(record) && worktreeGone
+    const settled = worktreeGone && (pending || (FINISHED.has(record.state) && !isLost(record)))
     const waitsForOwner = openMerges(record).length > 0
     const goneMs = now - record.lastSeenAt
     const awaitingCleanup = pending && !worktreeGone

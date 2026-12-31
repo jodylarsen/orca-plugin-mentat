@@ -121,14 +121,17 @@ function handlesIn(agent: Json, terminals: SessionLists['terminals']): string[] 
 }
 
 /** The sessions of a listing. One that is listed twice is seen under every name one of its rows has: a hold may be stored under any. */
-function seenIn({ agents, terminals, doubles = [] }: SessionLists): SeenSession[] {
+function seenIn({ agents, terminals, doubles = [], paired = [] }: SessionLists): SeenSession[] {
+  const remote = paired.map(({ key, host, sessionId, handle, paneKey }): SeenSession => ({
+    id: key, handle, names: [...(handle ? [handle] : []), paneNode(host, paneKey ?? sessionId)]
+  }))
   const rowsOf = new Map(doubles.map(({ agent, rows }) => [agent, rows.filter(isObject)]))
-  return agents.filter(isObject).flatMap((agent) => {
+  return remote.concat(agents.filter(isObject).flatMap((agent) => {
     const id = text(agent.orcaSessionId)
     if (!id || (agent.hostId ?? LOCAL_HOST) !== LOCAL_HOST) return []
     const names = [agent, ...(rowsOf.get(agent) ?? [])].flatMap((row) => [...handlesIn(row, terminals), paneNode(LOCAL_HOST, text(row.paneKey) ?? id)])
     return [{ id, handle: handlesIn(agent, terminals)[0], names: [...new Set(names)], label: text(agent.title) }]
-  })
+  }))
 }
 
 /** The handles a hold has come to through its sessions. */

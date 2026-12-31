@@ -411,6 +411,15 @@ The driver does not ask for merges. Work that is ready is shown as waiting for a
 merge. To have it ask, turn `driverNudgeMerge` on. It checks a review only when
 `review-clean` is among a project's criteria, which it is not by default.
 
+With `driverVerifyRetirement` on, the driver checks that a merged session, its
+worktree folder and its Orca registration are gone. After a confirmed request
+it can ask once more after an hour, subject to the same safety checks. A
+worktree left behind is flagged for follow-up.
+
+Turn on `driverPairedHosts` with `includePairedHosts` to see idle worktrees on
+paired hosts. The supervisor check flags enabled projects for verification on
+their own host. The local driver sends no remote nudges or git commands.
+
 Work the driver has no further step for is listed on the Driver tab. In
 `act` mode, for the projects in `driverActProjects`, it is also notified once
 and added to the supervisor's next check.

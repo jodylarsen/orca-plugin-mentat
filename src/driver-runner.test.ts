@@ -111,12 +111,25 @@ describe('what a pass sends', () => {
     world.sessions = []
     world.trees.clear()
     world.worktrees = [{ hostId: 'local', path: '/work/s1' }]
-    world.now += 10 * 24 * HOUR
+    world.now += MINUTE
     assert.match((await pass({ settings })).view.escalations[0]?.reason ?? '', /still lists/)
     world.worktrees = []
     const short = await pass({ settings, cli: async (args, opts) =>
       args.slice(0, 2).join(' ') === 'worktree list' ? { worktrees: [], truncated: true } : deps.cli(args, opts) })
     assert.match(short.view.escalations[0]?.reason ?? '', /could not verify/i)
+    await pass({ settings })
+    assert.throws(() => recordOf(dir, 's1'), /no record/)
+  })
+
+  it('does not infer retirement from a merged PR for an older tip', async () => {
+    const { world, pass, dir } = setup([session('s1'), tree()])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success', head: BASE_SHA })
+    const settings = actSettings({ driverVerifyRetirement: true })
+    await pass({ settings })
+    world.sessions = []
+    world.trees.clear()
+    world.worktrees = [{ hostId: 'local', path: '/work/s1' }]
+    world.now += 30 * 24 * HOUR
     await pass({ settings })
     assert.throws(() => recordOf(dir, 's1'), /no record/)
   })

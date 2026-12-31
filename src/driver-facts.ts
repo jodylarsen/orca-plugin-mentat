@@ -329,9 +329,9 @@ export function holdFact(identity: SessionIdentity, sources: HoldSources): HoldF
   const pauseKeys = [identity.handle, `agent:${identity.host}:${identity.paneKey ?? identity.sessionId}`]
   return {
     projectPaused: findProjectName(sources.pausedProjects, identity.project) !== undefined,
-    agentPaused: sources.heldSessions?.paused.has(identity.sessionId) === true || pauseKeys.some((k) => k !== undefined && sources.pausedAgents.has(k)) || isPausedAsWorker(identity.handle, sources),
+    agentPaused: sources.heldSessions?.paused.has(identity.sessionId) === true || sources.heldSessions?.paused.has(identity.key) === true || pauseKeys.some((k) => k !== undefined && sources.pausedAgents.has(k)) || isPausedAsWorker(identity.handle, sources),
     projectExcluded: isExcludedProject(identity.project, sources),
-    ownerQuestionOpen: sources.heldSessions?.asked.has(identity.sessionId) === true || (identity.handle !== undefined && sources.openQuestionHandles.has(identity.handle))
+    ownerQuestionOpen: sources.heldSessions?.asked.has(identity.sessionId) === true || sources.heldSessions?.asked.has(identity.key) === true || (identity.handle !== undefined && sources.openQuestionHandles.has(identity.handle))
   }
 }
 
@@ -589,6 +589,8 @@ async function orNull<T>(read: () => T | Promise<T>): Promise<T | null> {
 
 /** What `listSessions` read, as far as roles need it. */
 export interface SessionLists {
+  /** Additional names to bind to holds. Paired sessions are never local agent or terminal rows. */
+  paired?: readonly Pick<SessionIdentity, 'key' | 'host' | 'sessionId' | 'paneKey' | 'handle'>[]
   agents: readonly unknown[]
   terminals: readonly unknown[]
   ambiguous?: ReadonlySet<string>
