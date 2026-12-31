@@ -168,6 +168,41 @@ describe('Cursor: putting the folder in place', () => {
     assert.deepEqual(fs.readdirSync(w.local), ['mentat'])
   })
 
+  it('says where the folder it built is when that could neither take the place nor be deleted', () => {
+    const w = world()
+    placed(w)
+    const before = printOf(w)
+    fs.writeFileSync(path.join(w.copy, 'plugin.json'), '{"name":"mentat","version":"0.2.0"}')
+    let moves = 0
+    const failing: TreeFs = {
+      ...nodeTreeFs,
+      rename: (from, to) => ((moves += 1) === 2 ? (() => { throw new Error('EPERM') })() : nodeTreeFs.rename(from, to)),
+      // The folder a copy was built in stays whatever is tried.
+      remove: (target) => (/\.mentat\.tmp-[0-9a-f-]+$/.test(target) ? undefined : nodeTreeFs.remove(target))
+    }
+    const done = cursorPut(w.dir, wantedOf(w), failing, how(w))
+    assert.equal(printOf(w), before)
+    const built = fs.readdirSync(w.local).filter((name) => name !== 'mentat')
+    assert.equal(built.length, 1)
+    assert.match(done.problem, /EPERM/)
+    assert.equal(done.problem.includes(path.join(w.local, built[0])), true)
+    assert.match(done.problem, /delete it yourself/)
+    // It is off the record, and so the owner's from now on: no later run deletes it or names it again.
+    assert.deepEqual(staged(w), [])
+    const later = cursorPut(w.dir, wantedOf(w), nodeTreeFs, how(w))
+    assert.deepEqual([later.problem, later.note], ['', undefined])
+    assert.deepEqual(fs.readdirSync(w.local).sort(), [built[0], 'mentat'].sort())
+    // The same when the folder went in: what could not be cleared of a build that failed is in the note or the problem.
+    const second = world()
+    const partly: TreeFs = { ...failing, rename: nodeTreeFs.rename, write: (file, data, opts) => (file.endsWith('SKILL.md') ? (() => { throw new Error('ENOSPC') })() : nodeTreeFs.write(file, data, opts)) }
+    const failed = cursorPut(second.dir, wantedOf(second), partly, how(second))
+    const half = fs.readdirSync(second.local)
+    assert.equal(half.length, 1)
+    assert.match(failed.problem, /could not be built/)
+    assert.equal(failed.problem.includes(path.join(second.local, half[0])), true)
+    assert.deepEqual(staged(second), [])
+  })
+
   it('says that it took the folder out when the old one cannot be put back either', () => {
     const w = world()
     placed(w)

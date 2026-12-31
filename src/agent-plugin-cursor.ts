@@ -224,11 +224,23 @@ function clearStaged(local: Local, wanted: ReadonlyMap<string, Buffer>): string[
   return local.ledger.read().flatMap((entry) => (entry.dir === local.dir && discard(local, entry, wanted) ? [path.join(local.dir, entry.name)] : []))
 }
 
-/** What a put says when it left folders of earlier runs: with its problem when it has one, else as its note. */
+const upperFirst = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1)
+
+/**
+ * A result that also says `text`, a whole sentence about a folder that was left: as its note when
+ * it went well, else with its problem. Where a folder is comes first, since the row's line is cut
+ * at a length: in front of the problem, but behind one that itself begins with where the folder
+ * is that was in the plugin's place (`removed`), which may hold the owner's files.
+ */
+function alsoSaying(result: PlaceResult, text: string): PlaceResult {
+  if (!result.problem) return { ...result, note: [result.note, text].filter(Boolean).join(' ') }
+  return { ...result, problem: result.removed ? `${result.problem}. ${text}` : `${text} ${upperFirst(result.problem)}` }
+}
+
+/** What a put says when it left folders of earlier runs. */
 function withLeft(result: PlaceResult, left: readonly string[]): PlaceResult {
   if (!left.length) return result
-  const text = `An earlier run of Mentat's left ${left.join(' and ')} in Cursor's local plugins, and Mentat cannot tell that nothing but its own is in there, so it did not delete it: look into it and delete it yourself.`
-  return result.problem ? { ...result, problem: `${result.problem}. ${text}` } : { ...result, note: [result.note, text].filter(Boolean).join(' ') }
+  return alsoSaying(result, `An earlier run of Mentat's left ${left.join(' and ')} in Cursor's local plugins, and Mentat cannot tell that nothing but its own is in there, so it did not delete it: look into it and delete it yourself.`)
 }
 
 const ask = (how: CursorHow, at: string): Owned => {
@@ -335,33 +347,40 @@ function build(local: Local, staging: string, wanted: ReadonlyMap<string, Buffer
   }
 }
 
-/** The new folder: on the record, built, compared, moved in; what is left of its own building is cleared. */
+/** Builds the new folder and moves it in. Returns what came of it, and the folder's entry on the record as it is by then. Never throws. */
+function placeNew(local: Local, dir: string, entry: Omit<StagedFolder, 'dir'>, wanted: ReadonlyMap<string, Buffer>, names: readonly string[], how: CursorHow): [PlaceResult, Omit<StagedFolder, 'dir'>] {
+  const whole = build(local, entry.name, wanted, names)
+  if (whole.fingerprint === undefined) return [{ problem: `the new plugin folder for Cursor could not be built (${whole.problem})`, acted: false }, entry]
+  const built = { ...entry, fingerprint: whole.fingerprint }
+  try {
+    remember(local, built)
+  } catch (err: unknown) {
+    return [{ problem: `${errorText(err)}, so nothing was placed for Cursor`, acted: false }, built]
+  }
+  try {
+    return [swapIn(local, dir, entry.name, how), built]
+  } catch (err: unknown) {
+    return [{ problem: `the plugin folder ${dir} could not be replaced (${errorText(err)})`, acted: true }, built]
+  }
+}
+
+/**
+ * The new folder: on the record, built, compared, moved in; what is left of its own building is
+ * cleared. A folder that cannot be cleared comes off the record all the same, and is the owner's
+ * from then on: the result says where it is, since no later run will.
+ */
 function putNew(local: Local, dir: string, wanted: ReadonlyMap<string, Buffer>, names: readonly string[], how: CursorHow): PlaceResult {
   const staging = newStagingName()
-  let entry: Omit<StagedFolder, 'dir'> = { name: staging, kind: 'staging' }
+  const first: Omit<StagedFolder, 'dir'> = { name: staging, kind: 'staging' }
   try {
-    remember(local, entry)
+    remember(local, first)
   } catch (err: unknown) {
     return { problem: `${errorText(err)}, so nothing was placed for Cursor`, acted: false }
   }
-  try {
-    const whole = build(local, staging, wanted, names)
-    if (whole.fingerprint === undefined) return { problem: `the new plugin folder for Cursor could not be built (${whole.problem})`, acted: false }
-    entry = { ...entry, fingerprint: whole.fingerprint }
-    try {
-      remember(local, entry)
-    } catch (err: unknown) {
-      return { problem: `${errorText(err)}, so nothing was placed for Cursor`, acted: false }
-    }
-    try {
-      return swapIn(local, dir, staging, how)
-    } catch (err: unknown) {
-      return { problem: `the plugin folder ${dir} could not be replaced (${errorText(err)})`, acted: true }
-    }
-  } finally {
-    // Moved in, it is gone from here; else it is deleted as what this run built, or left.
-    discard(local, entry, wanted)
-  }
+  const [result, entry] = placeNew(local, dir, first, wanted, names, how)
+  // Moved in, it is gone from here; else it is deleted as what this run built, or left.
+  const kept = discard(local, entry, wanted)
+  return kept ? alsoSaying(result, `Mentat built the new plugin folder in ${path.join(local.dir, staging)} and could not delete it (${kept}): delete it yourself.`) : result
 }
 
 /**

@@ -100,6 +100,8 @@ const filesOf = (dir: string): string[] => {
 const newTree = (w: World): void => fs.writeFileSync(path.join(w.sourceDir, 'mentat', 'skills', 'tdd', 'SKILL.md'), '# tdd, changed\n')
 const printOf = (w: World): string => treeFingerprint(w.cursorDir, nodeTreeFs).hash!
 const skillsOf = (w: World): string => path.join(stableCopyDir(w.stateDir), 'mentat', 'skills')
+/** An error as Node's rename gives it: the code, and a text with both paths. */
+const renameError = (code: string, what: string, from: string, to: string): Error => Object.assign(new Error(`${code}: ${what}, rename '${from}' -> '${to}'`), { code, syscall: 'rename', path: from, dest: to })
 const rowOf = (w: World, id: AgentPluginAgentId) => agentPluginsView({ state: stored(w), tree: null, problem: '', autoInstall: true, stateDir: w.stateDir, available: true }).agents.find((agent) => agent.id === id)!
 
 describe('agent plugins: Cursor', () => {
@@ -193,6 +195,37 @@ describe('agent plugins: Cursor', () => {
     assert.equal(kept().length, 3)
     assert.equal(fs.existsSync(w.cursorDir), false)
     assert.equal(kept().some((name) => !refreshed.detail.includes(name) && stored(w).cursor!.detail.includes(name)), true)
+  })
+
+  it('says in the row where the folder it built is when that could neither take the place nor be deleted', async () => {
+    const w = world({ found: ['cursor-agent'] })
+    await start(w)
+    const print = printOf(w)
+    const local = path.dirname(w.cursorDir)
+    const stuck: World = {
+      ...w,
+      setup: {
+        ...w.setup,
+        io: {
+          ...w.setup.io,
+          fs: {
+            ...nodeTreeFs,
+            rename: (from, to) => (to === w.cursorDir && !from.endsWith('.old') ? (() => { throw renameError('EPERM', 'operation not permitted', from, to) })() : nodeTreeFs.rename(from, to)),
+            remove: (target) => (path.dirname(target) === local && /^\.mentat\.tmp-[0-9a-f-]+$/.test(path.basename(target)) ? undefined : nodeTreeFs.remove(target))
+          }
+        }
+      }
+    }
+    newTree(w)
+    await installAgentPlugin(stuck.setup, 'cursor')
+    const built = fs.readdirSync(local).filter((name) => name !== 'mentat')
+    assert.equal(built.length, 1)
+    const record = stored(w).cursor!
+    // The old folder is back, and the row names the one that stayed; it is on no record any more.
+    assert.deepEqual([record.status, record.fingerprint, printOf(w)], ['failed', print, print])
+    assert.match(record.detail, new RegExp(`${built[0].replaceAll('.', '\\.')} and could not delete it`))
+    assert.match(record.detail, /delete it yourself/)
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(w.stateDir, 'agent-plugin-cursor-staging.json'), 'utf8')), { schema: 1, entries: [] })
   })
 
   it('leaves a folder the owner changed, at a refresh, at Reinstall and at Remove', async () => {
