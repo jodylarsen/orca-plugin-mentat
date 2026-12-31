@@ -3,9 +3,9 @@
 
 /**
  * Whether a shell builds the word when it runs: it holds a variable, a substitution or a brace expansion.
- * (`{}` and `HEAD@{1}` are no expansion: one needs a comma or `..`.)
+ * (`{}` and `HEAD@{1}..HEAD` are no expansion: the reader takes only a pair with a comma or `..` inside.)
  */
-export const isBuiltWord = (word) => word.dynamic === true || (word.brace === true && /,|\.\./.test(word.text))
+export const isBuiltWord = (word) => word.dynamic === true || word.brace === true
 
 /** Whether `name` is `full` or an abbreviation of it of at least `least` characters, as git and GNU tools take them. */
 export const isAbbreviation = (name, full, least) => name.length >= least && full.startsWith(name)
@@ -14,8 +14,9 @@ export const isAbbreviation = (name, full, least) => name.length >= least && ful
  * The options and operands of a command's words. `shape.short` are the short options that take a value,
  * `shape.long` the long ones and `shape.attached` the short ones whose value, if any, is written onto them
  * (`-uno`): a value is neither an option nor an operand, so that the text of a message is never read as one.
- * `values` has, in the order written, `[option, value]` for each option that takes one, by its letter or its
- * long name as written; the value is undefined when it is missing. Everything after `--` is an operand.
+ * `values` has, in the order written, `[option, value, word]` for each option that takes one, by its letter
+ * or its long name as written; the value is undefined when it is missing, and `word` is the word the value
+ * was written in (the value itself when it is a word of its own). Everything after `--` is an operand.
  */
 export function readOptions(words, shape = {}) {
   const { short = '', long = [], attached = '' } = shape
@@ -30,15 +31,15 @@ export function readOptions(words, shape = {}) {
     if (text.startsWith('--')) {
       const name = text.split('=')[0]
       found.long.push(name)
-      if (text.includes('=')) found.values.push([name, { ...word, text: text.slice(name.length + 1) }])
-      else if (long.some((full) => isAbbreviation(name, `--${full}`, Math.min(full.length + 2, 5)))) found.values.push([name, words[++index]])
+      if (text.includes('=')) found.values.push([name, { ...word, text: text.slice(name.length + 1) }, word])
+      else if (long.some((full) => isAbbreviation(name, `--${full}`, Math.min(full.length + 2, 5)))) found.values.push([name, words[++index], words[index]])
     } else if (text.startsWith('-') && text.length > 1) {
       for (let at = 1; at < text.length; at++) {
         const letter = text[at]
         found.short.add(letter)
         if (attached.includes(letter)) break
         if (!short.includes(letter)) continue
-        found.values.push([letter, at < text.length - 1 ? { ...word, text: text.slice(at + 1) } : words[++index]])
+        found.values.push(at < text.length - 1 ? [letter, { ...word, text: text.slice(at + 1) }, word] : [letter, words[++index], words[index]])
         break
       }
     } else found.operands.push(word)
@@ -75,6 +76,7 @@ const MESSAGE_COMMANDS = {
   tag: { short: 'mFu', long: ['message', 'file', 'local-user', 'cleanup', 'sort', 'format', 'contains', 'no-contains', 'merged', 'no-merged', 'points-at'] }
 }
 const MESSAGE_OPTIONS = ['-m', '--message', '-F', '--file']
+const MESSAGE_LONG = ['--message', '--file']
 
 /** Whether a setting is that of the hooks folder, an alias or an included file, or one whose name holds a pattern. */
 function overridesHooks(setting) {
@@ -87,12 +89,15 @@ function overridesHooks(setting) {
 /**
  * The words of a git command that may be built when it runs: the message or message file of a command that
  * takes one, written as the word of its own after `-m`, `--message`, `-F` or `--file`, or behind `=` of
- * `--message=` and `--file=`. Which word is that value is asked of `readOptions`, so that `-m -m "$X"` has one.
+ * `--message=` and `--file=`. Which word is that value is asked of `readOptions`, so that `-m -m "$X"` has
+ * one and a word behind `--` none. A word a shell may make several words of is no message: the further ones
+ * would be options (`-m $X`, `-m "$@"`, `-m {x,-}n`).
  */
 function messagesOf(command, rest) {
   if (!Object.hasOwn(MESSAGE_COMMANDS, command)) return () => false
-  const values = readOptions(rest, MESSAGE_COMMANDS[command]).values.map(([, value]) => value)
-  return (word, at) => (values.includes(word) && MESSAGE_OPTIONS.includes(rest[at - 1]?.text)) || /^--(message|file)=/.test(word.text)
+  const values = readOptions(rest, MESSAGE_COMMANDS[command]).values
+  const isValue = (word, at) => values.some(([name, value, written]) => written === word && (value === word ? MESSAGE_OPTIONS.includes(rest[at - 1]?.text) : MESSAGE_LONG.includes(name)))
+  return (word, at) => word.splits !== true && isValue(word, at)
 }
 
 /** `git config`: setting the hooks folder, or a setting whose name cannot be read, is refused. */

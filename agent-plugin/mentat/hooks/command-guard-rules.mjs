@@ -55,13 +55,6 @@ const bare = (source) => withJoins(source).replace(/\\/g, '').replace(new RegExp
  * read to its end is searched for the names the rules refuse, as a second net behind the rules.
  */
 const BUILDS_WORDS = /[$`{]/
-/**
- * What the reader does not read as a shell does, whatever it made of it: the word `case`, whose syntax is
- * not read (looked for on `withJoins`), and a backslash between backticks, which a shell takes off there.
- */
-const CASE = new RegExp(`(^|[^\\w.-])${spelled('case')}($|[^\\w.-])`)
-const BACKSLASH_IN_BACKTICKS = /`[^]*\\[^]*`/
-const notAsAShell = (text) => CASE.test(withJoins(text)) || BACKSLASH_IN_BACKTICKS.test(text)
 
 /** A text as the searches look at it: without what a shell takes off, and a backtick as the mark, which ends the name in front of it as well. */
 const searched = (source) => bare(source).replace(/`/g, JOIN)
@@ -214,6 +207,8 @@ function judgeSimple(words, shell, depth, fromInput = false) {
     }
     const name = programOf(rest[0])
     const args = rest.slice(1)
+    // The syntax of `case` is not read: what stands behind its patterns may be read as something else.
+    if (rest[0].text === 'case') place.ledger.caseWord = true
     const refused = (rule) => (rule ? { rule, words: rest } : null)
     if (rest[0].plain === Infinity && COMPOUND_OPEN.includes(name)) place.compound++
     if (rest[0].plain === Infinity && COMPOUND_CLOSE.includes(name)) {
@@ -305,8 +300,16 @@ function judgeSimple(words, shell, depth, fromInput = false) {
  */
 function judgeText(text, place, depth, firstJoin = '') {
   const unread = { rule: 'not-read', words: [{ text }] }
-  if (depth > MAX_DEPTH) return namesRefused(text) ? unread : null
+  if (depth > MAX_DEPTH) return namesRefused(text) || mentionsGitOrRm(text) ? unread : null
   const read = readCommands(text)
+  // Shells differ on where a `$'...'` with `\c` before its quote ends: a refusal of the other reading stands too.
+  const other = read.twoWays ? { ...place, ledger: { ...place.ledger } } : null
+  return judgeReading(text, read, place, depth, firstJoin) ?? (other && judgeReading(text, readCommands(text, true), other, depth, firstJoin))
+}
+
+/** The first refusal in one reading of a text, or null. */
+function judgeReading(text, read, place, depth, firstJoin) {
+  const unread = { rule: 'not-read', words: [{ text }] }
   const outer = []
   for (const command of read.commands) {
     if (command.scope === 'close') {
@@ -328,7 +331,7 @@ function judgeText(text, place, depth, firstJoin = '') {
   }
   // A text that was not read as a shell reads it is refused when it mentions git or rm at all; one that was,
   // and in which a shell builds words, when it names something a rule refuses.
-  const isRead = !read.unread && !place.ledger.anyProgram && !notAsAShell(text)
+  const isRead = !read.unread && !place.ledger.anyProgram && !place.ledger.caseWord
   if (isRead) return BUILDS_WORDS.test(text) && namesRefused(text) ? unread : null
   return namesRefused(text, place.ledger.anyProgram) || mentionsGitOrRm(text) ? unread : null
 }
@@ -371,7 +374,7 @@ export function judgeCommand(command, place = {}) {
   const lookUps = { gitFolder, worktreeAt: lookUp('worktreeAt'), nestedIn: lookUp('nestedIn'), realOf: lookUp('realOf') }
   // What the whole command does to the shell's folder: the plain `cd`s in front, every other change, and the
   // first removal by a relative path. Such a removal is taken only when there is no other change anywhere.
-  const ledger = { leading: true, cds: 0, moves: 0, relative: null, anyProgram: false }
+  const ledger = { leading: true, cds: 0, moves: 0, relative: null, anyProgram: false, caseWord: false }
   const shell = { cwd, lost: false, cwdFromCd: false, moves: 0, compound: 0, loopRemoval: null, before: '', homeChanged: false, patternsUnknown: false }
   const paths = isWindowsPath(roots?.[0] ?? cwd ?? '') ? win32 : posix
   const read = judgeText(command, { ...shell, ...lookUps, ledger, roots, worktrees, home: absolute(place.home), paths }, 0)

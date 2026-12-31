@@ -33,18 +33,22 @@ function ansiText(body) {
  *   starts, so what its own words run (substitutions) comes after it.
  * - `{ scope: 'open', before }` and `{ scope: 'close' }` around what runs in a shell of its own: brackets
  *   (with `before` as for a command) and substitutions (without).
- * A word is `{ text, dynamic, tilde, brace, plain, globs }`: its text with the quoting taken off and every
- * expansion left as written; whether it holds an expansion; whether it starts with an unquoted `~` or holds
- * an unquoted `{`; how many characters of its start are unquoted (Infinity when nothing is quoted); and where
- * in the text an unquoted `*`, `?` or `[` stands.
+ * A word is `{ text, dynamic, splits, tilde, brace, plain, globs }`: its text with the quoting taken off and
+ * every expansion left as written; whether it holds an expansion; whether a shell may make several words of
+ * it (an expansion outside double quotes, `"$@"` or an array in them, a brace expansion); whether it starts
+ * with an unquoted `~`; whether it holds a brace expansion (an unquoted `{` and `}` with an unquoted `,` or
+ * `..` between them); how many characters of its start are unquoted (Infinity when nothing is quoted); and
+ * where in the text an unquoted `*`, `?` or `[` stands.
  * `unread` is true when the text holds something this reader does not model: a quote, bracket, `${` or
  * here-document without its end, a bracket that closes nothing or closes the wrong thing (the patterns of
  * `case`), a bracket written onto a word (`!(x)`), an escape in `$'...'` it does not know (`\cX`), or
- * brackets deeper than it follows. The rules take every text with the word `case` or a backslash between
- * backticks for not read as well, whatever was made of it here.
+ * brackets deeper than it follows, or a backslash inside a backtick substitution, which a shell takes off
+ * there before it reads the rest.
+ * `twoWays` is true when the text has `\c` in front of the quote that ends a `$'...'`: shells differ on
+ * whether that quote ends it. With `controlTakesQuote` it is read the other way.
  */
-export function readCommands(source) {
-  const state = { src: source, at: 0, out: [], heredocs: [], nesting: 0, closer: null, arithmetic: false, flags: { unread: false } }
+export function readCommands(source, controlTakesQuote = false) {
+  const state = { src: source, at: 0, out: [], heredocs: [], nesting: 0, closer: null, arithmetic: false, flags: { unread: false, twoWays: false, controlTakesQuote } }
   while (state.at < state.src.length) {
     readList(state)
     if (state.at < state.src.length) {
@@ -53,7 +57,7 @@ export function readCommands(source) {
     }
   }
   if (state.heredocs.length > 0) state.flags.unread = true
-  return { commands: state.out, unread: state.flags.unread }
+  return { commands: state.out, unread: state.flags.unread, twoWays: state.flags.twoWays }
 }
 
 /** Reads commands up to the end of the text or to what closes this list, which is left unread. */
@@ -215,16 +219,22 @@ function readSubstitutions(state, text) {
 /** Reads one word. Expansions stay in its text as they were written, and what they run is read as commands. */
 function readWord(state) {
   const { src } = state
-  const word = { text: '', dynamic: false, tilde: false, brace: false, plain: Infinity, globs: [] }
+  const word = { text: '', dynamic: false, splits: false, tilde: false, brace: false, plain: Infinity, globs: [] }
   const start = state.at
+  // The unquoted characters, among which a brace expansion is looked for.
+  let braces = ''
   const endsSubstitution = (ch) => ch === '`' && state.closer === '`'
   const quoting = () => {
     word.plain = Math.min(word.plain, word.text.length)
   }
   const expansion = (inQuotes) => {
     const from = state.at
-    word.dynamic = readExpansion(state, inQuotes) || word.dynamic
-    word.text += src.slice(from, state.at)
+    const isOne = readExpansion(state, inQuotes)
+    const written = src.slice(from, state.at)
+    word.dynamic = isOne || word.dynamic
+    // Outside double quotes a shell splits what an expansion gives; inside them `$@` and an array still do.
+    word.splits = word.splits || (isOne && (!inQuotes || written.startsWith('$@') || (written.startsWith('${') && /@|\[\*\]/.test(written))))
+    word.text += written
   }
   while (state.at < src.length) {
     const ch = src[state.at]
@@ -260,23 +270,37 @@ function readWord(state) {
       }
       state.at++
     } else if (ch === '$' && src[state.at + 1] === "'") {
-      const body = /^(?:[^'\\]|\\[\s\S])*/.exec(src.slice(state.at + 2))[0]
+      const body = (state.flags.controlTakesQuote ? /^(?:[^'\\]|\\c[\s\S]|\\[\s\S])*/ : /^(?:[^'\\]|\\[\s\S])*/).exec(src.slice(state.at + 2))[0]
       const end = state.at + 2 + body.length
       const read = ansiText(body)
       if (src[end] !== "'" || read.unknown) state.flags.unread = true
+      if (body.endsWith('\\c') || body.endsWith("\\c'")) state.flags.twoWays = true
       quoting()
       word.text += read.text
       state.at = end + 1
-    } else if (ch === '$' || ch === '`') expansion(false)
+    } else if (ch === '$' && src[state.at + 1] === '"') state.at++ // `$"..."` is a double quote
+    else if (ch === '$' || ch === '`') expansion(false)
     else {
       if (ch === '~' && state.at === start) word.tilde = true
-      if (ch === '{') word.brace = true
       if (ch === '*' || ch === '?' || ch === '[') word.globs.push(word.text.length)
+      braces += ch
       word.text += ch
       state.at++
     }
   }
+  word.brace = isBraceExpansion(braces)
+  word.splits = word.splits || word.brace
   return word
+}
+
+/** Whether a pair of `{` and `}` among these characters has a `,` or `..` inside, pairs inside it included. */
+function isBraceExpansion(braces) {
+  const open = []
+  for (let at = 0; at < braces.length; at++) {
+    if (braces[at] === '{') open.push(at)
+    else if (braces[at] === '}' && open.length > 0 && /,|\.\./.test(braces.slice(open.pop(), at))) return true
+  }
+  return false
 }
 
 /**
@@ -286,8 +310,10 @@ function readWord(state) {
 function readExpansion(state, inQuotes) {
   const { src } = state
   if (src[state.at] === '`') {
-    state.at++
+    const from = ++state.at
     readNested(state, '`', 'command')
+    // A shell takes backslashes off the text between backticks before it reads it: not modelled.
+    if (src.slice(from, state.at).includes('\\')) state.flags.unread = true
     return true
   }
   const next = src[state.at + 1] ?? ''

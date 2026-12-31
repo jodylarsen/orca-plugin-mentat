@@ -520,14 +520,19 @@ as `not-read`: `git push origin "$BRANCH"`, `git -C "$dir" status`, `git checkou
 and `git tag`, the word of its own directly after `-m`, `--message`, `-F` or `--file`, when it is
 that option's value, and the part behind `=` of `--message=` and `--file=`. So
 `git commit -m "$(cat <<'EOF' ... EOF)"`, `git commit -m "$MSG"` and `git commit -F "$FILE"` go on.
-The exception is narrower than its words in three ways, each of which closes a hole: only those
+The exception is narrower than its words in four ways, each of which closes a hole: the word must
+be one that a shell cannot make several words of, since the further ones would be options (every
+expansion in it inside double quotes, no `"$@"` or array in them, no brace expansion:
+`git commit -m $MSG`, `git commit -m $(printf 'x -%s' n)`, `git commit -m "$@"` and
+`git commit -m {x,-}n` are refused); only those
 three commands take a message (`git rebase -m "$X"` and `git am -m "$X"` are refused, where `-m` is
 a switch and `$X` could be `--no-verify`); the word must be the value as git reads the options
 (`git commit -m -m "$X"` is refused: the second `-m` is the message and `$X` is free); and `-m`
 must be a word of its own (`git commit -am "$MSG"` is refused: write `-a -m "$MSG"`). A pattern
 character (`*`, `?`, `[`) in the subcommand or in a word that starts with `-` or `+` is refused
-as well (`git push --forc?`); in another word it goes on (`git add src/*.ts`). `HEAD@{1}` is no
-brace expansion.
+as well (`git push --forc?`); in another word it goes on (`git add src/*.ts`). A brace expansion
+is an unquoted `{` and `}` with an unquoted `,` or `..` between them: `HEAD@{1}`, `@{u}..HEAD`
+and `HEAD@{1}:a,b.txt` are none. `$"..."` is read as a double quote.
 
 **2. An rm command.** Every word of it that holds a variable, a substitution or a brace expansion,
 before or after `--`, with or without `-rf`, is refused as `rm-unjudged`: `rm "$TMP"`,
@@ -546,13 +551,23 @@ count as "the reader did not read":
 
 - what the reader itself reports: a quote, a bracket, a `${` or a here-document without its end, a
   bracket that closes nothing or the wrong thing, a bracket written onto a word (`!(x)`), an escape
-  in `$'...'` it does not know, or shells nested deeper than it follows;
-- the word `case` anywhere in the text (also across a joined line): its syntax is not read;
-- a backslash between two backticks: a shell takes it off there, the reader does not;
+  in `$'...'` it does not know, a backslash inside a backtick substitution (a shell takes it off
+  there before it reads the rest; backticks in single quotes and `\`` in double quotes are no
+  substitution), shells nested deeper than the reader follows, or a text passed on through more
+  than eight levels of `eval` and `bash -c`;
+- `case` as the word of a command (also across a joined line, behind `if`, `then`, `time`, in a
+  substitution or a `bash -c` text): the syntax of its patterns is not read. The word in a message,
+  a path or an argument is nothing (`git commit -m "handle the empty case"`, `git grep case`);
 - a program name that holds a pattern, braces or an expansion (`*/git status`, `r$()m x`,
   `$CMD git`; `[` and `[[` are no pattern): it may be any program. When another word of that command
   is built as well, it is refused at once (`$CMD "$@"`, `r{m,} -r{f,} /tmp/x`), since nothing is
   left to search for.
+
+A `$'...'` with `\c` in front of its closing quote is read both ways, since shells differ on
+whether that quote ends it (bash 5.3 ends it there); a refusal of either reading stands.
+
+A plain group (`{ git status; git diff; } > out.txt`) is read like any list: `{` is no built word,
+and the commands inside are judged (`{ git push --force; }` is refused).
 
 **The search, a second net.** The plain presence of `$`, a backtick or `{` in a text that the
 reader read to its end does not make rule 4 apply. Such a text is only searched, as before, for the
@@ -608,7 +623,9 @@ is at most 60 characters of the refused part of the command, with everything unp
 
 ### Ways around it that are known and left open
 
-- A git alias, a shell function or alias, a script or a Makefile target that runs a refused command,
+- A shell function or alias that was defined before this command (one written in the command is
+  judged where its body stands: `f() { git push --force; }; f` is refused, `f() { git status; }; f`
+  goes on), a git alias, a script or a Makefile target that runs a refused command,
   and a program that runs a command itself (`npm`, `python -c`, `ssh host '...'`, `git rebase -x '...'`,
   `watch`, `parallel`, `busybox rm`).
 - A word that starts with a pattern character and matches a file whose name is an option

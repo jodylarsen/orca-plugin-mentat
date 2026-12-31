@@ -890,6 +890,69 @@ describe('the command guard hook as Claude Code runs it', () => {
     }
   })
 
+  it('lets the commands an agent types every day through the real hook', () => {
+    const root = worktree()
+    const daily = [
+      `git commit -m "$(cat <<'EOF'\nfix: handle the empty case\n\nCo-Authored-By: Someone <x@example.com>\nEOF\n)"`,
+      "git log --format='%h %s'",
+      'git log --oneline -5',
+      'git diff main...HEAD',
+      'git show HEAD~1:src/a.ts',
+      'git stash push -u -m "tag"',
+      'rm -rf node_modules dist',
+      `git -C ${root} status`,
+      `git commit -m "it's a {draft}"`,
+      "git log -S'case'",
+      'git commit -m "fix: handle the empty case"',
+      'git grep "case"',
+      'git log --grep="edge case"',
+      'git add src/case/index.ts',
+      'rm src/case/index.ts',
+      "git commit -m 'Match `\\d+` in ids'",
+      "git commit -m 'Fix `foo` in C:\\src and `bar`'",
+      "echo `date` && printf 'a\\n' && git status && echo `pwd`",
+      'git commit -m "rename \\`parse\\` helper"',
+      'git log @{u}..HEAD',
+      'git diff @{u}...HEAD',
+      'git diff HEAD@{1}..HEAD',
+      'git rev-list --count @{upstream}..',
+      'git show HEAD@{1}:a,b.txt',
+      '{ git status; git diff; } > out.txt',
+      'test -d .git || { echo none; git init; }',
+      '{ echo "$x"; }',
+      'git add -A && git commit -m "$MSG" && git push origin main',
+      'git status --short | head -5',
+      'git fetch origin && git merge --ff-only origin/main',
+      'git branch --show-current',
+      'git worktree add .worktrees/x -b feat/x origin/main',
+      'git checkout -b feat/x',
+      'git push -u origin feat/x',
+      'git diff --stat HEAD~3',
+      'git rebase origin/main',
+      'cd sub && git status',
+      'npm test 2>&1 | tail -20',
+      'rm -f build/*.o',
+      'rm -rf build && npm run build'
+    ]
+    for (const command of daily) {
+      const result = run(bash(command, root), ORCA)
+      assert.equal(result.status, 0, command)
+      assert.equal(result.stdout, '', command)
+    }
+    const refused: [string, RegExp][] = [
+      ['git commit -m {x,-}n', /rule not-read/],
+      ["git commit -m $(printf 'x -%s' n)", /rule not-read/],
+      ["echo $'\\c''; g$()it pu$()sh --fo$()rce", /rule not-read/],
+      ['git -c $"include.path=/tmp/c" commit -m x', /rule hooks-override/],
+      ['case $x in a) git push --force;; esac', /rule force-push/],
+      ['{ git push --force; }', /rule force-push/]
+    ]
+    for (const [command, rule] of refused) {
+      const result = run(bash(command, root), ORCA)
+      assert.match(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason, rule, command)
+    }
+  })
+
   it('refuses nothing outside Orca, so the owner\'s own sessions are not restricted', () => {
     const root = worktree()
     const outside: Record<string, string>[] = [{}, { ORCA_CLI_COMMAND: '/x/orca' }, { ORCA_USER_DATA_PATH: '/x' }, { ORCA_CLI_COMMAND: '', ORCA_USER_DATA_PATH: '/x' }]
@@ -1714,5 +1777,115 @@ describe('the command guard hook as Claude Code runs it', () => {
     expectAll(['git-commit --no-verify -m x', 'git-commit -n -m x', 'git-am -n'], 'no-verify')
     expectAll(['git-push origin "$BRANCH"', 'git-pus? --force', 'case a in a) git-pull;; esac', 'git-pu$()sh --force', 'echo "unfinished git-status'], 'not-read')
     expectAll(['git-lfs pull', 'git-crypt unlock', 'git-push origin main', 'git-commit -m "$MSG"', 'git-stash list', 'ls git-hooks', 'case a in a) cat .gitignore; echo confirm;; esac'], null)
+  })
+  // Delta review 9.
+  it('takes a built message only when it cannot become several words', () => {
+    expectAll(
+      [
+        'git commit -m {x,-}n',
+        'git commit -m {msg,--no-v}erify',
+        'git commit --message={x,--no-{v,v}erify}',
+        "git commit -m $(printf 'x -%s' n)",
+        "git merge -m $(printf 'x --no-%s' verify) topic",
+        "A='x -'; B=n; git commit -m $A$B",
+        'git commit -m $MSG',
+        'git commit -m "$@"',
+        'git commit -m "${a[@]}"',
+        'git commit -m "${a[*]}"',
+        'git commit -m "${@}"',
+        'git commit -m "x"$Y',
+        'git commit -m `cat msg`',
+        'git commit --message=$MSG',
+        'git commit -- --message="$X"',
+        'git commit --author --message="$X"',
+        'git commit -F $FILE'
+      ],
+      'not-read'
+    )
+    expectAll(
+      [
+        `git commit -m "$(cat <<'EOF'\nan ordinary message\nEOF\n)"`,
+        'git commit -m "$MSG"',
+        'git commit -m "fix: $(date) and ${X:-y}"',
+        'git commit --message="$MSG"',
+        'git commit -F "$FILE"',
+        'git commit --file="$FILE"',
+        'git tag -a v1 -m "$NOTE"',
+        'git merge -m "$MSG" topic',
+        `git commit -m "it's a {draft}"`,
+        'git commit -m "a {x,y} b"'
+      ],
+      null
+    )
+  })
+
+  // bash 5.3.20 ends $'\c' at the quote after \c (it prints the two characters \c) and takes the next quote
+  // for the start of another text; a shell that takes \c with the character after it for one escape ends the
+  // text one quote later. The guard reads such a text both ways, and a refusal of either stands.
+  it("reads a text with \\c before the quote of $'...' both ways", () => {
+    expectAll(["echo $'\\c''; g$()it pu$()sh --fo$()rce", "echo $'\\c''; r$()m -r$()f /tmp/x", "echo $'\\c''; git push --force", "echo $'\\c''; echo 'git status"], 'not-read')
+    expectAll(["echo $'\\c''; echo x'; git push --force"], 'force-push')
+    expectAll(["echo $'\\c''; echo hello'", "echo $'a\\c'; echo done"], null)
+  })
+
+  it('reads $"..." as a double quote', () => {
+    expectAll(['git -c $"include.path=/tmp/c" commit -m x', 'git config $"alias.co" checkout', 'git -c $"core.hooksPath=/tmp/h" status'], 'hooks-override')
+    expectAll(['git $"push" --force'], 'force-push')
+    expectAll(['echo $"hello"', 'git commit -m $"a message"'], null)
+  })
+
+  it('refuses a text nested deeper than it reads when it mentions git or rm at all', () => {
+    const deep = (text: string) => `${'eval '.repeat(9)}${text}`
+    expectAll([deep('git status'), deep('rm x'), deep('git push --force')], 'not-read')
+    expectAll([deep('ls'), `${'eval '.repeat(8)}git status`], null)
+  })
+
+  it('takes case for unread only where it is the word of a command', () => {
+    expectAll(
+      [
+        'git commit -m "fix: handle the empty case"',
+        `git commit -m "$(cat <<'EOF'\nfix: an edge case in the reader\nEOF\n)"`,
+        'git grep "case"',
+        'git grep case',
+        'git log --grep="edge case"',
+        "git log -S'case'",
+        'git add src/case/index.ts',
+        'rm src/case/index.ts',
+        'echo case; git status',
+        './case-study && git status'
+      ],
+      null
+    )
+    expectAll(['case $x in a) git status;; esac', 'if true; then case $x in a) git status;; esac; fi', 'ca\\\nse $x in a) rm x;; esac', 'echo "$(case a in a) git status;; esac)"', "bash -c 'case a in a) git status;; esac'", 'time case a in a) git status;; esac'], 'not-read')
+    expectAll(['case $x in a) git push --force;; esac'], 'force-push')
+  })
+
+  it('takes a backslash for unread only inside a backtick substitution', () => {
+    expectAll(
+      [
+        "git commit -m 'Match `\\d+` in ids'",
+        "git commit -m 'Fix `foo` in C:\\src and `bar`'",
+        "echo `date` && printf 'a\\n' && git status && echo `pwd`",
+        'git commit -m "rename \\`parse\\` helper"',
+        "echo `date` 'a\\b' `pwd`; git status"
+      ],
+      null
+    )
+    expectAll(['echo `echo \\\\n`; git status', "echo `echo 'a\\\\b'`; git status", 'echo "`echo \\\\n`"; rm x'], 'not-read')
+  })
+
+  it('takes braces for an expansion only as a pair with a comma or two dots inside', () => {
+    expectAll(['git log @{u}..HEAD', 'git diff @{u}...HEAD', 'git diff HEAD@{1}..HEAD', 'git rev-list --count @{upstream}..', 'git show HEAD@{1}:a,b.txt', 'git diff HEAD@{2}..HEAD@{1}', 'rm a{b}', 'git add "{a,b}.ts"', "git add '{'a,b'}'"], null)
+    expectAll(['git add {a,b}.ts', 'git add {a,{b,c}}', 'git show HEAD~{1..3}', 'git push {--f,--f}orce', 'git add {a,b"{"c}', 'git add "{"{-n,x}', 'git add a{$x,y}'], 'not-read')
+    expectAll(['rm {a,b}', 'rm -r{f,} x'], 'rm-unjudged')
+  })
+
+  it('judges the commands of a plain group, which is no built word', () => {
+    expectAll(['{ git status; git diff; } > out.txt', 'test -d .git || { echo none; git init; }', '{ echo "$x"; }', '{ rm build/a.o; }'], null)
+    expectAll(['{ git push --force; }', 'test -d .git || { git push -f; }'], 'force-push')
+    expectAll(['{ git stash; }'], 'stash')
+    // A function is a documented way around; one written in the command itself is judged where it is defined.
+    expectAll(['f() { git status; }; f'], null)
+    expectAll(['f() { git push --force; }; f'], 'force-push')
   })
 })
