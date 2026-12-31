@@ -27,7 +27,7 @@ import {
   headlessAfterRemove,
   headlessFrom,
   isAllowRuleAgent,
-  keepHeadless,
+  NOT_ASSESSED, keepHeadless,
   toldWrote,
   makeSettingsFiles,
   nodeSettingsFiles,
@@ -843,7 +843,8 @@ describe('allow rule, review round 2: what Mentat wrote is bound to its file', (
     type Records = Partial<Record<string, { status: string; headless?: HeadlessReview }>>
     const before: Records = { codex: { status: 'installed', headless: MINE }, antigravity: { status: 'installed', headless: { allowed: true, detail: '' } } }
     const next: Records = { codex: { status: 'failed' }, antigravity: { status: 'failed' }, claude: { status: 'installed' } }
-    assert.deepEqual(keepHeadless(before, next), { codex: { status: 'failed', headless: { allowed: false, detail: '', wrote: MINE.wrote } }, antigravity: { status: 'failed' }, claude: { status: 'installed' } })
+    // A headless rebuilt only to carry the list says that the rule was not looked at, never that reviews cannot start.
+    assert.deepEqual(keepHeadless(before, next), { codex: { status: 'failed', headless: { ...NOT_ASSESSED, wrote: MINE.wrote } }, antigravity: { status: 'failed' }, claude: { status: 'installed' } })
     // Only a result of the allow-rule code (`toldWrote`) changes what is on record; the mark itself is not stored.
     const set: Records = { codex: { status: 'removed', ...toldWrote({ headless: { allowed: false, detail: '' } }) } }
     assert.deepEqual(keepHeadless(before, set), { codex: { status: 'removed', headless: { allowed: false, detail: '' } } })

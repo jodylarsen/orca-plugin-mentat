@@ -985,8 +985,10 @@ describe('delta review 3: the rule is there only while Mentat\'s own plugin is, 
     fs.writeFileSync(w.qwenRecord, good)
     fs.writeFileSync(path.join(path.dirname(path.dirname(w.qwenRecord)), 'extension-enablement.json'), '{"mentat":{"overrides":["!/home/u/*"]}}')
     await start(w)
-    assert.deepEqual([w.calls, headless(w)?.allowed, headless(w)?.wrote?.length, allowOf(w)], [[], false, 1, RULE])
+    // Held back with the rule on disk and not looked at: neither the earlier reason nor a plain "cannot".
+    assert.deepEqual([w.calls, headless(w)?.allowed, headless(w)?.wrote?.length, allowOf(w)], [[], 'unknown', 1, RULE])
     assert.doesNotMatch(headless(w).detail, /cannot be read|cannot tell/)
+    assert.match(headless(w).detail, /did not look at it this time/)
   })
 
   it('Hermes: nor is it after the configuration can be read again and has no server', async () => {
@@ -1108,7 +1110,7 @@ describe('review of the whole diff, round 1', () => {
     w.setup.io.which = () => null
     fs.writeFileSync(settings(w), PLAIN)
     await start(w)
-    assert.deepEqual([headless(w)?.allowed, fs.readFileSync(settings(w), 'utf8'), headless(w)?.wrote?.length], [false, PLAIN, 1])
+    assert.deepEqual([headless(w)?.allowed, fs.readFileSync(settings(w), 'utf8'), headless(w)?.wrote?.length], ['unknown', PLAIN, 1])
   })
 })
 
@@ -1421,5 +1423,110 @@ describe('review of the whole diff, round 4', () => {
     behindLauncher(bare, 'hermes', BIN.hermes)
     await start(bare)
     assert.deepEqual([bare.calls.map((call) => call.split('\\').pop()), linked(bare), stored(bare).hermes?.status], [['hermes.cmd mcp remove mentat'], true, 'installed'])
+  })
+})
+
+describe('review of the whole diff, round 5', () => {
+  const settings = (w: World): string => path.join(path.dirname(path.dirname(path.dirname(w.qwenRecord))), 'settings.json')
+  const json = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`
+  const allowOf = (w: World): unknown => JSON.parse(fs.readFileSync(settings(w), 'utf8')).permissions?.allow
+  const headless = (w: World) => stored(w)['qwen-code']?.headless
+  const RULE = 'mcp__mentat__review_work'
+  /** Where a space that is none in YAML is put into Mentat's own entry. */
+  const PLACES: Record<string, (text: string, sp: string) => string> = {
+    'after the command': (text, sp) => text.replace('command: node\n', `command: node${sp}\n`),
+    'before the command': (text, sp) => text.replace('command: node\n', `command: ${sp}node\n`),
+    'at the end of an argument': (text, sp) => text.replace('- --use-system-ca\n', `- --use-system-ca${sp}\n`),
+    'before an argument': (text, sp) => text.replace('- --use-system-ca\n', `- ${sp}--use-system-ca\n`),
+    'after the key command': (text, sp) => text.replace('command: node\n', `command${sp}: node\n`),
+    'after the key args': (text, sp) => text.replace('    args:\n', `    args:${sp}\n`),
+    'after the name of the server': (text, sp) => text.replace('  mentat:\n', `  mentat:${sp}\n`)
+  }
+  const SPACES: Record<string, string> = { 'U+00A0': '\u00A0', 'U+2003': '\u2003', 'U+3000': '\u3000', 'U+FEFF': '\uFEFF' }
+
+  for (const [place, put] of Object.entries(PLACES)) {
+    for (const [name, sp] of Object.entries(SPACES)) {
+      it(`Hermes: Mentat's entry with ${name} ${place} is not Mentat's: Install writes nothing over it and Remove removes nothing`, async () => {
+        const w = world({ found: ['hermes'] })
+        await installAgentPlugin(w.setup, 'hermes')
+        const changed = put(config(w), sp)
+        assert.notEqual(changed, config(w))
+        fs.writeFileSync(w.hermesConfig, changed)
+        w.calls.length = 0
+        changeTree(w)
+        await start(w)
+        await installAgentPlugin(w.setup, 'hermes')
+        await removeAgentPlugin(w.setup, 'hermes')
+        assert.deepEqual([w.calls, config(w)], [[], changed])
+        // Nor with no record of Mentat's to go by.
+        fs.rmSync(path.join(w.stateDir, 'agent-plugins.json'))
+        await installAgentPlugin(w.setup, 'hermes')
+        await removeAgentPlugin(w.setup, 'hermes')
+        assert.deepEqual([w.calls, config(w)], [[], changed])
+      })
+    }
+  }
+
+  it('Qwen Code: another server named mentat in the settings file takes the rule out, and none is written while it is there', async () => {
+    const w = world({ found: ['qwen'] })
+    fs.writeFileSync(settings(w), json({ $version: 3 }))
+    await start(w)
+    assert.deepEqual([allowOf(w), headless(w)?.allowed], [[RULE], true])
+    w.calls.length = 0
+    const mine = { mentat: { command: 'python3', args: ['my-server.py'] } }
+    fs.writeFileSync(settings(w), json({ ...JSON.parse(fs.readFileSync(settings(w), 'utf8')), mcpServers: mine }))
+    for (const again of [start, start, (x: World) => installAgentPlugin(x.setup, 'qwen-code')]) {
+      await again(w)
+      const now = JSON.parse(fs.readFileSync(settings(w), 'utf8'))
+      assert.deepEqual([now.permissions?.allow ?? [], now.mcpServers, headless(w)?.allowed, headless(w)?.wrote], [[], mine, false, undefined])
+      assert.match(headless(w).detail, /another server named mentat is defined in .*settings\.json/)
+    }
+    // Gone again: the rule comes back.
+    fs.writeFileSync(settings(w), json({ $version: 3, mcpServers: { github: { command: 'npx' } } }))
+    await start(w)
+    assert.deepEqual([allowOf(w), headless(w)?.allowed, headless(w)?.detail], [[RULE], true, ''])
+  })
+
+  it('Qwen Code: a first install beside another server named mentat in the settings writes no rule', async () => {
+    const w = world({ found: ['qwen'] })
+    const text = json({ $version: 3, mcpServers: { mentat: { httpUrl: 'http://127.0.0.1:9/mcp' } } })
+    fs.writeFileSync(settings(w), text)
+    await start(w)
+    assert.deepEqual([stored(w)['qwen-code']?.status, fs.readFileSync(settings(w), 'utf8'), headless(w)?.allowed], ['installed', text, false])
+    assert.match(headless(w).detail, /another server named mentat is defined in/)
+  })
+
+  it('Qwen Code: a settings file whose mcpServers cannot be understood is unknown and changes nothing', async () => {
+    for (const odd of [[], 'x', 7, null]) {
+      const w = world({ found: ['qwen'] })
+      fs.writeFileSync(settings(w), json({ $version: 3 }))
+      await start(w)
+      const text = json({ ...JSON.parse(fs.readFileSync(settings(w), 'utf8')), mcpServers: odd })
+      fs.writeFileSync(settings(w), text)
+      await start(w)
+      assert.deepEqual([fs.readFileSync(settings(w), 'utf8'), headless(w)?.allowed, headless(w)?.wrote?.length], [text, 'unknown', 1], JSON.stringify(odd))
+      assert.match(headless(w).detail, /mcpServers/)
+      // And none is written into one.
+      const fresh = world({ found: ['qwen'] })
+      const bare = json({ $version: 3, mcpServers: odd })
+      fs.writeFileSync(settings(fresh), bare)
+      await start(fresh)
+      assert.deepEqual([fs.readFileSync(settings(fresh), 'utf8'), stored(fresh)['qwen-code']?.headless?.allowed], [bare, 'unknown'], JSON.stringify(odd))
+    }
+  })
+
+  it('Qwen Code off PATH with the rule on disk: the row does not say that reviews cannot start, and nothing is written', async () => {
+    const w = world({ found: ['qwen'] })
+    fs.writeFileSync(settings(w), json({ $version: 3 }))
+    await start(w)
+    const before = fs.readFileSync(settings(w), 'utf8')
+    w.setup.io.which = () => null
+    for (const again of [start, (x: World) => installAgentPlugin(x.setup, 'qwen-code')]) {
+      await again(w)
+      assert.deepEqual([w.calls.length, fs.readFileSync(settings(w), 'utf8'), headless(w)?.allowed, headless(w)?.wrote?.length], [2, before, 'unknown', 1])
+      assert.match(headless(w).detail, /did not look/)
+      const view = agentPluginsView({ state: stored(w) as any, tree: null, problem: '', autoInstall: true, stateDir: w.stateDir, available: true })
+      assert.equal(view.agents.find((agent) => agent.id === 'qwen-code')?.headless, 'unknown')
+    }
   })
 })

@@ -64,23 +64,28 @@ export function claudeRecordState(text: string): 'present' | 'absent' {
   return Array.isArray(entry) ? (entry.length ? 'present' : 'absent') : entry ? 'present' : 'absent'
 }
 
+/** TOML's white space is the space and the tab, and nothing else: no `trim()` and no `\s` in this reader, which in JavaScript also take U+00A0 and other Unicode spaces. */
+const T = '[ \\t]'
+const blankEnds = (raw: string): string => raw.replace(/^[ \t]+|[ \t]+$/g, '')
+/** A Unicode space that is none in TOML: a line of the plugin's table with one is not followed. */
+const ODD_SPACE = /[^\S \t]/
 /** A TOML key as Codex writes it, or quoted either way. */
 const word = (name: string): string => `(?:${name}|"${name}"|'${name}')`
 const KEY = `(?:"${PLUGIN_ID}"|'${PLUGIN_ID}')`
 const PLUGINS = word('plugins')
 const ENABLED = word('enabled')
-const TABLE = new RegExp(`^\\[\\s*${PLUGINS}\\s*\\.\\s*${KEY}\\s*\\]$`)
+const TABLE = new RegExp(`^\\[${T}*${PLUGINS}${T}*\\.${T}*${KEY}${T}*\\]$`)
 /**
  * A table under the plugin's own, such as the one Mentat writes for a tool of the plugin's MCP server
  * (`agent-plugin-allow-rule.ts`). A known form that says nothing of the plugin itself: Codex does
  * not load a plugin for it, and `codex plugin remove` takes it out with the plugin's table.
  */
-const UNDER_TABLE = new RegExp(`^\\[\\s*${PLUGINS}\\s*\\.\\s*${KEY}\\s*\\.[^\\]]+\\]$`)
-const PLUGINS_TABLE = new RegExp(`^\\[\\s*${PLUGINS}\\s*\\]$`)
-const IN_PLUGINS = new RegExp(`^${KEY}\\s*[.=]`)
-const AT_ROOT = new RegExp(`^${PLUGINS}\\s*\\.\\s*${KEY}\\s*[.=]`)
-const OFF_LINE = new RegExp(`^${ENABLED}\\s*=\\s*false\\b`)
-const OFF_INLINE = new RegExp(`(^|[\\s{,.])${ENABLED}\\s*=\\s*false\\b`)
+const UNDER_TABLE = new RegExp(`^\\[${T}*${PLUGINS}${T}*\\.${T}*${KEY}${T}*\\.[^\\]]+\\]$`)
+const PLUGINS_TABLE = new RegExp(`^\\[${T}*${PLUGINS}${T}*\\]$`)
+const IN_PLUGINS = new RegExp(`^${KEY}${T}*[.=]`)
+const AT_ROOT = new RegExp(`^${PLUGINS}${T}*\\.${T}*${KEY}${T}*[.=]`)
+const OFF_LINE = new RegExp(`^${ENABLED}${T}*=${T}*false\\b`)
+const OFF_INLINE = new RegExp(`(^|[ \\t{,.])${ENABLED}${T}*=${T}*false\\b`)
 /** The plugin's id as a whole word: `mentat@mentat-old` is another plugin. */
 const NAMED = new RegExp(`(?<![\\w@-])${PLUGIN_ID}(?![\\w@.-])`)
 
@@ -99,11 +104,11 @@ export function codexRecordState(text: string): 'present' | 'absent' | 'disabled
   // TOML ends a line at LF and CRLF only: a CR alone is no line end and no character of a line, so where Codex's lines are is not told.
   if (/\r(?!\n)/.test(text)) return 'unreadable'
   for (const raw of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
-    const line = raw.trim()
+    const line = blankEnds(raw)
     if (!line || line.startsWith('#')) continue
     if (line.startsWith('[')) {
       // The header ends at its bracket; a comment may follow at once.
-      table = line.replace(/\]\s*#.*$/, ']').trim()
+      table = blankEnds(line.replace(/\][ \t]*#.*$/, ']'))
       if (TABLE.test(table)) present = true
       else if (!UNDER_TABLE.test(table) && NAMED.test(line)) unknownForm = true
       continue
@@ -111,7 +116,7 @@ export function codexRecordState(text: string): 'present' | 'absent' | 'disabled
     const mine = TABLE.test(table)
     const named = (PLUGINS_TABLE.test(table) && IN_PLUGINS.test(line)) || (table === '' && AT_ROOT.test(line))
     if (named) present = true
-    else if (NAMED.test(line)) unknownForm = true
+    else if (NAMED.test(line) || (mine && ODD_SPACE.test(line))) unknownForm = true
     if ((mine && OFF_LINE.test(line)) || (named && OFF_INLINE.test(line))) off = true
   }
   if (unknownForm) return 'unreadable'

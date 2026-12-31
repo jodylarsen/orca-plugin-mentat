@@ -507,3 +507,31 @@ describe('agent tool records, review of the whole diff, round 4', () => {
     assert.ok('lines' in scanToml('model = "x"\r\n'))
   })
 })
+
+describe('agent tool records, review of the whole diff, round 5', () => {
+  it('Hermes: only the space and the tab are white space, in a value, a key, an item and a comment', () => {
+    const entry = (command: string, arg = '- a', key = 'command', name = 'mentat:'): string => `mcp_servers:\n  ${name}\n    args:\n      ${arg}\n    ${key}: ${command}\n`
+    const plainNode = (text: string): boolean => {
+      const read = hermesRecord(text)
+      return read.state === 'present' && read.entry?.plain === true && read.entry.command === 'node' && read.entry.args?.join() === 'a'
+    }
+    assert.ok(plainNode(entry('node')))
+    assert.ok(plainNode(entry('node \t # mine', '- a\t')))
+    for (const sp of ['\u00A0', '\u2003', '\u3000', '\u1680', '\u202F', '\u000B', '\u000C', '\uFEFF']) {
+      const texts = [entry(`node${sp}`), entry(`${sp}node`), entry(`'node'${sp}`), entry(`"node"${sp}`), entry('node', `- a${sp}`), entry('node', `-${sp}a`), entry('node', '- a', `command${sp}`), entry('node', '- a', 'command', `mentat:${sp}`), entry('node', '- a', 'command', `mentat${sp}:`), entry(`node${sp}# mine`)]
+      for (const text of texts) assert.equal(plainNode(text), false, JSON.stringify(text))
+    }
+    assert.equal(hermesRecord('mcp_servers:\n  mentat:\n    command: node\u00A0\n').entry?.command, 'node\u00A0')
+    assert.equal(hermesRecord('mcp_servers:\u00A0\n  mentat:\n    command: node\n').state, 'unreadable')
+    assert.equal(hermesRecord('toolsets:\u00A0\n- web\n').state, 'unreadable', 'a key with a value that is no blank, then a list at the margin')
+  })
+
+  it('Codex: only the space and the tab are white space', () => {
+    for (const sp of ['\u00A0', '\u2003', '\u3000']) {
+      assert.equal(codexRecordState(`${sp}[plugins."mentat@mentat"]\nenabled = true\n`), 'unreadable', JSON.stringify(sp))
+      assert.equal(codexRecordState(`[plugins${sp}."mentat@mentat"]\nenabled = true\n`), 'unreadable', JSON.stringify(sp))
+      assert.equal(codexRecordState(`[plugins."mentat@mentat"]\nenabled${sp}= false\n`), 'unreadable', JSON.stringify(sp))
+    }
+    assert.equal(codexRecordState('\t[ plugins . "mentat@mentat" ]\t# mine\n enabled\t=  false\n'), 'disabled')
+  })
+})

@@ -257,6 +257,36 @@ function ruleAfterFailure(id: AllowRuleAgent, io: AllowRuleIo): RuleState | 'unk
 }
 
 /**
+ * Whether Qwen Code's settings file, the one the rule goes into, defines an MCP server `mentat` of
+ * its own. Qwen Code 0.35.0 then runs that one under the name and not the extension's
+ * (`docs/agent-plugins.md`), and the rule `mcp__mentat__review_work` would approve its tool.
+ * Null when it does not; `unreadable`: the file or its `mcpServers` cannot be understood, so
+ * nothing is told. A read only. A server of that name in a project's `.qwen/settings.json` or in
+ * the system's settings is not seen here.
+ */
+export function qwenSettingsServer(io: AllowRuleIo | undefined): { why: string; unreadable: boolean } | null {
+  if (!io) return null
+  const cannot = (why: string): { why: string; unreadable: boolean } => ({ why, unreadable: true })
+  try {
+    const opened = open('qwen-code', io)
+    if ('missing' in opened) return null
+    if ('problem' in opened) return cannot(opened.problem)
+    let root: unknown
+    try {
+      root = JSON.parse(opened.text)
+    } catch {
+      return cannot(`${opened.file} is not JSON`)
+    }
+    if (!isObject(root)) return cannot(`${opened.file} is not a JSON object`)
+    if (!Object.hasOwn(root, 'mcpServers')) return null
+    if (!isObject(root.mcpServers)) return cannot(`${opened.file} has an "mcpServers" that is not an object, so Mentat cannot tell which server is named mentat`)
+    return Object.hasOwn(root.mcpServers, 'mentat') ? { why: `another server named mentat is defined in ${opened.file}, and Qwen Code runs that one under the name`, unreadable: false } : null
+  } catch (err: unknown) {
+    return cannot(`the settings could not be read (${errorText(err).slice(0, 240)})`)
+  }
+}
+
+/**
  * Makes sure the rule is in the tool's settings. It is written only when it is missing, the
  * tool's own record shows the plugin (`plugin`), nothing in the file switches the tool off, and the
  * file can be changed in that one place. With the plugin gone from the tool, a rule Mentat wrote is
@@ -523,6 +553,9 @@ export function toldWrote(out: { headless?: HeadlessReview }): { headless?: Head
   return out.headless ? { headless: { ...out.headless, told: true } } : {}
 }
 
+/** What a record says of headless reviews when it has only the list of what Mentat wrote, and no look at the rule. */
+export const NOT_ASSESSED: HeadlessReview = { allowed: 'unknown', detail: 'Mentat wrote an allow rule for headless reviews in this tool and did not look at it this time.' }
+
 export function keepHeadless<R extends { headless?: HeadlessReview }, S extends Partial<Record<string, R>>>(before: S, next: S): S {
   const kept: Partial<Record<string, R>> = { ...next }
   for (const [id, record] of Object.entries(next)) {
@@ -530,7 +563,8 @@ export function keepHeadless<R extends { headless?: HeadlessReview }, S extends 
     const { told, active: _active, wrote: said, ...rest } = record.headless ?? ({} as Partial<HeadlessReview>)
     // The allow-rule code's word (`toldWrote`) is what Mentat has written now. Anything else, a list that came along with an older record included, says nothing: what is stored stands.
     const wrote = told ? said : before[id]?.headless?.wrote
-    if (wrote?.length) kept[id] = { ...record, headless: { allowed: false, detail: '', ...rest, wrote } }
+    // Rebuilt only to carry the list: the rule was not looked at for this record, so nothing is said of what it allows.
+    if (wrote?.length) kept[id] = { ...record, headless: { ...(record.headless ? { allowed: false, detail: '', ...rest } : NOT_ASSESSED), wrote } }
     else if (record.headless) kept[id] = { ...record, headless: rest as HeadlessReview }
   }
   return kept as S

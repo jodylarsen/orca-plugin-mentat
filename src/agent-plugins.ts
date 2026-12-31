@@ -15,7 +15,7 @@
  */
 import * as path from 'node:path'
 import { MCP_FILES, mcpFileEntry, mcpServerEntry, prepareStableCopy, wantedTree, type StableCopy, type TreeFs, type WantedTree } from './agent-plugin-copy'
-import { headlessAfterInstall, headlessAfterRemove, headlessSettled, keepHeadless, toldWrote, type AllowRuleIo, type HeadlessReview, type RuleLedger } from './agent-plugin-allow-rule'
+import { headlessAfterInstall, headlessAfterRemove, headlessSettled, keepHeadless, qwenSettingsServer, toldWrote, type AllowRuleIo, type HeadlessReview, type RuleLedger } from './agent-plugin-allow-rule'
 import { canonicalJson, type ToolRecord } from './agent-plugin-records'
 import { AGENT_PLUGIN_AGENTS, HEADLESS_BY_DEFAULT, NAMED_MENTAT_ONLY, RECORD_ONLY_WITH_TOOLS, agentDef, installSteps, refreshSteps, removeSteps, type AgentDef, type AgentPluginAgentId, type CommandStep, type McpArgs, type RunResult } from './agent-plugin-commands'
 import { expectedEntry, headlessWithoutRule, identityWritten, notMentatsProblem, qwenServerProblem, showsEntry, type OwnershipFacts } from './agent-plugin-ownership'
@@ -409,6 +409,9 @@ function withHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record: A
   // The rule is in the settings only while the tool's record shows Mentat's plugin there with its review tools: gone from the tool, or there without them, the rule goes.
   const out = NAMED_MENTAT_ONLY.includes(id) && (seen.state === 'absent' || (record.status === 'installed' && !record.hasTools))
   if (out) return withoutHeadless(setup, id, bare)
+  // The settings file the rule is in may define a server of the name itself, which Qwen Code runs in the extension's place: the rule would approve that one's tool.
+  const clash = id === 'qwen-code' ? qwenSettingsServer(setup.io.allowRule) : null
+  if (clash) return notOurs(setup, id, record, clash.unreadable ? { state: 'unreadable', path: seen.path } : seen, clash.why)
   // No rule is written for a tool that is off PATH, and nothing an older record said of one is said again.
   if (!withTools || !record.found) return bare
   if (HEADLESS_BY_DEFAULT.includes(id)) {

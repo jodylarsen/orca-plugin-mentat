@@ -53,25 +53,30 @@ interface Line {
 const BREAK = /\r\n|\n|\r/g
 /** NEL, LS and PS (line breaks for PyYAML), a byte order mark past the start (dropped by a trim here, a character of a key there), control characters and what an invalid byte decodes to. */
 const FOREIGN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u0085\u2028\u2029\uFEFF\uFFFD-\uFFFF]/
-/** YAML's white space is the space and the tab, and nothing else is trimmed. */
+/**
+ * YAML's white space is the space and the tab, and nothing else: no `trim()` and no `\s` in this
+ * file, since JavaScript counts U+00A0, U+2003, U+3000, U+FEFF and more as white space, which
+ * PyYAML keeps as characters of a key or a value.
+ */
 const blankEnds = (raw: string): string => raw.replace(/^[ \t]+|[ \t]+$/g, '')
+const B = '[ \\t]'
 
 const NAME = 'mentat'
 /** The most arguments an entry may have and still be read: Mentat writes four, and whose a longer entry is is not worth a longer read. */
 export const MAX_ENTRY_ARGS = 64
 const key = (name: string): string => `(?:${name}|"${name}"|'${name}')`
 /** `mcp_servers:` at the left margin, with what follows the colon. */
-const SERVERS = new RegExp(`^${key('mcp_servers')}\\s*:(?:\\s+(.*))?$`)
+const SERVERS = new RegExp(`^${key('mcp_servers')}${B}*:(?:${B}+(.*))?$`)
 /** `mentat:` with nothing, or a value, after a space. */
-const SERVER = new RegExp(`^${key(NAME)}\\s*:(?:\\s+(.*))?$`)
+const SERVER = new RegExp(`^${key(NAME)}${B}*:(?:${B}+(.*))?$`)
 /** The server's name with a colon in any other spelling: `"mentat":{…}`, `mentat:x`. */
-const SERVER_LIKE = new RegExp(`^["']?${NAME}["']?\\s*:`)
+const SERVER_LIKE = new RegExp(`^["']?${NAME}["']?${B}*:`)
 /** What a line of a block mapping may start with that is not followed: a merge, a complex key, an alias, a list, a flow collection, a tag or an anchor before the key (which may then be any name). */
 const ODD = /^(?:<<|[?*\-{[!&])/
 /** A quoted key with an escape in it may spell any name. */
 const ESCAPED_KEY = /^(?:"[^"]*\\|'[^']*'')/
-const ENTRY_KEY = /^([A-Za-z_][\w-]*)\s*:(?:\s+(.*))?$/
-const withoutComment = (value: string): string => value.replace(/(^|\s)#.*$/, '').trim()
+const ENTRY_KEY = /^([A-Za-z_][\w-]*)[ \t]*:(?:[ \t]+(.*))?$/
+const withoutComment = (value: string): string => blankEnds(value.replace(/(^|[ \t])#.*$/, ''))
 
 /**
  * The lines that say something (not empty, not a comment), one at a time and only as far as they
@@ -98,14 +103,14 @@ function* linesOf(text: string, visit: () => void): Generator<Line, void, undefi
 
 /** A scalar as Hermes writes it: plain, or quoted without an escape sequence. Null when it is anything else. */
 function scalar(raw: string): string | null {
-  const value = raw.trim()
+  const value = blankEnds(raw)
   if (value.startsWith("'")) {
-    const quoted = /^'((?:[^']|'')*)'\s*(?:#.*)?$/.exec(value)
+    const quoted = /^'((?:[^']|'')*)'(?:[ \t]+#.*)?$/.exec(value)
     return quoted ? quoted[1].replaceAll("''", "'") : null
   }
-  if (value.startsWith('"')) return /^"([^"\\]*)"\s*(?:#.*)?$/.exec(value)?.[1] ?? null
+  if (value.startsWith('"')) return /^"([^"\\]*)"(?:[ \t]+#.*)?$/.exec(value)?.[1] ?? null
   const plain = withoutComment(value)
-  if (!plain || /^[[{&*!|>%@`,?]/.test(plain) || /:(\s|$)/.test(plain)) return null
+  if (!plain || /^[[{&*!|>%@`,?]/.test(plain) || /:([ \t]|$)/.test(plain)) return null
   return plain
 }
 
@@ -123,7 +128,7 @@ function entryOf(inline: string, lines: readonly Line[]): HermesEntry | null {
   let args: string[] | null = null
   let inArgs = false
   for (const line of lines) {
-    const item = /^-(?:\s+(.*))?$/.exec(line.text)
+    const item = /^-(?:[ \t]+(.*))?$/.exec(line.text)
     if (inArgs && args && item && line.indent >= depth) {
       const value = scalar(item[1] ?? '')
       if (value === null) entry = { ...entry, plain: false }
@@ -144,9 +149,9 @@ function entryOf(inline: string, lines: readonly Line[]): HermesEntry | null {
 }
 
 /** Another key at the left margin with nothing after its colon: what follows is its value, which may be a list at the margin. */
-const OPEN_KEY = /^(?:[^\s"'#:-][^:]*|"[^"\\]*"|'[^']*')\s*:\s*(?:#.*)?$/
+const OPEN_KEY = /^(?:[^ \t"'#:-][^:]*|"[^"\\]*"|'[^']*')[ \t]*:(?:[ \t]+#.*)?$/
 /** An item of such a list: `- value`, or a bare `-`. Never the document mark `---`. */
-const MARGIN_ITEM = /^-(?:\s|$)/
+const MARGIN_ITEM = /^-(?:[ \t]|$)/
 
 /** What a line at the left margin says of `mcp_servers`: the block opens, it is not there, another key opens, or a form that is not followed. */
 function marginLine(text: string): 'block' | 'none' | 'open' | 'other' | 'unknown' {
