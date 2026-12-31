@@ -150,7 +150,7 @@ function makeSim(): Sim {
 function forgeBump(sim: Sim, subject: string, trailer?: string): string {
   sh(sim.work, 'fetch', '-q', 'origin')
   sh(sim.work, 'switch', '-q', '--detach', 'origin/main')
-  execFileSync('node', [join(REPO, 'src/version-bump-cli.ts'), '--part', 'minor', '--root', sim.work])
+  execFileSync('node', [join(REPO, 'src/version-bump-cli.ts'), '--part', 'minor', '--root', sim.work], { cwd: sim.work })
   sh(sim.work, '-c', 'user.name=github-actions[bot]', 'commit', '-q', '-a', '-m', subject, ...(trailer ? ['-m', trailer] : []))
   sh(sim.work, 'push', '-q', 'origin', 'HEAD:main')
   return sh(sim.work, 'rev-parse', 'HEAD')
