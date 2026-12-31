@@ -350,12 +350,23 @@ function putBack(local: Local, dir: string, aside: Aside, why: string): PlaceRes
   return { problem: `${why}; the folder that was there is back`, acted: true }
 }
 
-/** Builds the new folder under `staging` and compares it with `wanted`: its fingerprint, or why there is none. */
+/** The folders of `wanted` that hold no file, at any depth: the ones no write of a file makes. */
+function bareFolders(wanted: ReadonlyMap<string, Buffer>, names: readonly string[]): string[] {
+  const holdsFile = (folder: string): boolean => names.some((key) => key.slice(2).startsWith(`${folder}/`))
+  return [...wanted.keys()].filter((key) => key.startsWith('d:') && !holdsFile(key.slice(2))).sort()
+}
+
+/** Builds the new folder under `staging`, every folder of `wanted` (one that holds nothing too) and every file, and compares it with `wanted`: its fingerprint, or why there is none. */
 function build(local: Local, staging: string, wanted: ReadonlyMap<string, Buffer>, names: readonly string[]): ReadBack {
   const built = path.join(local.dir, staging)
+  const under = (key: string): string => path.join(built, ...key.slice(2).split('/'))
   try {
     // The temporary file of each write is made in the folder itself: nothing else is made beside the place.
-    for (const key of names) local.tfs.write(path.join(built, ...key.slice(2).split('/')), wanted.get(key)!, { tmpDir: built, mode: FILE_MODE })
+    for (const key of names) local.tfs.write(under(key), wanted.get(key)!, { tmpDir: built, mode: FILE_MODE })
+    for (const key of bareFolders(wanted, names)) {
+      if (!local.tfs.makeFolder) return { problem: `this Mentat cannot make the folder ${key.slice(2)}, which holds no file` }
+      local.tfs.makeFolder(under(key))
+    }
     return cursorReadBack(built, () => wanted, local.tfs)
   } catch (err: unknown) {
     return { problem: errorText(err) }

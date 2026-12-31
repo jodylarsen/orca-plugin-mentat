@@ -130,6 +130,29 @@ describe('Cursor: putting the folder in place', () => {
     assert.deepEqual([back.problem, back.fingerprint], ['', printOf(w)])
   })
 
+  it('places a folder of the copy that holds nothing, and reads it back as placed', () => {
+    const w = world()
+    fs.mkdirSync(path.join(w.copy, 'skills', 'empty'))
+    fs.mkdirSync(path.join(w.copy, 'notes', 'deep'), { recursive: true })
+    const wanted = wantedOf(w)
+    assert.deepEqual(['d:skills/empty', 'd:notes', 'd:notes/deep'].map((key) => wanted.has(key)), [true, true, true])
+    const done = cursorPut(w.dir, wanted, nodeTreeFs, how(w))
+    assert.deepEqual([done.problem, done.acted], ['', true])
+    for (const sub of [path.join('skills', 'empty'), path.join('notes', 'deep')]) {
+      assert.deepEqual([fs.statSync(path.join(w.dir, sub)).isDirectory(), fs.readdirSync(path.join(w.dir, sub))], [true, []], sub)
+      if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(w.dir, sub)).mode & 0o777, 0o700, sub)
+    }
+    assert.deepEqual(files(w.dir), PLACED)
+    assert.equal(cursorReadBack(w.dir, () => wanted, nodeTreeFs).problem, '')
+    // The folder is replaced and removed like any other.
+    const stored = printOf(w)
+    fs.writeFileSync(path.join(w.copy, 'plugin.json'), '{"name":"mentat","version":"0.2.0"}')
+    assert.deepEqual(cursorPut(w.dir, wantedOf(w), nodeTreeFs, gateOf(w, stored)).problem, '')
+    assert.equal(fs.existsSync(path.join(w.dir, 'skills', 'empty')), true)
+    assert.equal(cursorRemove(w.dir, nodeTreeFs, gateOf(w, printOf(w))).problem, '')
+    assert.deepEqual(fs.readdirSync(w.local), [])
+  })
+
   it('puts a new folder in the place of the old one, whole', () => {
     const w = world()
     placed(w)

@@ -65,6 +65,8 @@ export interface TreeFs {
   mode?(target: string): number
   /** Writes through a new temporary file in `how.tmpDir` and a rename; creates the folders, for the owner only. Never writes through a file or link that is already there. */
   write(file: string, data: Buffer, how: { tmpDir: string; mode: number }): void
+  /** Makes a folder, and those above it, for the owner only; nothing where it is there. `write` makes the folders of a file itself: this is for a folder that holds no file. */
+  makeFolder?(dir: string): void
   /** Removes a file, a link, or a folder with all it holds. */
   remove(target: string): void
   /** Moves a file, link or folder to a name that is free. Throws when it is not, or when the move fails. */
@@ -328,6 +330,9 @@ export const nodeTreeFs: TreeFs = {
   read: (file) => fs.readFileSync(file),
   readBounded: (file, limit) => readRegularFile(file, limit, { follow: false }),
   mode: (target) => fs.lstatSync(target).mode,
+  makeFolder: (dir) => {
+    fs.mkdirSync(dir, { recursive: true, mode: DIR_MODE })
+  },
   write: (file, data, how) => {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: DIR_MODE })
     fs.mkdirSync(how.tmpDir, { recursive: true, mode: DIR_MODE })
