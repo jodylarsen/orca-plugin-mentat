@@ -103,11 +103,14 @@ const TABLE = new RegExp(`^\\[${T}*${PLUGINS}${T}*\\.${T}*${KEY}${T}*\\]$`)
  * not load a plugin for it, and `codex plugin remove` takes it out with the plugin's table.
  */
 const UNDER_TABLE = new RegExp(`^\\[${T}*${PLUGINS}${T}*\\.${T}*${KEY}${T}*\\.[^\\]]+\\]$`)
+/** One part of a hook's key in the given quotes: no colon, which ends a part, and no control character, which TOML refuses. A backslash in double quotes would be an escape, and Mentat reads none. */
+const HOOK_PART = (quote: string): string => `[^${quote}:\\x00-\\x1f\\x7f${quote === '"' ? '\\\\' : ''}]+`
+const HOOK_KEY = (quote: string): string => `${quote}${PLUGIN_ID}:${HOOK_PART(quote)}:${HOOK_PART(quote)}:\\d+:\\d+${quote}`
 /**
  * The trust Codex records for a hook of the plugin, `[hooks.state."mentat@mentat:<file>:<event>:<n>:<n>"]`.
  * A known form that says nothing of the plugin itself: the plugin's own table does, and only it.
  */
-const HOOK_TRUST_TABLE = new RegExp(`^\\[${T}*${word('hooks')}${T}*\\.${T}*${word('state')}${T}*\\.${T}*(?:"${PLUGIN_ID}:[^"\\\\]+:[^":\\\\]+:\\d+:\\d+"|'${PLUGIN_ID}:[^']+:[^':]+:\\d+:\\d+')${T}*\\]$`)
+const HOOK_TRUST_TABLE = new RegExp(`^\\[${T}*${word('hooks')}${T}*\\.${T}*${word('state')}${T}*\\.${T}*(?:${HOOK_KEY('"')}|${HOOK_KEY("'")})${T}*\\]$`)
 const PLUGINS_TABLE = new RegExp(`^\\[${T}*${PLUGINS}${T}*\\]$`)
 const IN_PLUGINS = new RegExp(`^${KEY}${T}*[.=]`)
 const AT_ROOT = new RegExp(`^${PLUGINS}${T}*\\.${T}*${KEY}${T}*[.=]`)

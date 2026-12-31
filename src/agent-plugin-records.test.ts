@@ -114,7 +114,13 @@ describe('agent tool records: Codex', () => {
       '[hooks.state."mentat@mentat:hooks/hooks.json:pre_tool_use:0"]\n',
       '[hooks.state."mentat@mentat:hooks/hooks.json:pre_tool_use:a:0"]\n',
       "[hooks.state.'mentat@mentat::pre_tool_use:0:0']\n",
-      '[hooks.state."mentat@mentat:hooks/hooks.json::0:0"]\n'
+      '[hooks.state."mentat@mentat:hooks/hooks.json::0:0"]\n',
+      // A colon ends a part, and TOML has no control character in a key.
+      '[hooks.state."mentat@mentat:::pre_tool_use:0:0"]\n',
+      "[hooks.state.'mentat@mentat:::pre_tool_use:0:0']\n",
+      '[hooks.state."mentat@mentat:hooks/hooks.json:extra:pre_tool_use:0:0"]\n',
+      '[hooks.state."mentat@mentat:hooks/\u0001hooks.json:pre_tool_use:0:0"]\n',
+      "[hooks.state.'mentat@mentat:hooks/hooks.json:pre\u007f_use:0:0']\n"
     ]) assert.equal(codexRecordState(odd), 'unreadable', odd)
   })
 
