@@ -140,7 +140,17 @@ export interface WithoutWorkView {
   lastAt: number
 }
 
+export interface PairedWorktree {
+  host: string
+  project: string
+  branch: string
+  idleSince: number
+  sessions: number
+}
+
 export interface DriverView {
+  paired?: PairedWorktree[]
+  pairedProblems?: string[]
   mode: DriverMode
   /** The driver's loop holds its lock and is scheduled. */
   running: boolean

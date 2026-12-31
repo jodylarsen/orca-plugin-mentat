@@ -11,6 +11,7 @@
 import type { AgentState } from './protocol'
 import type { FactSource, ForgeFailure, ForgePart, RequiredRefusal } from './driver-forge-types'
 import type { MergeHistory } from './driver-record-types'
+export type { PairedWorktree } from './driver-view-types'
 import type { NoWorkCode } from './driver-view-types'
 
 /** `off`: no passes. `observe`: passes read and journal what they would do. `act`: passes also do it. */

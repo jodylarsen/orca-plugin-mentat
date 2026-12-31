@@ -1160,6 +1160,7 @@ driver's folder: the owner is told of that at once and by itself (§6), and the 
 | `driverRunGates` | false | The driver runs quality gates (act mode) |
 | `driverPolicyFile` | empty | Project rules file; empty is `<home>/.mentat/driver-projects.json` |
 | `driverAnswerNextStep` | true | Send the next-step nudge to a session that asked about or offered that same step |
+| `driverPairedHosts` | false | With `includePairedHosts` on, show idle paired worktrees and flag enabled projects for on-host verification (§10) |
 | `driverDriveChats` | false | Send to chats too, although their unsent text cannot be seen (§10); not to one whose whole last message could not be read (§4.2, guard 14) |
 | `driverDisabledRules` | empty | Comma-separated kinds of nudge that are not sent: `interrupted`, `continue`, `commit`, `fix-gates`, `push`, `open-pr`, `resolve-conflict`, `fix-ci`, `run-review`, `fix-review`, `undraft`, `merge`, `exit-routine` (§4.2) |
 | `driverNudgeMerge` | false | Ask a session to merge once every criterion before the merge is met, and say yes to its offer to. Off, because the default criteria do not check a review (§4.2) |
@@ -1326,7 +1327,12 @@ and from files in the state folder, and the worker runs as the same user as the 
 - A session is not sent to, and no gate runs in its worktree, while another session there is in a turn
   or waits for input.
 - Paused and excluded projects are never acted on.
-- Local sessions only. Sessions on paired hosts are not listed and not judged.
+- Only local sessions receive nudges and gate runs. With both paired host settings on, a pass reads
+  each paired host’s worktree list. The Driver tab shows non-default branches where every listed
+  session has been idle long enough. A busy sibling, a hold or an incomplete listing keeps a
+  worktree out. Only act projects are included in the supervisor check, subject to the chat switch.
+  These entries need verification on their host. A branch name cannot establish whether a tree is
+  clean, a pull request has merged or cleanup is safe. No remote path is passed to local git.
 - A nudge is sent as the supervisor session, as every mail from Mentat is. With no supervisor session
   nothing is sent, and the journal, the heartbeat and the Driver tab say so (§7).
 - The Forgejo or Gitea address and token file are the ones in the `prReview*` settings. The GitHub

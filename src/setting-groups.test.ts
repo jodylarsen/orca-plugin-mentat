@@ -41,10 +41,10 @@ describe('settings tab groups', () => {
   })
 
   it('asks for confirmation before a command, path, host or widening change, and for nothing else', () => {
-    for (const key of ['prReviewCodexCommand', 'prReviewClaudeCommand', 'prReviewGoogleCommand', 'prReviewTokenFile', 'prReviewForgeApiUrl', 'supervisorPromptDir', 'driverPolicyFile', 'allowedLinkHosts', 'driverMode', 'driverActProjects', 'driverNudgeMerge', 'driverRunGates', 'driverDriveChats', 'driverAnswerNextStep', 'driverDisabledRules', 'driverDefaultCriteria', 'retireReviewEnabled', 'prOpenForgeUser', 'prOpenMaxOpenPrs']) {
+    for (const key of ['prReviewCodexCommand', 'prReviewClaudeCommand', 'prReviewGoogleCommand', 'prReviewTokenFile', 'prReviewForgeApiUrl', 'supervisorPromptDir', 'driverPolicyFile', 'allowedLinkHosts', 'driverMode', 'driverActProjects', 'driverNudgeMerge', 'driverRunGates', 'driverDriveChats', 'driverPairedHosts', 'driverAnswerNextStep', 'driverDisabledRules', 'driverDefaultCriteria', 'retireReviewEnabled', 'prOpenForgeUser', 'prOpenMaxOpenPrs']) {
       assert.ok(guardFor(key), key)
     }
-    const guarded = new Set(['prReviewCodexCommand', 'prReviewClaudeCommand', 'prReviewGoogleCommand', 'prReviewTokenFile', 'prReviewForgeApiUrl', 'supervisorPromptDir', 'driverPolicyFile', 'allowedLinkHosts', 'driverMode', 'driverActProjects', 'driverNudgeMerge', 'driverRunGates', 'driverDriveChats', 'driverAnswerNextStep', 'driverDisabledRules', 'driverDefaultCriteria', 'retireReviewEnabled', 'prOpenForgeUser', 'prOpenMaxOpenPrs'])
+    const guarded = new Set(['prReviewCodexCommand', 'prReviewClaudeCommand', 'prReviewGoogleCommand', 'prReviewTokenFile', 'prReviewForgeApiUrl', 'supervisorPromptDir', 'driverPolicyFile', 'allowedLinkHosts', 'driverMode', 'driverActProjects', 'driverNudgeMerge', 'driverRunGates', 'driverDriveChats', 'driverPairedHosts', 'driverAnswerNextStep', 'driverDisabledRules', 'driverDefaultCriteria', 'retireReviewEnabled', 'prOpenForgeUser', 'prOpenMaxOpenPrs'])
     for (const key of declared.filter((k) => !guarded.has(k))) assert.equal(guardFor(key), null, key)
   })
 
