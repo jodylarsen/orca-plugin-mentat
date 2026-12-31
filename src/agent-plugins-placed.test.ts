@@ -272,6 +272,29 @@ describe('agent plugins: Cursor', () => {
     assert.doesNotMatch(stored(blocked).cursor!.detail, /operation not permitted/)
   })
 
+  it('says on Remove where a folder is that an earlier run moved and never verified, also when the plugin folder is gone', async () => {
+    const w = world({ found: ['cursor-agent'] })
+    await start(w)
+    // As a Remove leaves it that stopped after the move: the folder under another name with the owner's file, its name on the record.
+    const name = '.mentat.tmp-01234567-89ab-cdef-0123-456789abcdef.old'
+    const moved = path.join(path.dirname(w.cursorDir), name)
+    fs.renameSync(w.cursorDir, moved)
+    fs.writeFileSync(path.join(moved, 'saved-meanwhile.md'), 'the owner\'s')
+    fs.writeFileSync(path.join(w.stateDir, 'agent-plugin-cursor-staging.json'), JSON.stringify({ schema: 1, entries: [{ dir: path.dirname(w.cursorDir), name, kind: 'aside' }] }))
+    await removeAgentPlugin(w.setup, 'cursor')
+    const record = stored(w).cursor!
+    assert.deepEqual([record.status, record.removedByOwner], ['removed', true])
+    assert.equal(record.detail.includes(name), true)
+    assert.equal(fs.existsSync(path.join(moved, 'saved-meanwhile.md')), true)
+    // A record of those folders that cannot be read: Remove says so and removes nothing.
+    const lost = world({ found: ['cursor-agent'] })
+    await start(lost)
+    await removeAgentPlugin(lost.setup, 'cursor')
+    fs.writeFileSync(path.join(lost.stateDir, 'agent-plugin-cursor-staging.json'), '{ "schema": 1, "entries": "none" }')
+    await removeAgentPlugin(lost.setup, 'cursor')
+    assert.match(stored(lost).cursor!.detail, /^Not removed: .*cannot be used/)
+  })
+
   it('leaves a folder the owner changed, at a refresh, at Reinstall and at Remove', async () => {
     const w = world({ found: ['cursor-agent'] })
     await start(w)

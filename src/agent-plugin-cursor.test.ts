@@ -507,6 +507,46 @@ describe('Cursor: taking the folder out', () => {
     assert.deepEqual([done.problem, done.acted, done.removed], ['', true, undefined])
   })
 
+  it('looks at its record of folders beside the place first: names what it cannot stand behind, clears what is its own, and removes nothing by a record it cannot use', () => {
+    // The place is empty, and a folder a stopped run moved and never verified is beside it.
+    const w = world()
+    placed(w)
+    const stored = printOf(w)
+    const moved = path.join(w.local, `.mentat.tmp-${UUID}.old`)
+    fs.renameSync(w.dir, moved)
+    fs.writeFileSync(path.join(moved, 'saved-meanwhile.md'), 'the owner\'s')
+    ledgerOf(w).write([{ dir: w.local, name: path.basename(moved), kind: 'aside' }])
+    const done = cursorRemove(w.dir, nodeTreeFs, gateOf(w, stored), wantedOf(w))
+    assert.deepEqual([done.problem, done.acted], ['', true])
+    assert.equal((done.note ?? '').includes(moved), true)
+    assert.equal(fs.existsSync(path.join(moved, 'saved-meanwhile.md')), true)
+    // Folders that are Mentat's own by their record go, with the plugin's folder or without one.
+    for (const withPlugin of [false, true]) {
+      const own = world()
+      placed(own)
+      const print = printOf(own)
+      const aside = path.join(own.local, `.mentat.tmp-${UUID}.old`)
+      const built = path.join(own.local, `.mentat.tmp-1${UUID.slice(1)}`)
+      fs.cpSync(own.dir, aside, { recursive: true })
+      fs.cpSync(own.dir, built, { recursive: true })
+      for (const one of [aside, built]) for (const sub of ['', '.claude-plugin', 'skills', path.join('skills', 'tdd')]) fs.chmodSync(path.join(one, sub), 0o700)
+      if (!withPlugin) fs.rmSync(own.dir, { recursive: true })
+      ledgerOf(own).write([{ dir: own.local, name: path.basename(aside), kind: 'aside', fingerprint: print }, { dir: own.local, name: path.basename(built), kind: 'staging' }])
+      const out = cursorRemove(own.dir, nodeTreeFs, gateOf(own, print), wantedOf(own))
+      assert.deepEqual([out.problem, out.note, fs.readdirSync(own.local), staged(own)], ['', undefined, [], []], String(withPlugin))
+    }
+    // A record that cannot be used: nothing is removed, with the folder there and without it.
+    for (const withPlugin of [false, true]) {
+      const lost = world()
+      placed(lost)
+      if (!withPlugin) fs.rmSync(lost.dir, { recursive: true })
+      fs.writeFileSync(path.join(stateOf(lost), CURSOR_STAGING_FILE), '{ "schema": 1, "entries": "none" }')
+      const out = cursorRemove(lost.dir, nodeTreeFs, how(lost), wantedOf(lost))
+      assert.match(out.problem, /cannot be used/, String(withPlugin))
+      assert.deepEqual([out.acted, fs.existsSync(lost.dir)], [false, withPlugin])
+    }
+  })
+
   it('asks right before, and removes nothing when the answer is no', () => {
     const w = world()
     placed(w)
@@ -618,8 +658,8 @@ describe('Cursor: a worker that stops in the middle', () => {
     return { tfs, how, dead: () => dead, saved: () => saves && saved }
   }
 
-  for (const act of ['put', 'remove'] as const) {
-    it(`never loses a file saved into the folder, wherever a ${act} stops and whatever a later run finds`, () => {
+  for (const [act, after] of [['put', 'put'], ['remove', 'put'], ['put', 'remove'], ['remove', 'remove']] as const) {
+    it(`never loses a file saved into the folder, wherever a ${act} stops and whatever a later ${after} finds`, () => {
       let stops = 0
       for (let allowed = 0; ; allowed += 1) {
         const w = world()
@@ -634,7 +674,7 @@ describe('Cursor: a worker that stops in the middle', () => {
         assert.equal(found(w.local).length, there, `${act} stopped after ${allowed} steps`)
         // Later runs, with the worker back: what the stopped one left is never deleted with the owner's file in it.
         for (const pass of [1, 2]) {
-          const later = cursorPut(w.dir, wantedOf(w), nodeTreeFs, gateOf(w, stored))
+          const later = after === 'put' ? cursorPut(w.dir, wantedOf(w), nodeTreeFs, gateOf(w, stored)) : cursorRemove(w.dir, nodeTreeFs, gateOf(w, stored), wantedOf(w))
           assert.equal(found(w.local).length, there, `${act} stopped after ${allowed} steps, later run ${pass}`)
           if (pass > 1) continue
           // And the first of them says where every folder is that stays beside the plugin's place: no folder is left that nothing names.
@@ -648,7 +688,9 @@ describe('Cursor: a worker that stops in the middle', () => {
       // Stops with the owner's file in the folder: after the record took the name, after the move, after the move back.
       assert.ok(stops >= 2, `${stops} stops`)
     })
+  }
 
+  for (const act of ['put', 'remove'] as const) {
     it(`leaves the plugin folder or a folder a later run can stand behind, wherever a ${act} stops without anybody else writing`, () => {
       for (let allowed = 0; ; allowed += 1) {
         const w = world()

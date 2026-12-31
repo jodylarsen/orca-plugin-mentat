@@ -21,13 +21,16 @@ function cursorStep(setup: AgentPluginSetup, what: 'put' | 'remove', prev: Agent
   // Where the folder is, as the gate saw it: the same read.
   const dir = toolRecordOf(setup, 'cursor').path
   const how: CursorHow = { owns: cursorOwns(setup, prev), ledger: cursorLedger(setup.stateDir, setup.io.fs) }
-  if (what === 'remove') return cursorRemove(dir, setup.io.fs, how)
-  let wanted: ReadonlyMap<string, Buffer>
+  let wanted: ReadonlyMap<string, Buffer> | null = null
+  let unread = ''
   try {
     wanted = cursorWants(setup)()
   } catch (err: unknown) {
-    return { problem: `the copy of the plugin cannot be read whole (${errorText(err)}), so nothing was placed for Cursor`, acted: false }
+    unread = errorText(err)
   }
+  // A Remove needs no copy: without one, a folder an earlier run was still building is left and named, not deleted.
+  if (what === 'remove') return cursorRemove(dir, setup.io.fs, how, wanted)
+  if (!wanted) return { problem: `the copy of the plugin cannot be read whole (${unread}), so nothing was placed for Cursor`, acted: false }
   return cursorPut(dir, wanted, setup.io.fs, how)
 }
 

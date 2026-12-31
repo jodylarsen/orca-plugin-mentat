@@ -229,9 +229,11 @@ function discard(local: Local, entry: Omit<StagedFolder, 'dir'>, wanted: Readonl
 /**
  * Clears what earlier runs left beside the place: only folders Mentat's record names, each only
  * as the state of its record allows. Returns the folders that were left where they are, for the
- * owner to be told. Throws when the record cannot be used.
+ * owner to be told. `wanted`: what Mentat places now, by which a folder that was being built is
+ * known; null when that cannot be read, and such a folder is then left. Throws when the record
+ * cannot be used.
  */
-function clearStaged(local: Local, wanted: ReadonlyMap<string, Buffer>): string[] {
+function clearStaged(local: Local, wanted: ReadonlyMap<string, Buffer> | null): string[] {
   return local.ledger.read().flatMap((entry) => (entry.dir === local.dir && discard(local, entry, wanted) ? [path.join(local.dir, entry.name)] : []))
 }
 
@@ -430,11 +432,25 @@ export function cursorPut(dir: string, wanted: ReadonlyMap<string, Buffer>, tfs:
 
 /**
  * Removes the folder at `dir`: moved to a name of this run's own first, and deleted there only
- * as Mentat's own (`setAside`). Never throws.
+ * as Mentat's own (`setAside`). What earlier runs left beside the place is looked at first, as a
+ * put does (`clearStaged`), also when the folder itself is gone: a Remove may be the first run
+ * after one that stopped. With a record of those folders that cannot be used nothing is removed.
+ * `wanted`: what Mentat places now, when it can be read. Never throws.
  */
-export function cursorRemove(dir: string, tfs: TreeFs, how: CursorHow): PlaceResult {
+export function cursorRemove(dir: string, tfs: TreeFs, how: CursorHow, wanted: ReadonlyMap<string, Buffer> | null = null): PlaceResult {
   if (!dir) return { problem: 'where Cursor keeps its local plugins is unknown', acted: false }
   const local: Local = { dir: path.dirname(dir), tfs, ledger: how.ledger }
+  let left: string[]
+  try {
+    left = clearStaged(local, wanted)
+  } catch (err: unknown) {
+    return { problem: `${errorText(err)}, so nothing was removed for Cursor`, acted: false }
+  }
+  return withLeft(takeOut(local, dir, how), left)
+}
+
+function takeOut(local: Local, dir: string, how: CursorHow): PlaceResult {
+  const { tfs } = local
   try {
     if (tfs.kind(dir) === 'missing') {
       const free = ask(how, dir)
