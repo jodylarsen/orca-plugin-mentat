@@ -189,6 +189,9 @@ describe('the real manifests and the workflow', () => {
     assert.match(workflow, /git commit -q -am "chore: bump version to \$version" -m "Counted-through: \$base"/)
     assert.match(workflow, /cancel-in-progress: false/)
   })
+  it('can be started by hand as well as by a push to main', () => {
+    assert.match(workflow, /^ {2}push:\n {4}branches: \[main\]\n(?: {2}#[^\n]*\n)* {2}workflow_dispatch:$/m)
+  })
   it('keeps the part in one line, defaulting to minor', () => {
     assert.match(workflow, /^ {2}BUMP_PART: minor$/m)
   })

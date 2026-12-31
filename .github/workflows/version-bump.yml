@@ -15,6 +15,9 @@ name: Version bump
 on:
   push:
     branches: [main]
+  # A run by hand (Actions tab, or `gh workflow run version-bump.yml`) does what a push does: it counts the
+  # commits on main since the last bump, and does nothing when there are none. For a lost run.
+  workflow_dispatch:
 
 permissions:
   contents: write
