@@ -67,3 +67,25 @@ describe('JSONC: what is refused', () => {
     assert.ok(Date.now() - started < 5000, 'took too long')
   })
 })
+
+describe('JSONC: a line end other readers know and this one does not', () => {
+  const NAMES: Array<[string, string]> = [['\u2028', 'U+2028'], ['\u2029', 'U+2029'], ['\u0085', 'U+0085']]
+
+  it('refuses a carriage return that no line feed follows, wherever it is', () => {
+    // For another reader the comment ends at the carriage return, and "mcp" is a key; here it would be comment.
+    const hidden = '{\n  // note\r"mcp": {"mentat": {"type": "local", "command": ["x"]}},\n  "theme": "x"\n}\n'
+    const files = [hidden, '{\r"a": 1\r}', '{"a": 1}\r', '\r{"a": 1}', '{ /* a\rb */ "a": 1 }', '{"a": 1, // x\r\r\n "b": 2}', '{"a": 1}\r\n\r']
+    for (const text of files) assert.throws(() => parseJsonc(text), /a carriage return without a line feed at character \d+/, JSON.stringify(text))
+    // Windows line ends are line ends, in a comment's line too.
+    assert.deepEqual(valueOf('{\r\n  // note\r\n  "a": 1, /* b\r\nc */\r\n}\r\n'), { a: 1 })
+  })
+
+  it('refuses a line comment that holds a character other readers end the line at', () => {
+    for (const [ch, name] of NAMES) {
+      assert.throws(() => parseJsonc(`{\n  // note${ch}"mcp": {},\n  "theme": "x"\n}`), new RegExp(`a line comment with ${name.replace('+', '\\+')} in it at character 4`), name)
+      assert.throws(() => parseJsonc(`{"a": 1} //${ch}`), /a line comment with/, name)
+      // In a text and in a comment between its own marks it ends nothing.
+      assert.deepEqual(valueOf(`{"a": "${ch}" /* ${ch} */}`), { a: ch }, name)
+    }
+  })
+})

@@ -217,6 +217,21 @@ describe('opencode: putting the entries in', () => {
     }
   })
 
+  it('refuses a file in which another reader would end a comment where Mentat does not, and leaves it', () => {
+    // The reviewer's file: for a reader that ends a line comment at a carriage return, the owner has servers under the old key here.
+    const hidden = '{\n  // note\r"mcp": {"mentat": {"type": "local", "command": ["mine"]}, "github": {"type": "local", "command": ["gh"]}},\n  "theme": "x"\n}\n'
+    for (const text of [hidden, hidden.replace('\r', '\u2028'), hidden.replace('\r', '\u2029'), hidden.replace('\r', '\u0085'), '{\r  "theme": "x"\r}\r']) {
+      const w = world()
+      write(w.json, text)
+      const out = put(w)
+      assert.match(out.problem, /cannot be read as JSON with comments/)
+      assert.deepEqual([out.acted, w.intents, fs.readFileSync(w.json, 'utf8')], [false, [], text])
+      assert.equal(opencodeRecord(w.io, none).state, 'unreadable')
+      assert.equal(opencodeRemove(w.io, opencodeOwn([`s:${canonicalJson(SERVER)}`, `k:${SKILLS}`], WANT)).acted, false)
+      assert.equal(fs.readFileSync(w.json, 'utf8'), text)
+    }
+  })
+
   it('does not write over what another saved between its read and its write', () => {
     let w: World
     const racing: SettingsFiles = {

@@ -7,7 +7,9 @@
  * What is read: JSON, `//` and `/* *\/` comments, one trailing comma in an object or a list, and a
  * byte order mark in front. White space is the space, the tab and the two line ends, as in JSON;
  * any other character between values is an error, a Unicode space included, so that nothing is
- * read as structure that another reader takes for text. One pass over the text, no regular
+ * read as structure that another reader takes for text. For the same reason a text in which
+ * another reader would end a line where this one does not is refused whole (`parseJsonc`): a
+ * carriage return by itself, and U+2028, U+2029 or U+0085 in a line comment. One pass over the text, no regular
  * expression that can look back, and nesting only to `MAX_JSONC_DEPTH`. Places are indexes into the
  * text as a JavaScript string.
  */
@@ -47,6 +49,10 @@ export const MAX_JSONC_DEPTH = 64
 
 const NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y
 const LITERALS = ['true', 'false', 'null'] as const
+/** What ends a line for other JSONC and JavaScript readers and not for this one: the line and paragraph separators, and the next-line character. */
+const OTHER_LINE_END = /[\u2028\u2029\u0085]/
+/** A carriage return that no line feed follows: a line end of its own for other readers. */
+const LONE_CR = /\r(?!\n)/
 
 class Reader {
   at = 0
@@ -68,6 +74,9 @@ class Reader {
         const end = text.indexOf('\n', start)
         // The line end is not part of the comment; a `\r` in front of it is not either.
         const stop = end === -1 ? text.length : end
+        // Other readers end the line, and the comment with it, at these too: what stands behind one would be comment here and a key there.
+        const other = OTHER_LINE_END.exec(text.slice(start, stop))
+        if (other) this.fail(`a line comment with U+${other[0].charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')} in it`)
         this.at = stop
         this.comments.push({ start, end: text[stop - 1] === '\r' ? stop - 1 : stop })
       } else if (ch === '/' && text[this.at + 1] === '*') {
@@ -186,8 +195,15 @@ function decodeString(quoted: string, refuse: () => never): string {
   }
 }
 
-/** Reads a whole JSONC text. Throws with what is wrong and where. */
+/**
+ * Reads a whole JSONC text. Throws with what is wrong and where. A line ends at a line feed, with
+ * or without a carriage return in front of it, and at nothing else: a text with a carriage return
+ * by itself anywhere, or with U+2028, U+2029 or U+0085 inside a line comment, is refused.
+ */
 export function parseJsonc(text: string): JsoncDoc {
+  // Where this reader and another would end a line comment at different places, the file is not read at all: a key the other one sees must not be hidden here.
+  const lone = LONE_CR.exec(text)
+  if (lone) throw new Error(`a carriage return without a line feed at character ${lone.index}`)
   const reader = new Reader(text)
   if (text.charCodeAt(0) === 0xfeff) reader.at = 1
   reader.skip()
