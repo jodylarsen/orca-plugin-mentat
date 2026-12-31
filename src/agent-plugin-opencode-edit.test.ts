@@ -244,6 +244,32 @@ describe('opencode: a key that is there twice', () => {
   })
 })
 
+describe('opencode: an empty name that is there twice', () => {
+  const server = JSON.stringify(SERVER)
+
+  it('refuses a file in which the empty name is there twice on the way to its entries, though a later key is there twice too', () => {
+    // The empty name twice stood in front of the key that counts and hid it.
+    const files: Array<[string, string]> = [
+      ['skills', `{ "": 0, "": 1, "skills": [], "skills": [${JSON.stringify(SKILLS)}] }`],
+      ['mcp', `{ "": 0, "": 1, "mcp": {}, "mcp": { "servers": { "mentat": ${server} } } }`],
+      ['servers', `{ "mcp": { "": 0, "": 1, "servers": {}, "servers": { "mentat": ${server} } } }`],
+      ['mentat', `{ "mcp": { "servers": { "": 0, "": 1, "mentat": { "type": "local", "command": ["mine"] }, "mentat": ${server} } } }`]
+    ]
+    for (const [key, text] of files) {
+      assert.throws(() => opencodeEntries(text), /"" is there twice/, key)
+      for (const edit of [withMentat(text, WANT, ownAfter([])), withMentat(text, WANT, NONE), withoutMentat(text, ownAfter([]))]) assert.match(edit.problem ?? '', /"" is there twice/, key)
+    }
+  })
+
+  it('takes an entry with the empty name twice inside it for another\'s', () => {
+    const inside = `{ "mcp": { "servers": { "mentat": { "": 0, "": 1, "command": ["python3", "mine.py"], "type": "local", "command": ${JSON.stringify(SERVER.command)} } } } }`
+    const mine: OpencodeOwn = { servers: [canonicalJson({ '': 1, ...SERVER })], skills: [], made: [] }
+    assert.deepEqual(opencodeEntries(inside), { serverTwice: true, skills: [] })
+    assert.deepEqual([good(withoutMentat(inside, mine)).leftServer, good(withoutMentat(inside, mine)).changed], [true, false])
+    assert.equal(withMentat(inside, WANT, mine).problem, NOT_MENTATS_SERVER)
+  })
+})
+
 describe('opencode: an entry under the old key beside Mentat\'s own', () => {
   const legacy = '{ "type": "local", "command": ["mine"] }'
   const both = `{ "mcp": { "mentat": ${legacy}, "servers": { "mentat": ${JSON.stringify(SERVER)} } }, "skills": ["/mine", ${JSON.stringify(SKILLS)}] }`

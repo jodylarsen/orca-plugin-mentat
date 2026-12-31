@@ -72,7 +72,7 @@ function objectAt(prop: JsoncProp | undefined, name: string): JsoncNode | undefi
   if (!prop) return undefined
   if (prop.value.kind !== 'object') throw new Error(`"${name}" is not an object`)
   const twice = duplicateKey(prop.value)
-  if (twice) throw new Error(`"${twice}" is there twice in "${name}"`)
+  if (twice !== undefined) throw new Error(`"${twice}" is there twice in "${name}"`)
   return prop.value
 }
 
@@ -86,7 +86,7 @@ function layoutOf(text: string): Layout {
   }
   if (doc.root.kind !== 'object') throw new Error('it is not an object')
   const twice = duplicateKey(doc.root)
-  if (twice) throw new Error(`"${twice}" is there twice`)
+  if (twice !== undefined) throw new Error(`"${twice}" is there twice`)
   const mcp = propOf(doc.root, 'mcp')
   const servers = propOf(objectAt(mcp, 'mcp'), 'servers')
   const skills = propOf(doc.root, 'skills')
@@ -97,7 +97,7 @@ function layoutOf(text: string): Layout {
 
 const valueAt = (doc: JsoncDoc, node: JsoncNode): unknown => jsoncValue(doc, node)
 /** Whether an object anywhere in the value has a key twice (`jsoncValue` keeps only the later one). */
-const keyTwiceIn = (node: JsoncNode): boolean => duplicateKey(node) !== '' || node.props.some((prop) => keyTwiceIn(prop.value)) || node.items.some((item) => keyTwiceIn(item.value))
+const keyTwiceIn = (node: JsoncNode): boolean => duplicateKey(node) !== undefined || node.props.some((prop) => keyTwiceIn(prop.value)) || node.items.some((item) => keyTwiceIn(item.value))
 const skillsOf = (at: Layout): string[] => (at.skills ? (valueAt(at.doc, at.skills.value) as string[]) : [])
 
 /** What a file holds of a server named `mentat` and of skills folders. Throws like the edits refuse. */

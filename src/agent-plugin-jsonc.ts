@@ -225,14 +225,14 @@ export function jsoncValue(doc: JsoncDoc, node: JsoncNode): unknown {
   return JSON.parse(doc.text.slice(node.start, node.end)) as unknown
 }
 
-/** The first key an object has twice; '' when it has none. Only this object's own keys. */
-export function duplicateKey(node: JsoncNode): string {
+/** The first key an object has twice; undefined when it has none. The empty name is a key like any other, so never test the answer for truth. Only this object's own keys. */
+export function duplicateKey(node: JsoncNode): string | undefined {
   const seen = new Set<string>()
   for (const prop of node.props) {
     if (seen.has(prop.key)) return prop.key
     seen.add(prop.key)
   }
-  return ''
+  return undefined
 }
 
 /** Whether a comment lies in `text.slice(start, end)`. */

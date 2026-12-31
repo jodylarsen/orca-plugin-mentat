@@ -35,7 +35,10 @@ describe('JSONC: what is read', () => {
     assert.equal(({} as Record<string, unknown>).x, undefined)
     assert.equal(value.a, 2)
     assert.equal(duplicateKey(doc.root), 'a')
-    assert.equal(duplicateKey(parseJsonc('{"a": 1, "b": {"a": 1, "a": 2}}').root), '')
+    assert.equal(duplicateKey(parseJsonc('{"a": 1, "b": {"a": 1, "a": 2}}').root), undefined)
+    // The empty name is a name like any other: twice is twice.
+    assert.equal(duplicateKey(parseJsonc('{"": 0, "": 1, "a": 1, "a": 2}').root), '')
+    assert.equal(duplicateKey(parseJsonc('{"": 0, "a": 1}').root), undefined)
   })
 })
 
