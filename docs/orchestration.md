@@ -55,17 +55,24 @@ are version-matched, so an unknown shape fails closed (no dispatch).
 
 What Orca says a Run is (its orchestration guide and `run-create --help`): a namespace and a home inbox that
 never schedules or places workers. A later `run-create` keeps the earlier Runs, and a command without
-`--run` uses the newest one. A Run has one bound coordinator: `run-create` binds the caller and `run-use`
-binds the named Run and unbinds the caller from every other. **Binding rule (verified 2026-12-30):** a
+`--run` uses the newest one, or the caller's current one (not told apart, see the verified list). A Run has one bound coordinator: `run-create` binds the caller and `run-use`
+binds the named Run and unbinds the caller from every other. **Binding rule (verified 2026-12-30 for `task-update`):** a
 caller bound to Run A that mutates Run B is refused with `consumer_fenced` ("This caller is bound to Run A,
 not Run B. Nothing changed"), and `--run` does not get round it. With one Run per goal and one coordinator,
 the dispatcher therefore calls `run-use --id <goal's Run>` before every group of mutating calls on that Run
-(`task-create`, `task-update`, `worker-start`, `worker-stop`, `send`, `reply`, `gate-*`), and holds a
-**binding lock** (a Node lock file, separate from the dispatch-wide lock of section 5 step 2) from that
-`run-use` to the last mutating call of the group, so two goals' calls never interleave. Reads (`run-show`,
-`task-list`, `worker-list`, `dispatch-show`) need no binding. Every `run-use` unbinds the supervisor from its
-other Runs and raises the Run's `consumer_generation`; a worker's `ask` for such a Run has no bound coordinator
-until the next `run-use` (open question 1). Only the coordinating chat can send a follow-up to a finished
+(`task-create`, `task-update`, `worker-start`, `worker-stop`, `send`, `reply`, `gate-create`,
+`gate-resolve`), and holds a **binding lock** (a Node lock file with the stale-holder rule of the dispatch-wide
+lock, section 5 step 2) from that `run-use` to the last mutating call of the group, so two goals' calls never
+interleave. **`run-create` also rebinds the supervisor**, so it takes the same lock: it is exempt from the
+`run-use` that precedes a group, the lock is held from `run-create` until the new Run's id is stored, and the
+first group on the new Run then starts with its own `run-use` under the lock again. **Lock order:** the
+binding lock is always taken first; while holding it a path may take the dispatch-wide lock briefly to read or
+write Mentat's records; a path holding the dispatch-wide lock never waits for the binding lock (it releases the
+dispatch-wide lock first, as step 2 already does before `run-create`). Reads (`run-show`, `task-list`,
+`run-list`, `gate-list`) need no binding (verified for `task-list` and `run-show`; `worker-list` and
+`dispatch-show` are assumed, open question 1). Every `run-use` unbinds the supervisor from its other Runs and
+raises the `consumer_generation` of the Run it unbinds; a worker's `ask` for such a Run has no bound
+coordinator until the next `run-use` (open question 1). Only the coordinating chat can send a follow-up to a finished
 worker of the Run; any other chat is refused with `consumer_fenced`.
 
 **Which flags each call takes** (checked against `--help` on 2026-12-30). The runner holds this as a table
@@ -74,14 +81,14 @@ and refuses a call it does not list or builds a listed one wrongly:
 | Group | Calls | Rule |
 |---|---|---|
 | Scoped by `--run <id>` | `task-create`, `task-list`, `task-update`, `worker-start`, `send`, `reply`, `worker-list` | Always pass `--run <id>` (without it Orca uses the newest Run or the caller's binding) |
-| Named by their own id | `run-show --id` (add `--full` to read `coordinator_handle`), `request-show --request`, `dispatch-show --task`, `worker-show` / `worker-read` / `worker-stop --dispatch`, `gate-create --task`, `gate-resolve --id` | No `--run`; the id names the object |
+| Named by their own id | `run-use --id`, `run-show --id` (add `--full` to read `coordinator_handle`), `request-show --request`, `dispatch-show --task`, `worker-show` / `worker-read` / `worker-stop --dispatch`, `gate-create --task`, `gate-resolve --id` | No `--run`; the id names the object |
 | Lists | `run-list` (`--limit`, `--cursor`; no `--run`), `gate-list` (`--run` or `--task`) | As listed in `--help`; every list is read to its end through its cursor |
 | Creates a Run | `run-create --objective` | No `--run`; serialized per goal (section 5) |
-| Mutations and messages | `run-create`, `run-use`, `task-create`, `task-update`, `worker-start`, `worker-stop`, `send`, `reply`, `gate-*` | `--from <supervisor handle>` (decision 8). `run-list` and `run-show` reject `--from` (verified); the runner passes it only to calls whose `--help` lists it |
+| Mutations and messages | `run-create`, `run-use`, `task-create`, `task-update`, `worker-start`, `worker-stop`, `send`, `reply`, `gate-create`, `gate-resolve` | `--from <supervisor handle>` (decision 8). `run-list` and `run-show` reject `--from` (verified); the runner passes it only to calls whose `--help` lists it |
 
-Whether Orca refuses a call of the second group from a handle bound to another Run is covered by the binding
-rule above for `task-update`; the other mutating calls are assumed to behave the same and the first build
-checks each (open question 1).
+Only `task-update` (first group) is verified to be refused from a handle bound to another Run. The mutating
+calls of the second group (`worker-stop`, `gate-create`, `gate-resolve`) and the other first-group ones are
+assumed to behave the same, and the first build checks each (open question 1).
 
 Verified on the owner's Orca, 2026-12-30, with one throwaway Run (`run_3912a680e31f`, "Mentat design test",
 left in the list because Orca cannot remove a Run):
@@ -98,7 +105,8 @@ left in the list because Orca cannot remove a Run):
   left A's `coordinator_handle` the caller's and removed it from B (B's `consumer_generation` rose to 2).
   `task-update` on B from a caller bound to A failed with `consumer_fenced`; after `run-use --id B` it
   succeeded. `task-list --run B` and `run-show --id B` worked while the caller was bound to A. A
-  `task-create` with no `--run` went to the caller's current Run (B).
+  `task-create` with no `--run` went to the caller's current Run, which was B and also the newest; which rule
+  Orca applies when they differ (A current, B newest) is not tested, so the dispatcher always passes `--run`.
 - Orca assigns request ids (the CLI's `--full` output carries one). `--retry-request` takes an id that Orca
   reported with an error. No flag lets the caller choose a request id.
 
@@ -153,7 +161,7 @@ left in the list because Orca cannot remove a Run):
   on its first line (the spec is written once, so it names the first attempt); it is **not** an Orca request
   id, because Orca assigns those (section 3) and the CLI offers no way to choose one.
   `docs/pr-lifecycle-engine.md` §6.4 says the key is passed as Orca's request id: that needs the same
-  correction (section 11, corrected elsewhere).
+  correction (to be corrected in a separate docs PR, section 11).
 - **Dispatch key**: `prl:<recordKey>:<kind>:<head12>` with `head12` the head **when the Task was created**,
   without series, attempt or step. It is **frozen**: it is stored once, with the Task id, in the dispatch
   record, and it is the one value a worker writes in its commit trailer `Mentat-Dispatch:` (the brief is
@@ -187,7 +195,9 @@ left in the list because Orca cannot remove a Run):
    this step, no CLI call inside): first check the goal's Run claim (section 4); a goal whose claim is
    `creating` by another record, or with a stored id that is being replaced, makes this record wait
    (`run-creating`) with **no reservation written**. Otherwise count every dispatch record that holds a slot
-   (section 6), overall and for the repository, against the caps; if they allow it, write the reservation.
+   (section 6), overall and for the repository, against the caps; if they allow it, write the reservation. This lock
+   is never held while waiting for the binding lock of section 3, which is always taken first; every Orca
+   mutation in steps 3 to 9 runs in a group under the binding lock, after `run-use` for the goal's Run.
    If the goal has no stored Run, or its stored Run is to be replaced (section 4), write the claim
    `runs[goal] = { status: "creating", id: <nonce>, by: <recordKey>, startedAt }` in the same step. The
    **nonce** is generated before the lock is taken, is the intent's unique id, and is the Run's claim id;
@@ -381,8 +391,10 @@ write code; that is the work, not a Mentat decision. Code validates the outcome 
   call built without `--run` is refused, a call not in the table is refused, and every call the dispatcher
   module makes (a test over its call sites) is in the table.
 - The binding rule (section 3): every mutating call is preceded by `run-use` for its goal's Run under the
-  binding lock; two goals' groups never interleave; a `consumer_fenced` answer is a pass with no dispatch
-  (never a retry loop, never a second Run); reads are made without `run-use`; `run-list` and `run-show` are
+  binding lock; two goals' groups never interleave; a `consumer_fenced` answer to a mutation made after its `run-use` is a pass with no dispatch (never a retry
+  loop, never a second Run), while a refused follow-up to a finished worker starts a new worker (section 10);
+  `run-create` takes the binding lock, and a test races it against another goal's group; the lock order
+  (binding first, never the reverse) is tested; reads are made without `run-use`; `run-list` and `run-show` are
   built without `--from`.
 - The whole first dispatch for a goal with no stored Run: `run-create`, store, `task-create`, `worker-start`.
 - A fake Orca for the runner, in `src/fixtures/driver-fakes.ts` style: an interruption after each successful
@@ -497,5 +509,5 @@ Still open:
    design on `feat/mentat-tasks`: the exact field name, the owner-only handler, and its validation of the
    `<tracker>:<id>` form.
 
-Corrected elsewhere: `docs/pr-lifecycle-engine.md` §6.4 assumes a deterministic key can be passed as Orca's
+To correct elsewhere: `docs/pr-lifecycle-engine.md` §6.4 assumes a deterministic key can be passed as Orca's
 request id; the CLI has no such flag. The owner chose a separate small docs PR for that correction.
