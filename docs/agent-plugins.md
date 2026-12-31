@@ -653,6 +653,21 @@ is at most 60 characters of the refused part of the command, with everything unp
 - A variable that holds a whole command, where no other word is built and the text names nothing
   (`$CMD` alone, `bash -c "$CMD"`), and a variable given to a program that is neither git nor rm.
 - The other tools: only the Bash tool is guarded.
+- Spellings that only someone who means to get past the guard writes, found by the tenth delta
+  review and left open by the owner's decision (2026-12-31; each is listed in issue #120):
+  - a brace word whose first `}` closes nothing for bash (`git commit -m {msg},--no-v}erify`,
+    `rm {a},-}rf /tmp/x`): bash expands it, the guard reads it as a literal word;
+  - an option shortened to two letters before the message (`git merge --in -m "$X$Y" -m merged topic`):
+    git takes `-m` as that option's value, the guard takes the built word as the message;
+  - a quoted indirect expansion as the message (`git commit -m "${!r}"` with `r='a[@]'`), which can
+    become several words;
+  - a built name in shells nested deeper than the eight levels that are read (nine `eval` around
+    `g$()it pu$()sh --fo$()rce`), and behind a backslash inside backticks or a `$'...'` inside
+    `${...}` that the reader takes for a quote that stays open;
+  - `for x do git push --force; done` (a `for` without `in` and without `;` before `do`);
+  - a NUL escape inside `$'...'` (`$'g\0x'it`): bash ends the word there, the guard does not;
+  - a pattern in the program's path together with an alias or include setting
+    (`/usr/bin/g?t -c include.path=... commit`), and `function` split by a line continuation.
 
 The opposite also happens: a refusal of a harmless command. Known cases:
 
@@ -666,6 +681,9 @@ The opposite also happens: a refusal of a harmless command. Known cases:
 - Every rm with a variable, a substitution or a brace expansion, recursive and forced or not:
   `rm "$tmpfile"`, `rm -f "$TMP/x"`, `rm -rf "$TMP/x"`, `rm -- {a,b}`, `for f in *.o; do rm "$f"; done`.
 - Every `coproc`.
+- A quoted message whose `${...}` holds an `@` that is no array (`git commit -m "${MSG:-Contact
+  dev@example.com}"`), and a git command beside a `bash -c` script that gets the word `case` as an
+  argument (`bash -c 'printf "%s\n" "$1"' _ case && git status`).
 - A command the reader did not read as a shell does that mentions git or rm at all, whatever it
   does: `case $x in a) git status;; esac`, ``echo `true #`; git push``, `git commit -m "unfinished`
   (a quote left open), `ls !(x); git status`, `$TOOL --help | grep git`.
