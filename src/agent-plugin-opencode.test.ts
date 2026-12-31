@@ -301,6 +301,39 @@ describe('opencode: putting the entries in', () => {
     assert.deepEqual(put(w, WANT, done.identity).identity, [`s:${canonicalJson(SERVER)}`, `k:${SKILLS}`])
   })
 
+  it('takes its server out of every file for a plugin without the review tools, and does not say all is well while one stays', () => {
+    const old = { type: 'local', command: ['node', '/old/cli.ts'] }
+    const bare = opencodeWant('/state/agent-plugin', null)
+    const make = (second: string): { w: World; identity: string[] } => {
+      const w = world()
+      write(w.json, `{ "skills": [${JSON.stringify(SKILLS)}] }`)
+      write(w.jsonc, second)
+      return { w, identity: [`s:${canonicalJson(old)}`, `k:${SKILLS}`, `m:${w.jsonc}:mcp`, `m:${w.jsonc}:mcp.servers`] }
+    }
+    // The first file has the skills folder and is the one that is edited; the server Mentat wrote is in the second.
+    const { w, identity } = make(`{\n  // mine\n  "theme": "x",\n  "mcp": { "servers": { "mentat": ${JSON.stringify(old)} } }\n}\n`)
+    const done = put(w, bare, identity)
+    assert.deepEqual([done.problem, done.acted], ['', true])
+    assert.deepEqual(valueOf(w.jsonc), { theme: 'x' })
+    assert.equal(fs.readFileSync(w.jsonc, 'utf8').includes('// mine'), true)
+    assert.deepEqual(valueOf(w.json), { skills: [SKILLS] })
+    assert.deepEqual(done.identity, [`k:${SKILLS}`])
+    assert.deepEqual(w.intents.length, 1)
+    // A server that cannot be taken out (the owner's comment is in it): the run says so, and it stays Mentat's on record.
+    const held = make(`{ "mcp": { "servers": { "mentat": { "type": "local", /* mine */ "command": ["node", "/old/cli.ts"] } } } }`)
+    const before = fs.readFileSync(held.w.jsonc, 'utf8')
+    const stuck = put(held.w, bare, held.identity)
+    assert.match(stuck.problem, /holds a comment/)
+    assert.equal(stuck.problem.includes(held.w.jsonc), true)
+    assert.equal(stuck.acted, true)
+    assert.equal(fs.readFileSync(held.w.jsonc, 'utf8'), before)
+    assert.deepEqual(stuck.identity, [`k:${SKILLS}`, `s:${canonicalJson(old)}`, `m:${held.w.jsonc}:mcp`, `m:${held.w.jsonc}:mcp.servers`])
+    // With the review tools the second file is left as it is, as before.
+    const both = make(`{ "mcp": { "servers": { "mentat": ${JSON.stringify(old)} } } }`)
+    assert.equal(put(both.w, WANT, both.identity).problem, '')
+    assert.deepEqual(valueOf(both.w.jsonc).mcp.servers.mentat, old)
+  })
+
   it('writes nothing when the intent cannot be put on record', () => {
     const w = world()
     write(w.json, '{}')

@@ -248,10 +248,64 @@ function identityAfter(want: OpencodeWant, own: OpencodeOwnAll, file: string, ma
  * Mentat's own: the very server and skills folders it holds, and the containers Mentat made in it.
  * Without it an entry Mentat wrote before its server's command changed would read as another's.
  */
-function keptFor(other: Seen, own: OpencodeOwnAll): string[] {
+function keptFor(other: Seen, own: OpencodeOwnAll, made: readonly string[] = madeIn(own, other.file)): string[] {
   if (other.data === null || other.problem || !holdsOwn(other.entries, own)) return []
-  const server = other.entries.server !== undefined && own.servers.includes(other.entries.server) ? [`${SERVER}${other.entries.server}`] : []
-  return [...server, ...other.entries.skills.filter((one) => own.skills.includes(one)).map((one) => `${SKILLS}${one}`), ...marksOf(other.file, madeIn(own, other.file))]
+  const server = ownServerIn(other, own) ? [`${SERVER}${other.entries.server}`] : []
+  return [...server, ...other.entries.skills.filter((one) => own.skills.includes(one)).map((one) => `${SKILLS}${one}`), ...marksOf(other.file, made)]
+}
+
+const ownServerIn = (one: Seen, own: OpencodeOwnAll): boolean => one.entries.server !== undefined && own.servers.includes(one.entries.server)
+
+/** A server of Mentat's own in a file this run does not put its entries in, and the edit that takes it out. */
+interface Strip {
+  one: Seen
+  edit: ReturnType<typeof withMentat>
+}
+
+/**
+ * A plugin without the review tools has no server: the ones Mentat wrote go out of every file,
+ * not only the one this run edits. The skills folder in such a file is left as it is.
+ */
+function stripsFor(seen: readonly Seen[], target: Seen, want: OpencodeWant, own: OpencodeOwnAll): Strip[] {
+  if (want.server !== null) return []
+  const others = seen.filter((one) => one !== target && one.data !== null && !one.problem && ownServerIn(one, own))
+  return others.map((one) => ({ one, edit: withMentat(one.text, { server: null, skills: want.skills, skip: { skills: true } }, ownIn(own, one.file)) }))
+}
+
+/** Takes those servers out. Returns what is on record for their files afterwards, and for each server that stays where it is and why: it is Mentat's still. */
+function runStrips(io: OpencodeIo, strips: readonly Strip[], own: OpencodeOwnAll): { identity: string[]; problems: string[] } {
+  const identity: string[] = []
+  const problems: string[] = []
+  for (const { one, edit } of strips) {
+    const stays = (why: string): void => {
+      problems.push(`${one.file} still has the server Mentat wrote before: ${why}`)
+      identity.push(...keptFor(one, own))
+    }
+    if (edit.problem !== undefined) {
+      stays(edit.problem)
+      continue
+    }
+    const failed = edit.changed ? writeOne(io.files, one, edit.text) : ''
+    const now = readOne(io.files, one.file)
+    if (failed) stays(failed)
+    else if (now.problem || now.entries.server !== undefined) stays('it is there, or the file cannot be read, right after Mentat took it out')
+    else identity.push(...keptFor(now, own, edit.made))
+  }
+  return { identity, problems }
+}
+
+/** Writes the edited text of the file this run puts its entries in, reads it back, and says what came of it. */
+function writeTarget(io: OpencodeIo, target: Seen, text: string, want: OpencodeWant, identity: string[], intent: string[]): PlaceResult {
+  const failed = writeOne(io.files, target, text)
+  const now = readOne(io.files, target.file)
+  const there = !now.problem && now.data !== null && shows(now.entries, want)
+  if (there && !failed) return { problem: '', acted: true, identity }
+  // The entries are there all the same: what went wrong is told, and they are on record as Mentat's.
+  if (there) return { problem: `${target.file} has Mentat's entries, but: ${failed}`, acted: true, identity }
+  // The write was refused and the file, read again, does not show it: nothing of this run is in it, and the record stays as it was.
+  if (failed && !now.problem) return { problem: `${target.file} was not changed: ${failed}`, acted: false }
+  const why = failed ? `could not be written (${failed}) and cannot be read now` : 'was changed by another right after Mentat wrote it'
+  return { problem: `${target.file} ${why}, so Mentat cannot tell whether its entries are there`, acted: true, identity: intent }
 }
 
 /** Writes `text` in the place of what was read, or makes the file where none was. Returns '' or why it was not written. */
@@ -303,23 +357,22 @@ export function opencodePut(io: OpencodeIo, wanted: OpencodeWant, own: OpencodeO
     const said = held.note ? { note: held.note } : {}
     const edit = withMentat(target.data === null ? NEW_FILE : target.text, want, ownIn(own, target.file))
     if (edit.problem !== undefined) return refused(`${target.file}: ${edit.problem}`)
-    const identity = unique([...identityAfter(want, own, target.file, edit.made), ...seen.filter((one) => one !== target).flatMap((one) => keptFor(one, own))])
-    if (target.data !== null && !edit.changed) return { problem: '', acted: true, identity, ...said }
+    const strips = stripsFor(seen, target, want, own)
+    const others = seen.filter((one) => one !== target && !strips.some((strip) => strip.one === one))
+    const identity = unique([...identityAfter(want, own, target.file, edit.made), ...others.flatMap((one) => keptFor(one, own))])
+    const asItIs = target.data !== null && !edit.changed
+    if (asItIs && !strips.length) return { problem: '', acted: true, identity, ...said }
     // Before anything is put on record or written: a file Mentat could not read afterwards is not written.
-    if (Buffer.byteLength(edit.text, 'utf8') > MAX_OPENCODE_BYTES) return refused(`${target.file} would be larger than Mentat reads (${MAX_OPENCODE_BYTES} bytes) with Mentat's entries in it, so Mentat left it as it is`)
+    if (!asItIs && Buffer.byteLength(edit.text, 'utf8') > MAX_OPENCODE_BYTES) return refused(`${target.file} would be larger than Mentat reads (${MAX_OPENCODE_BYTES} bytes) with Mentat's entries in it, so Mentat left it as it is`)
     const intent = intentOf(own)
     const unstored = how.intent(intent)
     if (unstored) return { problem: unstored, acted: false }
-    const failed = writeOne(io.files, target, edit.text)
-    const now = readOne(io.files, target.file)
-    const there = !now.problem && now.data !== null && shows(now.entries, want)
-    if (there && !failed) return { problem: '', acted: true, identity, ...said }
-    // The entries are there all the same: what went wrong is told, and they are on record as Mentat's.
-    if (there) return { problem: `${target.file} has Mentat's entries, but: ${failed}`, acted: true, identity }
-    // The write was refused and the file, read again, does not show it: nothing of this run is in it, and the record stays as it was.
-    if (failed && !now.problem) return { problem: `${target.file} was not changed: ${failed}`, acted: false }
-    const why = failed ? `could not be written (${failed}) and cannot be read now` : 'was changed by another right after Mentat wrote it'
-    return { problem: `${target.file} ${why}, so Mentat cannot tell whether its entries are there`, acted: true, identity: intent }
+    const first: PlaceResult = asItIs ? { problem: '', acted: true, identity } : writeTarget(io, target, edit.text, want, identity, intent)
+    // The servers in the other files are Mentat's on record until they are out: also when this file did not go well, and they were not tried.
+    const untried = strips.flatMap((strip) => keptFor(strip.one, own))
+    if (first.problem) return first.identity ? { ...first, identity: unique([...first.identity, ...untried]) } : first
+    const stripped = runStrips(io, strips, own)
+    return { problem: stripped.problems.join('; '), acted: true, identity: unique([...identity, ...stripped.identity]), ...said }
   } catch (err: unknown) {
     return { problem: `opencode's configuration could not be changed (${errorText(err)})`, acted: true }
   }
