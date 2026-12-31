@@ -1217,11 +1217,16 @@ How a dispatch runs:
    the exact head, `failingCiReport` output or the reviewer answer files, the rules above,
    the forge identity rules for that forge and a `worker_done` instruction.
 3. The engine records the returned request ID and dispatch ID when Orca reports them. If the response is lost (crash
-   or timeout), the next pass reads the Task and calls `request-show` when it holds an ID Orca reported:
-   - `completed`: the engine adopts the receipt.
-   - `pending` with no live original: the engine does not replay it (an uncertain mutation is never repeated); it waits, and then follows `docs/orchestration.md` §5 (hold, then the owner's "release").
-   - `absent`: the engine waits one pass, and if the head did not move it starts a new
-     attempt.
+   or timeout), the next pass **reads and never repeats**: it reads the Task and its latest dispatch (`dispatch-show --task`),
+   finding the Task by the step key in its spec, and calls `request-show` only when it holds an ID Orca reported.
+   - The Task shows a dispatch, or `request-show` says `completed`: the engine adopts it.
+   - `pending`, or the Task shows no dispatch yet: the original call may still take effect, so the engine **starts
+     nothing** and keeps the reservation. After the ambiguity window (`docs/orchestration.md` §5 step 4) it
+     follows the hold and the owner's "release" of `docs/orchestration.md` §5; only after the release may the next
+     series start, on a new Task.
+   - `absent` for an ID Orca reported (Orca says the request never existed): that is the only case in which the
+     engine may start a new attempt, once and with the attempt counters of §8.1 applying. A lost response with no
+     reported ID never counts as `absent`.
 4. The engine does not wait on the agent. It watches the forge. A new `head` that is a
    descendant of the old one ends the dispatch and returns the record to `ci_pending`. A head
    that is **not** a descendant means a rewritten history: hold `history-rewritten` and
