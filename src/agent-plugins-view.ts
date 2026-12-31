@@ -92,7 +92,8 @@ export function agentPluginsView(input: { state: AgentPluginState; tree: Current
         headlessByDefault: byDefault,
         headlessDetail: record?.headless?.detail ?? '',
         placed: isPlaced(agent.id),
-        byHand: agent.id === 'opencode' && record?.status === 'failed' ? opencodeByHand(stableCopyDir(input.stateDir), tree?.hasTools ?? record.hasTools) : ''
+        // What to add by hand belongs to an install that failed: after a Remove that failed, the owner asked for the entries to go.
+        byHand: agent.id === 'opencode' && record?.status === 'failed' && !record.removedByOwner ? opencodeByHand(stableCopyDir(input.stateDir), tree?.hasTools ?? record.hasTools) : ''
       }
     })
   }

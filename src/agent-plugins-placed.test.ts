@@ -526,6 +526,28 @@ describe('agent plugins: opencode', () => {
     assert.equal(fs.readFileSync(w.json, 'utf8'), theirs)
   })
 
+  it('shows what to add by hand after an install that failed, and not after a Remove that failed', async () => {
+    const w = world({ found: ['opencode'] })
+    await begin(w)
+    // A comment inside Mentat's own server: it is the owner's, so the entry is not taken out.
+    const held = fs.readFileSync(w.json, 'utf8').replace('"type"', '/* mine */ "type"')
+    fs.writeFileSync(w.json, held)
+    await removeAgentPlugin(w.setup, 'opencode')
+    const record = stored(w).opencode!
+    assert.deepEqual([record.status, record.removedByOwner], ['failed', true])
+    assert.match(record.detail, /^Not removed: /)
+    // Nothing tells the owner to put in what they asked to have taken out.
+    assert.equal(rowOf(w, 'opencode').byHand, '')
+    assert.equal(fs.readFileSync(w.json, 'utf8'), held)
+    // Install pressed again fails on the same comment, and then the row has it.
+    newTree(w)
+    const moved = path.join(w.home, 'plugin', 'src', 'moved-cli.ts')
+    fs.writeFileSync(moved, '// server\n')
+    await installAgentPlugin({ ...w.setup, mcpCliPath: moved }, 'opencode')
+    assert.deepEqual([stored(w).opencode!.status, stored(w).opencode!.removedByOwner], ['failed', undefined])
+    assert.match(rowOf(w, 'opencode').byHand, /by hand/)
+  })
+
   it('says on Remove both what failed in one file and what was left in the other', async () => {
     const w = world({ found: ['opencode'] })
     await begin(w)
