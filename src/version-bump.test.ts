@@ -177,29 +177,36 @@ describe('the command line', () => {
 })
 
 describe('the real manifests and the workflow', () => {
-  const workflow = readFileSync(join(REPO, '.github/workflows/version-bump.yml'), 'utf8')
+  const workflow = readFileSync(join(REPO, '.github/workflows/ci.yml'), 'utf8')
 
   it('lists every manifest that carries the version, and they agree today', () => {
     const versions = VERSION_FILES.map((path) => JSON.parse(readFileSync(join(REPO, path), 'utf8')).version)
     assert.equal(new Set(versions).size, 1)
     assert.doesNotThrow(() => planBump(VERSION_FILES.map((path) => ({ path, text: readFileSync(join(REPO, path), 'utf8') })), 'minor'))
   })
-  it('has no job condition: a run on a main that already carries the bump does nothing, which the flow tests prove', () => {
-    assert.doesNotMatch(workflow, /^ {4}if:/m)
+  it('runs only from main (a run by hand can pick any branch), and a run on a bumped main does nothing, which the flow tests prove', () => {
+    assert.match(workflow, /^ {4}if: \$\{\{ github\.event_name == 'push' && github\.ref == 'refs\/heads\/main' \}\}$/m)
+    assert.match(workflow, /^ {4}needs: plugin$/m)
     assert.match(workflow, /git commit -q -am "chore: bump version to \$version" -m "Counted-through: \$base"/)
     assert.match(workflow, /cancel-in-progress: false/)
   })
+  it('keeps runs by hand out of the group of the push runs, and never cancels a run on main', () => {
+    assert.match(workflow, /group: ci-\$\{\{ github\.event_name \}\}-\$\{\{ github\.ref \}\}/)
+    assert.match(workflow, /cancel-in-progress: \$\{\{ github\.ref != 'refs\/heads\/main' \}\}/)
+  })
   it('keeps the part in one line, defaulting to minor', () => {
-    assert.match(workflow, /^ {2}BUMP_PART: minor$/m)
+    assert.match(workflow, /^ {6}BUMP_PART: minor$/m)
   })
   it('never forces a push or bypasses protection: main only moves by a rebase-merged pull request after CI passed on its head', () => {
     assert.doesNotMatch(workflow, /--force|--no-verify|--admin|git push\b[^\n]*(\s-[a-zA-Z]*f[a-zA-Z]*\b|\s["']?\+|:main|refs\/heads\/main|\smain\b)/)
     assert.match(workflow, /gh run watch "\$run_id" --exit-status/)
     assert.ok(workflow.indexOf('gh run watch') < workflow.indexOf('gh pr merge'))
+    assert.ok(workflow.indexOf('gh pr create') >= 0 && workflow.indexOf('gh workflow run ci.yml') >= 0)
+    assert.ok(workflow.indexOf('gh pr create') < workflow.indexOf('gh workflow run ci.yml'), 'the check is dispatched after the pull request exists')
     assert.match(workflow, /git rev-parse origin\/main\)" = "\$base"/)
     assert.match(workflow, /gh pr merge "\$pr" --rebase --match-head-commit "\$sha"/)
     assert.doesNotMatch(workflow, /gh pr merge[^\n]*--admin/)
-    assert.match(workflow, /^ {2}pull-requests: write$/m)
+    assert.match(workflow, /^ {6}pull-requests: write$/m)
     assert.match(workflow, /candidate="version-bump\/run-\$\{GITHUB_RUN_ID\}/)
   })
   it('reads the remote tags in plain assignments, where a failed read stops the run, never inside a test', () => {
