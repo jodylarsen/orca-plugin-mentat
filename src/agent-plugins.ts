@@ -15,9 +15,10 @@
  */
 import * as path from 'node:path'
 import { MCP_FILES, mcpFileEntry, mcpServerEntry, prepareStableCopy, wantedTree, type StableCopy, type TreeFs, type WantedTree } from './agent-plugin-copy'
-import { headlessAfterInstall, headlessAfterRemove, headlessSettled, keepHeadless, qwenSettingsServer, toldWrote, type AllowRuleIo, type HeadlessReview, type RuleLedger } from './agent-plugin-allow-rule'
+import { headlessAfterInstall, headlessAfterRemove, headlessIfForbidden, headlessSettled, keepHeadless, toldWrote, type AllowRuleIo, type HeadlessReview, type RuleLedger } from './agent-plugin-allow-rule'
 import { canonicalJson, type ToolRecord } from './agent-plugin-records'
 import { AGENT_PLUGIN_AGENTS, HEADLESS_BY_DEFAULT, NAMED_MENTAT_ONLY, RECORD_ONLY_WITH_TOOLS, agentDef, installSteps, refreshSteps, removeSteps, type AgentDef, type AgentPluginAgentId, type CommandStep, type McpArgs, type RunResult } from './agent-plugin-commands'
+import { headlessVerdict } from './agent-plugin-headless-order'
 import { expectedEntry, headlessWithoutRule, identityWritten, notMentatsProblem, qwenServerProblem, showsEntry, type OwnershipFacts } from './agent-plugin-ownership'
 import { launcherBlocked, launcherRefusal, leftByWrites, runPlan, takeBack, writesServer, type PlanHost, type Shows } from './agent-plugin-run'
 import type { SkillLinkIo } from './agent-plugin-skill-link'
@@ -360,23 +361,15 @@ function ruleLedger(setup: AgentPluginSetup, id: AgentPluginAgentId, inFlight: A
 }
 
 /**
- * Headless reviews while what is named `mentat` in the tool is not Mentat's: a rule Mentat wrote
- * for its own server goes, none is written, and the row says why. While the tool's record cannot
- * be read nothing is changed and nothing is known.
+ * Headless reviews while what is named `mentat` in the tool is known not to be Mentat's (`why`):
+ * a rule Mentat wrote for its own server goes, none is written, and the row says why.
  */
-function notOurs(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentPluginRecord, seen: ToolRecord, why: string): AgentPluginRecord {
+function takenOut(setup: AgentPluginSetup, id: AgentPluginAgentId, bare: AgentPluginRecord, why: string): AgentPluginRecord {
   const label = agentDef(id).label
-  // What Mentat only says, with no rule looked at, carries no list of what it wrote: the stored one stands (`keepHeadless`).
-  const saying = (said: HeadlessReview): AgentPluginRecord => ({ ...record, headless: { allowed: said.allowed, detail: scrubDetail(said.detail, setup.io.home) } })
-  // An entry the reader cannot decode has no identity to compare: whose it is and what it allows are both unknown, which `headlessWithoutRule` says.
-  if (HEADLESS_BY_DEFAULT.includes(id) && seen.state === 'present' && !seen.entry?.plain) return saying(headlessWithoutRule(label, seen))
-  // Something with the name and no install record is known not to be Mentat's; any other record that cannot be read says nothing.
-  if (seen.state === 'unreadable' && !seen.noRecord) return saying({ allowed: 'unknown', detail: sentence(`Mentat cannot tell whether headless ${label} sessions may start a review: ${why}`) })
   // Without Mentat's own record what it wrote is not known: nothing is taken out, and nothing is forgotten.
   const stored = halted(setup) ? null : load(setup)
-  if (!stored || stored.problem) return record
-  // What the record said before goes: only what the removal itself leaves (a rule it could not take out, and why) is kept.
-  const { headless: _before, ...bare } = record
+  if (!stored || stored.problem) return bare
+  // Only what the removal itself leaves (a rule it could not take out, and why) is kept.
   const left = toldWrote(headlessAfterRemove(setup.io, id, scrubDetail, stored.state[id]?.headless, ruleLedger(setup, id, bare))).headless
   // The rule could not be taken out: it still allows whatever is named mentat there, and the row says that first.
   if (left?.active) return { ...bare, headless: { ...left, allowed: 'unknown', detail: scrubDetail(`${left.detail} It allows what is named mentat in ${label} now, which is not Mentat's.`, setup.io.home) } }
@@ -385,38 +378,38 @@ function notOurs(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentP
 }
 
 /**
- * The allow rule for headless reviews, for a tool that has the plugin with its review tools: looked
- * at, written when it is missing, and what was found put into the record. A problem with it is the
- * record's `headless.detail` and never a failed install. Nothing for a tool the owner removed, also
- * while this run was under way, nothing once the worker is stopping, and nothing while Mentat's own
- * record cannot be read: it may say what the owner removed and what Mentat wrote.
+ * What a record says of headless reviews, and the allow rule with it, by the one ordered list of
+ * `headlessVerdict` (`agent-plugin-headless-order.ts`): what is known to make the rule wrong takes
+ * it out, and only then does something unknown leave things as they are. A problem with the rule
+ * is the record's `headless.detail` and never a failed install. Nothing for a tool the owner
+ * removed, also while this run was under way, nothing once the worker is stopping, and nothing
+ * while Mentat's own record cannot be read: it may say what the owner removed and what Mentat wrote.
  */
 function withHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentPluginRecord): AgentPluginRecord {
   if (record.removedByOwner || halted(setup)) return record
   const stored = load(setup)
   const live = stored.state[id]
   if (stored.problem || live?.removedByOwner) return record
-  // What is named mentat there may no longer be Mentat's, whatever the record is (a failed one, one without the tools) and also at a start that runs no command: then no rule is written for it and nothing is said to be allowed.
+  const label = agentDef(id).label
+  // Asked whatever the record is (a failed one, one without the tools) and also at a start that runs no command.
   const seen = ownedRecord(setup, id)
-  const foreign = foreignProblem(setup, id, seen, record.identity)
-  if (foreign) return notOurs(setup, id, record, seen, foreign)
   // The install record says where the extension came from, not what runs as `mentat` in it now: its own manifest does.
   const altered = id === 'qwen-code' ? qwenServerProblem(seen, generatedServer(setup)) : null
-  if (altered) return notOurs(setup, id, record, altered.unreadable ? { state: 'unreadable', path: seen.path } : seen, altered.why)
-  const withTools = record.status === 'installed' && record.hasTools
+  const verdict = headlessVerdict({ id, label, seen, foreign: foreignProblem(setup, id, seen, record.identity), altered, installed: record.status === 'installed', hasTools: record.hasTools, found: record.found })
   // What the record said before came along from an older one: it is said again below, or not at all.
   const { headless: _earlier, ...bare } = record
-  // The rule is in the settings only while the tool's record shows Mentat's plugin there with its review tools: gone from the tool, or there without them, the rule goes.
-  const out = NAMED_MENTAT_ONLY.includes(id) && (seen.state === 'absent' || (record.status === 'installed' && !record.hasTools))
-  if (out) return withoutHeadless(setup, id, bare)
-  // The settings file the rule is in may define a server of the name itself, which Qwen Code runs in the extension's place: the rule would approve that one's tool.
-  const clash = id === 'qwen-code' ? qwenSettingsServer(setup.io.allowRule) : null
-  if (clash) return notOurs(setup, id, record, clash.unreadable ? { state: 'unreadable', path: seen.path } : seen, clash.why)
-  // No rule is written for a tool that is off PATH, and nothing an older record said of one is said again.
-  if (!withTools || !record.found) return bare
+  if (verdict.act === 'take-out') return takenOut(setup, id, bare, verdict.why)
+  if (verdict.act === 'take-out-quiet') return withoutHeadless(setup, id, bare)
+  if (verdict.act !== 'look') {
+    // Nothing of the plugin is known to be wrong, and the rule stays as it is: unless the settings themselves, read once by the allow-rule code, are known to make it wrong.
+    const gone = headlessIfForbidden(setup.io, id, scrubDetail, live?.headless, ruleLedger(setup, id, bare))
+    if (gone) return { ...bare, ...toldWrote(gone) }
+    // What Mentat only says, with no rule looked at, carries no list of what it wrote: the stored one stands (`keepHeadless`).
+    return verdict.act === 'leave' ? { ...bare, headless: { allowed: verdict.said.allowed, detail: scrubDetail(sentence(verdict.said.detail), setup.io.home) } } : bare
+  }
   if (HEADLESS_BY_DEFAULT.includes(id)) {
     // No rule to write: what the tool's own record says of the server is all there is to tell.
-    const said = headlessWithoutRule(agentDef(id).label, seen)
+    const said = headlessWithoutRule(label, seen)
     return { ...record, headless: { ...said, detail: scrubDetail(said.detail, setup.io.home) } }
   }
   return { ...record, ...toldWrote(headlessAfterInstall(setup.io, id, scrubDetail, live?.headless, ruleLedger(setup, id, record))) }

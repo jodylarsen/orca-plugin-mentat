@@ -33,6 +33,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { CODEX_RULE_LINE, CODEX_RULE_TABLE, addCodexRule, codexEditProblem, codexRule, dropCodexRule, type RuleReading, type RuleState } from './agent-plugin-allow-rule-toml'
 import { CONTAINERS, addJsonRule, dropJsonRule, isObject, jsonMade, jsonRule, type JsonRuleReading, type JsonRuleSpec, type MadeContainer } from './agent-plugin-allow-rule-json'
+import { readRegularFile } from './agent-plugin-bounded-read'
 import { MAX_RECORD_BYTES, configHomeProblem, toolConfigHome, toolRecordPath, type ToolRecord, type ToolRecordPlace } from './agent-plugin-records'
 import { renameWithRetry } from './driver-store'
 
@@ -256,33 +257,51 @@ function ruleAfterFailure(id: AllowRuleAgent, io: AllowRuleIo): RuleState | 'unk
   }
 }
 
+type Forbidden = { why: string; unreadable: boolean }
+
 /**
- * Whether Qwen Code's settings file, the one the rule goes into, defines an MCP server `mentat` of
- * its own. Qwen Code 0.35.0 then runs that one under the name and not the extension's
- * (`docs/agent-plugins.md`), and the rule `mcp__mentat__review_work` would approve its tool.
- * Null when it does not; `unreadable`: the file or its `mcpServers` cannot be understood, so
- * nothing is told. A read only. A server of that name in a project's `.qwen/settings.json` or in
- * the system's settings is not seen here.
+ * What in the settings as read forbids the rule, whatever the plugin's state: for Qwen Code an MCP
+ * server `mentat` that the file defines itself. Qwen Code 0.35.0 then runs that one under the name
+ * and not the extension's (`docs/agent-plugins.md`), and `mcp__mentat__review_work` would approve
+ * its tool. Null when nothing does; `unreadable`: `mcpServers` cannot be understood, so nothing is
+ * told. Judged on the text the edit itself works from (`opened`), never on a read of its own: what
+ * is saved after that read fails the compare before the replace. A server of that name in a
+ * project's `.qwen/settings.json` or in the system's settings is not seen here.
  */
-export function qwenSettingsServer(io: AllowRuleIo | undefined): { why: string; unreadable: boolean } | null {
-  if (!io) return null
-  const cannot = (why: string): { why: string; unreadable: boolean } => ({ why, unreadable: true })
+function forbiddenBy(id: AllowRuleAgent, opened: TextFile): Forbidden | null {
+  if (id !== 'qwen-code') return null
+  let root: unknown
   try {
-    const opened = open('qwen-code', io)
-    if ('missing' in opened) return null
-    if ('problem' in opened) return cannot(opened.problem)
-    let root: unknown
-    try {
-      root = JSON.parse(opened.text)
-    } catch {
-      return cannot(`${opened.file} is not JSON`)
-    }
-    if (!isObject(root)) return cannot(`${opened.file} is not a JSON object`)
-    if (!Object.hasOwn(root, 'mcpServers')) return null
-    if (!isObject(root.mcpServers)) return cannot(`${opened.file} has an "mcpServers" that is not an object, so Mentat cannot tell which server is named mentat`)
-    return Object.hasOwn(root.mcpServers, 'mentat') ? { why: `another server named mentat is defined in ${opened.file}, and Qwen Code runs that one under the name`, unreadable: false } : null
-  } catch (err: unknown) {
-    return cannot(`the settings could not be read (${errorText(err).slice(0, 240)})`)
+    root = JSON.parse(opened.text)
+  } catch {
+    return null // not JSON: told by the rule's own reader
+  }
+  if (!isObject(root) || !Object.hasOwn(root, 'mcpServers')) return null
+  if (!isObject(root.mcpServers)) return { why: `${opened.file} has an "mcpServers" that is not an object, so Mentat cannot tell which server is named mentat`, unreadable: true }
+  return Object.hasOwn(root.mcpServers, 'mentat') ? { why: `another server named mentat is defined in ${opened.file}, and Qwen Code runs that one under the name`, unreadable: false } : null
+}
+
+/** The rule Mentat wrote goes out of the settings as read, which are known to make it wrong (`why`), and the row says so. */
+function taken(id: AllowRuleAgent, io: AllowRuleIo, prev: HeadlessReview | undefined, ledger: RuleLedger | undefined, opened: TextFile, why: string): HeadlessReview {
+  const out = removeAllowRule(id, io, prev, ledger, false, opened)
+  // Seen and not taken out: it is in force, for the other server.
+  if (out.active) return { ...out, allowed: 'unknown', detail: `${out.detail} It allows the other server named mentat that this file defines.` }
+  return { ...out, allowed: false, detail: [`Headless ${LABEL[id]} sessions cannot start a review with Mentat's tools: ${why}.`, out.detail].filter(Boolean).join(' ') }
+}
+
+/**
+ * For a tool whose rule is otherwise left as it is (its plugin's state is not known, or was not
+ * looked at): the rule Mentat wrote goes all the same when the settings themselves, read once
+ * here, are known to make it wrong. Null when they are not: nothing was changed. Never throws.
+ */
+export function removeIfForbidden(id: AllowRuleAgent, io: AllowRuleIo, prev?: HeadlessReview, ledger?: RuleLedger): HeadlessReview | null {
+  try {
+    const opened = open(id, io)
+    if (!('text' in opened)) return null
+    const clash = forbiddenBy(id, opened)
+    return clash && !clash.unreadable ? taken(id, io, prev, ledger, opened, clash.why) : null
+  } catch {
+    return null
   }
 }
 
@@ -300,6 +319,9 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: Too
   try {
     if (plugin.state === 'absent') return removeAllowRule(id, io, prev, ledger, false)
     if (plugin.state === 'unreadable') {
+      // What the settings are known to make wrong goes, whatever is not known of the plugin.
+      const gone = removeIfForbidden(id, io, prev, ledger)
+      if (gone) return gone
       const where = plugin.path ? ` (${plugin.path})` : ''
       return { allowed: 'unknown', detail: `Mentat cannot tell whether headless ${LABEL[id]} sessions may start a review: ${LABEL[id]}'s record of its plugins${where} cannot be read (${plugin.reason ?? 'unknown reason'}).`, ...withWrote(all) }
     }
@@ -310,8 +332,12 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: Too
       // Codex without a configuration has no plugin either. Antigravity keeps its plugins elsewhere.
       return id !== 'codex' && here ? cannot(id, `${LABEL[id]} has no settings file (${opened.file}) yet, and Mentat does not create one`, all) : { allowed: false, detail: '', ...withWrote(all) }
     }
+    // One read decides all that follows: what forbids the rule is judged on the text the rule would be added to, kept in or reported from.
+    const clash = forbiddenBy(id, opened)
+    if (clash && !clash.unreadable) return taken(id, io, prev, ledger, opened, clash.why)
     const read = readRule(id, opened.text)
     if (read.state === 'unreadable' || read.state === 'foreign') return cannotTell(id, `${opened.file} ${read.reason ?? 'cannot be read'}`, all, read.ownSetting !== true)
+    if (clash) return cannotTell(id, clash.why, all, false)
     // The file was read: what is on record for it is settled. A rule that is there is Mentat's when Mentat wrote one here; one that is not there is nobody's.
     const { mine, rest } = split(all, opened.file, io.stale)
     const kept = read.state === 'present' && mine ? [...rest, mine.unsure ? mine : confirmed(mine)] : rest
@@ -393,7 +419,7 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: Too
  * owner is told of (`unknownIsNews`: on the owner's Remove). A rule that is there with no record
  * of who wrote it stays, and the owner is told. Never throws.
  */
-export function removeAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev?: HeadlessReview, ledger?: RuleLedger, unknownIsNews = true): HeadlessReview {
+export function removeAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev?: HeadlessReview, ledger?: RuleLedger, unknownIsNews = true, snapshot?: TextFile): HeadlessReview {
   const all = prev?.wrote ?? []
   const rule = BY_HAND[id].replace(/, or .*$/, '')
   let file = ''
@@ -412,7 +438,8 @@ export function removeAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev?: Head
       ? { ...answer(all, `The allow rule Mentat wrote for headless ${LABEL[id]} reviews is still active in ${activeIn}: ${why}. Remove this line by hand: ${rule}.`), active: activeIn }
       : answer(all, `Mentat could not look for its allow rule for headless ${LABEL[id]} reviews: ${why}. If ${rule} is still there, take it out by hand.`)
   try {
-    const opened = open(id, io)
+    // `snapshot`: the settings as the caller read them and decided on; they are not read again.
+    const opened = snapshot ?? open(id, io)
     if ('problem' in opened) return mine ? left(opened.problem) : answer(all)
     // A file that is not there now says nothing of the rule.
     if ('missing' in opened) return answer(all)
@@ -506,6 +533,13 @@ export function headlessAfterInstall(io: AllowRuleHost, id: string, scrub: Scrub
   return recorded(io, ensureAllowRule(id, io.allowRule, pluginOf(io, id), prev, ledger), scrub)
 }
 
+/** For a tool whose rule is otherwise left as it is: what `removeIfForbidden` took out and says, or null when the settings forbid nothing. */
+export function headlessIfForbidden(io: AllowRuleHost, id: string, scrub: Scrub, prev?: HeadlessReview, ledger?: RuleLedger): { headless: HeadlessReview } | null {
+  if (!io.allowRule || !isAllowRuleAgent(id)) return null
+  const out = removeIfForbidden(id, io.allowRule, prev, ledger)
+  return out ? recorded(io, out, scrub) : null
+}
+
 /** After the owner's Remove, and when the plugin was found removed in the tool itself. */
 export function headlessAfterRemove(io: AllowRuleHost, id: string, scrub: Scrub, prev?: HeadlessReview, ledger?: RuleLedger): { headless?: HeadlessReview } {
   if (!io.allowRule || !isAllowRuleAgent(id)) return {}
@@ -574,10 +608,8 @@ export function keepHeadless<R extends { headless?: HeadlessReview }, S extends 
 // The real files
 // ---------------------------------------------------------------------------
 
-const NO_FOLLOW = fs.constants.O_NOFOLLOW ?? 0
-
 /** The file calls the real view makes; a test hands in ones that fail. */
-export type SettingsFsApi = Pick<typeof fs, 'lstatSync' | 'openSync' | 'readFileSync' | 'closeSync' | 'writeSync' | 'fchmodSync' | 'fstatSync' | 'rmSync' | 'linkSync'>
+export type SettingsFsApi = Pick<typeof fs, 'lstatSync' | 'openSync' | 'readSync' | 'closeSync' | 'writeSync' | 'fchmodSync' | 'fstatSync' | 'rmSync' | 'linkSync'>
 
 const ignoring = (cleanup: () => void): void => {
   try {
@@ -597,14 +629,8 @@ export function makeSettingsFiles(api: SettingsFsApi = fs): SettingsFiles {
       if (!stat.isFile() || (uid !== undefined && stat.uid !== uid)) return { kind: 'other' }
       return { kind: 'file', mode: stat.mode & 0o777, size: stat.size }
     },
-    read: (file) => {
-      const fd = api.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW)
-      try {
-        return api.readFileSync(fd)
-      } finally {
-        api.closeSync(fd)
-      }
-    },
+    // One open that does not wait and follows no link; what was opened is judged and read through its descriptor, whatever the look by name said.
+    read: (file) => readRegularFile(file, MAX_RECORD_BYTES, { follow: false }, api),
     /**
      * No rename can be made to depend on what it replaces, and the other program takes no lock of
      * Mentat's. So the file is compared, looked at once more in the last moment, replaced, and what

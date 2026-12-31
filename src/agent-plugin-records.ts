@@ -18,6 +18,7 @@
  *
  * The parsers are pure; `readToolRecord` reads one bounded file or looks at one folder.
  */
+import { readRegularFile } from './agent-plugin-bounded-read'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { hermesRecord, type HermesEntry } from './agent-plugin-hermes-record'
@@ -194,18 +195,15 @@ export function toolRecordPath(id: ToolRecordAgent, place: ToolRecordPlace): str
 const reasonOf = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 const isMissing = (err: unknown): boolean => ['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException)?.code ?? '')
 
-/** The text of a regular file of bounded size, null when there is none. Throws for anything else. */
+/** The text of a regular file of bounded size, null when there is none. Throws for anything else. One open, judged and read through its descriptor (`readRegularFile`). */
 function boundedText(file: string): string | null {
-  let stat: fs.Stats
   try {
-    stat = fs.statSync(file)
+    // Through a link, as before: a configuration kept elsewhere and linked into place is the tool's own. Only read here, never written.
+    return readRegularFile(file, MAX_RECORD_BYTES, { follow: true }).toString('utf8')
   } catch (err: unknown) {
     if (isMissing(err)) return null
     throw err
   }
-  if (!stat.isFile()) throw new Error('it is not a regular file')
-  if (stat.size > MAX_RECORD_BYTES) throw new Error('it is too large')
-  return fs.readFileSync(file, 'utf8')
 }
 
 /** JSON with every object's keys in order, so that two values are equal exactly when their texts are. */
