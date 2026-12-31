@@ -184,33 +184,35 @@ describe('the real manifests and the workflow', () => {
     assert.equal(new Set(versions).size, 1)
     assert.doesNotThrow(() => planBump(VERSION_FILES.map((path) => ({ path, text: readFileSync(join(REPO, path), 'utf8') })), 'minor'))
   })
-  it('does not start on its own bump commit, and bumps one at a time', () => {
-    assert.match(workflow, /startsWith\(github\.event\.head_commit\.message, 'chore: bump version to '\) && github\.event\.head_commit\.author\.name == 'github-actions\[bot\]'/)
-    assert.match(workflow, /git commit -q -am "chore: bump version to \$version"/)
+  it('has no job condition: a run on a main that already carries the bump does nothing, which the flow tests prove', () => {
+    assert.doesNotMatch(workflow, /^ {4}if:/m)
+    assert.match(workflow, /git commit -q -am "chore: bump version to \$version" -m "Counted-through: \$base"/)
     assert.match(workflow, /cancel-in-progress: false/)
-  })
-  it('quotes its condition, since the text holds a colon and a bare one is not YAML', () => {
-    assert.match(workflow, /^ {4}if: "\$\{\{ .*\}\}"$/m)
-  })
-  it('counts the commits since the last bump, does nothing when there are none, and tells a refused push from a moved main', () => {
-    assert.match(workflow, /rev-list --first-parent --count "\$last_bump\.\.\$base"/)
-    assert.match(workflow, /"\$steps" -eq 0 \]; then echo .*exit 0/)
-    assert.match(workflow, /--steps "\$steps"/)
-    assert.match(workflow, /"\$now" = "\$base" \]; then echo "::error::the push/)
   })
   it('keeps the part in one line, defaulting to minor', () => {
     assert.match(workflow, /^ {2}BUMP_PART: minor$/m)
   })
-  it('never forces a push or bypasses protection: main only moves by a fast-forward after CI passed on the commit', () => {
-    assert.doesNotMatch(workflow, /--force|-f\b|--no-verify/)
+  it('never forces a push or bypasses protection: main only moves by a rebase-merged pull request after CI passed on its head', () => {
+    assert.doesNotMatch(workflow, /--force|--no-verify|--admin|git push\b[^\n]*(\s-[a-zA-Z]*f[a-zA-Z]*\b|\s["']?\+|:main|refs\/heads\/main|\smain\b)/)
     assert.match(workflow, /gh run watch "\$run_id" --exit-status/)
-    assert.ok(workflow.indexOf('gh run watch') < workflow.indexOf('git push -q --atomic'))
+    assert.ok(workflow.indexOf('gh run watch') < workflow.indexOf('gh pr merge'))
     assert.match(workflow, /git rev-parse origin\/main\)" = "\$base"/)
-    assert.match(workflow, /git push -q --atomic origin "\$sha:refs\/heads\/main" "refs\/tags\/v\$version"/)
+    assert.match(workflow, /gh pr merge "\$pr" --rebase --match-head-commit "\$sha"/)
+    assert.doesNotMatch(workflow, /gh pr merge[^\n]*--admin/)
+    assert.match(workflow, /^ {2}pull-requests: write$/m)
     assert.match(workflow, /candidate="version-bump\/run-\$\{GITHUB_RUN_ID\}/)
   })
+  it('reads the remote tags in plain assignments, where a failed read stops the run, never inside a test', () => {
+    assert.doesNotMatch(workflow, /\[ -[nz] "\$\(remote_tag_commit/)
+  })
+  it('tags the head of main only after checking it is the bump commit', () => {
+    assert.match(workflow, /merged_subject="\$\(git log -1 --format=%s "\$merged"\)"/)
+    assert.match(workflow, /"\$\{merged_subject%% \(#\*\}" != "chore: bump version to \$version"/)
+    assert.ok(workflow.indexOf('merged_subject=') < workflow.indexOf('git tag -a "v$version" -m "Mentat $version" "$merged"'))
+    assert.ok(workflow.indexOf('git tag -a "v$version" -m "Mentat $version" "$merged"') < workflow.indexOf('git push -q origin "refs/tags/v$version"'))
+  })
   it('finds the last bump in a long history without dying of SIGPIPE under pipefail', { skip: process.platform === 'win32' }, () => {
-    const line = workflow.split('\n').find((text) => text.trim().startsWith('last_bump="$(git log'))
+    const line = workflow.split('\n').find((text) => text.trim().startsWith('candidates="$(git log'))
     assert.ok(line, 'the lookup line is in the workflow')
     const dir = mkdtempSync(join(tmpdir(), 'bump-log-'))
     try {
@@ -223,7 +225,7 @@ describe('the real manifests and the workflow', () => {
       execFileSync('git', ['init', '-q', '-b', 'main', dir])
       execFileSync('git', ['-C', dir, 'fast-import', '--quiet'], { input: lines.join('') })
       const head = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD~1'], { encoding: 'utf8' }).trim()
-      const result = spawnSync('bash', ['-c', `set -euo pipefail\nbase=HEAD\n${line}\necho "$last_bump"`], { cwd: dir, encoding: 'utf8' })
+      const result = spawnSync('bash', ['-c', `set -euo pipefail\nbase=HEAD\n${line}\necho "$candidates"`], { cwd: dir, encoding: 'utf8' })
       assert.equal(result.status, 0, result.stderr)
       assert.equal(result.stdout.trim(), head)
     } finally { rmSync(dir, { recursive: true, force: true }) }
