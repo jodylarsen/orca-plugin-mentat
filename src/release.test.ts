@@ -22,6 +22,7 @@ interface Sim {
   /** Failures to inject: `checks` (a failed check), `merge` (a refused merge), `nocheckyet` (n times "no checks reported"). */
   fail: { checks?: boolean; merge?: boolean; mergeLost?: boolean; mergeLostAndUnreadable?: boolean; mergeLostClosed?: boolean; badJson?: boolean; createFails?: boolean; nocheckyet?: number; onAsk?: () => void }
   lostMerge?: boolean
+  checksBeforeAsk?: number
   git: string[][]
   fetchUrls: string[]
   pushUrls: string[]
@@ -105,7 +106,7 @@ function sim(): Sim {
         return { code: e.status ?? 1, stdout: '', stderr: String(e.stderr ?? '') }
       }
     },
-    ask: async (question) => { s.asked.push(question); s.fail.onAsk?.(); return s.answer },
+    ask: async (question) => { s.asked.push(question); s.checksBeforeAsk = s.gh.filter((a) => a[1] === 'checks').length; s.fail.onAsk?.(); return s.answer },
     say: (line) => { s.said.push(line) },
     sleep: async () => {},
     tempPath: () => mkdtempSync(join(dir, 'work-'))
@@ -137,7 +138,8 @@ describe('make release (src/release.ts)', () => {
       s.answer = false
       const result = await release(s.io, s.root)
       assert.deepEqual(result, { version: '0.2.0', pr: 1, merged: false, tagged: false })
-      assert.ok(s.gh.some((a) => a[1] === 'checks') && !s.gh.some((a) => a[1] === 'merge'))
+      assert.ok((s.checksBeforeAsk ?? 0) >= 1, 'a check call came before the question')
+      assert.ok(!s.gh.some((a) => a[1] === 'merge'))
       assert.deepEqual(versionsAt(s.bare, 'main'), ['0.1.7', '0.1.7', '0.1.7', '0.1.7'])
       assert.equal(sh(s.bare, 'tag', '-l', 'v0.2.*'), '')
       assert.equal(sh(s.bare, 'branch', '--list', 'release/v0.2.0').trim(), 'release/v0.2.0', 'the pull request stays open')
@@ -249,6 +251,23 @@ describe('make release (src/release.ts)', () => {
       await assert.rejects(release(s.io, s.root), /is not the bump: .*evil\.txt/)
       assert.ok(!s.gh.some((a) => a[1] === 'merge'))
       assert.equal(sh(s.bare, 'tag', '-l', 'v0.2.0'), '')
+    } finally { done(s) }
+  })
+  it('refuses a head that also moves a submodule, whatever diff.ignoreSubmodules says', async () => {
+    const s = sim()
+    try {
+      s.answer = false
+      await release(s.io, s.root)
+      sh(s.root, 'config', 'diff.ignoreSubmodules', 'all')
+      sh(s.root, 'fetch', '-q', 'origin', 'release/v0.2.0')
+      sh(s.root, 'switch', '-q', '--detach', 'FETCH_HEAD')
+      sh(s.root, 'update-index', '--add', '--cacheinfo', `160000,${sh(s.root, 'rev-parse', 'HEAD')},dep`)
+      sh(s.root, 'commit', '-q', '-m', 'dependency')
+      sh(s.root, 'push', '-q', 'origin', 'HEAD:refs/heads/release/v0.2.0')
+      sh(s.root, 'switch', '-q', 'main')
+      s.answer = true
+      await assert.rejects(release(s.io, s.root), /is not the bump:.*dep/s)
+      assert.ok(!s.gh.some((a) => a[1] === 'merge'))
     } finally { done(s) }
   })
   it('refuses a head whose manifests carry another version than the next one', async () => {

@@ -100,7 +100,9 @@ export async function release(io: ReleaseIo, root: string, part: BumpPart = BUMP
       need(git(work, 'add', '--', ...VERSION_FILES), 'staging the manifests')
       need(git(work, 'commit', '--quiet', '-m', `chore: release ${tag}`, '-m', `Raises the version from ${plan.from} to ${plan.to} in the four manifests that carry it.`), 'committing the bump')
       // The commit stays on the detached head: no local branch is left behind for the next run to trip on.
-      need(git(work, 'push', '--quiet', '--no-follow-tags', 'origin', `HEAD:refs/heads/${branch}`), `pushing ${branch}`)
+      // Pushed from the checked-out repository, whose addresses were judged above, never from the work copy (its own config could differ).
+      const commit = need(git(work, 'rev-parse', 'HEAD'), 'reading the release commit')
+      need(git(root, 'push', '--quiet', '--no-follow-tags', 'origin', `${commit}:refs/heads/${branch}`), `pushing ${branch}`)
       const created = gh(root, 'pr', 'create', '--base', BASE, '--head', branch, '--title', `chore: release ${tag}`, '--body', bodyOf(plan.from, plan.to))
       if (created.code !== 0) throw new ReleaseError(`opening the pull request failed: ${(created.stderr || created.stdout).trim().slice(0, 500)}\nThe branch ${branch} is on origin now, and make release will not reuse it without a pull request: open the pull request for it by hand, or remove it with git push origin --delete ${branch} and run again.`)
       pr = findPr(gh(root, 'pr', 'list', '--head', branch, '--base', BASE, '--state', 'open', '--json', PR_FIELDS))
@@ -223,7 +225,9 @@ async function tagMerged(io: ReleaseIo, root: string, repo: string, number: numb
     throw new ReleaseError(`#${number} is MERGED${merged ? ` at ${merged}` : ''}, but the tag is not made: ${message}\nFinish by hand: git tag -a ${tag} -m "Release ${tag}" ${merged || '<the merge commit>'} && git push origin refs/tags/${tag} (running make release again offers to tag it).`)
   }
   const deleted = io.run('git', ['push', '--quiet', `--force-with-lease=refs/heads/${branch}:${head}`, 'origin', `:refs/heads/${branch}`], root)
-  const stillThere = deleted.code !== 0 && io.run('git', ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], root).stdout.trim() !== ''
+  const lookup = deleted.code !== 0 ? io.run('git', ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], root) : null
+  // A lookup that failed proves nothing: only a clean, empty answer says the branch is gone.
+  const stillThere = lookup !== null && (lookup.code !== 0 || lookup.stdout.trim() !== '')
   if (stillThere) io.say(`Could not remove the branch ${branch} from origin (it may have moved since the merge): look at it, then git push origin --delete ${branch}`)
   io.say(`Merged #${number} and tagged ${tag} at ${merged}. Update your checkout of ${BASE} with git pull --ff-only.`)
   return { version, pr: number, merged: true, tagged: true }
@@ -235,7 +239,7 @@ function verifyHead(io: ReleaseIo, root: string, branch: string, head: string, p
   const fetched = need(io.run('git', ['rev-parse', 'FETCH_HEAD^{commit}'], root), `reading ${branch}`)
   if (fetched !== head) throw new ReleaseError(`${branch} moved while it was read (${fetched}, the pull request says ${head}): run make release again`)
   const mergeBase = need(io.run('git', ['merge-base', `refs/remotes/origin/${BASE}`, head], root), 'finding where the pull request starts')
-  const raw = need(io.run('git', ['diff', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', mergeBase, head, '--'], root), 'listing what the pull request changes').split('\n').filter(Boolean)
+  const raw = need(io.run('git', ['diff', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', mergeBase, head, '--'], root), 'listing what the pull request changes').split('\n').filter(Boolean)
   const odd = raw.filter((line) => !line.startsWith(':100644 100644 ') || !/ M\t/.test(line))
   if (odd.length > 0) throw new ReleaseError(`${branch} at ${head} is not the bump: it adds, removes or changes the mode of a file (${odd[0].slice(0, 120)}). Nothing was merged; look at ${branch}.`)
   const changed = raw.map((line) => line.split('\t')[1]).sort()
