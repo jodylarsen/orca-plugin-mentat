@@ -1220,10 +1220,11 @@ How a dispatch runs:
    or timeout), the next pass **reads and never repeats**: it reads the Task and its latest dispatch (`dispatch-show --task`),
    finding the Task by the step key in its spec, and calls `request-show` only when it holds an ID Orca reported.
    Check these cases **in this order**; the first that matches decides:
-   1. The Task shows a dispatch **that no earlier attempt of the series recorded** (its dispatch id is not in the
-      record's attempts; `dispatch-show --task` answers the latest dispatch, which may be an earlier attempt's),
+   1. The Task shows a dispatch **that no earlier attempt of the series recorded** (its dispatch id is not among the
+      `dispatchId`s of the record's `attempts` list; `dispatch-show --task` answers the latest dispatch, which may be an earlier attempt's),
       or `request-show` says `completed` for the ID of this attempt: the engine adopts it.
-   2. `request-show` says `absent` for an ID Orca reported (Orca says the request never existed): the engine may
+   2. The Task and its latest dispatch were read successfully and case 1 did not match, and `request-show` says
+      `absent` for an ID Orca reported (Orca says the request never existed): the engine may
       start a new attempt, once, with the attempt counters of §8.1 applying, and only if the head still equals the
       dispatch's head (if it moved, the record is re-evaluated from `ci_pending` instead).
    3. Anything else (`pending`, a lost response with no reported ID, a failed read, a Task with no dispatch yet):
@@ -1368,7 +1369,7 @@ the ledger. Losing a record therefore loses only history.
                                              // "red-receipt" | "red-ci" | "n/a" | "skipped" | "missing"
   "resolutions": [ { "finding": "codex-3@<head12>", "kind": "filed", "ref": "owner/repo#45", "by": "supervisor", "at": "…" } ],
   "intent": null,                            // { action, head, requestKey, startedAt }: §6.4
-  "dispatch": null,                          // { kind, head, requestKey (Mentat's step key), requestId (Orca's, null until reported), dispatchId, startedAt, attempts }
+  "dispatch": null,                          // { kind, head, requestKey (Mentat's step key), requestId (Orca's, null until reported), dispatchId, startedAt, attempts: [{ attempt, requestId, dispatchId, startedAt }] }
   "gates": [ { "id": "PRL-NOCI-3f9a2c", "kind": "no-ci", "boundTo": "<head>", "raisedAt": "…" } ],
   "alarms": [ { "kind": "stall", "state": "ci_pending", "head": "<sha>", "raisedAt": "…" } ],
   "lastProgressAt": "…",
