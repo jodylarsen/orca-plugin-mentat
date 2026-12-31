@@ -61,14 +61,24 @@ caller bound to Run A that mutates Run B is refused with `consumer_fenced` ("Thi
 not Run B. Nothing changed"), and `--run` does not get round it. With one Run per goal and one coordinator,
 the dispatcher therefore calls `run-use --id <goal's Run>` before every group of mutating calls on that Run
 (`task-create`, `task-update`, `worker-start`, `worker-stop`, `send`, `reply`, `gate-create`,
-`gate-resolve`), and holds a **binding lock** (a Node lock file with the stale-holder rule of the dispatch-wide
-lock, section 5 step 2) from that `run-use` to the last mutating call of the group, so two goals' calls never
+`gate-resolve`), and holds a **binding lock** (a Node lock file whose holder is recorded with its process id and start time; it is taken over **only when
+that process is gone, never because of its age**, since a group holds it across several CLI calls and may be
+slow) from that `run-use` to the last mutating call of the group, so two goals' calls never
 interleave. **`run-create` also rebinds the supervisor**, so it takes the same lock: it is exempt from the
 `run-use` that precedes a group, the lock is held from `run-create` until the new Run's id is stored, and the
 first group on the new Run then starts with its own `run-use` under the lock again. **Lock order:** the
 binding lock is always taken first; while holding it a path may take the dispatch-wide lock briefly to read or
 write Mentat's records; a path holding the dispatch-wide lock never waits for the binding lock (it releases the
-dispatch-wide lock first, as step 2 already does before `run-create`). Reads (`run-show`, `task-list`,
+dispatch-wide lock first, as step 2 already does before `run-create`). **A `consumer_fenced` answer** (to `run-use` itself after a supervisor restart, or to a mutation after its
+`run-use`, because another session of the same handle rebound the supervisor) is a definite refusal: Orca says
+"Nothing changed", so, unlike an uncertain outcome, it may be repeated on a later pass. By stage: a record
+that has not created its Task keeps its reservation and waits; one that has created the Task or started the
+worker keeps its record, its slot and its worktree and tries the next call on the next pass; a stop is never
+counted as confirmed until `worker-stop` was answered, and a refused stop or settle is retried on a later
+pass and shown to the owner with the reason; a refused follow-up `send` after a successful `run-use` starts a
+new worker (section 10). After `FENCED_PASSES_BEFORE_GATE` passes in a row (proposed 3) the record raises the
+`dispatch-failed` gate of the lifecycle engine (§8.1) and never starts a second Run or a second worker for the
+same intent. Reads (`run-show`, `task-list`,
 `run-list`, `gate-list`) need no binding (verified for `task-list` and `run-show`; `worker-list` and
 `dispatch-show` are assumed, open question 1). Every `run-use` unbinds the supervisor from its other Runs and
 raises the `consumer_generation` of the Run it unbinds; a worker's `ask` for such a Run has no bound
@@ -81,7 +91,7 @@ and refuses a call it does not list or builds a listed one wrongly:
 | Group | Calls | Rule |
 |---|---|---|
 | Scoped by `--run <id>` | `task-create`, `task-list`, `task-update`, `worker-start`, `send`, `reply`, `worker-list` | Always pass `--run <id>` (without it Orca uses the newest Run or the caller's binding) |
-| Named by their own id | `run-use --id`, `run-show --id` (add `--full` to read `coordinator_handle`), `request-show --request`, `dispatch-show --task`, `worker-show` / `worker-read` / `worker-stop --dispatch`, `gate-create --task`, `gate-resolve --id` | No `--run`; the id names the object |
+| Named by their own id | `run-use --id`, `run-show --id` (add `--full` to read `coordinator_handle`, which is present only while that Run is the bound one), `request-show --request`, `dispatch-show --task`, `worker-show` / `worker-read` / `worker-stop --dispatch`, `gate-create --task`, `gate-resolve --id` | No `--run`; the id names the object |
 | Lists | `run-list` (`--limit`, `--cursor`; no `--run`), `gate-list` (`--run` or `--task`) | As listed in `--help`; every list is read to its end through its cursor |
 | Creates a Run | `run-create --objective` | No `--run`; serialized per goal (section 5) |
 | Mutations and messages | `run-create`, `run-use`, `task-create`, `task-update`, `worker-start`, `worker-stop`, `send`, `reply`, `gate-create`, `gate-resolve` | `--from <supervisor handle>` (decision 8). `run-list` and `run-show` reject `--from` (verified); the runner passes it only to calls whose `--help` lists it |
@@ -139,7 +149,9 @@ left in the list because Orca cannot remove a Run):
   - **A `run-create` of uncertain outcome is never repeated** (a Run cannot be removed, and Orca has no
     server-side uniqueness). The claim stays and the goal waits. Every pass reads: the Run is **adopted** only
     when exactly one Run has an objective that equals ours **including the claim id** and
-    `coordinator_handle` is the supervisor's; more than one is an alarm. If none is found by the end of the
+    `coordinator_handle` is the supervisor's **or absent** (an unbound Run: the supervisor ran `run-use` on another
+    Run since, section 3); a different non-empty handle means it is not ours and is not adopted; more than one
+    match is an alarm. If none is found by the end of the
     ambiguity window (section 5 step 4), the owner is told through step 7: the gate when a task exists, and
     the pending-resolution entry of step 1 when none does, which carries the same single action, "release".
     "Release" is on the **goal's claim**, offered from any record of the goal, so a claim whose creating
@@ -197,7 +209,8 @@ left in the list because Orca cannot remove a Run):
    (`run-creating`) with **no reservation written**. Otherwise count every dispatch record that holds a slot
    (section 6), overall and for the repository, against the caps; if they allow it, write the reservation. This lock
    is never held while waiting for the binding lock of section 3, which is always taken first; every Orca
-   mutation in steps 3 to 9 runs in a group under the binding lock, after `run-use` for the goal's Run.
+   mutation in steps 3 to 9 runs in a group under the binding lock, after `run-use` for the goal's Run
+   (`run-create` only takes the lock).
    If the goal has no stored Run, or its stored Run is to be replaced (section 4), write the claim
    `runs[goal] = { status: "creating", id: <nonce>, by: <recordKey>, startedAt }` in the same step. The
    **nonce** is generated before the lock is taken, is the intent's unique id, and is the Run's claim id;
@@ -390,13 +403,16 @@ write code; that is the work, not a Mentat decision. Code validates the outcome 
 - The runner's flag table (section 3): each listed call is built with the flags of its group, a Run-scoped
   call built without `--run` is refused, a call not in the table is refused, and every call the dispatcher
   module makes (a test over its call sites) is in the table.
-- The binding rule (section 3): every mutating call is preceded by `run-use` for its goal's Run under the
-  binding lock; two goals' groups never interleave; a `consumer_fenced` answer to a mutation made after its `run-use` is a pass with no dispatch (never a retry
-  loop, never a second Run), while a refused follow-up to a finished worker starts a new worker (section 10);
+- The binding rule (section 3): every mutating call except `run-create` is preceded by `run-use` for its goal's
+  Run under the binding lock; two goals' groups never interleave; a `consumer_fenced` answer is handled by stage as in section 3 (reservation, Task and slot kept, the call
+  retried on a later pass, a stop never counted as confirmed, the gate after `FENCED_PASSES_BEFORE_GATE`
+  passes, never a second Run), for `run-use` itself and for a mutation after it, while a refused follow-up
+  `send` after a successful `run-use` starts a new worker (section 10); an absent `coordinator_handle` on an
+  unbound Run is read as ours; a slow live holder of the binding lock is never taken over;
   `run-create` takes the binding lock, and a test races it against another goal's group; the lock order
   (binding first, never the reverse) is tested; reads are made without `run-use`; `run-list` and `run-show` are
   built without `--from`.
-- The whole first dispatch for a goal with no stored Run: `run-create`, store, `task-create`, `worker-start`.
+- The whole first dispatch for a goal with no stored Run: `run-create` under the binding lock, store, release; then `run-use`, `task-create`, `worker-start` under it.
 - A fake Orca for the runner, in `src/fixtures/driver-fakes.ts` style: an interruption after each successful
   mutation (Run, task, start) with the response lost, each adopted by reading, never repeated (section 5 step 4);
   `request-show` answering each of `completed`, `pending` and `absent`; a stored Run id that no longer exists
@@ -499,7 +515,8 @@ key and what happens to work with no goal (decision 10) and the constants and tr
 Still open:
 
 1. **Binding and fencing.** The binding rule (section 3) is verified for `task-update` only. To check in the
-   first build: that `worker-start`, `worker-stop`, `send`, `reply` and `gate-*` are fenced the same way; what
+   first build: that `worker-start`, `worker-stop`, `send`, `reply`, `task-create`, `gate-create` and `gate-resolve` are fenced the same way, and that `worker-list`,
+   `dispatch-show`, `worker-show`, `worker-read`, `request-show`, `run-list` and `gate-list` are not; what
    a worker's `ask` does while its Run is unbound (is it queued until the next `run-use`, or lost); whether
    unbinding the supervisor from its other Runs breaks any other orchestration the supervisor does (the owner's
    own Runs and the driver's `orchestration send` use one handle); and whether a supervisor restart (new
