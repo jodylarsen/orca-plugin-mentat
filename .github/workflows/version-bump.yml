@@ -3,9 +3,10 @@ name: Version bump
 # After every merge to main the plugin's version goes up by one part, in all four manifests
 # together, with a matching annotated v<version> tag. Nothing here bypasses branch protection:
 # the bump commit goes to a branch of its own, the required CI check runs on that exact commit (a
-# workflow_dispatch run, which the GITHUB_TOKEN may start), and only then does main move forward
-# to it, as a fast-forward, together with the tag in one atomic push. A push made with
-# GITHUB_TOKEN starts no workflow, so the bump commit cannot start another bump; the check on the
+# workflow_dispatch run, which the GITHUB_TOKEN may start), and only then is a pull request for it
+# merged (rebase) and the merge commit tagged. (GitHub refuses a direct push to main, even one that
+# has the check; opening the pull request needs the repository setting "Allow GitHub Actions to
+# create and approve pull requests".) A merge made with GITHUB_TOKEN starts no workflow, so the bump commit cannot start another bump; the check on the
 # commit message and author below says the same in words. The version goes up one step for every
 # commit that landed on main since the last bump (the part is BUMP_PART below), so a bump covers
 # merges that land together, a rerun does nothing, and if another merge lands while CI runs the
@@ -18,6 +19,7 @@ on:
 permissions:
   contents: write
   actions: write
+  pull-requests: write
 
 # One bump at a time; a merge that lands meanwhile waits for its turn and never cancels one midway.
 concurrency:
@@ -74,6 +76,17 @@ jobs:
               [ -n "$introduced" ] || { echo "::error::cannot tell where counting starts: no commit added this workflow"; exit 1; }
               last_bump="$(git rev-parse "$introduced^")"
             fi
+            # A bump that reached main without its tag (the tag push failed) is tagged first.
+            behind="$(git log -1 --format=%s "$last_bump")"
+            case "$behind" in
+              "chore: bump version to "*)
+                caught_up="${behind#chore: bump version to }"
+                if [ -z "$(git tag -l "v$caught_up")" ]; then
+                  git tag -a "v$caught_up" -m "Mentat $caught_up" "$last_bump"
+                  git push -q origin "refs/tags/v$caught_up" || echo "::warning::could not push the missing tag v$caught_up"
+                fi
+                ;;
+            esac
             steps="$(git rev-list --first-parent --count "$last_bump..$base")"
             if [ "$steps" -eq 0 ]; then echo "main already carries the bump for every commit on it"; exit 0; fi
             version="$(node src/version-bump-cli.ts --part "$BUMP_PART" --steps "$steps")"
@@ -95,17 +108,20 @@ jobs:
             gh run watch "$run_id" --exit-status --interval 15
             git fetch -q origin main
             if [ "$(git rev-parse origin/main)" = "$base" ]; then
-              git tag -a "v$version" -m "Mentat $version"
-              if git push -q --atomic origin "$sha:refs/heads/main" "refs/tags/v$version"; then
-                echo "main is at $version"
-                exit 0
-              fi
-              git tag -d "v$version"
-              # Why did it fail? Ask the remote rather than guess.
+              # GitHub refuses a direct push to main whatever CI said, so the bump goes in as a pull
+              # request. Its head already has the required check (the dispatched run above). A rebase
+              # merge keeps the commit's author and subject, which is how the next run finds it.
+              pr="$(gh pr create --base main --head "$branch" --title "chore: bump version to $version" --body "Automatic version bump from $steps commit(s) on main. Made and merged by the version-bump workflow.")"
+              gh pr merge "$pr" --rebase --match-head-commit "$sha"
               git fetch -q origin main
-              now="$(git rev-parse origin/main)"
-              if [ "$now" = "$sha" ]; then echo "the push had landed; main is at $version"; exit 0; fi
-              if [ "$now" = "$base" ]; then echo "::error::the push of $version to main was refused while main did not move; see the git message above"; exit 1; fi
+              merged="$(git rev-parse origin/main)"
+              if [ "$(git log -1 --format=%s "$merged")" != "chore: bump version to $version" ]; then
+                echo "::error::the pull request merged, but the head of main is not the bump commit; no tag was made"; exit 1
+              fi
+              git tag -a "v$version" -m "Mentat $version" "$merged"
+              git push -q origin "refs/tags/v$version"
+              echo "main is at $version"
+              exit 0
             fi
             echo "::warning::main moved while CI ran (attempt $attempt); making the bump again on the new main"
             drop_branch

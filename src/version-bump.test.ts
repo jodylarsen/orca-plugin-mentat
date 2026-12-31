@@ -192,22 +192,27 @@ describe('the real manifests and the workflow', () => {
   it('quotes its condition, since the text holds a colon and a bare one is not YAML', () => {
     assert.match(workflow, /^ {4}if: "\$\{\{ .*\}\}"$/m)
   })
-  it('counts the commits since the last bump, does nothing when there are none, and tells a refused push from a moved main', () => {
+  it('counts the commits since the last bump, does nothing when there are none, and tags a bump that lost its tag', () => {
     assert.match(workflow, /rev-list --first-parent --count "\$last_bump\.\.\$base"/)
     assert.match(workflow, /"\$steps" -eq 0 \]; then echo .*exit 0/)
     assert.match(workflow, /--steps "\$steps"/)
-    assert.match(workflow, /"\$now" = "\$base" \]; then echo "::error::the push/)
+    assert.match(workflow, /git tag -a "v\$caught_up" -m "Mentat \$caught_up" "\$last_bump"/)
   })
   it('keeps the part in one line, defaulting to minor', () => {
     assert.match(workflow, /^ {2}BUMP_PART: minor$/m)
   })
-  it('never forces a push or bypasses protection: main only moves by a fast-forward after CI passed on the commit', () => {
-    assert.doesNotMatch(workflow, /--force|-f\b|--no-verify/)
+  it('never forces a push or bypasses protection: main only moves by a rebase-merged pull request after CI passed on its head', () => {
+    assert.doesNotMatch(workflow, /--force|-f\b|--no-verify|--admin|git push [^\n]*main/)
     assert.match(workflow, /gh run watch "\$run_id" --exit-status/)
-    assert.ok(workflow.indexOf('gh run watch') < workflow.indexOf('git push -q --atomic'))
+    assert.ok(workflow.indexOf('gh run watch') < workflow.indexOf('gh pr merge'))
     assert.match(workflow, /git rev-parse origin\/main\)" = "\$base"/)
-    assert.match(workflow, /git push -q --atomic origin "\$sha:refs\/heads\/main" "refs\/tags\/v\$version"/)
+    assert.match(workflow, /gh pr merge "\$pr" --rebase --match-head-commit "\$sha"/)
+    assert.match(workflow, /^ {2}pull-requests: write$/m)
     assert.match(workflow, /candidate="version-bump\/run-\$\{GITHUB_RUN_ID\}/)
+  })
+  it('tags the head of main only after checking it is the bump commit', () => {
+    assert.match(workflow, /git log -1 --format=%s "\$merged"\)" != "chore: bump version to \$version"/)
+    assert.ok(workflow.indexOf('--format=%s "$merged"') < workflow.indexOf('git tag -a "v$version" -m "Mentat $version" "$merged"'))
   })
   it('finds the last bump in a long history without dying of SIGPIPE under pipefail', { skip: process.platform === 'win32' }, () => {
     const line = workflow.split('\n').find((text) => text.trim().startsWith('last_bump="$(git log'))
