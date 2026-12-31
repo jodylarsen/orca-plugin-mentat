@@ -27,6 +27,8 @@ export const OPENCODE_SERVER = 'mentat'
 export interface OpencodeWant {
   server: Record<string, unknown> | null
   skills: string
+  /** An entry this edit leaves exactly as it is, there or not: neither put in, brought up to date nor taken out. */
+  skip?: { server?: boolean; skills?: boolean }
 }
 
 /** What counts as Mentat's own in one file: the servers it wrote (`canonicalJson`), the skills folders it wrote, and the containers it made in that file. */
@@ -290,17 +292,20 @@ export function withMentat(text: string, want: OpencodeWant, own: OpencodeOwn): 
     const mcp = isObject(was.mcp) ? was.mcp : {}
     const servers = isObject(mcp.servers) ? mcp.servers : {}
     let made: string[] = [...own.made]
-    let expected: Settings
-    if (want.server) {
+    let expected: Settings = was
+    const skipServer = want.skip?.server === true
+    if (want.server && !skipServer) {
       made = [...made, ...putServer(draft, want.server)]
       expected = { ...was, mcp: { ...mcp, servers: { ...servers, [OPENCODE_SERVER]: want.server } } }
-    } else {
+    } else if (!skipServer) {
       dropServer(draft)
       expected = at.mentat ? { ...was, mcp: { ...mcp, servers: without(servers, OPENCODE_SERVER) } } : was
     }
-    made = [...made, ...putSkills(draft, want.skills, own.skills)]
-    expected = { ...expected, skills: skillsWith(skillsOf(at), want.skills, own.skills) }
-    if (!want.server) {
+    if (!want.skip?.skills) {
+      made = [...made, ...putSkills(draft, want.skills, own.skills)]
+      expected = { ...expected, skills: skillsWith(skillsOf(at), want.skills, own.skills) }
+    }
+    if (!want.server && !skipServer) {
       // The containers Mentat made for a server go with it; the skills list holds its folder and stays.
       const serverMade = made.filter((one) => one !== MADE_SKILLS)
       expected = withoutDropped(expected, dropMade(draft, serverMade))

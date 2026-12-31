@@ -719,6 +719,35 @@ describe('agent plugins: opencode', () => {
     assert.match(rowOf(w, 'opencode').byHand, /by hand/)
   })
 
+  it('does not put back at a start the one entry the owner took out by hand, says so in the row, and puts it back on Install', async () => {
+    // The server gone, the skills folder kept.
+    const w = world({ found: ['opencode'] })
+    await begin(w)
+    const kept = `{\n  "skills": [${JSON.stringify(skillsOf(w))}]\n}\n`
+    fs.writeFileSync(w.json, kept)
+    const later = withFiles(w, {}, movedCli(w))
+    for (const _pass of [1, 2]) {
+      await start(later)
+      assert.equal(fs.readFileSync(w.json, 'utf8'), kept)
+      const record = stored(w).opencode!
+      assert.deepEqual([record.status, record.hasTools], ['installed', true])
+      assert.match(record.detail, /server mentat .* by hand.* Press Install/)
+    }
+    await installAgentPlugin(later.setup, 'opencode')
+    assert.deepEqual([valueOf(w.json).mcp.servers.mentat, stored(w).opencode!.detail], [server(later), ''])
+    // The skills folder gone, the server kept: the server is still brought up to date.
+    const other = world({ found: ['opencode'] })
+    await begin(other)
+    fs.writeFileSync(other.json, JSON.stringify({ mcp: { servers: { mentat: server(other) } }, skills: ['/mine'] }, null, 2))
+    const moved = withFiles(other, {}, movedCli(other))
+    await start(moved)
+    assert.deepEqual(valueOf(other.json), { mcp: { servers: { mentat: server(moved) } }, skills: ['/mine'] })
+    assert.equal(stored(other).opencode!.status, 'installed')
+    assert.match(stored(other).opencode!.detail, /skills folder .* by hand.* Press Install/)
+    await installAgentPlugin(moved.setup, 'opencode')
+    assert.deepEqual(valueOf(other.json).skills, ['/mine', skillsOf(other)])
+  })
+
   it('says on Remove both what failed in one file and what was left in the other', async () => {
     const w = world({ found: ['opencode'] })
     await begin(w)

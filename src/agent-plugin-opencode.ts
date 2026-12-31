@@ -81,6 +81,8 @@ export interface OpencodeOwnAll {
   servers: readonly string[]
   skills: readonly string[]
   made: readonly string[]
+  /** The servers the record says Mentat wrote, without the one it writes today: with one, a server was there once, whatever else the record says. */
+  wrote: readonly string[]
 }
 
 /**
@@ -92,7 +94,8 @@ export function opencodeOwn(identity: readonly string[] | undefined, want: Openc
   return {
     servers: unique([...parts(stored, SERVER), ...(want.server ? [canonicalJson(want.server)] : [])]),
     skills: unique([...parts(stored, SKILLS), want.skills]),
-    made: unique(parts(stored, MADE))
+    made: unique(parts(stored, MADE)),
+    wrote: unique(parts(stored, SERVER))
   }
 }
 
@@ -103,8 +106,6 @@ const madeIn = (own: OpencodeOwnAll, file: string): string[] => CONTAINERS.filte
 const ownIn = (own: OpencodeOwnAll, file: string): { servers: readonly string[]; skills: readonly string[]; made: readonly string[] } => ({ servers: own.servers, skills: own.skills, made: madeIn(own, file) })
 const marksOf = (file: string, made: readonly string[]): string[] => unique(made).map((one) => `${MADE}${markOf(file, one)}`)
 
-/** The record of what is in a file after an edit that was read back: exactly `want`, and the containers made for it there. */
-const identityOf = (want: OpencodeWant, file: string, made: readonly string[]): string[] => [...(want.server ? [`${SERVER}${canonicalJson(want.server)}`] : []), `${SKILLS}${want.skills}`, ...marksOf(file, made)]
 /** The record before a write: what was Mentat's and what it is about to write, either of which may be in a file when the worker stops. The containers are those known so far: one more is on record only once it was read back. */
 const intentOf = (own: OpencodeOwnAll): string[] => [...own.servers.map((one) => `${SERVER}${one}`), ...own.skills.map((one) => `${SKILLS}${one}`), ...own.made.map((one) => `${MADE}${one}`)]
 
@@ -211,10 +212,35 @@ export function opencodeRecord(io: OpencodeIo, own: OpencodeOwnAll): ToolRecord 
   return { state: seen.some((one) => holdsOwn(one.entries, own)) ? 'present' : 'absent', path: dir }
 }
 
-/** Whether the file shows exactly what was wanted of Mentat's entries. */
+/** Whether the file shows exactly what was wanted of Mentat's entries; an entry the edit left as it was (`skip`) is not asked about. */
 function shows(entries: OpencodeEntries, want: OpencodeWant): boolean {
-  const server = want.server ? entries.server === canonicalJson(want.server) : entries.server === undefined
-  return server && entries.skills.includes(want.skills)
+  const server = want.skip?.server || (want.server ? entries.server === canonicalJson(want.server) : entries.server === undefined)
+  return server && (want.skip?.skills || entries.skills.includes(want.skills))
+}
+
+const TAKEN_OUT = (what: string): string => `${what} was taken out of opencode's configuration by hand, so Mentat did not put it back. Press Install to have it again.`
+
+/**
+ * What a start leaves out because the owner took it out by hand: an entry of Mentat's that was
+ * there (by the record) and is in no file now. The other entry is still kept current. A server
+ * is new, and goes in, only when the plugin on record had no review tools and no server of
+ * Mentat's is on record. `note`: what the row says of it.
+ */
+function heldAtStart(seen: readonly Seen[], want: OpencodeWant, own: OpencodeOwnAll, atStart: OpencodePutHow['atStart']): { skip: NonNullable<OpencodeWant['skip']>; note: string } {
+  if (!atStart) return { skip: {}, note: '' }
+  const serverThere = seen.some((one) => one.entries.server !== undefined && own.servers.includes(one.entries.server))
+  const skillsThere = seen.some((one) => one.entries.skills.some((folder) => own.skills.includes(folder)))
+  const server = want.server !== null && !serverThere && (atStart.hadTools || own.wrote.length > 0)
+  const skills = !skillsThere
+  const note = [server ? TAKEN_OUT('The server mentat') : '', skills ? TAKEN_OUT("Mentat's skills folder") : ''].filter(Boolean).join(' ')
+  return { skip: { ...(server ? { server: true } : {}), ...(skills ? { skills: true } : {}) }, note }
+}
+
+/** The record of what is in the written file: what was put there, and of an entry that was held back what was Mentat's before, so that it is held back again. */
+function identityAfter(want: OpencodeWant, own: OpencodeOwnAll, file: string, made: readonly string[]): string[] {
+  const server = want.skip?.server ? own.wrote.map((one) => `${SERVER}${one}`) : want.server ? [`${SERVER}${canonicalJson(want.server)}`] : []
+  const skills = want.skip?.skills ? own.skills.map((one) => `${SKILLS}${one}`) : [`${SKILLS}${want.skills}`]
+  return [...server, ...skills, ...marksOf(file, made)]
 }
 
 /**
@@ -261,7 +287,7 @@ export interface OpencodePutHow {
  * ago, when the run was decided, does not count, so that a file another saved since gets no
  * first entries and none is made. Never throws.
  */
-export function opencodePut(io: OpencodeIo, want: OpencodeWant, own: OpencodeOwnAll, how: OpencodePutHow): PlaceResult {
+export function opencodePut(io: OpencodeIo, wanted: OpencodeWant, own: OpencodeOwnAll, how: OpencodePutHow): PlaceResult {
   const refused = (why: string): PlaceResult => ({ problem: `${why}. ${how.byHand}`, acted: false })
   try {
     const { dir, seen, problem } = readAll(io)
@@ -272,10 +298,13 @@ export function opencodePut(io: OpencodeIo, want: OpencodeWant, own: OpencodeOwn
     const mine = seen.find((one) => one.data !== null && holdsOwn(one.entries, own))
     if (how.atStart && !mine) return { problem: OPENCODE_FIRST_INSTALL, acted: false }
     const target = mine ?? seen.find((one) => one.data !== null) ?? seen[0]
+    const held = heldAtStart(seen, wanted, own, how.atStart)
+    const want: OpencodeWant = { ...wanted, skip: held.skip }
+    const said = held.note ? { note: held.note } : {}
     const edit = withMentat(target.data === null ? NEW_FILE : target.text, want, ownIn(own, target.file))
     if (edit.problem !== undefined) return refused(`${target.file}: ${edit.problem}`)
-    const identity = unique([...identityOf(want, target.file, edit.made), ...seen.filter((one) => one !== target).flatMap((one) => keptFor(one, own))])
-    if (target.data !== null && !edit.changed) return { problem: '', acted: true, identity }
+    const identity = unique([...identityAfter(want, own, target.file, edit.made), ...seen.filter((one) => one !== target).flatMap((one) => keptFor(one, own))])
+    if (target.data !== null && !edit.changed) return { problem: '', acted: true, identity, ...said }
     // Before anything is put on record or written: a file Mentat could not read afterwards is not written.
     if (Buffer.byteLength(edit.text, 'utf8') > MAX_OPENCODE_BYTES) return refused(`${target.file} would be larger than Mentat reads (${MAX_OPENCODE_BYTES} bytes) with Mentat's entries in it, so Mentat left it as it is`)
     const intent = intentOf(own)
@@ -284,7 +313,7 @@ export function opencodePut(io: OpencodeIo, want: OpencodeWant, own: OpencodeOwn
     const failed = writeOne(io.files, target, edit.text)
     const now = readOne(io.files, target.file)
     const there = !now.problem && now.data !== null && shows(now.entries, want)
-    if (there && !failed) return { problem: '', acted: true, identity }
+    if (there && !failed) return { problem: '', acted: true, identity, ...said }
     // The entries are there all the same: what went wrong is told, and they are on record as Mentat's.
     if (there) return { problem: `${target.file} has Mentat's entries, but: ${failed}`, acted: true, identity }
     // The write was refused and the file, read again, does not show it: nothing of this run is in it, and the record stays as it was.

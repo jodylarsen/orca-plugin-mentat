@@ -88,8 +88,8 @@ describe('opencode: what Mentat writes', () => {
     const old = canonicalJson({ type: 'local', command: ['node', '/old'] })
     // What it made is on record for each file by itself, by the file's path.
     const own = opencodeOwn([`s:${old}`, 'k:/old/skills', 'm:/c/opencode.json:mcp', 'm:/c/opencode.jsonc:skills', 'x:else'], WANT)
-    assert.deepEqual(own, { servers: [old, canonicalJson(SERVER)], skills: ['/old/skills', SKILLS], made: ['/c/opencode.json:mcp', '/c/opencode.jsonc:skills'] })
-    assert.deepEqual(none, { servers: [canonicalJson(SERVER)], skills: [SKILLS], made: [] })
+    assert.deepEqual(own, { servers: [old, canonicalJson(SERVER)], skills: ['/old/skills', SKILLS], made: ['/c/opencode.json:mcp', '/c/opencode.jsonc:skills'], wrote: [old] })
+    assert.deepEqual(none, { servers: [canonicalJson(SERVER)], skills: [SKILLS], made: [], wrote: [] })
   })
 })
 
@@ -357,6 +357,48 @@ describe('opencode: what a start may write', () => {
     const done = atStart(w, MOVED)
     assert.deepEqual([done.problem, done.note], ['', undefined])
     assert.deepEqual(valueOf(w.json), { mcp: { servers: { mentat: MOVED.server } }, skills: [SKILLS] })
+  })
+
+  it('does not put back the server the owner took out by hand, and says so', () => {
+    const w = world()
+    const before = `{ "theme": "x", "skills": [${JSON.stringify(SKILLS)}] }`
+    write(w.json, before)
+    const done = atStart(w, MOVED)
+    assert.deepEqual([done.problem, done.acted], ['', true])
+    assert.match(done.note ?? '', /server mentat .* by hand.* Press Install/)
+    assert.equal(fs.readFileSync(w.json, 'utf8'), before)
+    // What was Mentat's server stays on record, so that the next start holds it back again.
+    assert.deepEqual(done.identity?.filter((part) => part.startsWith('s:')), [`s:${canonicalJson(SERVER)}`])
+    const again = atStart(w, MOVED, done.identity)
+    assert.match(again.note ?? '', /server mentat/)
+    assert.equal(fs.readFileSync(w.json, 'utf8'), before)
+    // Install puts it in.
+    assert.equal(put(w, MOVED, done.identity).problem, '')
+    assert.deepEqual(valueOf(w.json).mcp.servers.mentat, MOVED.server)
+  })
+
+  it('does not put back the skills folder the owner took out by hand, still brings the server up to date, and says so', () => {
+    const w = world()
+    write(w.json, `{ "mcp": { "servers": { "mentat": ${JSON.stringify(SERVER)} } }, "skills": ["/mine"] }`)
+    const done = atStart(w, MOVED)
+    assert.deepEqual([done.problem, done.acted], ['', true])
+    assert.match(done.note ?? '', /skills folder .* by hand.* Press Install/)
+    assert.deepEqual(valueOf(w.json), { mcp: { servers: { mentat: MOVED.server } }, skills: ['/mine'] })
+    assert.equal(put(w, MOVED, done.identity).problem, '')
+    assert.deepEqual(valueOf(w.json).skills, ['/mine', SKILLS])
+  })
+
+  it('adds the server at a start when the plugin had no review tools before', () => {
+    const w = world()
+    write(w.json, `{ "skills": [${JSON.stringify(SKILLS)}] }`)
+    const done = atStart(w, WANT, [`k:${SKILLS}`], false)
+    assert.deepEqual([done.problem, done.note], ['', undefined])
+    assert.deepEqual(valueOf(w.json).mcp.servers.mentat, SERVER)
+    // With a server on record it was there once, whatever else the record says.
+    const taken = world()
+    write(taken.json, `{ "skills": [${JSON.stringify(SKILLS)}] }`)
+    assert.match(atStart(taken, WANT, OWN, false).note ?? '', /server mentat/)
+    assert.equal(valueOf(taken.json).mcp, undefined)
   })
 })
 
