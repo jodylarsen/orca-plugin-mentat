@@ -107,7 +107,14 @@ describe('agent tool records: Codex', () => {
     for (const odd of [
       '[hooks."mentat@mentat:hooks/hooks.json:pre_tool_use:0:0"]\n',
       '[[hooks.state."mentat@mentat:hooks/hooks.json:pre_tool_use:0:0"]]\n',
-      '[hooks.state]\n"mentat@mentat:hooks/hooks.json:pre_tool_use:0:0" = { trusted_hash = "x" }\n'
+      '[hooks.state]\n"mentat@mentat:hooks/hooks.json:pre_tool_use:0:0" = { trusted_hash = "x" }\n',
+      // Only the whole name of a hook: a file, an event and two numbers.
+      '[hooks.state."mentat@mentat:"]\n',
+      "[hooks.state.'mentat@mentat:']\n",
+      '[hooks.state."mentat@mentat:hooks/hooks.json:pre_tool_use:0"]\n',
+      '[hooks.state."mentat@mentat:hooks/hooks.json:pre_tool_use:a:0"]\n',
+      "[hooks.state.'mentat@mentat::pre_tool_use:0:0']\n",
+      '[hooks.state."mentat@mentat:hooks/hooks.json::0:0"]\n'
     ]) assert.equal(codexRecordState(odd), 'unreadable', odd)
   })
 

@@ -107,7 +107,7 @@ const UNDER_TABLE = new RegExp(`^\\[${T}*${PLUGINS}${T}*\\.${T}*${KEY}${T}*\\.[^
  * The trust Codex records for a hook of the plugin, `[hooks.state."mentat@mentat:<file>:<event>:<n>:<n>"]`.
  * A known form that says nothing of the plugin itself: the plugin's own table does, and only it.
  */
-const HOOK_TRUST_TABLE = new RegExp(`^\\[${T}*${word('hooks')}${T}*\\.${T}*${word('state')}${T}*\\.${T}*(?:"${PLUGIN_ID}:[^"\\\\]*"|'${PLUGIN_ID}:[^']*')${T}*\\]$`)
+const HOOK_TRUST_TABLE = new RegExp(`^\\[${T}*${word('hooks')}${T}*\\.${T}*${word('state')}${T}*\\.${T}*(?:"${PLUGIN_ID}:[^"\\\\]+:[^":\\\\]+:\\d+:\\d+"|'${PLUGIN_ID}:[^']+:[^':]+:\\d+:\\d+')${T}*\\]$`)
 const PLUGINS_TABLE = new RegExp(`^\\[${T}*${PLUGINS}${T}*\\]$`)
 const IN_PLUGINS = new RegExp(`^${KEY}${T}*[.=]`)
 const AT_ROOT = new RegExp(`^${PLUGINS}${T}*\\.${T}*${KEY}${T}*[.=]`)
