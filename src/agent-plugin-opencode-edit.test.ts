@@ -169,6 +169,27 @@ describe('opencode: taking Mentat\'s entries out', () => {
     }
   })
 
+  it('takes its entries out of a container it made that holds a comment, and keeps that container', () => {
+    const before = `{\n  "mcp": {\n    "servers": {\n      // my servers go here\n      "mentat": ${JSON.stringify(SERVER)}\n    }\n  },\n  "skills": [\n    /* mine */\n    ${JSON.stringify(SKILLS)}\n  ]\n}\n`
+    const own = ownAfter(['mcp', 'mcp.servers', 'skills'])
+    const out = good(withoutMentat(before, own))
+    assert.equal(out.changed, true)
+    assert.deepEqual(valueOf(out.text), { mcp: { servers: {} }, skills: [] })
+    assert.deepEqual(comments(out.text), comments(before))
+    // An empty list beside it that Mentat made goes; the commented one stays.
+    const mixed = good(withoutMentat(before.replace('/* mine */', ''), own))
+    assert.deepEqual(valueOf(mixed.text), { mcp: { servers: {} } })
+  })
+
+  it('takes the server out for a tree without the review tools, also from a container it made that holds a comment', () => {
+    const before = `{\n  "mcp": {\n    "servers": {\n      // my servers go here\n      "mentat": ${JSON.stringify(SERVER)}\n    }\n  },\n  "skills": [${JSON.stringify(SKILLS)}]\n}\n`
+    const out = good(withMentat(before, { server: null, skills: SKILLS }, ownAfter(['mcp', 'mcp.servers', 'skills'])))
+    assert.deepEqual(valueOf(out.text), { mcp: { servers: {} }, skills: [SKILLS] })
+    assert.deepEqual(comments(out.text), comments(before))
+    // The containers that are still there stay on record as made by Mentat.
+    assert.deepEqual([...out.made].sort(), ['mcp', 'mcp.servers', 'skills'])
+  })
+
   it('keeps a container it made once the owner put something in it', () => {
     const put = good(withMentat('{}', WANT, NONE))
     const doc = valueOf(put.text)

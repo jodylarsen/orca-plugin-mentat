@@ -107,8 +107,11 @@ export interface SettingsFiles {
   replace(file: string, data: Buffer, how: { mode: number; was: Buffer }): void
   /**
    * Makes `file` with `data` and `mode` where nothing is, and its folder when that is missing.
-   * Throws when anything has the name, also a link, and leaves it. Only opencode's configuration
-   * is ever made by Mentat (`agent-plugin-opencode.ts`): a rule goes into a file that is there.
+   * Throws when anything has the name, also a link, and leaves it: the content is written to a
+   * temporary file of this call's own beside it, which gets the name by a hard link, and nothing
+   * but that temporary file is ever removed. Where no hard link can be made no file is made. Only
+   * opencode's configuration is ever made by Mentat (`agent-plugin-opencode.ts`): a rule goes
+   * into a file that is there.
    */
   create?(file: string, data: Buffer, mode: number): void
 }
@@ -643,17 +646,36 @@ export function makeSettingsFiles(api: SettingsFsApi = fs): SettingsFiles {
     },
     // One open that does not wait and follows no link; what was opened is judged and read through its descriptor, whatever the look by name said.
     read: (file) => readRegularFile(file, MAX_RECORD_BYTES, { follow: false }, api),
-    // Created exclusively: whatever has the name, a link included, is an error and stays. The file is this call's own until it is closed, so a write that fails takes it away again.
+    /**
+     * The file's own name is never opened, written or removed: another program may put its file
+     * there at any moment, and a name cannot be proved to be still this call's. The content goes
+     * whole into a temporary file under a name nobody can guess, made exclusively in the same
+     * folder, and that file gets the name by a hard link, which fails when anything has the name
+     * (a link included) and replaces nothing. Whatever happens, only the temporary name is
+     * removed. Node's `link` makes hard links for files on NTFS too; where the file system makes
+     * none (FAT, some network shares) no file is made and the reason is told: a copy or a rename
+     * there could write over another's file.
+     */
     create: (file, data, mode) => {
       fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
-      const fd = api.openSync(file, 'wx', mode)
+      const tmp = path.join(path.dirname(file), `.${path.basename(file)}.mentat-${randomUUID()}.tmp`)
+      const fd = api.openSync(tmp, 'wx', mode)
       try {
-        for (let written = 0; written < data.length; ) written += api.writeSync(fd, data, written, data.length - written)
-      } catch (err: unknown) {
-        ignoring(() => api.rmSync(file, { force: true }))
-        throw err
+        try {
+          // The umask may have taken bits off.
+          if (process.platform !== 'win32') api.fchmodSync(fd, mode)
+          for (let written = 0; written < data.length; ) written += api.writeSync(fd, data, written, data.length - written)
+        } finally {
+          api.closeSync(fd)
+        }
+        try {
+          api.linkSync(tmp, file)
+        } catch (err: unknown) {
+          if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`${file} is already there`)
+          throw new Error(`${file} could not be made: a new file gets its name by a hard link, which this folder does not allow (${errorText(err)})`)
+        }
       } finally {
-        api.closeSync(fd)
+        ignoring(() => api.rmSync(tmp, { force: true }))
       }
     },
     /**

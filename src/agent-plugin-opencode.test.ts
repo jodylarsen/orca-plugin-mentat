@@ -86,8 +86,9 @@ describe('opencode: what Mentat writes', () => {
 
   it('knows its own by what it put on record and by what it writes today', () => {
     const old = canonicalJson({ type: 'local', command: ['node', '/old'] })
-    const own = opencodeOwn([`s:${old}`, 'k:/old/skills', 'm:mcp', 'm:skills', 'x:else'], WANT)
-    assert.deepEqual(own, { servers: [old, canonicalJson(SERVER)], skills: ['/old/skills', SKILLS], made: ['mcp', 'skills'] })
+    // What it made is on record for each file by itself, by the file's path.
+    const own = opencodeOwn([`s:${old}`, 'k:/old/skills', 'm:/c/opencode.json:mcp', 'm:/c/opencode.jsonc:skills', 'x:else'], WANT)
+    assert.deepEqual(own, { servers: [old, canonicalJson(SERVER)], skills: ['/old/skills', SKILLS], made: ['/c/opencode.json:mcp', '/c/opencode.jsonc:skills'] })
     assert.deepEqual(none, { servers: [canonicalJson(SERVER)], skills: [SKILLS], made: [] })
   })
 })
@@ -100,7 +101,7 @@ describe('opencode: putting the entries in', () => {
     assert.deepEqual(valueOf(w.json), { mcp: { servers: { mentat: SERVER } }, skills: [SKILLS] })
     assert.equal(fs.existsSync(w.jsonc), false)
     if (process.platform !== 'win32') assert.equal(fs.statSync(w.json).mode & 0o777, 0o600)
-    assert.deepEqual(done.identity, [`s:${canonicalJson(SERVER)}`, `k:${SKILLS}`, 'm:mcp', 'm:mcp.servers', 'm:skills'])
+    assert.deepEqual(done.identity, [`s:${canonicalJson(SERVER)}`, `k:${SKILLS}`, `m:${w.json}:mcp`, `m:${w.json}:mcp.servers`, `m:${w.json}:skills`])
     // The intent went on record before the file was written, without what the edit makes.
     assert.deepEqual(w.intents, [[`s:${canonicalJson(SERVER)}`, `k:${SKILLS}`]])
     assert.deepEqual(fs.readdirSync(w.dir), ['opencode.json'])
@@ -153,7 +154,7 @@ describe('opencode: putting the entries in', () => {
     const bare = put(w, opencodeWant('/state/agent-plugin', null), second.identity)
     assert.equal(bare.problem, '')
     assert.deepEqual(valueOf(w.json), { theme: 'x', skills: [SKILLS] })
-    assert.deepEqual(bare.identity, [`k:${SKILLS}`, 'm:skills'])
+    assert.deepEqual(bare.identity, [`k:${SKILLS}`, `m:${w.json}:skills`])
   })
 
   it('refuses beside a server named mentat that is another\'s, in either file, and writes nothing', () => {
@@ -223,6 +224,42 @@ describe('opencode: putting the entries in', () => {
     assert.notEqual(done.problem, '')
     assert.deepEqual([done.acted, done.identity], [false, undefined])
     assert.equal(fs.readFileSync(w.json, 'utf8'), '{ "theme": "made meanwhile" }')
+  })
+
+  it('refuses, before anything is put on record or written, an edit that would make the file larger than Mentat reads', () => {
+    const w = world()
+    const head = '{ "theme": "'
+    const before = `${head}${'x'.repeat(MAX_OPENCODE_BYTES - head.length - 4 - 10)}" }\n`
+    assert.equal(Buffer.byteLength(before), MAX_OPENCODE_BYTES - 10)
+    write(w.json, before)
+    const done = put(w)
+    assert.match(done.problem, /larger than Mentat reads/)
+    assert.equal(done.problem.includes(BY_HAND), true)
+    assert.deepEqual([done.acted, done.identity, w.intents], [false, undefined, []])
+    assert.equal(fs.readFileSync(w.json, 'utf8'), before)
+    // The file is still one Mentat reads, and nothing is said of another writer.
+    assert.equal(opencodeRecord(w.io, none).state, 'absent')
+  })
+
+  it('keeps on record, for a second file that still holds an entry of its own, what makes that entry its own', () => {
+    const w = world()
+    const old = { type: 'local', command: ['node', '/old/cli.ts'] }
+    const both = `{ "mcp": { "servers": { "mentat": ${JSON.stringify(old)} } }, "skills": [${JSON.stringify(SKILLS)}] }`
+    write(w.json, both)
+    write(w.jsonc, both)
+    const was = [`s:${canonicalJson(old)}`, `k:${SKILLS}`, `m:${w.jsonc}:mcp`, `m:${w.jsonc}:mcp.servers`, `m:${w.jsonc}:skills`]
+    const done = put(w, WANT, was)
+    assert.deepEqual([done.problem, done.acted], ['', true])
+    assert.deepEqual([valueOf(w.json).mcp.servers.mentat, valueOf(w.jsonc).mcp.servers.mentat], [SERVER, old])
+    assert.deepEqual(done.identity, [`s:${canonicalJson(SERVER)}`, `k:${SKILLS}`, `s:${canonicalJson(old)}`, `m:${w.jsonc}:mcp`, `m:${w.jsonc}:mcp.servers`, `m:${w.jsonc}:skills`])
+    // The entry in the second file is Mentat's still: it stops no install, and Remove takes it out with what Mentat made there.
+    const again = put(w, WANT, done.identity)
+    assert.deepEqual([again.problem, again.identity], ['', done.identity])
+    const out = opencodeRemove(w.io, opencodeOwn(done.identity, WANT))
+    assert.deepEqual([out.problem, out.note], ['', undefined])
+    assert.deepEqual([valueOf(w.json), valueOf(w.jsonc)], [{ mcp: { servers: {} }, skills: [] }, {}])
+    // Once no file holds the old entry, it is on record no more.
+    assert.deepEqual(put(w, WANT, done.identity).identity, [`s:${canonicalJson(SERVER)}`, `k:${SKILLS}`])
   })
 
   it('writes nothing when the intent cannot be put on record', () => {
@@ -308,9 +345,24 @@ describe('opencode: taking the entries out', () => {
     const w = world()
     write(w.json, `{ "skills": [${JSON.stringify(SKILLS)}] }`)
     write(w.jsonc, '{ "skills": [], "mcp": { "servers": {} } }')
-    const done = opencodeRemove(w.io, opencodeOwn(['m:skills', 'm:mcp', 'm:mcp.servers'], WANT))
+    const done = opencodeRemove(w.io, opencodeOwn([`m:${w.json}:skills`, `m:${w.json}:mcp`, `m:${w.json}:mcp.servers`, `m:${w.jsonc}:skills`, `m:${w.jsonc}:mcp`, `m:${w.jsonc}:mcp.servers`], WANT))
     assert.equal(done.problem, '')
     assert.deepEqual([valueOf(w.json), valueOf(w.jsonc)], [{}, { skills: [], mcp: { servers: {} } }])
+  })
+
+  it('takes out of each file only the containers it made in that file', () => {
+    const w = world()
+    const first = put(w)
+    // The owner's own list in the second file, with Mentat's folder in it.
+    write(w.jsonc, `{ "skills": [${JSON.stringify(SKILLS)}], "mcp": { "servers": {} } }`)
+    const done = opencodeRemove(w.io, opencodeOwn(first.identity, WANT))
+    assert.equal(done.problem, '')
+    assert.deepEqual([valueOf(w.json), valueOf(w.jsonc)], [{}, { skills: [], mcp: { servers: {} } }])
+    // Nor by a mark that names no file, or a file of the same name in another folder.
+    const other = world()
+    write(other.json, `{ "skills": [${JSON.stringify(SKILLS)}] }`)
+    assert.equal(opencodeRemove(other.io, opencodeOwn(['m:skills', 'm:opencode.json:skills', `m:${w.json}:skills`], WANT)).problem, '')
+    assert.deepEqual(valueOf(other.json), { skills: [] })
   })
 
   it('says what it could not take out, and that nothing was changed when nothing was', () => {

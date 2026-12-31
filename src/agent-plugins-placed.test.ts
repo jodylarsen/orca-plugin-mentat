@@ -300,7 +300,7 @@ describe('agent plugins: opencode', () => {
     assert.equal(fs.existsSync(path.join(skillsOf(w), 'tdd', 'SKILL.md')), true)
     const record = stored(w).opencode!
     assert.deepEqual([record.status, record.found, record.hasTools, record.detail, record.toolRecord], ['installed', true, true, '', w.opencodeDir])
-    assert.deepEqual(record.identity?.filter((part) => part.startsWith('m:')), ['m:mcp', 'm:mcp.servers', 'm:skills'])
+    assert.deepEqual(record.identity?.filter((part) => part.startsWith('m:')), [`m:${w.json}:mcp`, `m:${w.json}:mcp.servers`, `m:${w.json}:skills`])
     assert.deepEqual([record.fingerprint, record.inFlight], [undefined, undefined])
     assert.equal(stored(w).cursor?.status, 'not-found')
     const mtime = fs.statSync(w.json).mtimeMs

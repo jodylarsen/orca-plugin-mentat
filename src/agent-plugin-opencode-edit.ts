@@ -25,7 +25,7 @@ export interface OpencodeWant {
   skills: string
 }
 
-/** What counts as Mentat's own: the servers it wrote (`canonicalJson`), the skills folders it wrote, and the containers it made. */
+/** What counts as Mentat's own in one file: the servers it wrote (`canonicalJson`), the skills folders it wrote, and the containers it made in that file. */
 export interface OpencodeOwn {
   servers: readonly string[]
   skills: readonly string[]
@@ -116,16 +116,12 @@ function skillsWith(list: readonly string[], want: string, own: readonly string[
   return list.flatMap((one, index) => (index === first ? [want] : old(one) ? [] : [one]))
 }
 
-/** The settings without the containers Mentat made that are empty now: the list, the servers, then `mcp`. */
-function withoutMade(settings: Settings, made: readonly string[]): Settings {
+/** The settings without exactly the containers the text edit took out (`dropMade`): the proof then compares with what was done, and fails if a container that was taken out held anything. */
+function withoutDropped(settings: Settings, dropped: readonly string[]): Settings {
   let out = settings
-  if (made.includes(MADE_SKILLS) && Array.isArray(out.skills) && out.skills.length === 0) out = without(out, 'skills')
-  const mcp = out.mcp
-  if (!isObject(mcp)) return out
-  let inner = mcp
-  if (made.includes(MADE_SERVERS) && isObject(inner.servers) && Object.keys(inner.servers).length === 0) inner = without(inner, 'servers')
-  if (made.includes(MADE_MCP) && Object.keys(inner).length === 0) return without(out, 'mcp')
-  return inner === mcp ? out : { ...out, mcp: inner }
+  if (dropped.includes(MADE_SKILLS)) out = without(out, 'skills')
+  if (dropped.includes(MADE_MCP)) return without(out, 'mcp')
+  return dropped.includes(MADE_SERVERS) && isObject(out.mcp) ? { ...out, mcp: without(out.mcp, 'servers') } : out
 }
 
 class Refused extends Error {}
@@ -164,19 +160,27 @@ function putServer(draft: Draft, server: Record<string, unknown>): string[] {
   return [MADE_MCP, MADE_SERVERS]
 }
 
-/** Takes out the containers Mentat made that are empty and hold no comment. One with a comment stays: it is not empty to the owner. */
-function dropMade(draft: Draft, made: readonly string[]): void {
+/**
+ * Takes out the containers Mentat made that are empty and hold no comment, and returns the ones
+ * it took out. One with a comment stays: it is not empty to the owner, and it is not among those
+ * returned, so that what is expected of the result is what was done.
+ */
+function dropMade(draft: Draft, made: readonly string[]): string[] {
   const empty = (prop: JsoncProp | undefined): prop is JsoncProp => Boolean(prop) && prop!.value.props.length === 0 && prop!.value.items.length === 0
-  const drop = (from: JsoncNode, prop: JsoncProp): void => {
+  const dropped: string[] = []
+  const drop = (from: JsoncNode, prop: JsoncProp, name: string): void => {
     const next = removeMember(draft.at().doc, from, from.props.indexOf(prop))
-    if (next !== null) draft.text = next
+    if (next === null) return
+    draft.text = next
+    dropped.push(name)
   }
   let at = draft.at()
-  if (made.includes(MADE_SKILLS) && empty(at.skills)) drop(at.doc.root, at.skills)
+  if (made.includes(MADE_SKILLS) && empty(at.skills)) drop(at.doc.root, at.skills, MADE_SKILLS)
   at = draft.at()
-  if (made.includes(MADE_SERVERS) && at.mcp && empty(at.servers)) drop(at.mcp.value, at.servers)
+  if (made.includes(MADE_SERVERS) && at.mcp && empty(at.servers)) drop(at.mcp.value, at.servers, MADE_SERVERS)
   at = draft.at()
-  if (made.includes(MADE_MCP) && empty(at.mcp)) drop(at.doc.root, at.mcp)
+  if (made.includes(MADE_MCP) && empty(at.mcp)) drop(at.doc.root, at.mcp, MADE_MCP)
+  return dropped
 }
 
 function dropServer(draft: Draft): void {
@@ -270,8 +274,7 @@ export function withMentat(text: string, want: OpencodeWant, own: OpencodeOwn): 
     if (!want.server) {
       // The containers Mentat made for a server go with it; the skills list holds its folder and stays.
       const serverMade = made.filter((one) => one !== MADE_SKILLS)
-      dropMade(draft, serverMade)
-      expected = withoutMade(expected, serverMade)
+      expected = withoutDropped(expected, dropMade(draft, serverMade))
       const now = draft.at()
       made = made.filter((one) => one === MADE_SKILLS || (one === MADE_MCP ? Boolean(now.mcp) : Boolean(now.servers)))
     }
@@ -292,7 +295,6 @@ export function withoutMentat(text: string, own: OpencodeOwn): OpencodeEdit {
     }
     dropSkills(draft, (one) => own.skills.includes(one))
     if (at.skills) expected = { ...expected, skills: skillsOf(at).filter((one) => !own.skills.includes(one)) }
-    dropMade(draft, own.made)
-    return { expected: withoutMade(expected, own.made), made: [], ...(foreign ? { leftServer: true as const } : {}) }
+    return { expected: withoutDropped(expected, dropMade(draft, own.made)), made: [], ...(foreign ? { leftServer: true as const } : {}) }
   })
 }
