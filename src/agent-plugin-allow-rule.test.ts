@@ -11,6 +11,7 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import {
   ANTIGRAVITY_RULE,
+  QWEN_RULE,
   CODEX_RULE_LINE,
   CODEX_RULE_TABLE,
   addAntigravityRule,
@@ -25,7 +26,9 @@ import {
   headlessAfterInstall,
   headlessAfterRemove,
   headlessFrom,
-  keepHeadless,
+  isAllowRuleAgent,
+  NOT_ASSESSED, keepHeadless,
+  toldWrote,
   makeSettingsFiles,
   nodeSettingsFiles,
   removeAllowRule,
@@ -840,9 +843,16 @@ describe('allow rule, review round 2: what Mentat wrote is bound to its file', (
     type Records = Partial<Record<string, { status: string; headless?: HeadlessReview }>>
     const before: Records = { codex: { status: 'installed', headless: MINE }, antigravity: { status: 'installed', headless: { allowed: true, detail: '' } } }
     const next: Records = { codex: { status: 'failed' }, antigravity: { status: 'failed' }, claude: { status: 'installed' } }
-    assert.deepEqual(keepHeadless(before, next), { codex: { status: 'failed', headless: { allowed: false, detail: '', wrote: MINE.wrote } }, antigravity: { status: 'failed' }, claude: { status: 'installed' } })
-    const set: Records = { codex: { status: 'removed', headless: { allowed: false, detail: '' } } }
-    assert.deepEqual(keepHeadless(before, set), set)
+    // A headless rebuilt only to carry the list says that the rule was not looked at, never that reviews cannot start.
+    assert.deepEqual(keepHeadless(before, next), { codex: { status: 'failed', headless: { ...NOT_ASSESSED, wrote: MINE.wrote } }, antigravity: { status: 'failed' }, claude: { status: 'installed' } })
+    // Only a result of the allow-rule code (`toldWrote`) changes what is on record; the mark itself is not stored.
+    const set: Records = { codex: { status: 'removed', ...toldWrote({ headless: { allowed: false, detail: '' } }) } }
+    assert.deepEqual(keepHeadless(before, set), { codex: { status: 'removed', headless: { allowed: false, detail: '' } } })
+    // A list that only came along with an older record is not the allow-rule code's word: what is stored stands.
+    const stale: Records = { codex: { status: 'failed', headless: { allowed: false, detail: '', wrote: [] } }, antigravity: { status: 'failed', headless: { allowed: false, detail: '', wrote: MINE.wrote } } }
+    assert.deepEqual(keepHeadless(before, stale), { codex: { status: 'failed', headless: { allowed: false, detail: '', wrote: MINE.wrote } }, antigravity: { status: 'failed', headless: { allowed: false, detail: '' } } })
+    const said: Records = { codex: { status: 'failed', headless: { allowed: 'unknown', detail: 'why' } } }
+    assert.deepEqual(keepHeadless(before, said), { codex: { status: 'failed', headless: { allowed: 'unknown', detail: 'why', wrote: MINE.wrote } } })
   })
 })
 
@@ -1367,5 +1377,111 @@ describe('allow rule, delta review 2', () => {
     fs.writeFileSync(other, AGY_SETTINGS)
     assert.throws(() => noRemove.replace(other, Buffer.from('{}\n'), { mode: 0o600, was: Buffer.from('{ "another": 1 }\n') }), /changed while Mentat was writing it/)
     assert.equal(fs.readFileSync(other, 'utf8'), AGY_SETTINGS)
+  })
+})
+
+// Qwen Code 0.35.0 writes its settings with two spaces and no final newline (`docs/agent-plugins.md`).
+const QWEN_FILE = path.join(HOME, '.qwen', 'settings.json')
+const QWEN_SETTINGS = '{\n  "security": {\n    "auth": {\n      "selectedType": "openai"\n    }\n  },\n  "$version": 3\n}'
+const QWEN_WITH_RULE = '{\n  "security": {\n    "auth": {\n      "selectedType": "openai"\n    }\n  },\n  "$version": 3,\n  "permissions": {\n    "allow": [\n      "mcp__mentat__review_work"\n    ]\n  }\n}'
+const MINE_QWEN: HeadlessReview = { allowed: true, detail: '', wrote: [{ file: QWEN_FILE, made: ['permissions', 'allow'] }] }
+const qwenWith = (permissions: unknown): string => JSON.stringify({ $version: 3, permissions }, null, 2)
+
+describe('allow rule: Qwen Code settings.json', () => {
+  it('is the one tool review_work of the server, and Hermes gets none', () => {
+    assert.equal(QWEN_RULE, 'mcp__mentat__review_work')
+    assert.equal(isAllowRuleAgent('qwen-code'), true)
+    for (const id of ['hermes', 'claude', 'qwen']) assert.equal(isAllowRuleAgent(id), false, id)
+  })
+
+  it('lives in settings.json of QWEN_HOME, or of ~/.qwen', () => {
+    const p = path.posix
+    assert.equal(allowRulePath('qwen-code', { env: {}, home: '/home/u', pathApi: p }), '/home/u/.qwen/settings.json')
+    assert.equal(allowRulePath('qwen-code', { env: { QWEN_HOME: '/acct/qwen' }, home: '/home/u', pathApi: p }), '/acct/qwen/settings.json')
+    assert.equal(allowRulePath('qwen-code', { env: { QWEN_HOME: 'relative' }, home: '/home/u', pathApi: p }), '')
+  })
+
+  it('writes the one entry, as Qwen Code writes its file, once, and takes exactly that out again', () => {
+    const f = fakeFiles({ [QWEN_FILE]: { text: QWEN_SETTINGS, mode: 0o600 } })
+    assert.deepEqual(ensureAllowRule('qwen-code', ioOf(f.view), PRESENT), MINE_QWEN)
+    assert.equal(f.text(QWEN_FILE), QWEN_WITH_RULE)
+    assert.deepEqual(f.writes, [{ file: QWEN_FILE, mode: 0o600 }])
+    assert.deepEqual(ensureAllowRule('qwen-code', ioOf(f.view), PRESENT, MINE_QWEN), MINE_QWEN)
+    assert.equal(f.writes.length, 1)
+    assert.deepEqual(removeAllowRule('qwen-code', ioOf(f.view), MINE_QWEN), { allowed: false, detail: '' })
+    assert.equal(f.text(QWEN_FILE), QWEN_SETTINGS)
+  })
+
+  it('takes out one entry and leaves the owner\'s entries and containers', () => {
+    const owners = qwenWith({ allow: ['run_shell_command(git status)', 'mcp__github'], deny: ['run_shell_command(rm)'] })
+    const f = fakeFiles({ [QWEN_FILE]: owners })
+    const mine = ensureAllowRule('qwen-code', ioOf(f.view), PRESENT)
+    assert.deepEqual(mine, { allowed: true, detail: '', wrote: [{ file: QWEN_FILE }] })
+    assert.deepEqual(JSON.parse(f.text(QWEN_FILE)!).permissions.allow, ['run_shell_command(git status)', 'mcp__github', QWEN_RULE])
+    removeAllowRule('qwen-code', ioOf(f.view), mine)
+    assert.equal(f.text(QWEN_FILE), owners)
+  })
+
+  it('leaves a rule that is there with no record of Mentat\'s, and says so on Remove', () => {
+    const f = fakeFiles({ [QWEN_FILE]: QWEN_WITH_RULE })
+    assert.deepEqual(ensureAllowRule('qwen-code', ioOf(f.view), PRESENT), { allowed: true, detail: '' })
+    const left = removeAllowRule('qwen-code', ioOf(f.view), undefined)
+    assert.match(left.detail, /Mentat has no record that it wrote it/)
+    assert.equal(f.text(QWEN_FILE), QWEN_WITH_RULE)
+    assert.equal(f.writes.length, 0)
+  })
+
+  it('writes no rule against the owner\'s deny or ask entry, for the tool, the server or a pattern over them', () => {
+    for (const key of ['deny', 'ask'] as const) {
+      for (const entry of ['mcp__mentat__review_work', 'mcp__mentat', 'mcp__mentat__*', 'mcp__*', '*']) {
+        const text = qwenWith({ [key]: [entry] })
+        const f = fakeFiles({ [QWEN_FILE]: text })
+        const got = ensureAllowRule('qwen-code', ioOf(f.view), PRESENT)
+        assert.equal(got.allowed, false, `${key} ${entry}`)
+        assert.ok(got.detail.includes(`has ${entry} under permissions.${key}`), got.detail)
+        assert.doesNotMatch(got.detail, /To allow it yourself/)
+        assert.equal(f.text(QWEN_FILE), text)
+      }
+    }
+  })
+
+  it('is not held back by an entry about another server or tool', () => {
+    for (const entry of ['mcp__mentat__pr_open', 'mcp__mentat_old', 'mcp__github', 'mcp__github__*', 'run_shell_command']) {
+      const f = fakeFiles({ [QWEN_FILE]: qwenWith({ deny: [entry, 7] }) })
+      assert.equal(ensureAllowRule('qwen-code', ioOf(f.view), PRESENT).allowed, true, entry)
+    }
+  })
+
+  it('leaves a file it cannot write back as it is: the empty object Qwen Code leaves after mcp remove', () => {
+    const text = '{\n  "mcpServers": {\n  },\n  "$version": 3\n}'
+    const f = fakeFiles({ [QWEN_FILE]: text })
+    const got = ensureAllowRule('qwen-code', ioOf(f.view), PRESENT)
+    assert.equal(got.allowed, false)
+    assert.match(got.detail, /Headless Qwen Code sessions cannot start a review/)
+    assert.match(got.detail, /"mcp__mentat__review_work" in permissions\.allow/)
+    assert.equal(f.text(QWEN_FILE), text)
+    assert.equal(f.writes.length, 0)
+  })
+
+  it('never creates the settings file, and reads nothing when QWEN_HOME is not absolute', () => {
+    const f = fakeFiles({})
+    const none = ensureAllowRule('qwen-code', ioOf(f.view), PRESENT)
+    assert.match(none.detail, /Qwen Code has no settings file/)
+    const moved = ensureAllowRule('qwen-code', { files: f.view, place: { env: { QWEN_HOME: 'relative' }, home: HOME } }, PRESENT)
+    assert.equal(moved.allowed, 'unknown')
+    assert.match(moved.detail, /QWEN_HOME is not an absolute path/)
+    assert.equal(f.writes.length, 0)
+  })
+
+  it('writes nothing for an extension that is switched off or whose record cannot be read', () => {
+    const f = fakeFiles({ [QWEN_FILE]: QWEN_SETTINGS })
+    assert.equal(ensureAllowRule('qwen-code', ioOf(f.view), { state: 'disabled', path: '/r' }).allowed, false)
+    assert.equal(ensureAllowRule('qwen-code', ioOf(f.view), { state: 'unreadable', path: '/r', reason: 'x' }).allowed, 'unknown')
+    assert.equal(f.writes.length, 0)
+  })
+
+  it('does not hold Antigravity back by the entries that are Qwen Code\'s', () => {
+    const f = fakeFiles({ [AGY_FILE]: JSON.stringify({ permissions: { deny: ['mcp__mentat', '*'] } }, null, 2) + '\n' })
+    assert.equal(ensureAllowRule('antigravity', ioOf(f.view), PRESENT).allowed, true)
   })
 })

@@ -123,8 +123,8 @@ const stored = (w: World) => readAgentPluginState(w.stateDir, nodeTreeFs)
 describe('agent plugins: the command plan', () => {
   const stable = '/state/agent-plugin'
 
-  it('knows three agent tools and no other', () => {
-    assert.deepEqual(AGENT_PLUGIN_AGENTS.map((a) => [a.id, a.command]), [['claude', 'claude'], ['codex', 'codex'], ['antigravity', 'agy']])
+  it('knows five agent tools and no other', () => {
+    assert.deepEqual(AGENT_PLUGIN_AGENTS.map((a) => [a.id, a.command]), [['claude', 'claude'], ['codex', 'codex'], ['antigravity', 'agy'], ['qwen-code', 'qwen'], ['hermes', 'hermes']])
     assert.equal(isAgentPluginAgentId('codex'), true)
     for (const bad of ['', 'Claude', 'claude ', '../claude', '/usr/bin/claude', 'gemini', 7, null, undefined, {}, ['claude']]) assert.equal(isAgentPluginAgentId(bad), false, String(bad))
   })
@@ -502,7 +502,7 @@ describe('agent plugins: start-up', () => {
     assert.equal(state.codex?.status, 'installed')
     assert.equal(state.codex?.recordLost, undefined)
     const shown = agentPluginsView({ state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true })
-    assert.deepEqual(shown.agents.map((a) => a.recordLost), [true, false, true])
+    assert.deepEqual(shown.agents.map((a) => a.recordLost), [true, false, true, true, true])
     assert.equal(shown.stateUnreadable, false)
     assert.equal(agentPluginsView({ state: {}, tree: null, problem: 'x', stateUnreadable: true, autoInstall: true, stateDir: w.stateDir, available: true }).stateUnreadable, true)
     for (const id of ['claude', 'antigravity'] as const) {
@@ -692,8 +692,11 @@ describe('agent plugins: the owner installs and removes', () => {
   it('counts a removal that finds nothing to remove as done', async () => {
     const w = world()
     w.answer.fn = (executable, args) => {
-      if (executable === BIN.claude) return { code: 1, stdout: `${JSON.stringify({ outcome: 'failed', failureCode: args[1] === 'uninstall' ? 'not_installed' : 'not_configured' })}\n`, stderr: '', timedOut: false }
-      if (executable === BIN.codex) return fail('Error: marketplace `mentat` is not configured or installed')
+      // The whole answers of Claude Code 2.1.358.
+      if (executable === BIN.claude && args[1] === 'uninstall') return { code: 1, stdout: '{"command":"uninstall","outcome":"failed","plugin":"mentat@mentat","scope":"user","message":"Plugin \\"mentat@mentat\\" not found in installed plugins","failureCode":"not_installed"}\n', stderr: '✘ Failed to uninstall plugin "mentat@mentat": Plugin "mentat@mentat" not found in installed plugins\n', timedOut: false }
+      if (executable === BIN.claude) return { code: 1, stdout: '{"command":"marketplace-remove","marketplace":"mentat","outcome":"failed","message":"Marketplace \'mentat\' not found","failureCode":"not_configured"}\n', stderr: "✘ Failed to remove marketplace: Marketplace 'mentat' not found\n", timedOut: false }
+      // Codex 0.180.0 exits 0 for a plugin that is not there, and 1 for the marketplace.
+      if (executable === BIN.codex) return args[1] === 'marketplace' ? fail('Error: marketplace `mentat` is not configured or installed') : undefined
       return fail('Error: error uninstalling plugin: plugin "mentat" is not installed')
     }
     for (const id of ['claude', 'codex', 'antigravity'] as const) {
@@ -1113,7 +1116,9 @@ describe('agent plugins: the view', () => {
     assert.deepEqual(view.agents.map((a) => [a.id, a.label, a.status, a.stale]), [
       ['claude', 'Claude Code', 'unknown', false],
       ['codex', 'Codex', 'unknown', false],
-      ['antigravity', 'Antigravity', 'unknown', false]
+      ['antigravity', 'Antigravity', 'unknown', false],
+      ['qwen-code', 'Qwen Code', 'unknown', false],
+      ['hermes', 'Hermes', 'unknown', false]
     ])
     assert.equal(view.stableDir, path.join('/s', 'agent-plugin'))
   })
@@ -1347,7 +1352,7 @@ describe('agent plugins: the allow rule for headless reviews', () => {
     assert.equal(out.state.claude?.headless, undefined)
     assert.deepEqual(stored(w).codex?.headless, { allowed: true, detail: '', wrote: [{ file: codexFile(w) }] })
     const view = agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true })
-    assert.deepEqual(view.agents.map((a) => [a.id, a.headless, a.headlessDetail]), [['claude', '', ''], ['codex', 'allowed', ''], ['antigravity', 'allowed', '']])
+    assert.deepEqual(view.agents.map((a) => [a.id, a.headless, a.headlessDetail]), [['claude', '', ''], ['codex', 'allowed', ''], ['antigravity', 'allowed', ''], ['qwen-code', '', ''], ['hermes', '', '']])
   })
 
   it('is written by the owner\'s Install, and not when the install failed', async () => {
@@ -1863,5 +1868,21 @@ describe('agent plugins, review round 2: Mentat does not lose track of the rule 
     offPath.found.codex = null
     await removeAgentPlugin(offPath.setup, 'codex')
     assert.equal(readText(codexFile(offPath)), CODEX_CONFIG + CODEX_RULE)
+  })
+})
+
+describe('agent plugins: one configuration folder for every part', { skip: process.platform === 'win32' }, () => {
+  it('gives the commands, the record, the allow rule and the link the same QWEN_HOME and HERMES_HOME', async () => {
+    const home = tempDir()
+    const env = { PATH: path.dirname(process.execPath), HOME: home, QWEN_HOME: path.join(home, 'q'), HERMES_HOME: path.join(home, 'h') }
+    const io = nodeAgentPluginIo(env, process.platform)
+    // What a tool started by Mentat sees: `trustedEnvironment` changes PATH and nothing else.
+    const seen = await io.run(process.execPath, ['-e', 'process.stdout.write(JSON.stringify([process.env.QWEN_HOME, process.env.HERMES_HOME, process.env.HOME]))'], { timeoutMs: 20_000, cwd: home })
+    assert.deepEqual(JSON.parse(seen.stdout), [env.QWEN_HOME, env.HERMES_HOME, home])
+    assert.equal(io.pluginRecord('qwen-code').path, path.join(env.QWEN_HOME, 'extensions', 'mentat', '.qwen-extension-install.json'))
+    assert.equal(io.pluginRecord('hermes').path, path.join(env.HERMES_HOME, 'config.yaml'))
+    assert.equal(io.allowRule?.place.env.QWEN_HOME, env.QWEN_HOME)
+    assert.equal(io.links?.place.env.HERMES_HOME, env.HERMES_HOME)
+    assert.equal(io.links?.place.home, home)
   })
 })

@@ -227,3 +227,31 @@ test('agent plugins: before the second press of Remove for Codex, says that its 
   assert.doesNotMatch(agentPluginsHtml(view({ agents }), {}), /also removes any approval/)
   assert.doesNotMatch(agentPluginsHtml(view({ agents }), { confirmRemove: 'antigravity' }), /also removes any approval/)
 })
+
+test('agent plugins: rows for Qwen Code and Hermes like the others, and Hermes needs no allow rule', () => {
+  const agents = [
+    agent({ id: 'qwen-code', label: 'Qwen Code', executable: '/usr/bin/qwen', headless: 'allowed', headlessDetail: '', headlessByDefault: false }),
+    agent({ id: 'hermes', label: 'Hermes', executable: '/usr/bin/hermes', headless: 'allowed', headlessDetail: '', headlessByDefault: true })
+  ]
+  const html = agentPluginsHtml(view({ agents }), {})
+  for (const id of ['qwen-code', 'hermes']) {
+    assert.match(row(html, id), /Installed/, id)
+    assert.match(row(html, id), new RegExp(`data-agent-plugins-action="install" data-agent="${id}"[^>]*>Reinstall<`))
+  }
+  assert.match(row(html, 'qwen-code'), /headless sessions may start a review/)
+  assert.doesNotMatch(row(html, 'qwen-code'), /asks for no approval/)
+  assert.match(row(html, 'hermes'), /headless sessions may start a review: this tool asks for no approval, so Mentat writes no allow rule/)
+  const skillsOnly = agentPluginsHtml(view({ agents: [agent({ id: 'hermes', label: 'Hermes', hasTools: false, headless: '', headlessByDefault: true })] }), {})
+  assert.doesNotMatch(row(skillsOnly, 'hermes'), /headless/i)
+})
+
+test('agent plugins: a Hermes whose server is switched off or cannot be read is not said to allow headless reviews', () => {
+  const hermes = (over) => agent({ id: 'hermes', label: 'Hermes', executable: '/usr/bin/hermes', headlessByDefault: true, ...over })
+  const off = agentPluginsHtml(view({ agents: [hermes({ headless: 'not-allowed', headlessDetail: 'Headless Hermes sessions cannot start a review: the server mentat is switched off.' })] }), {})
+  assert.match(row(off, 'hermes'), /headless sessions cannot start a review/)
+  assert.match(row(off, 'hermes'), /the server mentat is switched off/)
+  assert.doesNotMatch(row(off, 'hermes'), /asks for no approval/)
+  const blind = agentPluginsHtml(view({ agents: [hermes({ headless: 'unknown', headlessDetail: 'x' })] }), {})
+  assert.match(row(blind, 'hermes'), /Mentat cannot tell whether headless sessions may start a review/)
+  assert.doesNotMatch(row(blind, 'hermes'), /asks for no approval/)
+})

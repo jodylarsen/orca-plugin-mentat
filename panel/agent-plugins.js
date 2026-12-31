@@ -16,12 +16,15 @@ export function agentStateText(agent) {
 
 /**
  * Whether headless sessions of the tool may start a review: Mentat writes an allow rule for the
- * review tool into Codex's and Antigravity's settings. `unknown`: Mentat cannot tell (a file or a
- * record it cannot read). Nothing for a tool that gets no rule, has no plugin or has it without the
+ * review tool into Codex's, Antigravity's and Qwen Code's settings. `unknown`: Mentat cannot tell
+ * (a file or a record it cannot read). Hermes asks for no approval, so it gets no rule, and the row
+ * says so while its server is there and switched on. Nothing for a tool that gets no rule otherwise, has no plugin or has it without the
  * review tools.
  */
 export function headlessText(agent) {
   if (agent.status !== 'installed' || !agent.hasTools) return ''
+  // A server that is switched off or cannot be read is said first: the tool's default allows nothing then.
+  if (agent.headlessByDefault && agent.headless === 'allowed') return 'headless sessions may start a review: this tool asks for no approval, so Mentat writes no allow rule'
   if (agent.headless === 'allowed') return 'headless sessions may start a review'
   if (agent.headless === 'unknown') return 'Mentat cannot tell whether headless sessions may start a review'
   return agent.headless === 'not-allowed' ? 'headless sessions cannot start a review' : ''

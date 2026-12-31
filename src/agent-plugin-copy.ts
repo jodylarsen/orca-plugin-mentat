@@ -11,6 +11,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { readRegularFile } from './agent-plugin-bounded-read'
 import { renameWithRetry } from './driver-store'
 
 /** The plugin's folder inside the tree, and its name in every agent tool. */
@@ -36,9 +37,9 @@ const STAMP_DIGITS = 12
 const REVIEW_CONFIG_FILE = 'pr-review.json'
 
 /** A tree larger than this is not a plugin: the copy stops instead of filling the state folder. */
-const MAX_FILES = 2000
-const MAX_TREE_BYTES = 20 * 1024 * 1024
-const MAX_DEPTH = 12
+export const MAX_FILES = 2000
+export const MAX_TREE_BYTES = 20 * 1024 * 1024
+export const MAX_DEPTH = 12
 /** The copy is the owner's alone: whoever may write there decides what the agent tools load. */
 const FILE_MODE = 0o600
 const DIR_MODE = 0o700
@@ -58,6 +59,10 @@ export interface TreeFs {
   /** The entries of a folder, sorted by name. */
   list(dir: string): TreeEntry[]
   read(file: string): Buffer
+  /** The bytes of a regular file of at most `limit` bytes, read through one descriptor and never through a link. Throws for anything else. */
+  readBounded?(file: string, limit: number): Buffer
+  /** The mode of a file or folder, a link not followed. */
+  mode?(target: string): number
   /** Writes through a new temporary file in `how.tmpDir` and a rename; creates the folders, for the owner only. Never writes through a file or link that is already there. */
   write(file: string, data: Buffer, how: { tmpDir: string; mode: number }): void
   /** Removes a file, a link, or a folder with all it holds. */
@@ -131,6 +136,9 @@ export function mcpServerEntry(cliPath: string, stateDir: string, pathApi: Pick<
   return { command: 'node', args: ['--use-system-ca', cliPath, '--config', pathApi.join(stateDir, REVIEW_CONFIG_FILE)] }
 }
 
+/** The server's entry as the copy's MCP files have it, and as an agent tool that copies it at its install has it afterwards. */
+export const mcpFileEntry = (mcp: McpEntry): Record<string, unknown> => ({ command: mcp.command, args: mcp.args, env_vars: [...MCP_ENV_VARS] })
+
 /** sha256 over the sorted relative paths and their contents; a length before each part keeps two trees from colliding. */
 export function hashTree(files: ReadonlyMap<string, Buffer>): string {
   const hash = createHash('sha256')
@@ -186,7 +194,7 @@ export function wantedTree(sourceDir: string, mcp: McpEntry | null, tfs: TreeFs)
   if (!files.has(VERSION_MANIFEST)) throw new Error(`the plugin tree ${sourceDir} has no ${VERSION_MANIFEST}: no plugin to install`)
   for (const rel of MCP_FILES) files.delete(rel)
   if (mcp) {
-    const text = Buffer.from(`${JSON.stringify({ mcpServers: { [MCP_SERVER_NAME]: { command: mcp.command, args: mcp.args, env_vars: [...MCP_ENV_VARS] } } }, null, 2)}\n`)
+    const text = Buffer.from(`${JSON.stringify({ mcpServers: { [MCP_SERVER_NAME]: mcpFileEntry(mcp) } }, null, 2)}\n`)
     for (const rel of MCP_FILES) files.set(rel, text)
   }
   stampVersions(files)
@@ -318,6 +326,8 @@ export const nodeTreeFs: TreeFs = {
       .map((entry) => ({ name: entry.name, kind: kindOf(entry) }))
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
   read: (file) => fs.readFileSync(file),
+  readBounded: (file, limit) => readRegularFile(file, limit, { follow: false }),
+  mode: (target) => fs.lstatSync(target).mode,
   write: (file, data, how) => {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: DIR_MODE })
     fs.mkdirSync(how.tmpDir, { recursive: true, mode: DIR_MODE })

@@ -2,6 +2,7 @@
  * The Review tab's Agent plugins card, as the snapshot carries it: what is stored of the Mentat
  * plugin in each agent tool (`agent-plugins.ts`), in the card's terms. Pure.
  */
+import { HEADLESS_BY_DEFAULT } from './agent-plugin-commands'
 import { AGENT_PLUGIN_AGENTS, stableCopyDir, type AgentPluginAgentId, type AgentPluginState, type AgentPluginStatus, type CurrentTree } from './agent-plugins'
 
 export interface AgentPluginAgentView {
@@ -21,8 +22,14 @@ export interface AgentPluginAgentView {
   recordLost: boolean
   detail: string
   at: string
-  /** Codex and Antigravity: whether headless sessions may start a review, `unknown` when Mentat cannot tell; '' where Mentat writes no rule or has not looked. */
+  /**
+   * Codex, Antigravity and Qwen Code: whether headless sessions may start a review, `unknown` when
+   * Mentat cannot tell; '' where Mentat writes no rule or has not looked. Hermes gets no rule
+   * (`headlessByDefault`): `allowed` while its server is there and switched on, as last looked at.
+   */
   headless: 'allowed' | 'not-allowed' | 'unknown' | ''
+  /** The tool's headless sessions ask for no approval, so Mentat writes no allow rule for it. */
+  headlessByDefault: boolean
   /** Why Mentat could not write the rule, or could not take it out. */
   headlessDetail: string
 }
@@ -44,6 +51,9 @@ export interface AgentPluginsView {
   agents: AgentPluginAgentView[]
 }
 
+const headlessOf = (headless: { allowed: boolean | 'unknown' } | undefined): AgentPluginAgentView['headless'] =>
+  headless ? (headless.allowed === 'unknown' ? 'unknown' : headless.allowed ? 'allowed' : 'not-allowed') : ''
+
 /** The card's contents, from the stored state. Pure. */
 export function agentPluginsView(input: { state: AgentPluginState; tree: CurrentTree | null; problem: string; stateUnreadable?: boolean; autoInstall: boolean; stateDir: string; available: boolean }): AgentPluginsView {
   const { state, tree } = input
@@ -57,6 +67,7 @@ export function agentPluginsView(input: { state: AgentPluginState; tree: Current
     available: input.available,
     agents: AGENT_PLUGIN_AGENTS.map((agent) => {
       const record = state[agent.id]
+      const byDefault = HEADLESS_BY_DEFAULT.includes(agent.id)
       return {
         id: agent.id,
         label: agent.label,
@@ -70,7 +81,8 @@ export function agentPluginsView(input: { state: AgentPluginState; tree: Current
         recordLost: record?.recordLost === true,
         detail: record?.detail ?? '',
         at: record?.at ?? '',
-        headless: record?.headless ? (record.headless.allowed === 'unknown' ? 'unknown' : record.headless.allowed ? 'allowed' : 'not-allowed') : '',
+        headless: headlessOf(record?.headless),
+        headlessByDefault: byDefault,
         headlessDetail: record?.headless?.detail ?? ''
       }
     })

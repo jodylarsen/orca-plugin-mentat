@@ -1,8 +1,8 @@
 /**
- * The allow rule that lets a headless session of Codex or Antigravity start a review: one rule for
+ * The allow rule that lets a headless session of Codex, Antigravity or Qwen Code start a review: one rule for
  * the one tool `review_work` of the plugin's MCP server, in the tool's own settings file. No rule
- * for another tool, none for a whole server, and none for Claude Code (the owner's decision,
- * 2026-12-30). The rule text, the file and the key are constants here; nothing comes from the
+ * for another tool, none for a whole server, none for Claude Code (the owner's decision,
+ * 2026-12-30) and none for Hermes, whose headless sessions ask for no approval. The rule text, the file and the key are constants here; nothing comes from the
  * panel or from a setting.
  *
  * What each tool reads was found out by running it in a throwaway configuration
@@ -12,6 +12,8 @@
  *                      `approval_mode = "approve"`
  *   Antigravity 1.6.6  `~/.gemini/antigravity-cli/settings.json`, the entry
  *                      `mcp(mentat_mentat/review_work)` in `permissions.allow`
+ *   Qwen Code 0.35.0   `<QWEN_HOME or ~/.qwen>/settings.json`, the entry
+ *                      `mcp__mentat__review_work` in `permissions.allow`
  *
  * A settings file is the owner's: it is read, changed in the one place and written back through a
  * temporary file beside it, with its mode, and only while it still holds what was read. It is never
@@ -23,128 +25,71 @@
  * that is `pending`), confirmed after, and settled against the file at the next look. An entry is
  * never applied to another file, and goes only when its own file was read and the rule is not in it.
  *
-  * The pure parts are in `agent-plugin-allow-rule-toml.ts` (Codex) and here (Antigravity);
+ * The pure parts are in `agent-plugin-allow-rule-toml.ts` (Codex) and `agent-plugin-allow-rule-json.ts` (Antigravity, Qwen Code);
  * `ensureAllowRule` and `removeAllowRule` work on an injectable file view and never throw.
  */
 import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { CODEX_RULE_LINE, CODEX_RULE_TABLE, addCodexRule, codexEditProblem, codexRule, dropCodexRule, type RuleReading, type RuleState } from './agent-plugin-allow-rule-toml'
-import { MAX_RECORD_BYTES, toolRecordPath, type ToolRecord, type ToolRecordPlace } from './agent-plugin-records'
+import { CONTAINERS, addJsonRule, dropJsonRule, isObject, jsonMade, jsonRule, type JsonRuleReading, type JsonRuleSpec, type MadeContainer } from './agent-plugin-allow-rule-json'
+import { readRegularFile } from './agent-plugin-bounded-read'
+import { MAX_RECORD_BYTES, configHomeProblem, toolConfigHome, toolRecordPath, type ToolRecord, type ToolRecordPlace } from './agent-plugin-records'
 import { renameWithRetry } from './driver-store'
 
+export type { MadeContainer } from './agent-plugin-allow-rule-json'
 export { CODEX_RULE_LINE, CODEX_RULE_TABLE, addCodexRule, codexEditProblem, codexRule, dropCodexRule, type RuleReading, type RuleState } from './agent-plugin-allow-rule-toml'
 
 /** The agent tools that get the rule. */
-export type AllowRuleAgent = 'codex' | 'antigravity'
-export const isAllowRuleAgent = (id: string): id is AllowRuleAgent => id === 'codex' || id === 'antigravity'
+export type AllowRuleAgent = 'codex' | 'antigravity' | 'qwen-code'
+export const isAllowRuleAgent = (id: string): id is AllowRuleAgent => id === 'codex' || id === 'antigravity' || id === 'qwen-code'
 
 /** Antigravity names a plugin's server `<plugin>_<server>`; `mcp(mentat/review_work)` does not match. */
 export const ANTIGRAVITY_RULE = 'mcp(mentat_mentat/review_work)'
 
-const LABEL: Record<AllowRuleAgent, string> = { codex: 'Codex', antigravity: 'Antigravity' }
+/** Qwen Code names a tool of an MCP server `mcp__<server>__<tool>`, also for an extension's server. */
+export const QWEN_RULE = 'mcp__mentat__review_work'
+/** The whole server, as Qwen Code takes it in a permission list. */
+const QWEN_SERVER = 'mcp__mentat'
+
+const LABEL: Record<AllowRuleAgent, string> = { codex: 'Codex', antigravity: 'Antigravity', 'qwen-code': 'Qwen Code' }
 /** The rule in the words the owner would add it by hand. */
 const BY_HAND: Record<AllowRuleAgent, string> = {
   codex: `${CODEX_RULE_TABLE} with ${CODEX_RULE_LINE}, or the same setting in the form the file uses`,
-  antigravity: `"${ANTIGRAVITY_RULE}" in permissions.allow`
+  antigravity: `"${ANTIGRAVITY_RULE}" in permissions.allow`,
+  'qwen-code': `"${QWEN_RULE}" in permissions.allow`
 }
 
 // ---------------------------------------------------------------------------
-// Antigravity: settings.json
+// Antigravity and Qwen Code: settings.json (the JSON forms are in `agent-plugin-allow-rule-json.ts`)
 // ---------------------------------------------------------------------------
 
-type Json = Record<string, unknown>
-const isObject = (value: unknown): value is Json => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-
-/** The containers of the rule in `settings.json` that Mentat may have had to make. */
-export type MadeContainer = 'permissions' | 'allow'
-const CONTAINERS: readonly MadeContainer[] = ['permissions', 'allow']
-
-/** What the settings say of the tool: the allow entry, and a rule of the owner's against it, each by itself. */
-export interface AntigravityReading extends RuleReading {
-  /** The owner's list that names the tool: it decides, whatever `allow` holds. */
-  against?: 'deny' | 'ask'
+/**
+ * An entry of Qwen Code that covers `review_work`: the tool, the whole server, or a pattern whose
+ * part before the first `*` both begin with. Which patterns Qwen Code follows was not tried: an
+ * entry that may cover the tool is taken as the owner's word against it.
+ */
+function qwenCovers(entry: string): boolean {
+  if (entry === QWEN_RULE || entry === QWEN_SERVER) return true
+  const star = entry.indexOf('*')
+  return star >= 0 && QWEN_RULE.startsWith(entry.slice(0, star))
 }
 
-function parseSettings(text: string): { root: Json; allow: unknown[] | undefined } | { reason: string } {
-  let root: unknown
-  try {
-    root = JSON.parse(text)
-  } catch {
-    return { reason: 'is not JSON' }
-  }
-  if (!isObject(root)) return { reason: 'is not a JSON object' }
-  const permissions = root.permissions
-  if (permissions === undefined) return { root, allow: undefined }
-  if (!isObject(permissions)) return { reason: 'has a "permissions" that is not an object' }
-  const allow = permissions.allow
-  if (allow !== undefined && !Array.isArray(allow)) return { reason: 'has a permissions.allow that is not a list' }
-  return { root, allow }
+/** The allow entry of each tool whose settings are JSON, and what in `permissions.deny` or `permissions.ask` decides against it. */
+const JSON_RULES: Record<Exclude<AllowRuleAgent, 'codex'>, JsonRuleSpec> = {
+  antigravity: { rule: ANTIGRAVITY_RULE, against: (entry) => entry === ANTIGRAVITY_RULE },
+  'qwen-code': { rule: QWEN_RULE, against: qwenCovers }
 }
+
+export type AntigravityReading = Omit<JsonRuleReading, 'againstEntry'>
 
 export function antigravityRule(text: string): AntigravityReading {
-  const parsed = parseSettings(text)
-  if ('reason' in parsed) return { state: 'unreadable', reason: parsed.reason }
-  const permissions = (parsed.root.permissions ?? {}) as Json
-  const against = (['deny', 'ask'] as const).find((key) => Array.isArray(permissions[key]) && (permissions[key] as unknown[]).includes(ANTIGRAVITY_RULE))
-  return { state: parsed.allow?.includes(ANTIGRAVITY_RULE) ? 'present' : 'absent', ...(against ? { against } : {}) }
+  const { againstEntry: _entry, ...reading } = jsonRule(text, JSON_RULES.antigravity)
+  return reading
 }
-
-/** The containers the rule needs that the settings do not have yet. */
-export function antigravityMade(text: string): MadeContainer[] {
-  const parsed = parseSettings(text)
-  if ('reason' in parsed) return []
-  return parsed.root.permissions === undefined ? ['permissions', 'allow'] : parsed.allow === undefined ? ['allow'] : []
-}
-
-/** JSON as Go writes it: `<`, `>`, `&` and the two line separators escaped. They occur only inside strings. */
-const goEscaped = (json: string): string => json.replace(/[<>&\u2028\u2029]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)
-
-/**
- * How to write the settings so that the file comes out byte for byte as it is: its indentation,
- * line ends, final newline and escapes. Throws when no such way is found (a compact file, an array
- * on one line, a number written `1.0`, a key twice): rewriting would then change what is not
- * Mentat's to change.
- */
-function writerOf(text: string, root: Json): (value: Json) => string {
-  const indent = /^\{\r?\n([ \t]+)"/.exec(text)?.[1] ?? '  '
-  const eol = text.includes('\r\n') ? '\r\n' : '\n'
-  const tail = /(\r?\n)*$/.exec(text)?.[0] ?? ''
-  for (const escape of [(json: string) => json, goEscaped]) {
-    const write = (value: Json): string => escape(JSON.stringify(value, null, indent)).replaceAll('\n', eol) + tail
-    if (write(root) === text) return write
-  }
-  throw new Error('is not written the way Mentat can write it back, so the rule cannot be changed without changing the rest of the file')
-}
-
-function settingsOf(text: string): { root: Json; allow: unknown[]; write: (value: Json) => string } {
-  const parsed = parseSettings(text)
-  if ('reason' in parsed) throw new Error(parsed.reason)
-  return { root: parsed.root, allow: parsed.allow ?? [], write: writerOf(text, parsed.root) }
-}
-
-/** The settings with the rule as the last entry of `permissions.allow`. Throws when the file cannot be written back as it is. */
-export function addAntigravityRule(text: string): string {
-  const { root, allow, write } = settingsOf(text)
-  if (allow.includes(ANTIGRAVITY_RULE)) return text
-  return write({ ...root, permissions: { ...((root.permissions ?? {}) as Json), allow: [...allow, ANTIGRAVITY_RULE] } })
-}
-
-/**
- * The settings without the allow entry: one entry, the first. A list or a `permissions` that this leaves empty goes too
- * only when Mentat made it (`made`): an empty one the owner had stays.
- */
-export function dropAntigravityRule(text: string, made: readonly MadeContainer[] = []): string {
-  const { root, allow, write } = settingsOf(text)
-  const at = allow.indexOf(ANTIGRAVITY_RULE)
-  if (at < 0) return text
-  // Mentat wrote one entry: an identical one beside it is the owner's.
-  const left = allow.filter((_entry, index) => index !== at)
-  const { allow: _allow, ...others } = (root.permissions ?? {}) as Json
-  const permissions = left.length || !made.includes('allow') ? { ...(root.permissions as Json), allow: left } : others
-  const { permissions: _permissions, ...rest } = root
-  return write(Object.keys(permissions).length || !made.includes('permissions') ? { ...root, permissions } : rest)
-}
+export const antigravityMade = (text: string): MadeContainer[] => jsonMade(text)
+export const addAntigravityRule = (text: string): string => addJsonRule(text, ANTIGRAVITY_RULE)
+export const dropAntigravityRule = (text: string, made: readonly MadeContainer[] = []): string => dropJsonRule(text, ANTIGRAVITY_RULE, made)
 
 // ---------------------------------------------------------------------------
 // The settings file
@@ -205,11 +150,17 @@ export interface HeadlessReview {
   allowed: boolean | 'unknown'
   detail: string
   wrote?: OwnedRule[]
+  /** In memory only, never stored: this is a result of the allow-rule code (`toldWrote`), so its `wrote` is what Mentat has written now. */
+  told?: true
+  /** In memory only, never stored: the settings file in which the rule Mentat wrote was seen and could not be taken out, so that it still allows the tool. */
+  active?: string
+  /** In memory only, never stored: `lastLook` refused the write, with this reason; nothing was changed. */
+  refused?: string
 }
 
 /**
  * Where what Mentat wrote is stored at once, outside the answer: before a settings file is changed
- * (the last entry `pending`, `allowed` false), after it (`allowed` true), and when a rule is out.
+ * (the last entry `pending`, `allowed` false), after it (`allowed` true: said only by a look that wrote the rule), and when a rule is out.
  * `note` throws when it cannot be stored; then nothing is written.
  */
 export interface RuleLedger {
@@ -239,8 +190,11 @@ function keptText(id: AllowRuleAgent, err: SettingsReplaceError, did: string): s
 
 /** Where the rule of an agent tool lives; '' when the environment names a folder that is not absolute. */
 export function allowRulePath(id: AllowRuleAgent, place: ToolRecordPlace): string {
+  const p = place.pathApi ?? path
   if (id === 'codex') return toolRecordPath('codex', place)
-  return (place.pathApi ?? path).join(place.home, '.gemini', 'antigravity-cli', 'settings.json')
+  if (id === 'antigravity') return p.join(place.home, '.gemini', 'antigravity-cli', 'settings.json')
+  const dir = toolConfigHome(id, place)
+  return dir ? p.join(dir, 'settings.json') : ''
 }
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
@@ -250,7 +204,7 @@ type Opened = { file: string; data: Buffer; text: string; mode: number } | { fil
 /** The file's text, or why there is none. What is not a regular file of the user's own, too large or not UTF-8 is not read as text. */
 function open(id: AllowRuleAgent, io: AllowRuleIo): Opened {
   const file = allowRulePath(id, io.place)
-  if (!file) return { file, problem: 'CODEX_HOME is not an absolute path' }
+  if (!file) return { file, problem: id === 'antigravity' ? 'its place is unknown' : configHomeProblem(id) }
   const seen = io.files.look(file)
   if (seen.kind === 'missing') return { file, missing: true }
   if (seen.kind !== 'file') return { file, problem: `${file} is not a regular file of yours` }
@@ -293,7 +247,7 @@ const OFF_TEXT = {
   tool: "leaves review_work out of the tools of the plugin's MCP server (enabled_tools or disabled_tools), so an approval allows nothing"
 } as const
 
-const readRule = (id: AllowRuleAgent, text: string): AntigravityReading => (id === 'codex' ? codexRule(text) : antigravityRule(text))
+const readRule = (id: AllowRuleAgent, text: string): JsonRuleReading => (id === 'codex' ? codexRule(text) : jsonRule(text, JSON_RULES[id]))
 
 /** What the file holds after a write that failed; `unknown` when it cannot be read or followed. */
 function ruleAfterFailure(id: AllowRuleAgent, io: AllowRuleIo): RuleState | 'unknown' {
@@ -305,6 +259,54 @@ function ruleAfterFailure(id: AllowRuleAgent, io: AllowRuleIo): RuleState | 'unk
   }
 }
 
+type Forbidden = { why: string; unreadable: boolean }
+
+/**
+ * What in the settings as read forbids the rule, whatever the plugin's state: for Qwen Code an MCP
+ * server `mentat` that the file defines itself. Qwen Code 0.35.0 then runs that one under the name
+ * and not the extension's (`docs/agent-plugins.md`), and `mcp__mentat__review_work` would approve
+ * its tool. Null when nothing does; `unreadable`: `mcpServers` cannot be understood, so nothing is
+ * told. Judged on the text the edit itself works from (`opened`), never on a read of its own: what
+ * is saved after that read fails the compare before the replace. A server of that name in a
+ * project's `.qwen/settings.json` or in the system's settings is not seen here.
+ */
+function forbiddenBy(id: AllowRuleAgent, opened: TextFile): Forbidden | null {
+  if (id !== 'qwen-code') return null
+  let root: unknown
+  try {
+    root = JSON.parse(opened.text)
+  } catch {
+    return null // not JSON: told by the rule's own reader
+  }
+  if (!isObject(root) || !Object.hasOwn(root, 'mcpServers')) return null
+  if (!isObject(root.mcpServers)) return { why: `${opened.file} has an "mcpServers" that is not an object, so Mentat cannot tell which server is named mentat`, unreadable: true }
+  return Object.hasOwn(root.mcpServers, 'mentat') ? { why: `another server named mentat is defined in ${opened.file}, and Qwen Code runs that one under the name`, unreadable: false } : null
+}
+
+/** The rule Mentat wrote goes out of the settings as read, which are known to make it wrong (`why`), and the row says so. */
+function taken(id: AllowRuleAgent, io: AllowRuleIo, prev: HeadlessReview | undefined, ledger: RuleLedger | undefined, opened: TextFile, why: string): HeadlessReview {
+  const out = removeAllowRule(id, io, prev, ledger, false, opened)
+  // Seen and not taken out: it is in force, for the other server.
+  if (out.active) return { ...out, allowed: 'unknown', detail: `${out.detail} It allows the other server named mentat that this file defines.` }
+  return { ...out, allowed: false, detail: [`Headless ${LABEL[id]} sessions cannot start a review with Mentat's tools: ${why}.`, out.detail].filter(Boolean).join(' ') }
+}
+
+/**
+ * For a tool whose rule is otherwise left as it is (its plugin's state is not known, or was not
+ * looked at): the rule Mentat wrote goes all the same when the settings themselves, read once
+ * here, are known to make it wrong. Null when they are not: nothing was changed. Never throws.
+ */
+export function removeIfForbidden(id: AllowRuleAgent, io: AllowRuleIo, prev?: HeadlessReview, ledger?: RuleLedger): HeadlessReview | null {
+  try {
+    const opened = open(id, io)
+    if (!('text' in opened)) return null
+    const clash = forbiddenBy(id, opened)
+    return clash && !clash.unreadable ? taken(id, io, prev, ledger, opened, clash.why) : null
+  } catch {
+    return null
+  }
+}
+
 /**
  * Makes sure the rule is in the tool's settings. It is written only when it is missing, the
  * tool's own record shows the plugin (`plugin`), nothing in the file switches the tool off, and the
@@ -312,13 +314,18 @@ function ruleAfterFailure(id: AllowRuleAgent, io: AllowRuleIo): RuleState | 'unk
  * taken out. A record that is switched off or cannot be read changes nothing, and nothing is called
  * allowed without the plugin seen. `prev` is what the installer recorded last; what it says Mentat
  * wrote in a file that was not read now is carried on. `ledger` is told before the file changes.
- * Run again it writes nothing. Never throws.
+ * Run again it writes nothing. Never throws. `lastLook` is asked right before a rule is written,
+ * after everything else was decided: '' to go on, or why what the rule is for is not there any
+ * more (the caller reads the tool's record again); then nothing is written (`refused`).
  */
-export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: ToolRecord, prev?: HeadlessReview, ledger?: RuleLedger): HeadlessReview {
+export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: ToolRecord, prev?: HeadlessReview, ledger?: RuleLedger, lastLook?: () => string): HeadlessReview {
   const all = prev?.wrote ?? []
   try {
     if (plugin.state === 'absent') return removeAllowRule(id, io, prev, ledger, false)
     if (plugin.state === 'unreadable') {
+      // What the settings are known to make wrong goes, whatever is not known of the plugin.
+      const gone = removeIfForbidden(id, io, prev, ledger)
+      if (gone) return gone
       const where = plugin.path ? ` (${plugin.path})` : ''
       return { allowed: 'unknown', detail: `Mentat cannot tell whether headless ${LABEL[id]} sessions may start a review: ${LABEL[id]}'s record of its plugins${where} cannot be read (${plugin.reason ?? 'unknown reason'}).`, ...withWrote(all) }
     }
@@ -327,25 +334,29 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: Too
     if ('problem' in opened) return cannotTell(id, opened.problem, all)
     if ('missing' in opened) {
       // Codex without a configuration has no plugin either. Antigravity keeps its plugins elsewhere.
-      return id === 'antigravity' && here ? cannot(id, `Antigravity has no settings file (${opened.file}) yet, and Mentat does not create one`, all) : { allowed: false, detail: '', ...withWrote(all) }
+      return id !== 'codex' && here ? cannot(id, `${LABEL[id]} has no settings file (${opened.file}) yet, and Mentat does not create one`, all) : { allowed: false, detail: '', ...withWrote(all) }
     }
+    // One read decides all that follows: what forbids the rule is judged on the text the rule would be added to, kept in or reported from.
+    const clash = forbiddenBy(id, opened)
+    if (clash && !clash.unreadable) return taken(id, io, prev, ledger, opened, clash.why)
     const read = readRule(id, opened.text)
     if (read.state === 'unreadable' || read.state === 'foreign') return cannotTell(id, `${opened.file} ${read.reason ?? 'cannot be read'}`, all, read.ownSetting !== true)
+    if (clash) return cannotTell(id, clash.why, all, false)
     // The file was read: what is on record for it is settled. A rule that is there is Mentat's when Mentat wrote one here; one that is not there is nobody's.
     const { mine, rest } = split(all, opened.file, io.stale)
     const kept = read.state === 'present' && mine ? [...rest, mine.unsure ? mine : confirmed(mine)] : rest
     // The owner's rule against the tool decides, with an allow entry beside it or without.
-    if (read.against) return cannot(id, `${opened.file} has ${ANTIGRAVITY_RULE} under permissions.${read.against}`, kept, false)
+    if (read.against) return cannot(id, `${opened.file} has ${read.againstEntry} under permissions.${read.against}`, kept, false)
     if (read.off) return cannot(id, `${opened.file} ${OFF_TEXT[read.off]}`, kept, false)
     const quiet: HeadlessReview = { allowed: false, detail: '', ...withWrote(kept) }
     if (read.state === 'present') return { ...quiet, allowed: here }
     if (!here) return quiet
     // No table of the plugin to stand behind: this file does not hold the plugin (any other form of it is `foreign` above).
     if (id === 'codex' && !read.hasPluginTable) return quiet
-    const made = id === 'antigravity' ? antigravityMade(opened.text) : []
+    const made = id === 'codex' ? [] : jsonMade(opened.text)
     let next: string
     try {
-      next = id === 'codex' ? addCodexRule(opened.text) : addAntigravityRule(opened.text)
+      next = id === 'codex' ? addCodexRule(opened.text) : addJsonRule(opened.text, JSON_RULES[id].rule)
     } catch (err: unknown) {
       return cannot(id, `${opened.file} ${errorText(err)}`, kept)
     }
@@ -354,6 +365,8 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: Too
     if (kept.length >= MAX_OWNED_RULES) return cannot(id, `Mentat has rules on record in ${kept.length} other settings files and keeps track of no more`, kept)
     const unsafe = editProblem(id, opened, next, 'present')
     if (unsafe) return cannot(id, unsafe, kept)
+    const changed = lastLook?.() ?? ''
+    if (changed) return { ...cannot(id, changed, kept, false), refused: changed }
     const entry: OwnedRule = { file: opened.file, ...(made.length ? { made } : {}) }
     const intent = [...kept, { ...entry, pending: true as const }]
     try {
@@ -412,7 +425,7 @@ export function ensureAllowRule(id: AllowRuleAgent, io: AllowRuleIo, plugin: Too
  * owner is told of (`unknownIsNews`: on the owner's Remove). A rule that is there with no record
  * of who wrote it stays, and the owner is told. Never throws.
  */
-export function removeAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev?: HeadlessReview, ledger?: RuleLedger, unknownIsNews = true): HeadlessReview {
+export function removeAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev?: HeadlessReview, ledger?: RuleLedger, unknownIsNews = true, snapshot?: TextFile): HeadlessReview {
   const all = prev?.wrote ?? []
   const rule = BY_HAND[id].replace(/, or .*$/, '')
   let file = ''
@@ -424,9 +437,15 @@ export function removeAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev?: Head
   const { mine, rest } = split(all, file, io.stale)
   const elsewhere = rest.length && unknownIsNews ? `A rule Mentat wrote may remain in ${rest.map((entry) => entry.file).join(', ')}: Mentat changes only the settings file ${LABEL[id]} uses now. If ${rule} is still there, take it out by hand.` : ''
   const answer = (wrote: readonly OwnedRule[], detail = ''): HeadlessReview => ({ allowed: false, detail: [detail, elsewhere].filter(Boolean).join(' '), ...withWrote(wrote) })
-  const left = (why: string): HeadlessReview => answer(all, `Mentat could not look for its allow rule for headless ${LABEL[id]} reviews: ${why}. If ${rule} is still there, take it out by hand.`)
+  // Set once the rule Mentat wrote was seen in the file: what fails after that leaves a rule that is known to be in force.
+  let activeIn = ''
+  const left = (why: string): HeadlessReview =>
+    activeIn
+      ? { ...answer(all, `The allow rule Mentat wrote for headless ${LABEL[id]} reviews is still active in ${activeIn}: ${why}. Remove this line by hand: ${rule}.`), active: activeIn }
+      : answer(all, `Mentat could not look for its allow rule for headless ${LABEL[id]} reviews: ${why}. If ${rule} is still there, take it out by hand.`)
   try {
-    const opened = open(id, io)
+    // `snapshot`: the settings as the caller read them and decided on; they are not read again.
+    const opened = snapshot ?? open(id, io)
     if ('problem' in opened) return mine ? left(opened.problem) : answer(all)
     // A file that is not there now says nothing of the rule.
     if ('missing' in opened) return answer(all)
@@ -441,7 +460,8 @@ export function removeAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev?: Head
       return answer(rest, unknown ? `The allow rule for headless ${LABEL[id]} reviews is still in ${opened.file}: Mentat has no record that it wrote it, so it left it. Take it out by hand if you do not want it.` : '')
     }
     if (mine.unsure) return answer([...rest, mine], `The allow rule for headless ${LABEL[id]} reviews is still in ${opened.file}: a write of Mentat's failed there and Mentat cannot tell whether it wrote this rule, so it may be yours and Mentat left it. Take it out by hand if you do not want it.`)
-    const next = id === 'codex' ? dropCodexRule(opened.text) : dropAntigravityRule(opened.text, mine.made ?? [])
+    activeIn = opened.file
+    const next = id === 'codex' ? dropCodexRule(opened.text) : dropJsonRule(opened.text, JSON_RULES[id].rule, mine.made ?? [])
     const unsafe = editProblem(id, opened, next, 'absent')
     if (unsafe) return left(unsafe)
     let keptFile = ''
@@ -514,9 +534,16 @@ function pluginOf(io: AllowRuleHost, id: AllowRuleAgent): ToolRecord {
  * `scrub` is the installer's `scrubDetail`, `prev` what its record holds, `ledger` where it stores
  * what Mentat is about to write.
  */
-export function headlessAfterInstall(io: AllowRuleHost, id: string, scrub: Scrub, prev?: HeadlessReview, ledger?: RuleLedger): { headless?: HeadlessReview } {
+export function headlessAfterInstall(io: AllowRuleHost, id: string, scrub: Scrub, prev?: HeadlessReview, ledger?: RuleLedger, lastLook?: () => string): { headless?: HeadlessReview } {
   if (!io.allowRule || !isAllowRuleAgent(id)) return {}
-  return recorded(io, ensureAllowRule(id, io.allowRule, pluginOf(io, id), prev, ledger), scrub)
+  return recorded(io, ensureAllowRule(id, io.allowRule, pluginOf(io, id), prev, ledger, lastLook), scrub)
+}
+
+/** For a tool whose rule is otherwise left as it is: what `removeIfForbidden` took out and says, or null when the settings forbid nothing. */
+export function headlessIfForbidden(io: AllowRuleHost, id: string, scrub: Scrub, prev?: HeadlessReview, ledger?: RuleLedger): { headless: HeadlessReview } | null {
+  if (!io.allowRule || !isAllowRuleAgent(id)) return null
+  const out = removeIfForbidden(id, io.allowRule, prev, ledger)
+  return out ? recorded(io, out, scrub) : null
 }
 
 /** After the owner's Remove, and when the plugin was found removed in the tool itself. */
@@ -556,11 +583,29 @@ export function headlessFrom(raw: unknown): { headless?: HeadlessReview } {
  * failed install, a tool gone from PATH, a Remove wish) must not forget it, or the owner's Remove
  * would leave the rule behind. Only that is carried; whether a review may start is not.
  */
+/**
+ * A result of the allow-rule code, marked as such (`told`): only its list of what Mentat wrote,
+ * an empty or missing one included, changes what `keepHeadless` stores. A record of headless
+ * reviews built anywhere else, or carried along from an older record, cannot drop or bring back
+ * what is stored.
+ */
+export function toldWrote(out: { headless?: HeadlessReview }): { headless?: HeadlessReview } {
+  return out.headless ? { headless: { ...out.headless, told: true } } : {}
+}
+
+/** What a record says of headless reviews when it has only the list of what Mentat wrote, and no look at the rule. */
+export const NOT_ASSESSED: HeadlessReview = { allowed: 'unknown', detail: 'Mentat wrote an allow rule for headless reviews in this tool and did not look at it this time.' }
+
 export function keepHeadless<R extends { headless?: HeadlessReview }, S extends Partial<Record<string, R>>>(before: S, next: S): S {
   const kept: Partial<Record<string, R>> = { ...next }
   for (const [id, record] of Object.entries(next)) {
-    const wrote = before[id]?.headless?.wrote
-    if (record && !record.headless && wrote?.length) kept[id] = { ...record, headless: { allowed: false, detail: '', wrote } }
+    if (!record) continue
+    const { told, active: _active, refused: _refused, wrote: said, ...rest } = record.headless ?? ({} as Partial<HeadlessReview>)
+    // The allow-rule code's word (`toldWrote`) is what Mentat has written now. Anything else, a list that came along with an older record included, says nothing: what is stored stands.
+    const wrote = told ? said : before[id]?.headless?.wrote
+    // Rebuilt only to carry the list: the rule was not looked at for this record, so nothing is said of what it allows.
+    if (wrote?.length) kept[id] = { ...record, headless: { ...(record.headless ? { allowed: false, detail: '', ...rest } : NOT_ASSESSED), wrote } }
+    else if (record.headless) kept[id] = { ...record, headless: rest as HeadlessReview }
   }
   return kept as S
 }
@@ -569,10 +614,8 @@ export function keepHeadless<R extends { headless?: HeadlessReview }, S extends 
 // The real files
 // ---------------------------------------------------------------------------
 
-const NO_FOLLOW = fs.constants.O_NOFOLLOW ?? 0
-
 /** The file calls the real view makes; a test hands in ones that fail. */
-export type SettingsFsApi = Pick<typeof fs, 'lstatSync' | 'openSync' | 'readFileSync' | 'closeSync' | 'writeSync' | 'fchmodSync' | 'fstatSync' | 'rmSync' | 'linkSync'>
+export type SettingsFsApi = Pick<typeof fs, 'lstatSync' | 'openSync' | 'readSync' | 'closeSync' | 'writeSync' | 'fchmodSync' | 'fstatSync' | 'rmSync' | 'linkSync'>
 
 const ignoring = (cleanup: () => void): void => {
   try {
@@ -592,14 +635,8 @@ export function makeSettingsFiles(api: SettingsFsApi = fs): SettingsFiles {
       if (!stat.isFile() || (uid !== undefined && stat.uid !== uid)) return { kind: 'other' }
       return { kind: 'file', mode: stat.mode & 0o777, size: stat.size }
     },
-    read: (file) => {
-      const fd = api.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW)
-      try {
-        return api.readFileSync(fd)
-      } finally {
-        api.closeSync(fd)
-      }
-    },
+    // One open that does not wait and follows no link; what was opened is judged and read through its descriptor, whatever the look by name said.
+    read: (file) => readRegularFile(file, MAX_RECORD_BYTES, { follow: false }, api),
     /**
      * No rename can be made to depend on what it replaces, and the other program takes no lock of
      * Mentat's. So the file is compared, looked at once more in the last moment, replaced, and what
