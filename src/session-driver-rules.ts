@@ -269,6 +269,12 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   const carrier = carriedBy(ctx.input)
   const { doubleHeld }: SessionFact & SiblingListing = ctx.input.facts.session
   if (carrier !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${quoteName(carrier, 80)}.`)
+  if (ctx.input.facts.retirementProblem) {
+    return pausedRule(ctx) ?? {
+      state: 'blocked', rule: 'exit-routine', reason: ctx.input.facts.retirementProblem, next: 'verify cleanup in Orca',
+      escalate: true, newsKey: newsAbout('retirement', ctx.work, git)
+    }
+  }
   const moved = worktreeMoved(ctx)
   if (moved) return moved
   // A pause is known whatever git says: what cannot be read is no news while the owner wants nothing done.
@@ -285,7 +291,15 @@ function finishedRules(ctx: WorkContext): Verdict | null {
   if (present && ctx.mergesInWorktree.length > 0) {
     return unacknowledgedMerge(ctx)
   }
-  if (present && MERGE_KINDS.some((kind) => wants(ctx, kind))) {
+  const merged = MERGE_KINDS.some((kind) => wants(ctx, kind))
+  if (merged && ctx.input.settings.verifyRetirement) {
+    const gone = goneText(ctx.input.facts.session)
+    if (gone) return {
+      state: 'blocked', rule: 'exit-routine', reason: `${gone} and the merged worktree remains.`,
+      next: 'verify the worktree and finish cleanup', escalate: true, newsKey: newsAbout('cleanup', ctx.work, ctx.git)
+    }
+  }
+  if (present && merged) {
     // The exit routine may remove the worktree.
     if (ctx.git.treeUnknown !== undefined) return treeUnknown(ctx.git.treeUnknown)
     return nudge('merged', 'exit-routine', `The work is merged${ctx.unverified.length > 0 ? ` without ${ctx.unverified.join(', ')}` : ''} and its session is still open.`, exitRoutineStep(ctx.git.tip))

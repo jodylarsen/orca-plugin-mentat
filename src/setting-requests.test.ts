@@ -123,7 +123,7 @@ describe('mentat.getSettings', () => {
     const res = await fromCli('mentat.getSettings')
     assert.equal(res.ok, true)
     assert.deepEqual(res.settings.map((s: any) => s.key), manifest.contributes.settings.map((s: any) => s.key))
-    assert.equal(res.settings.length, 52)
+    assert.equal(res.settings.length, 53)
     const bad = res.settings.filter((s: any) => !s.valid).map((s: any) => s.key)
     assert.deepEqual(bad.sort(), ['driverMode', 'prReviewForgeApiUrl'])
     assert.equal(res.problems.length, 2)

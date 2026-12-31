@@ -26,6 +26,7 @@ export const DRIVER_SETTING_DEFAULTS: Readonly<Pick<PluginSettings, DriverSettin
   driverAnswerNextStep: true,
   driverDriveChats: false,
   driverPairedHosts: false,
+  driverVerifyRetirement: false,
   driverDisabledRules: '',
   driverNudgeMerge: false
 }
@@ -86,7 +87,7 @@ function readNumber(settings: PluginSettings, key: keyof typeof DRIVER_SETTING_R
 }
 
 type TextKey = 'driverActProjects' | 'driverDefaultCriteria' | 'driverPolicyFile' | 'driverDisabledRules'
-type FlagKey = 'driverRunGates' | 'driverAnswerNextStep' | 'driverDriveChats' | 'driverPairedHosts' | 'driverNudgeMerge'
+type FlagKey = 'driverRunGates' | 'driverAnswerNextStep' | 'driverDriveChats' | 'driverPairedHosts' | 'driverVerifyRetirement' | 'driverNudgeMerge'
 
 /** The text of a setting, read further by `read`; another type is the default and a problem. */
 function readText<T>(settings: PluginSettings, key: TextKey, read: (text: string) => Read<T>): Read<T> {
@@ -190,6 +191,7 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
   const runGates = readFlag(settings, 'driverRunGates')
   const answerNextStep = readFlag(settings, 'driverAnswerNextStep')
   const driveChats = readFlag(settings, 'driverDriveChats')
+  const retirement = readFlag(settings, 'driverVerifyRetirement')
   const paired = readFlag(settings, 'driverPairedHosts')
   const disabled = readText(settings, 'driverDisabledRules', readDisabledRules)
   const nudgeMerge = readFlag(settings, 'driverNudgeMerge')
@@ -203,11 +205,12 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
     runGates: runGates.value,
     answerNextStep: answerNextStep.value,
     driveChats: driveChats.value,
+    verifyRetirement: retirement.value,
     pairedHosts: settings.includePairedHosts === true && paired.value,
     disabledRules: switchedOffRules(disabled.value, nudgeMerge.value),
     intervalSeconds: interval.value,
     policyFile: policy.value,
     excludedProjects: settings.excludedProjects,
-    problems: [mode, interval, projects, criteria, idle, perDay, policy, runGates, answerNextStep, driveChats, paired, disabled, nudgeMerge].flatMap((r) => r.problems)
+    problems: [mode, interval, projects, criteria, idle, perDay, policy, runGates, answerNextStep, driveChats, paired, retirement, disabled, nudgeMerge].flatMap((r) => r.problems)
   }
 }

@@ -468,6 +468,13 @@
         "maxLength": 300
       },
       {
+        "key": "driverVerifyRetirement",
+        "title": "Session driver: verify merged worktree cleanup",
+        "description": "Keep merged work pending until the session and worktree are gone. After a confirmed cleanup request, allow one guarded retry after an hour. Flag worktrees left behind for follow-up.",
+        "type": "boolean",
+        "default": false
+      },
+      {
         "key": "driverPairedHosts",
         "title": "Session driver: check paired worktrees",
         "description": "With paired hosts included, show idle worktrees on the Driver tab. In act mode, include those of enabled projects in supervisor checks for verification on their own host.",

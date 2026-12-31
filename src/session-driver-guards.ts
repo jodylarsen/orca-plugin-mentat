@@ -15,8 +15,6 @@ import { MERGE_WAIT_LONG_MINUTES } from './work-states'
 
 const MINUTE_MS = 60_000
 const DAY_MS = 24 * 60 * MINUTE_MS
-/** The exit routine is asked for once: finished work is not chased. */
-const MAX_EXIT_NUDGES = 1
 /** After this many refused messages in a row the work is escalated and one attempt a day is made. */
 const MAX_REFUSED_IN_ROW = 3
 
@@ -226,16 +224,22 @@ export function nudgeBudget({ settings, now, record }: GuardInput, step: BudgetS
   const isSame = (n: NudgeRecord): boolean => (n.progressKey !== undefined ? n.progressKey === step.progressKey : n.factsKey === step.factsKey)
   const same = live.filter((n) => n.result !== 'failed' && isSame(n))
   const sent = same.length
-  const max = step.rule === 'exit-routine' ? MAX_EXIT_NUDGES : settings.maxNudgesPerFacts
+  const exit = step.rule === 'exit-routine'
+  const verify = exit && settings.verifyRetirement
+  const max = exit && !verify ? 1 : settings.maxNudgesPerFacts
   const refused = refusedInRow(live, isSame)
   if (refused.count >= MAX_REFUSED_IN_ROW && now - refused.lastAt < DAY_MS) {
     return { sent, max, capped: { rule: 'send-refused', reason: `Orca refused ${refused.count} messages about this step in a row` } }
   }
-  if (step.exitAsked) return { sent, max, held: { guard: 'exit-asked', reason: 'the exit routine was already asked for' } }
+  // An inherited marker, a cleared receipt or lost history never grants another cleanup request.
+  if (step.exitAsked && verify && !same.some((n) => n.rule === step.rule && n.progressKey === step.progressKey && n.result === 'sent')) {
+    return { sent, max, uncertain: true, held: { guard: 'uncertain', reason: 'cleanup was requested but delivery is unconfirmed for this work and tip' } }
+  }
+  if (step.exitAsked && !verify) return { sent, max, held: { guard: 'exit-asked', reason: 'the exit routine was already asked for' } }
   const today = countedNudges(record).filter((n) => now - n.at < DAY_MS).length
   const dayText = `${today} nudges went to this session in 24 hours (limit ${settings.maxNudgesPerDay})`
   const dayReached = today >= settings.maxNudgesPerDay
-  if (step.rule === 'exit-routine') return { sent, max, ...(dayReached ? { held: { guard: 'daily-limit' as const, reason: dayText } } : {}) }
+  if (exit && !verify) return { sent, max, ...(dayReached ? { held: { guard: 'daily-limit' as const, reason: dayText } } : {}) }
   // Whichever message it was: the owner is not told an hour later that the step brought no change.
   if (same.some((n) => n.result === 'unknown')) {
     return { sent, max, uncertain: true, held: { guard: 'uncertain', reason: 'it is not known whether the last message about this step arrived, so it is not sent again until the work moves' } }

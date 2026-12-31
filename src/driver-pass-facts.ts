@@ -389,6 +389,8 @@ export interface Target {
   noRepository?: true
   /** The session is gone and so is its worktree. */
   worktreeGone?: boolean
+  /** The folder is gone but Orca has not confirmed its removal. */
+  retirementProblem?: string
 }
 
 /** The facts that need git, the forge or the review tool; what the record decides is added by `completeFacts`. */
@@ -698,6 +700,7 @@ export function completeFacts(input: FactInput): SessionFacts & PinFact {
     review,
     reviewSource,
     gates: gatesFact(input),
+    ...(target.retirementProblem ? { retirementProblem: target.retirementProblem } : {}),
     ...(target.worktreeGone ? { worktreeGone: true } : {}),
     ...(remote.worktreeOn !== undefined ? { worktreeOn: remote.worktreeOn } : {}),
     ...(target.noRepository ? { noRepository: true } : {}),

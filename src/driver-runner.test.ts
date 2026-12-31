@@ -65,6 +65,74 @@ describe('what a pass sends', () => {
     assert.equal(recordOf(dir, 's1').work?.exitAskedTip, TIP)
   })
 
+  it('verifies cleanup, checks retirement again on one retry and escalates an unchanged worktree', async () => {
+    const { world, pass, dir } = setup([session('s1'), tree()])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    const settings = actSettings({ driverVerifyRetirement: true })
+    await pass({ settings })
+    world.now += HOUR
+    await pass({ settings })
+    assert.equal(world.sent.length, 1)
+    world.now += MINUTE
+    await pass({ settings, retirementProblem: async () => 'ignored files' })
+    assert.equal(world.sent.length, 1)
+    await pass({ settings })
+    assert.equal(world.sent.length, 2)
+    world.now += HOUR + MINUTE
+    const stalled = await pass({ settings })
+    assert.equal(world.sent.length, 2)
+    assert.match(stalled.view.escalations[0]?.reason ?? '', /cleanup/i)
+    world.sessions = []
+    world.now += 10 * 24 * HOUR
+    const lost = await pass({ settings })
+    assert.match(lost.view.escalations[0]?.reason ?? '', /worktree/i)
+    assert.equal(recordOf(dir, 's1').state, 'blocked')
+    world.trees.clear()
+    assert.equal((await pass({ settings })).view.escalations.length, 0)
+    assert.equal(world.sent.length, 2)
+  })
+
+  it('does not call a remaining worktree done when the merged session disappears before cleanup', async () => {
+    const { world, pass } = setup([session('s1'), tree()])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    const settings = actSettings({ driverVerifyRetirement: true })
+    await pass({ settings, retirementProblem: async () => 'held' })
+    world.sessions = []
+    const lost = await pass({ settings })
+    assert.match(lost.view.escalations[0]?.reason ?? '', /worktree/i)
+    assert.equal(world.sent.length, 0)
+  })
+
+  it('requires both an absent folder and a complete Orca list before retiring a merged worktree', async () => {
+    const { world, pass, dir, deps } = setup([session('s1'), tree()])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    const settings = actSettings({ driverVerifyRetirement: true })
+    await pass({ settings })
+    world.sessions = []
+    world.trees.clear()
+    world.worktrees = [{ hostId: 'local', path: '/work/s1' }]
+    world.now += 10 * 24 * HOUR
+    assert.match((await pass({ settings })).view.escalations[0]?.reason ?? '', /still lists/)
+    world.worktrees = []
+    const short = await pass({ settings, cli: async (args, opts) =>
+      args.slice(0, 2).join(' ') === 'worktree list' ? { worktrees: [], truncated: true } : deps.cli(args, opts) })
+    assert.match(short.view.escalations[0]?.reason ?? '', /could not verify/i)
+    await pass({ settings })
+    assert.throws(() => recordOf(dir, 's1'), /no record/)
+  })
+
+  it('keeps uncertain cleanup delivery on hold even when verification is enabled', async () => {
+    const { world, pass } = setup([session('s1'), tree()])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    const settings = actSettings({ driverVerifyRetirement: true })
+    world.sendResult = new Error('lost the reply')
+    await pass({ settings })
+    world.now += 2 * HOUR
+    const second = await pass({ settings })
+    assert.equal(world.sent.length, 1)
+    assert.ok(second.view.escalations[0]?.holds?.includes('uncertain'))
+  })
+
   it('checks driver holds again after the slow retirement read', async () => {
     const { world, pass } = setup([session('s1'), tree()])
     world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
