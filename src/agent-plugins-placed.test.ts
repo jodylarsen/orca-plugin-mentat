@@ -368,6 +368,37 @@ describe('agent plugins: Cursor', () => {
     assert.equal(fs.existsSync(path.join(w.cursorDir, 'more.md')), true)
   })
 
+  it('leaves no mark of an unfinished run on the record of a run that did nothing', async () => {
+    const corrupt = (w: World): void => fs.writeFileSync(path.join(w.stateDir, 'agent-plugin-cursor-staging.json'), '{ "schema": 1, "entries": "none" }')
+    // After a Remove: the record has the fingerprint `none`, and the run's intent adds its mark to it.
+    const w = world({ found: ['cursor-agent'] })
+    await start(w)
+    await removeAgentPlugin(w.setup, 'cursor')
+    assert.deepEqual([stored(w).cursor!.fingerprint, stored(w).cursor!.inFlight], [NO_FINGERPRINT, undefined])
+    corrupt(w)
+    const out = await installAgentPlugin(w.setup, 'cursor')
+    const record = stored(w).cursor!
+    // The step refused before it made or moved anything: the run is settled, and nothing is in flight.
+    assert.deepEqual([out.ran, record.status, fs.existsSync(w.cursorDir)], [[], 'failed', false])
+    assert.match(record.detail, /cannot be used/)
+    assert.deepEqual([record.inFlight, record.fingerprint], [undefined, NO_FINGERPRINT])
+    // So a folder another puts there afterwards is not taken for the one of an unfinished run of Mentat's.
+    fs.cpSync(path.join(stableCopyDir(w.stateDir), 'mentat'), w.cursorDir, { recursive: true })
+    fs.rmSync(path.join(w.stateDir, 'agent-plugin-cursor-staging.json'))
+    await installAgentPlugin(w.setup, 'cursor')
+    assert.equal(stored(w).cursor!.status, 'failed')
+    assert.match(stored(w).cursor!.detail, /no verified install of its own on record/)
+    assert.doesNotMatch(stored(w).cursor!.detail, /not finished/)
+    // The same for a first install at a start, and at a start after it.
+    const first = world({ found: ['cursor-agent'] })
+    fs.mkdirSync(first.stateDir, { recursive: true })
+    corrupt(first)
+    for (const _pass of [1, 2]) {
+      await start(first)
+      assert.deepEqual([stored(first).cursor!.status, stored(first).cursor!.inFlight, fs.existsSync(first.cursorDir)], ['failed', undefined, false])
+    }
+  })
+
   it('puts the intent on record before it touches the folder, and nothing in place once Mentat is stopping', async () => {
     const w = world({ found: ['cursor-agent'] })
     w.stop.now = true
