@@ -38,6 +38,17 @@ const LEFT_OUT = 'hooks'
 const FILE_MODE = 0o600
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+/**
+ * An error in a word where it has one: its code (`EPERM`), else its text. The text of a failed
+ * move names both paths in full, and the row's line is cut at a length: what the owner must read
+ * there is where a folder is, not the error's wording.
+ */
+function shortError(err: unknown): string {
+  const code = err !== null && typeof err === 'object' ? (err as { code?: unknown }).code : undefined
+  return typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,31}$/.test(code) ? code : errorText(err)
+}
+/** Where the folder is that was in the plugin's place and could not go back. It begins the problem, so that no cut of the row's line takes it. */
+const stranded = (at: string): string => `what was in the plugin's place is now ${at}, where Mentat leaves it`
 
 /** Where Mentat places the plugin for Cursor; '' when the home folder is no absolute path. */
 export function cursorPluginDir(place: ToolRecordPlace): string {
@@ -209,7 +220,7 @@ function discard(local: Local, entry: Omit<StagedFolder, 'dir'>, wanted: Readonl
       kept = local.tfs.kind(at) === 'missing' ? '' : 'it could not be deleted'
     }
   } catch (err: unknown) {
-    kept = errorText(err)
+    kept = shortError(err)
   }
   const left = forget(local, entry.name)
   return kept ? `${kept}${left}` : ''
@@ -240,7 +251,7 @@ function alsoSaying(result: PlaceResult, text: string): PlaceResult {
 /** What a put says when it left folders of earlier runs. */
 function withLeft(result: PlaceResult, left: readonly string[]): PlaceResult {
   if (!left.length) return result
-  return alsoSaying(result, `An earlier run of Mentat's left ${left.join(' and ')} in Cursor's local plugins, and Mentat cannot tell that nothing but its own is in there, so it did not delete it: look into it and delete it yourself.`)
+  return alsoSaying(result, `${left.join(' and ')} in Cursor's local plugins is left from an earlier run of Mentat's, and Mentat cannot tell that nothing but its own is in there, so it did not delete it: look into it and delete it yourself.`)
 }
 
 const ask = (how: CursorHow, at: string): Owned => {
@@ -281,7 +292,7 @@ function setAside(local: Local, dir: string, name: string, how: CursorHow): Asid
     local.tfs.rename(dir, at)
   } catch (err: unknown) {
     forget(local, name)
-    return { problem: `the plugin folder ${dir} could not be moved out of its place (${errorText(err)})`, acted: true }
+    return { problem: `the plugin folder ${dir} could not be moved out of its place (${shortError(err)})`, acted: true }
   }
   const moved = ask(how, at)
   const why = moved.problem || (moved.fingerprint ? '' : CURSOR_WORDS.cannotTell(`nothing is at ${at}, where Mentat moved it`))
@@ -300,7 +311,7 @@ function setAside(local: Local, dir: string, name: string, how: CursorHow): Asid
     local.tfs.rename(at, dir)
   } catch (err: unknown) {
     const left = forget(local, name)
-    return { problem: `${why}; it could not be put back at ${dir} (${errorText(err)}) and is now ${at}, where Mentat leaves it${left}`, acted: true, removed: true }
+    return { problem: `${stranded(at)}${left}: ${why}; it could not be put back at ${dir} (${shortError(err)})`, acted: true, removed: true }
   }
   forget(local, name)
   return { problem: why, acted: false }
@@ -320,7 +331,7 @@ function swapIn(local: Local, dir: string, staging: string, how: CursorHow): Pla
   try {
     local.tfs.rename(path.join(local.dir, staging), dir)
   } catch (err: unknown) {
-    const why = `the new plugin folder could not be moved to ${dir} (${errorText(err)})`
+    const why = `the new plugin folder could not be moved to ${dir} (${shortError(err)})`
     return aside ? putBack(local, dir, aside, why) : { problem: why, acted: true }
   }
   if (!aside) return { problem: '', acted: true }
@@ -333,7 +344,7 @@ function putBack(local: Local, dir: string, aside: Aside, why: string): PlaceRes
     local.tfs.rename(aside.at, dir)
   } catch (back: unknown) {
     const left = forget(local, aside.name)
-    return { problem: `${why}, and the folder that was there could not be put back (${errorText(back)}): it is ${aside.at}, where Mentat leaves it${left}`, acted: true, removed: true }
+    return { problem: `${stranded(aside.at)}${left}: ${why}, and the folder that was there could not be put back (${shortError(back)})`, acted: true, removed: true }
   }
   forget(local, aside.name)
   return { problem: `${why}; the folder that was there is back`, acted: true }
@@ -421,7 +432,7 @@ export function cursorRemove(dir: string, tfs: TreeFs, how: CursorHow): PlaceRes
     const aside = setAside(local, dir, asideNameOf(newStagingName()), how)
     if ('problem' in aside) return aside
     const kept = discard(local, { name: aside.name, kind: 'aside', fingerprint: aside.fingerprint }, null)
-    if (kept) return { problem: `the plugin folder was moved out of Cursor's local plugins and not deleted (${kept}): it is ${aside.at}, delete it yourself`, acted: true, removed: true }
+    if (kept) return { problem: `the plugin folder is now ${aside.at}: it was moved out of Cursor's local plugins and not deleted (${kept}), delete it yourself`, acted: true, removed: true }
     return { problem: '', acted: true, removed: true }
   } catch (err: unknown) {
     return { problem: `the plugin folder ${dir} could not be removed (${errorText(err)})`, acted: true }

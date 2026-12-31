@@ -228,6 +228,48 @@ describe('agent plugins: Cursor', () => {
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(w.stateDir, 'agent-plugin-cursor-staging.json'), 'utf8')), { schema: 1, entries: [] })
   })
 
+  it('names the folder that holds what was in the plugin\'s place at the front of the row\'s line, whatever the errors say', async () => {
+    const local = (w: World): string => path.dirname(w.cursorDir)
+    const kept = (w: World): string[] => fs.readdirSync(local(w)).filter((name) => name.endsWith('.old'))
+    /** The folder is named with its whole path, home as `~`, before the line is a third through: the cut at 400 characters cannot take it. */
+    const namedFirst = (w: World, what: string): void => {
+      assert.equal(kept(w).length, 1, what)
+      const detail = stored(w).cursor!.detail
+      const at = detail.indexOf(['~', '.cursor', 'plugins', 'local', kept(w)[0]].join(path.sep))
+      assert.ok(at >= 0 && at < 130, `${what}: ${detail}`)
+    }
+    const withFs = (w: World, over: Partial<typeof nodeTreeFs>): World => ({ ...w, setup: { ...w.setup, io: { ...w.setup.io, fs: { ...nodeTreeFs, ...over } } } })
+    /** A file is saved into the folder right before it is moved out, and its place is taken right after: it is not Mentat's any more, and cannot go back. */
+    const racing: Partial<typeof nodeTreeFs> = {
+      rename: (from, to) => {
+        const out = path.basename(from) === 'mentat' && path.basename(to).endsWith('.old')
+        if (out) fs.writeFileSync(path.join(from, 'saved-meanwhile.md'), 'the owner\'s')
+        nodeTreeFs.rename(from, to)
+        if (out) fs.mkdirSync(path.join(from, 'another'), { recursive: true })
+      }
+    }
+    // Remove, with the long line about a folder that was changed, and Node's own error for a place that is taken.
+    const removing = world({ found: ['cursor-agent'] })
+    await start(removing)
+    await removeAgentPlugin(withFs(removing, racing).setup, 'cursor')
+    namedFirst(removing, 'Remove')
+    assert.equal(fs.existsSync(path.join(local(removing), kept(removing)[0], 'saved-meanwhile.md')), true)
+    // Install over the folder of a run that was not finished: the longest line there is.
+    const unfinished = world({ found: ['cursor-agent'] })
+    await start(unfinished)
+    writeAgentPluginState(unfinished.stateDir, { ...stored(unfinished), cursor: { ...stored(unfinished).cursor!, status: 'failed', treeHash: '', fingerprint: NO_FINGERPRINT, inFlight: true, toolRecord: undefined } }, nodeTreeFs)
+    await installAgentPlugin(withFs(unfinished, racing).setup, 'cursor')
+    namedFirst(unfinished, 'Install over an unfinished run')
+    // Install: the new folder cannot take the place and the old one cannot go back, each with an error that carries both paths.
+    const blocked = world({ found: ['cursor-agent'] })
+    await start(blocked)
+    newTree(blocked)
+    await installAgentPlugin(withFs(blocked, { rename: (from, to) => (to === blocked.cursorDir ? (() => { throw renameError('EPERM', 'operation not permitted', from, to) })() : nodeTreeFs.rename(from, to)) }).setup, 'cursor')
+    namedFirst(blocked, 'Install that could not put the old folder back')
+    assert.match(stored(blocked).cursor!.detail, /EPERM/)
+    assert.doesNotMatch(stored(blocked).cursor!.detail, /operation not permitted/)
+  })
+
   it('leaves a folder the owner changed, at a refresh, at Reinstall and at Remove', async () => {
     const w = world({ found: ['cursor-agent'] })
     await start(w)
