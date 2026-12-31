@@ -886,17 +886,113 @@ describe('delta review 2: what Mentat wrote is forgotten only by the code that t
     }
   })
 
-  it('Hermes: a failed record does not go on saying that headless sessions may start a review of a server that was replaced since', async () => {
+  it('Hermes: a copy that cannot be made does not go on saying that headless sessions may start a review of a replaced server', async () => {
+    for (const press of [false, true]) {
+      const w = world({ found: ['hermes'] })
+      await start(w)
+      assert.equal(headless(w, 'hermes')?.allowed, true)
+      fs.writeFileSync(w.hermesConfig, FOREIGN_SERVER)
+      noCopy(w)
+      w.calls.length = 0
+      await (press ? installAgentPlugin(w.setup, 'hermes') : start(w))
+      assert.deepEqual([w.calls, config(w), stored(w).hermes?.status, headless(w, 'hermes')?.allowed], [[], FOREIGN_SERVER, 'failed', false], String(press))
+      assert.match(headless(w, 'hermes').detail, /is not Mentat's/)
+    }
+  })
+
+  it('a plugin tree that cannot be read: the rule goes for a foreign extension and stays, on record, for Mentat\'s own', async () => {
+    const source = (w: World): string => path.dirname(path.dirname(path.dirname(path.dirname(w.skillFile))))
+    const foreign = await withRule()
+    foreignExtension(foreign)
+    fs.rmSync(source(foreign), { recursive: true })
+    const out = await start(foreign)
+    assert.equal(out.tree, null)
+    assert.deepEqual([foreign.calls, stored(foreign)['qwen-code']?.status, allowOf(foreign), headless(foreign)?.allowed, headless(foreign)?.wrote], [[], 'failed', undefined, false, undefined])
+    assert.match(headless(foreign).detail, /is not Mentat's/)
+    const own = await withRule()
+    fs.rmSync(source(own), { recursive: true })
+    await start(own)
+    assert.deepEqual([own.calls, stored(own)['qwen-code']?.status, allowOf(own), headless(own)?.wrote?.length], [[], 'failed', RULE, 1])
+  })
+})
+
+describe('delta review 3: the rule is there only while Mentat\'s own plugin is, with its review tools', () => {
+  const PLAIN = '{\n  "$version": 3\n}'
+  const settings = (w: World): string => path.join(path.dirname(path.dirname(path.dirname(w.qwenRecord))), 'settings.json')
+  const allowOf = (w: World): unknown => JSON.parse(fs.readFileSync(settings(w), 'utf8')).permissions?.allow
+  const RULE = ['mcp__mentat__review_work']
+  const withRule = async (): Promise<World> => {
+    const w = world({ found: ['qwen'] })
+    fs.writeFileSync(settings(w), PLAIN)
+    await start(w)
+    assert.deepEqual(allowOf(w), RULE)
+    w.calls.length = 0
+    return w
+  }
+  const headless = (w: World, id = 'qwen-code') => stored(w)[id]?.headless
+
+  it('Qwen Code: a refresh whose uninstall went well and whose install failed takes the rule out, and the next install writes it again', async () => {
+    const w = await withRule()
+    changeTree(w)
+    w.answer.fn = (_exe, args) => (args[1] === 'install' ? fail('boom') : undefined)
+    await start(w)
+    assert.deepEqual([stored(w)['qwen-code']?.status, fs.existsSync(w.qwenRecord), allowOf(w), headless(w)?.wrote], ['failed', false, undefined, undefined])
+    w.answer.fn = () => undefined
+    await start(w)
+    assert.deepEqual([stored(w)['qwen-code']?.status, allowOf(w), headless(w)?.wrote?.length], ['installed', RULE, 1])
+  })
+
+  it('Qwen Code: an install of a tree without the review tools takes the rule out', async () => {
+    const w = await withRule()
+    fs.rmSync(w.mcpCliPath)
+    changeTree(w)
+    await start(w)
+    assert.deepEqual([stored(w)['qwen-code']?.status, stored(w)['qwen-code']?.hasTools, allowOf(w), headless(w)?.wrote], ['installed', false, undefined, undefined])
+  })
+
+  it('Qwen Code off PATH: a foreign extension loses the rule at start and on Install, Mentat\'s own keeps it, and nothing is written', async () => {
+    for (const press of [false, true]) {
+      const w = await withRule()
+      w.setup.io.which = () => null
+      foreignExtension(w)
+      await (press ? installAgentPlugin(w.setup, 'qwen-code') : start(w))
+      assert.deepEqual([w.calls, stored(w)['qwen-code']?.found, allowOf(w), headless(w)?.allowed, headless(w)?.wrote], [[], false, undefined, false, undefined], String(press))
+      assert.match(headless(w).detail, /is not Mentat's/)
+      const own = await withRule()
+      own.setup.io.which = () => null
+      const before = fs.readFileSync(settings(own), 'utf8')
+      await (press ? installAgentPlugin(own.setup, 'qwen-code') : start(own))
+      assert.deepEqual([own.calls, fs.readFileSync(settings(own), 'utf8'), headless(own)?.wrote?.length], [[], before, 1], String(press))
+      // Off PATH and without the rule: none is written.
+      fs.writeFileSync(settings(own), PLAIN)
+      await start(own)
+      assert.equal(fs.readFileSync(settings(own), 'utf8'), PLAIN)
+    }
+  })
+
+  it('Qwen Code: what a held-back record says of headless reviews is not what an earlier record said', async () => {
+    const w = await withRule()
+    const good = fs.readFileSync(w.qwenRecord, 'utf8')
+    fs.writeFileSync(w.qwenRecord, 'not json')
+    await installAgentPlugin(w.setup, 'qwen-code')
+    assert.deepEqual([headless(w)?.allowed, headless(w)?.wrote?.length], ['unknown', 1])
+    fs.writeFileSync(w.qwenRecord, good)
+    fs.writeFileSync(path.join(path.dirname(path.dirname(w.qwenRecord)), 'extension-enablement.json'), '{"mentat":{"overrides":["!/home/u/*"]}}')
+    await start(w)
+    assert.deepEqual([w.calls, headless(w)?.allowed, headless(w)?.wrote?.length, allowOf(w)], [[], false, 1, RULE])
+    assert.doesNotMatch(headless(w).detail, /cannot be read|cannot tell/)
+  })
+
+  it('Hermes: nor is it after the configuration can be read again and has no server', async () => {
     const w = world({ found: ['hermes'] })
     await start(w)
-    changeTree(w)
-    w.answer.fn = () => fail('boom')
-    await start(w)
-    w.answer.fn = () => undefined
-    fs.writeFileSync(w.hermesConfig, FOREIGN_SERVER)
+    fs.writeFileSync(w.hermesConfig, 'mcp_servers: [a]\n')
+    await installAgentPlugin(w.setup, 'hermes')
+    assert.equal(headless(w, 'hermes')?.allowed, 'unknown')
+    fs.writeFileSync(w.hermesConfig, '_config_version: 52\n')
     w.calls.length = 0
     await start(w)
-    assert.deepEqual([w.calls, config(w)], [[], FOREIGN_SERVER])
-    assert.notEqual(headless(w, 'hermes')?.allowed, true)
+    assert.notEqual(headless(w, 'hermes')?.allowed, 'unknown')
+    assert.doesNotMatch(headless(w, 'hermes')?.detail ?? '', /cannot be read|cannot tell/)
   })
 })

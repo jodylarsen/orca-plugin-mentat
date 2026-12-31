@@ -359,8 +359,15 @@ function withHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record: A
   const seen = ownedRecord(setup, id)
   const foreign = foreignProblem(setup, id, seen, record.identity)
   if (foreign) return notOurs(setup, id, record, seen, foreign)
-  // Only an installed plugin with the tools gets the rule.
-  if (record.status !== 'installed' || !record.hasTools) return record
+  const withTools = record.status === 'installed' && record.hasTools
+  // What the record said before came along from an older one: it is said again below, or not at all.
+  const { headless: _earlier, ...bare } = record
+  // The rule is in the settings only while the tool's record shows Mentat's plugin there with its review tools: gone from the tool, or there without them, the rule goes.
+  const out = NAMED_MENTAT_ONLY.includes(id) && (seen.state === 'absent' || (record.status === 'installed' && !record.hasTools))
+  if (out && !(withTools && record.found)) return withoutHeadless(setup, id, bare)
+  if (!withTools) return bare
+  // A tool that is off PATH keeps what is known of it: nothing is written for it.
+  if (!record.found) return record
   if (HEADLESS_BY_DEFAULT.includes(id)) {
     // No rule to write: what the tool's own record says of the server is all there is to tell.
     const said = headlessWithoutRule(agentDef(id).label, seen)
@@ -452,6 +459,9 @@ function heldBack(setup: AgentPluginSetup, agent: AgentDef, prev: AgentPluginRec
 }
 
 
+/** A start with automatic installation on finds the tool gone from PATH with a plugin known in it: whose the thing there is, and the rule, are still looked at (`withHeadless` runs no tool). */
+const offPath = (record: AgentPluginRecord, autoInstall: boolean): boolean => autoInstall && !record.found && !record.removedByOwner && record.status !== 'not-found' && record.status !== 'off'
+
 /**
  * Start-up. With `autoInstall`, every agent tool found gets the plugin, or the changed tree, unless
  * its record says it has this tree already (then no command runs at all) or the owner removed it.
@@ -474,7 +484,8 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
       // Whose the thing in the tool is, and the rule Mentat wrote for it, need no tree (`withHeadless`).
       const records = AGENT_PLUGIN_AGENTS.map((agent): [AgentPluginAgentId, AgentPluginRecord] => {
         const decision = decideAtStart(before[agent.id], found.get(agent.id) ?? null, { treeHash: '', version: '', hasTools: false }, options.autoInstall, stableDir, at, agent.id)
-        return [agent.id, decision.steps ? withHeadless(setup, agent.id, failedWith(before[agent.id], { ...decision.record, detail: read.problem })) : decision.record]
+        if (!decision.steps) return [agent.id, offPath(decision.record, options.autoInstall) ? withHeadless(setup, agent.id, decision.record) : decision.record]
+        return [agent.id, withHeadless(setup, agent.id, failedWith(before[agent.id], { ...decision.record, detail: read.problem }))]
       })
       const stored = changeState(setup, (state) => {
         const next: AgentPluginState = { ...state }
@@ -497,7 +508,7 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
       if (!decision.steps || !decision.executable) {
         // No command is due. A tool that is kept current gets the rule back when it was deleted, as it gets the copy back.
         const kept = options.autoInstall && decision.record.found && decision.record.treeHash === tree.treeHash
-        results.set(agent.id, kept ? withHeadless(setup, agent.id, decision.record) : decision.record)
+        results.set(agent.id, kept || offPath(decision.record, options.autoInstall) ? withHeadless(setup, agent.id, decision.record) : decision.record)
         continue
       }
       if (halted(setup)) break
@@ -557,11 +568,11 @@ export async function installAgentPlugin(setup: AgentPluginSetup, id: AgentPlugi
     if (!executable) {
       // Nothing was done, so what is known of the plugin in this tool stays.
       const detail = `${agent.command} was not found on PATH`
-      const stored = changeState(setup, (state) => {
-        const prev = state[id]
-        const known = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
-        return { ...state, [id]: known ? { ...known, found: false, executable: '', detail, at } : { ...blank, found: false, executable: '', status: 'not-found', detail, at } }
-      }, id)
+      // Whose the thing in the tool is, and the rule Mentat wrote for it, are looked at all the same.
+      const prev = load(setup).state[id]
+      const known = prev && prev.status !== 'not-found' && prev.status !== 'off' ? prev : null
+      const record: AgentPluginRecord = known ? withHeadless(setup, id, { ...known, found: false, executable: '', detail, at }) : { ...blank, found: false, executable: '', status: 'not-found', detail, at }
+      const stored = changeState(setup, (state) => ({ ...state, [id]: record }), id)
       return { state: stored.state, tree: currentTree(setup).tree, problem: '', stateProblem: stored.problem, ran }
     }
     // Install takes back an earlier Remove now, before its commands: a Remove stored after this is one pressed while they ran, and wins.

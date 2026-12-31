@@ -28,6 +28,7 @@ import {
   headlessFrom,
   isAllowRuleAgent,
   keepHeadless,
+  toldWrote,
   makeSettingsFiles,
   nodeSettingsFiles,
   removeAllowRule,
@@ -843,9 +844,12 @@ describe('allow rule, review round 2: what Mentat wrote is bound to its file', (
     const before: Records = { codex: { status: 'installed', headless: MINE }, antigravity: { status: 'installed', headless: { allowed: true, detail: '' } } }
     const next: Records = { codex: { status: 'failed' }, antigravity: { status: 'failed' }, claude: { status: 'installed' } }
     assert.deepEqual(keepHeadless(before, next), { codex: { status: 'failed', headless: { allowed: false, detail: '', wrote: MINE.wrote } }, antigravity: { status: 'failed' }, claude: { status: 'installed' } })
-    // Only the allow-rule code's own word that nothing is written any more (an explicit empty list) forgets it; the list itself is not stored.
-    const set: Records = { codex: { status: 'removed', headless: { allowed: false, detail: '', wrote: [] } } }
+    // Only a result of the allow-rule code (`toldWrote`) changes what is on record; the mark itself is not stored.
+    const set: Records = { codex: { status: 'removed', ...toldWrote({ headless: { allowed: false, detail: '' } }) } }
     assert.deepEqual(keepHeadless(before, set), { codex: { status: 'removed', headless: { allowed: false, detail: '' } } })
+    // A list that only came along with an older record is not the allow-rule code's word: what is stored stands.
+    const stale: Records = { codex: { status: 'failed', headless: { allowed: false, detail: '', wrote: [] } }, antigravity: { status: 'failed', headless: { allowed: false, detail: '', wrote: MINE.wrote } } }
+    assert.deepEqual(keepHeadless(before, stale), { codex: { status: 'failed', headless: { allowed: false, detail: '', wrote: MINE.wrote } }, antigravity: { status: 'failed', headless: { allowed: false, detail: '' } } })
     const said: Records = { codex: { status: 'failed', headless: { allowed: 'unknown', detail: 'why' } } }
     assert.deepEqual(keepHeadless(before, said), { codex: { status: 'failed', headless: { allowed: 'unknown', detail: 'why', wrote: MINE.wrote } } })
   })

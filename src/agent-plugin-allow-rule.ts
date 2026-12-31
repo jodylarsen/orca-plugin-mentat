@@ -149,6 +149,8 @@ export interface HeadlessReview {
   allowed: boolean | 'unknown'
   detail: string
   wrote?: OwnedRule[]
+  /** In memory only, never stored: this is a result of the allow-rule code (`toldWrote`), so its `wrote` is what Mentat has written now. */
+  told?: true
 }
 
 /**
@@ -504,27 +506,24 @@ export function headlessFrom(raw: unknown): { headless?: HeadlessReview } {
  * would leave the rule behind. Only that is carried; whether a review may start is not.
  */
 /**
- * A result of the allow-rule code, made to say what Mentat wrote also when that is nothing: only
- * such a result makes `keepHeadless` forget a rule. A record of headless reviews built anywhere
- * else has no list, and cannot drop what is stored.
+ * A result of the allow-rule code, marked as such (`told`): only its list of what Mentat wrote,
+ * an empty or missing one included, changes what `keepHeadless` stores. A record of headless
+ * reviews built anywhere else, or carried along from an older record, cannot drop or bring back
+ * what is stored.
  */
 export function toldWrote(out: { headless?: HeadlessReview }): { headless?: HeadlessReview } {
-  return out.headless ? { headless: { ...out.headless, wrote: out.headless.wrote ?? [] } } : {}
+  return out.headless ? { headless: { ...out.headless, told: true } } : {}
 }
 
 export function keepHeadless<R extends { headless?: HeadlessReview }, S extends Partial<Record<string, R>>>(before: S, next: S): S {
   const kept: Partial<Record<string, R>> = { ...next }
   for (const [id, record] of Object.entries(next)) {
     if (!record) continue
-    const wrote = before[id]?.headless?.wrote
-    const told = record.headless?.wrote
-    // Not told what Mentat wrote: what is stored stands, whatever else the record says of headless reviews.
-    if (told === undefined && wrote?.length) kept[id] = { ...record, headless: { allowed: false, detail: '', ...record.headless, wrote } }
-    else if (told && !told.length) {
-      // Told that nothing is written any more (`toldWrote`): forgotten, and the empty list is not stored.
-      const { wrote: _none, ...rest } = record.headless!
-      kept[id] = { ...record, headless: rest }
-    }
+    const { told, wrote: said, ...rest } = record.headless ?? ({} as Partial<HeadlessReview>)
+    // The allow-rule code's word (`toldWrote`) is what Mentat has written now. Anything else, a list that came along with an older record included, says nothing: what is stored stands.
+    const wrote = told ? said : before[id]?.headless?.wrote
+    if (wrote?.length) kept[id] = { ...record, headless: { allowed: false, detail: '', ...rest, wrote } }
+    else if (record.headless) kept[id] = { ...record, headless: rest as HeadlessReview }
   }
   return kept as S
 }
