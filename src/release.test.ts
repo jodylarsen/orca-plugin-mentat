@@ -23,6 +23,8 @@ interface Sim {
   fail: { checks?: boolean; merge?: boolean; mergeLost?: boolean; mergeLostAndUnreadable?: boolean; mergeLostClosed?: boolean; badJson?: boolean; createFails?: boolean; nocheckyet?: number; onAsk?: () => void }
   lostMerge?: boolean
   git: string[][]
+  fetchUrls: string[]
+  pushUrls: string[]
   prs: { number: number; branch: string; state: string; merge?: string; fork?: boolean }[]
   io: ReleaseIo
 }
@@ -48,7 +50,7 @@ function sim(): Sim {
   sh(root, 'push', '-q', 'origin', 'refs/tags/v0.1.7')
 
   const prs: { number: number; branch: string; state: string; merge?: string; fork?: boolean }[] = []
-  const s: Sim = { dir, bare, root, said: [], asked: [], gh: [], answer: true, fail: {}, prs, git: [], io: null as unknown as ReleaseIo }
+  const s: Sim = { dir, bare, root, said: [], asked: [], gh: [], answer: true, fail: {}, prs, git: [], fetchUrls: ['https://github.com/owner/name.git'], pushUrls: ['https://github.com/owner/name.git'], io: null as unknown as ReleaseIo }
   const ok = (stdout = ''): RunResult => ({ code: 0, stdout, stderr: '' })
   const gh = (args: readonly string[]): RunResult => {
     s.gh.push([...args])
@@ -94,6 +96,8 @@ function sim(): Sim {
     run: (command, args, cwd) => {
       if (command === 'gh') return gh(args)
       s.git.push([...args])
+      // What git would print for the rewritten addresses: the fixture reaches its bare repository through insteadOf.
+      if (args[0] === 'remote' && args[1] === 'get-url') return ok((args.includes('--push') ? s.pushUrls : s.fetchUrls).join('\n'))
       try {
         return ok(raw(cwd, ...args))
       } catch (error) {
@@ -202,7 +206,7 @@ describe('make release (src/release.ts)', () => {
     } finally { done(s) }
     const t = sim()
     try {
-      sh(t.root, 'remote', 'set-url', 'origin', 'https://example.com/owner/name.git')
+      t.fetchUrls = ['https://example.com/owner/name.git']
       await assert.rejects(release(t.io, t.root), /not a github\.com address/)
       assert.equal(t.gh.length, 0)
     } finally { done(t) }
@@ -330,12 +334,13 @@ describe('make release (src/release.ts)', () => {
       assert.equal(sh(c.bare, 'tag', '-l', 'v0.2.*'), '')
     } finally { done(c) }
   })
-  it('refuses a push url of another repository, and never lets a pushurl send a tag elsewhere', async () => {
+  it('refuses a push address of another repository (a pushurl or a pushInsteadOf), before any push', async () => {
     const s = sim()
     try {
-      sh(s.root, 'config', 'remote.origin.pushurl', 'https://github.com/someone/else.git')
-      await assert.rejects(release(s.io, s.root), /pushurl names another repository/)
+      s.pushUrls = ['https://github.com/someone/else.git']
+      await assert.rejects(release(s.io, s.root), /pushes origin to another repository/)
       assert.equal(s.gh.length, 0)
+      assert.ok(!s.git.some((a) => a.includes('push')))
     } finally { done(s) }
   })
   it('hides an address that may carry a token', () => {
@@ -370,14 +375,13 @@ describe('make release (src/release.ts)', () => {
   it('refuses an origin with two addresses, and compares repository names without case', async () => {
     const s = sim()
     try {
-      sh(s.root, 'config', '--add', 'remote.origin.url', 'https://github.com/owner/other.git')
-      await assert.rejects(release(s.io, s.root), /has 2 values/)
+      s.fetchUrls = ['https://github.com/owner/name.git', 'https://github.com/owner/other.git']
+      await assert.rejects(release(s.io, s.root), /origin has 2 addresses/)
       assert.equal(s.gh.length, 0)
     } finally { done(s) }
     const t = sim()
     try {
-      sh(t.root, 'config', 'remote.origin.pushurl', 'git@github.com:Owner/NAME.git')
-      sh(t.root, 'config', '--add', `url.${t.bare}.insteadOf`, 'git@github.com:Owner/NAME.git')
+      t.pushUrls = ['git@github.com:Owner/NAME.git']
       assert.equal((await release(t.io, t.root)).tagged, true)
     } finally { done(t) }
   })

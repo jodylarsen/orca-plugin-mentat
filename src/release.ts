@@ -65,17 +65,16 @@ function parseJson(text: string, what: string): unknown {
 export async function release(io: ReleaseIo, root: string, part: BumpPart = BUMP_PART): Promise<ReleaseResult> {
   const git = (cwd: string, ...args: string[]) => io.run('git', args, cwd)
   // gh is told the repository that origin names, so that its own default can never point somewhere else.
-  const urls = need(git(root, 'config', '--get-all', 'remote.origin.url'), 'reading the address of origin').split('\n').filter(Boolean)
-  if (urls.length !== 1) throw new ReleaseError(`remote.origin.url has ${urls.length} values: make release needs exactly one, so that git and gh name one repository`)
-  const name = repositoryOf(urls[0])
+  // The addresses git really uses (url rewrites included): one to fetch from, and every one it pushes to, all the same repository.
+  const fetchUrls = need(git(root, 'remote', 'get-url', '--all', 'origin'), 'reading the address of origin').split('\n').filter(Boolean)
+  if (fetchUrls.length !== 1) throw new ReleaseError(`origin has ${fetchUrls.length} addresses: make release needs exactly one, so that git and gh name one repository`)
+  const name = repositoryOf(fetchUrls[0])
+  for (const pushUrl of need(git(root, 'remote', 'get-url', '--push', '--all', 'origin'), 'reading the push address of origin').split('\n').filter(Boolean)) {
+    if (repositoryOf(pushUrl).toLowerCase() !== name.toLowerCase()) throw new ReleaseError(`git pushes origin to another repository than ${name}: make release pushes and merges in one repository only`)
+  }
   // With the host, so that GH_HOST can never send gh to another server than git talks to.
   const repo = `github.com/${name}`
   const gh = (cwd: string, ...args: string[]) => io.run('gh', [...args, '--repo', repo], cwd)
-  // git pushes to remote.origin.pushurl when there is one: it must name the same repository, or a tag would go elsewhere.
-  const pushUrls = io.run('git', ['config', '--get-all', 'remote.origin.pushurl'], root)
-  for (const pushUrl of pushUrls.stdout.split('\n').filter(Boolean)) {
-    if (repositoryOf(pushUrl).toLowerCase() !== name.toLowerCase()) throw new ReleaseError(`remote.origin.pushurl names another repository than ${name}: make release pushes and merges in one repository only`)
-  }
 
   need(git(root, 'fetch', '--quiet', 'origin', BASE), `git fetch origin ${BASE}`)
   const base = need(git(root, 'rev-parse', `refs/remotes/origin/${BASE}^{commit}`), 'reading origin/main')
@@ -103,7 +102,7 @@ export async function release(io: ReleaseIo, root: string, part: BumpPart = BUMP
       // The commit stays on the detached head: no local branch is left behind for the next run to trip on.
       need(git(work, 'push', '--quiet', '--no-follow-tags', 'origin', `HEAD:refs/heads/${branch}`), `pushing ${branch}`)
       const created = gh(root, 'pr', 'create', '--base', BASE, '--head', branch, '--title', `chore: release ${tag}`, '--body', bodyOf(plan.from, plan.to))
-      if (created.code !== 0) throw new ReleaseError(`opening the pull request failed: ${(created.stderr || created.stdout).trim().slice(0, 500)}\nThe branch ${branch} is on origin now: run make release again to open the pull request for it, or remove it with git push origin --delete ${branch}.`)
+      if (created.code !== 0) throw new ReleaseError(`opening the pull request failed: ${(created.stderr || created.stdout).trim().slice(0, 500)}\nThe branch ${branch} is on origin now, and make release will not reuse it without a pull request: open the pull request for it by hand, or remove it with git push origin --delete ${branch} and run again.`)
       pr = findPr(gh(root, 'pr', 'list', '--head', branch, '--base', BASE, '--state', 'open', '--json', PR_FIELDS))
       if (!pr) throw new ReleaseError('the pull request was opened but could not be found again')
     }
@@ -199,6 +198,7 @@ async function tagThePreviousRelease(io: ReleaseIo, root: string, current: strin
 async function tagMerged(io: ReleaseIo, root: string, repo: string, number: number, branch: string, head: string, tag: string, version: string): Promise<ReleaseResult> {
   let merged = ''
   let wrongMerge = false
+  let verified = false
   try {
     merged = await mergeCommitOf(io, root, repo, number)
     need(io.run('git', ['fetch', '--quiet', 'origin', BASE], root), 'fetching the merged main')
@@ -208,6 +208,7 @@ async function tagMerged(io: ReleaseIo, root: string, repo: string, number: numb
       wrongMerge = true
       throw new ReleaseError(`#${number} is MERGED at ${merged}, but that is not the merge of the head shown on ${BASE} (it is not on origin/${BASE}, or its second parent is not ${head}). Do not tag it: look at ${merged} and the pull request.`)
     }
+    verified = true
     need(io.run('git', ['tag', '-a', tag, '-m', `Release ${tag}`, merged], root), `tagging ${tag}`)
     const pushed = io.run('git', ['push', '--quiet', '--no-follow-tags', 'origin', `refs/tags/${tag}`], root)
     if (pushed.code !== 0) {
@@ -218,6 +219,7 @@ async function tagMerged(io: ReleaseIo, root: string, repo: string, number: numb
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     if (wrongMerge) throw error
+    if (!verified) throw new ReleaseError(`#${number} is MERGED${merged ? ` at ${merged}` : ''}, but it could not be checked that this is the merge of the head shown on ${BASE}, so nothing was tagged: ${message}\nRun make release again (it offers to tag the version main carries) once git and the network work.`)
     throw new ReleaseError(`#${number} is MERGED${merged ? ` at ${merged}` : ''}, but the tag is not made: ${message}\nFinish by hand: git tag -a ${tag} -m "Release ${tag}" ${merged || '<the merge commit>'} && git push origin refs/tags/${tag} (running make release again offers to tag it).`)
   }
   const deleted = io.run('git', ['push', '--quiet', `--force-with-lease=refs/heads/${branch}:${head}`, 'origin', `:refs/heads/${branch}`], root)
