@@ -1605,6 +1605,12 @@ describe('the clean-up', () => {
 })
 
 describe('paired worktrees', () => {
+  it('keeps the paired supervisor note empty before the first pass', () => {
+    const s = setup({ driverMode: 'act', driverActProjects: 'example', includePairedHosts: true, driverPairedHosts: true })
+    assert.equal(s.service.view(), undefined)
+    assert.equal(s.service.note(), '')
+  })
+
   it('puts idle paired work in the next check without treating its path as local or sending an unverified nudge', async () => {
     const s = setup({ includePairedHosts: true, driverPairedHosts: true })
     const local = s.deps.facts.cli
