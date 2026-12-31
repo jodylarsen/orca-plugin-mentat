@@ -23,13 +23,15 @@ import { NAMED_MENTAT_ONLY, type AgentPluginAgentId, type McpArgs } from './agen
 import type { HermesEntry } from './agent-plugin-hermes-record'
 import type { ToolRecord } from './agent-plugin-records'
 
-/** What a thing named `mentat` is: Qwen Code `[kind, source]`, Hermes `[command, ...args]`. */
+/** What a thing named `mentat` is: Qwen Code `[kind, source, server]` (the extension's own MCP server `mentat`, '' when it has none; a record from before the server was kept has two parts), Hermes `[command, ...args]`. */
 export type Identity = readonly string[]
 
 export interface OwnershipFacts {
   stableDir: string
   /** The node arguments of this Mentat's MCP entry; null when it has no review tools. */
   mcp: McpArgs
+  /** The server entry this Mentat generates for an agent tool to copy (`canonicalJson` of `mcpFileEntry`); null without the review tools. */
+  server?: string | null
   /** `identity` of Mentat's stored record for the tool: what its last install that went well put there. */
   stored?: Identity
   pathApi?: Pick<typeof path, 'join' | 'resolve'>
@@ -40,15 +42,15 @@ const same = (a: Identity, b: Identity): boolean => a.length === b.length && a.e
 
 /** The identity of what the tool's record shows; null when it shows none Mentat can read. */
 export function identityThere(id: AgentPluginAgentId, seen: ToolRecord, pathApi: Pick<typeof path, 'resolve'> = path): Identity | null {
-  if (id === 'qwen-code') return seen.source && seen.kind ? [seen.kind, seen.kind === 'local' ? pathApi.resolve(seen.source) : seen.source] : null
+  if (id === 'qwen-code') return seen.source && seen.kind ? [seen.kind, seen.kind === 'local' ? pathApi.resolve(seen.source) : seen.source, seen.server ?? ''] : null
   const entry = seen.entry
   return id === 'hermes' && entry?.plain && entry.args ? [entry.command ?? '', ...entry.args] : null
 }
 
 /** The identity of what this Mentat installs; null for a tool it writes no such thing into (Hermes without the review tools). */
-export function identityWritten(id: AgentPluginAgentId, facts: Pick<OwnershipFacts, 'stableDir' | 'mcp' | 'pathApi'>): Identity | null {
+export function identityWritten(id: AgentPluginAgentId, facts: Pick<OwnershipFacts, 'stableDir' | 'mcp' | 'server' | 'pathApi'>): Identity | null {
   const p = facts.pathApi ?? path
-  if (id === 'qwen-code') return ['local', p.resolve(p.join(facts.stableDir, AGENT_PLUGIN_NAME))]
+  if (id === 'qwen-code') return ['local', p.resolve(p.join(facts.stableDir, AGENT_PLUGIN_NAME)), facts.server ?? '']
   return id === 'hermes' && facts.mcp ? ['node', ...facts.mcp.args] : null
 }
 
@@ -57,6 +59,23 @@ function isMine(id: AgentPluginAgentId, there: Identity, mine: Identity | null |
   if (!mine?.length) return false
   return same(there, mine) || (id === 'hermes' && there[0] === '' && same(there.slice(1), mine.slice(1)))
 }
+
+const ORIGIN_PARTS = 2
+/**
+ * Qwen Code's extension against what Mentat installed (`mine`: its stored identity and what it
+ * writes today). The origin (kind and source) must be one of Mentat's, or it is `foreign`. Then
+ * the server: none in the extension is nothing of the owner's to lose; one that is there must be
+ * one Mentat installed, or it is `changed`. A stored identity without a server (an older record)
+ * says nothing of the server, so that today's decides.
+ */
+function qwenVerdict(there: Identity, mine: ReadonlyArray<Identity | null | undefined>): 'own' | 'foreign' | 'changed' {
+  const known = mine.filter((one): one is Identity => Boolean(one?.length))
+  if (!known.some((one) => same(there.slice(0, ORIGIN_PARTS), one.slice(0, ORIGIN_PARTS)))) return 'foreign'
+  const server = there[ORIGIN_PARTS] ?? ''
+  return server === '' || known.some((one) => one[ORIGIN_PARTS] === server) ? 'own' : 'changed'
+}
+
+const QWEN_SERVER_CHANGED = "the extension's server was changed since Mentat installed it, so Mentat left it as it is; remove or reinstall it in Qwen Code yourself"
 
 /** The whole of a server entry as read, in one text: every key it has. Null for an entry with anything the reader does not decode, which is then nobody's that Mentat can tell. */
 export function entryText(entry: HermesEntry | undefined): string | null {
@@ -92,10 +111,21 @@ export function qwenServerProblem(seen: ToolRecord, generated: string | null): {
   return { why: `the MCP server mentat of the installed extension${where} is not the one Mentat installed`, unreadable: false }
 }
 
-/** What the record shows has an identity, and it is Mentat's. */
+/** What the record shows has an identity, and it is Mentat's: for Qwen Code the origin and the server, with a manifest that was read. */
 function isOwn(id: AgentPluginAgentId, seen: ToolRecord, facts: OwnershipFacts): boolean {
   const there = identityThere(id, seen, facts.pathApi)
-  return there !== null && (isMine(id, there, facts.stored) || isMine(id, there, identityWritten(id, facts)))
+  if (there === null) return false
+  if (id === 'qwen-code') return !seen.serverProblem && qwenVerdict(there, [facts.stored, identityWritten(id, facts)]) === 'own'
+  return isMine(id, there, facts.stored) || isMine(id, there, identityWritten(id, facts))
+}
+
+/** For Qwen Code with a readable origin: `foreign`, `changed`, `unknown` (the manifest cannot be read behind an origin of Mentat's) or `own`. */
+function qwenStanding(seen: ToolRecord, facts: OwnershipFacts): 'own' | 'foreign' | 'changed' | 'unknown' | null {
+  const there = identityThere('qwen-code', seen, facts.pathApi)
+  if (there === null) return null
+  const verdict = qwenVerdict(there, [facts.stored, identityWritten('qwen-code', facts)])
+  // Another origin is known whatever the manifest is; behind Mentat's own, a manifest that cannot be read leaves the server unknown.
+  return verdict !== 'foreign' && seen.serverProblem ? 'unknown' : verdict
 }
 
 /**
@@ -107,7 +137,11 @@ function isOwn(id: AgentPluginAgentId, seen: ToolRecord, facts: OwnershipFacts):
 export function knownForeign(id: AgentPluginAgentId, seen: ToolRecord, facts: OwnershipFacts): boolean {
   if (!NAMED_MENTAT_ONLY.includes(id) || seen.state === 'absent') return false
   if (seen.noRecord) return true
-  if (seen.state === 'unreadable') return identityThere(id, seen, facts.pathApi) !== null && !isOwn(id, seen, facts)
+  if (id === 'qwen-code') {
+    const standing = qwenStanding(seen, facts)
+    return standing === 'foreign' || standing === 'changed'
+  }
+  if (seen.state === 'unreadable') return false
   return !isOwn(id, seen, facts)
 }
 
@@ -126,6 +160,9 @@ export function notMentatsProblem(id: AgentPluginAgentId, seen: ToolRecord, fact
     return `${tool}'s own record${where} cannot be read (${seen.reason ?? 'unknown reason'}), so Mentat cannot tell whether ${what} is its own, and left it as it is`
   }
   if (isOwn(id, seen, facts)) return ''
+  const standing = id === 'qwen-code' ? qwenStanding(seen, facts) : null
+  if (standing === 'unknown') return `the installed extension's ${seen.serverProblem}, so Mentat cannot tell whether the extension's server is its own, and left it as it is`
+  if (standing === 'changed') return QWEN_SERVER_CHANGED
   if (id === 'qwen-code') return `an extension named mentat is already in Qwen Code${where} and is not Mentat's, ${LEFT}. Uninstall it in Qwen Code to have Mentat's plugin there`
   return `a server named mentat is already in Hermes' configuration${where} and is not Mentat's, ${LEFT}. Take it out in Hermes to have Mentat's review tools there`
 }

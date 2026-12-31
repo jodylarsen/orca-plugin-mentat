@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
-import { headlessWithoutRule, identityThere, identityWritten, notMentatsProblem, type OwnershipFacts } from './agent-plugin-ownership'
+import { headlessWithoutRule, identityThere, identityWritten, knownForeign, notMentatsProblem, type OwnershipFacts } from './agent-plugin-ownership'
 import type { ToolRecord } from './agent-plugin-records'
 
 const ARGS = ['--use-system-ca', '/plugin/src/pr-review-mcp-cli.ts', '--config', '/state/pr-review.json']
@@ -16,15 +16,17 @@ const plain = (command: string | undefined, args: string[] | undefined, off = fa
 
 describe('ownership: the identity of what is there, and of what Mentat writes', () => {
   it('is the kind and source of the extension, the command and arguments of the server', () => {
-    assert.deepEqual(identityThere('qwen-code', extension('/state/agent-plugin/mentat/'), path.posix), ['local', '/state/agent-plugin/mentat'])
-    assert.deepEqual(identityThere('qwen-code', extension('https://github.com/x/mentat', 'git'), path.posix), ['git', 'https://github.com/x/mentat'])
+    assert.deepEqual(identityThere('qwen-code', extension('/state/agent-plugin/mentat/'), path.posix), ['local', '/state/agent-plugin/mentat', ''])
+    assert.deepEqual(identityThere('qwen-code', { ...extension('/state/agent-plugin/mentat/'), server: '{"command":"node"}' }, path.posix), ['local', '/state/agent-plugin/mentat', '{"command":"node"}'])
+    assert.deepEqual(identityThere('qwen-code', extension('https://github.com/x/mentat', 'git'), path.posix), ['git', 'https://github.com/x/mentat', ''])
     assert.equal(identityThere('qwen-code', { state: 'present', path: QWEN }, path.posix), null)
     assert.deepEqual(identityThere('hermes', server(plain('node', ARGS))), ['node', ...ARGS])
     assert.deepEqual(identityThere('hermes', server(plain(undefined, ARGS))), ['', ...ARGS])
     assert.equal(identityThere('hermes', server({ command: 'node', args: ARGS, off: false, plain: false })), null)
     assert.equal(identityThere('hermes', server(plain('node', undefined))), null)
     assert.equal(identityThere('hermes', { state: 'present', path: HERMES }), null)
-    assert.deepEqual(identityWritten('qwen-code', facts()), ['local', '/state/agent-plugin/mentat'])
+    assert.deepEqual(identityWritten('qwen-code', facts()), ['local', '/state/agent-plugin/mentat', ''])
+    assert.deepEqual(identityWritten('qwen-code', facts({ server: '{"command":"node"}' })), ['local', '/state/agent-plugin/mentat', '{"command":"node"}'])
     assert.deepEqual(identityWritten('hermes', facts()), ['node', ...ARGS])
     assert.equal(identityWritten('hermes', facts({ mcp: null })), null)
     assert.equal(identityWritten('claude', facts()), null)
@@ -106,5 +108,30 @@ describe('headless reviews without a rule', () => {
     }
     assert.match(headlessWithoutRule('Hermes', { state: 'unreadable', path: HERMES, reason: 'z' }).detail, /cannot be read \(z\)/)
     assert.match(headlessWithoutRule('Hermes', server(undefined)).detail, /in a form Mentat does not follow/)
+  })
+})
+
+describe('ownership, review of the whole diff, round 8: Qwen Code is Mentat\'s by its origin and its server', () => {
+  const MINE = '{"command":"node"}'
+  const OTHER = '{"command":"python3"}'
+  const own = (more: object = {}) => ({ ...extension('/state/agent-plugin/mentat'), ...more })
+  it('a server that is there must be one Mentat installed; none there is nothing of the owner\'s', () => {
+    assert.equal(notMentatsProblem('qwen-code', own({ server: MINE }), facts({ server: MINE })), '')
+    assert.equal(notMentatsProblem('qwen-code', own(), facts({ server: MINE })), '', 'no server in the extension')
+    assert.equal(notMentatsProblem('qwen-code', own({ server: MINE }), facts({ server: null, stored: ['local', '/state/agent-plugin/mentat', MINE] })), '', 'what the record says Mentat installed')
+    assert.equal(notMentatsProblem('qwen-code', own({ server: MINE }), facts({ server: MINE, stored: ['local', '/state/agent-plugin/mentat'] })), '', 'a record without a server: today\'s decides')
+    for (const stored of [undefined, ['local', '/state/agent-plugin/mentat'], ['local', '/state/agent-plugin/mentat', MINE]]) {
+      assert.match(notMentatsProblem('qwen-code', own({ server: OTHER }), facts({ server: MINE, stored })), /^the extension's server was changed since Mentat installed it.*remove or reinstall it in Qwen Code yourself$/)
+      assert.equal(knownForeign('qwen-code', own({ server: OTHER }), facts({ server: MINE, stored })), true)
+    }
+  })
+
+  it('a manifest that cannot be read is not told, behind Mentat\'s origin; another origin is known whatever the manifest is', () => {
+    const unread = { serverProblem: 'qwen-extension.json cannot be read (x)' }
+    assert.match(notMentatsProblem('qwen-code', own(unread), facts({ server: MINE })), /cannot tell whether the extension's server is its own/)
+    assert.equal(knownForeign('qwen-code', own(unread), facts({ server: MINE })), false)
+    const foreign = { ...extension('https://github.com/x/mentat', 'git'), ...unread }
+    assert.match(notMentatsProblem('qwen-code', foreign, facts({ server: MINE })), /is not Mentat's/)
+    assert.equal(knownForeign('qwen-code', foreign, facts({ server: MINE })), true)
   })
 })

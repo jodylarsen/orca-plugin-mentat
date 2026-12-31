@@ -198,7 +198,9 @@ function withSeen(setup: AgentPluginSetup, id: AgentPluginAgentId, record: Agent
   const { toolRecord: before, identity: _earlier, selfRemoved: _madeGood, ...rest } = record
   if (RECORD_ONLY_WITH_TOOLS.includes(id) && !record.hasTools) return rest
   // What this install put there, for the next run to know its own by.
-  const identity = identityWritten(id, ownershipFacts(setup))
+  // The server only with a tree that carries it: an extension installed without the review tools has none.
+  const facts = ownershipFacts(setup)
+  const identity = identityWritten(id, record.hasTools ? facts : { ...facts, server: null })
   return { ...rest, ...seenIn(setup, id, before), ...(identity ? { identity: [...identity] } : {}) }
 }
 
@@ -218,24 +220,15 @@ const hostOf = (setup: AgentPluginSetup): PlanHost => ({
 const NOT_ASKED: ToolRecord = { state: 'present', path: '' }
 const ownedRecord = (setup: AgentPluginSetup, id: AgentPluginAgentId): ToolRecord => (NAMED_MENTAT_ONLY.includes(id) ? toolRecordOf(setup, id) : NOT_ASKED)
 
-/** The stable copy and this Mentat's MCP entry, which say what Mentat writes today. */
-function ownershipFacts(setup: AgentPluginSetup): Pick<OwnershipFacts, 'stableDir' | 'mcp'> {
-  let mcp: McpArgs = null
-  try {
-    mcp = mcpFor(setup)
-  } catch {
-    // Without the entry nothing is Mentat's by what it writes today; what it stored still says what it installed.
-  }
-  return { stableDir: stableCopyDir(setup.stateDir), mcp }
-}
-
-/** The server's entry as the stable copy has it for an agent tool to copy (`canonicalJson`); null without the review tools, or when it cannot be worked out. */
-function generatedServer(setup: AgentPluginSetup): string | null {
+/** The stable copy, this Mentat's MCP entry and the server entry it generates for an agent tool to copy: what Mentat writes today. */
+function ownershipFacts(setup: AgentPluginSetup): Pick<OwnershipFacts, 'stableDir' | 'mcp' | 'server'> {
+  const stableDir = stableCopyDir(setup.stateDir)
   try {
     const mcp = mcpFor(setup)
-    return mcp ? canonicalJson(mcpFileEntry(mcp)) : null
+    return { stableDir, mcp, server: mcp ? canonicalJson(mcpFileEntry(mcp)) : null }
   } catch {
-    return null
+    // Without the entry nothing is Mentat's by what it writes today; what it stored still says what it installed.
+    return { stableDir, mcp: null, server: null }
   }
 }
 
@@ -383,10 +376,13 @@ function verdictNow(setup: AgentPluginSetup, id: AgentPluginAgentId, record: Age
   const seen = ownedRecord(setup, id)
   const facts = { ...ownershipFacts(setup), stored: record.identity }
   // The install record says where the extension came from, not what runs as `mentat` in it now: its own manifest does.
-  const altered = id === 'qwen-code' ? qwenServerProblem(seen, generatedServer(setup)) : null
+  const altered = id === 'qwen-code' ? qwenServerProblem(seen, facts.server ?? null) : null
   const verdict = headlessVerdict({ id, label: agentDef(id).label, seen, foreign: foreignProblem(setup, id, seen, record.identity), foreignKnown: knownForeign(id, seen, facts), altered, installed: record.status === 'installed', hasTools: record.hasTools, found: record.found })
   return { verdict, seen }
 }
+
+/** What a rule is written for, and stands for right after it was written: Mentat's own plugin, there and switched on. The ordered list has no row for a plugin that is switched off; a rule that was there before stays through it. */
+const stillOwn = (now: { verdict: HeadlessVerdict; seen: ToolRecord }): boolean => now.verdict.act === 'look' && now.seen.state === 'present'
 
 /**
  * Right after this run wrote the rule: what the rule is for is looked at once more, and when it is
@@ -394,8 +390,10 @@ function verdictNow(setup: AgentPluginSetup, id: AgentPluginAgentId, record: Age
  * it a moment ago for what it saw then and cannot stand behind it. Null when all is as it was.
  */
 function afterAdd(setup: AgentPluginSetup, id: AgentPluginAgentId, bare: AgentPluginRecord, record: AgentPluginRecord): AgentPluginRecord | null {
-  const { verdict } = verdictNow(setup, id, record)
-  if (verdict.act === 'look') return null
+  const now = verdictNow(setup, id, record)
+  const { verdict } = now
+  if (stillOwn(now)) return null
+  if (verdict.act === 'look') return takenOut(setup, id, bare, `the plugin was switched off in ${agentDef(id).label} right after Mentat wrote its allow rule, so it took the rule out again`)
   if (verdict.act === 'take-out-quiet') return withoutHeadless(setup, id, bare)
   return takenOut(setup, id, bare, verdict.act === 'take-out' ? verdict.why : `right after Mentat wrote its allow rule it could not make sure that what is named mentat in ${agentDef(id).label} is still its own, so it took the rule out again`)
 }
@@ -433,7 +431,7 @@ function withHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record: A
   }
   // The tool has no permission bound to what a server is, and no way to check and grant in one step: for a tool whose thing is known by name alone, the record is read again right before the rule is written, and once more right after.
   const watched = NAMED_MENTAT_ONLY.includes(id)
-  const lastLook = watched ? (): string => (verdictNow(setup, id, record).verdict.act === 'look' ? '' : `what is named mentat in ${agentDef(id).label} changed while Mentat was looking at it`) : undefined
+  const lastLook = watched ? (): string => (stillOwn(verdictNow(setup, id, record)) ? '' : `what is named mentat in ${agentDef(id).label} changed while Mentat was looking at it`) : undefined
   // The ledger hears `allowed` only from a look that wrote the rule.
   let added = false
   const base = ruleLedger(setup, id, record)
@@ -764,7 +762,8 @@ export async function removeAgentPlugin(setup: AgentPluginSetup, id: AgentPlugin
     const foreign = foreignProblem(setup, id, seen, known?.identity)
     const done = await runPlan(hostOf(setup), agent, executable, foreign ? removeSteps(id).filter((step) => step.link) : removeSteps(id))
     ran.push(...done.ran)
-    const problem = done.problem || (foreign && seen.state === 'unreadable' ? scrubDetail(foreign, setup.io.home) : '')
+    // Not told whose it is (a record or a manifest that cannot be read): nothing was removed, and the row says that it was not.
+    const problem = done.problem || (foreign && (seen.state === 'unreadable' || seen.serverProblem) ? scrubDetail(foreign, setup.io.home) : '')
     const detail = problem ? `Not removed: ${problem}`.slice(0, MAX_DETAIL_CHARS) : foreign ? say(setup, foreign) : ''
     // The rule goes with the plugin, also when a command failed: the owner wants it out.
     const outcome: AgentPluginRecord = { ...blank, found: true, executable, status: 'removed', detail, at }

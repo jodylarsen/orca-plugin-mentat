@@ -70,6 +70,20 @@ export function jsonMade(text: string): MadeContainer[] {
 const goEscaped = (json: string): string => json.replace(/[<>&\u2028\u2029]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)
 
 /**
+ * The line ends (LF or CRLF) the text ends with, found by one scan from the end: a pattern that
+ * looks for them from the front is tried again at every line end of a long run that is not at the
+ * end. `step` is called for every line end taken: a test counts the work with it.
+ */
+export function newlineTail(text: string, step: () => void = () => undefined): string {
+  let start = text.length
+  while (start > 0 && text[start - 1] === '\n') {
+    start -= start > 1 && text[start - 2] === '\r' ? 2 : 1
+    step()
+  }
+  return text.slice(start)
+}
+
+/**
  * How to write the settings so that the file comes out byte for byte as it is: its indentation,
  * line ends, final newline and escapes. Throws when no such way is found (a compact file, an array
  * on one line, a number written `1.0`, a key twice): rewriting would then change what is not
@@ -78,7 +92,7 @@ const goEscaped = (json: string): string => json.replace(/[<>&\u2028\u2029]/g, (
 function writerOf(text: string, root: Json): (value: Json) => string {
   const indent = /^\{\r?\n([ \t]+)"/.exec(text)?.[1] ?? '  '
   const eol = text.includes('\r\n') ? '\r\n' : '\n'
-  const tail = /(\r?\n)*$/.exec(text)?.[0] ?? ''
+  const tail = newlineTail(text)
   for (const escape of [(json: string) => json, goEscaped]) {
     const write = (value: Json): string => escape(JSON.stringify(value, null, indent)).replaceAll('\n', eol) + tail
     if (write(root) === text) return write

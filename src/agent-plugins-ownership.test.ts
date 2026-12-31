@@ -6,6 +6,7 @@
  * no test starts an agent tool.
  */
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -567,7 +568,8 @@ describe('review round 2: what a failed record keeps', () => {
     const w = world({ found: ['qwen'] })
     await start(w)
     const identity = stored(w)['qwen-code']?.identity
-    assert.deepEqual(identity, ['local', path.join(stableCopyDir(w.stateDir), 'mentat')])
+    assert.deepEqual(identity?.slice(0, 2), ['local', path.join(stableCopyDir(w.stateDir), 'mentat')])
+    assert.match(identity?.[2] ?? '', /^\{"args":\[.*"command":"node"/)
     w.answer.fn = () => fail('boom', 2)
     await removeAgentPlugin(w.setup, 'qwen-code')
     const record = stored(w)['qwen-code']!
@@ -1086,7 +1088,7 @@ describe('review of the whole diff, round 1', () => {
     fs.writeFileSync(manifest(w), whole.replace('"command": "node"', '"command": "python3"'))
     await start(w)
     assert.deepEqual([w.calls, allowOf(w), headless(w)?.allowed, headless(w)?.wrote], [[], undefined, false, undefined])
-    assert.match(headless(w).detail, /is not the one Mentat installed/)
+    assert.match(headless(w).detail, /is not the one Mentat installed|was changed since Mentat installed it/)
     const unread = await withRule()
     fs.writeFileSync(manifest(unread), 'not json')
     await start(unread)
@@ -1674,14 +1676,14 @@ describe('review of the whole diff, round 7', () => {
     const w = during('read', replaceServer)
     await start(w)
     assert.deepEqual([allowOf(w), headless(w)?.allowed, headless(w)?.wrote], [[], false, undefined])
-    assert.match(headless(w).detail, /is not the one Mentat installed/)
+    assert.match(headless(w).detail, /is not the one Mentat installed|was changed since Mentat installed it/)
   })
 
   it('Qwen Code: a server replaced right after the rule was written loses the rule again, and the row says why', async () => {
     const w = during('replace', replaceServer)
     await start(w)
     assert.deepEqual([allowOf(w), headless(w)?.allowed, headless(w)?.wrote], [[], false, undefined])
-    assert.match(headless(w).detail, /is not the one Mentat installed/)
+    assert.match(headless(w).detail, /is not the one Mentat installed|was changed since Mentat installed it/)
     // And it stays out.
     await start(w)
     assert.deepEqual([allowOf(w), headless(w)?.wrote], [[], undefined])
@@ -1740,7 +1742,7 @@ describe('review of the whole diff, round 7', () => {
       hide(w)
       await start(w)
       assert.deepEqual([w.calls, allowOf(w), headless(w)?.allowed, headless(w)?.wrote], [[], [], false, undefined])
-      assert.match(headless(w).detail, /is not the one Mentat installed/)
+      assert.match(headless(w).detail, /is not the one Mentat installed|was changed since Mentat installed it/)
     }
   })
 
@@ -1756,5 +1758,166 @@ describe('review of the whole diff, round 7', () => {
       await start(w)
       assert.deepEqual([w.calls, allowOf(w), headless(w)?.allowed, headless(w)?.wrote?.length], [[], [RULE], 'unknown', 1])
     }
+  })
+})
+
+describe('review of the whole diff, round 8', () => {
+  const settings = (w: World): string => path.join(path.dirname(path.dirname(path.dirname(w.qwenRecord))), 'settings.json')
+  const json = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`
+  const allowOf = (w: World): unknown => JSON.parse(fs.readFileSync(settings(w), 'utf8')).permissions?.allow ?? []
+  const row = (w: World) => stored(w)['qwen-code']
+  const headless = (w: World) => row(w)?.headless
+  const RULE = 'mcp__mentat__review_work'
+  const manifest = (w: World): string => path.join(path.dirname(w.qwenRecord), 'qwen-extension.json')
+  const enablement = (w: World): string => path.join(path.dirname(path.dirname(w.qwenRecord)), 'extension-enablement.json')
+  const replaceServer = (w: World): void => fs.writeFileSync(manifest(w), fs.readFileSync(manifest(w), 'utf8').replace('"command": "node"', '"command": "python3"'))
+  const OFF = '{"mentat":{"overrides":["!/home/u/*"]}}'
+  const withRule = async (): Promise<World> => {
+    const w = world({ found: ['qwen'] })
+    fs.writeFileSync(settings(w), json({ $version: 3 }))
+    await start(w)
+    assert.deepEqual(allowOf(w), [RULE])
+    w.calls.length = 0
+    return w
+  }
+  const CHANGED = /the extension's server was changed since Mentat installed it.*remove or reinstall it in Qwen Code yourself/i
+
+  it('Qwen Code: a server the owner changed in the installed extension is not uninstalled by a refresh, a Reinstall or Remove', async () => {
+    const w = await withRule()
+    replaceServer(w)
+    const mine = fs.readFileSync(manifest(w), 'utf8')
+    changeTree(w)
+    await start(w)
+    assert.deepEqual([w.calls, fs.readFileSync(manifest(w), 'utf8'), row(w)?.status, allowOf(w), headless(w)?.wrote], [[], mine, 'failed', [], undefined])
+    assert.match(row(w)!.detail, CHANGED)
+    await installAgentPlugin(w.setup, 'qwen-code')
+    assert.deepEqual([w.calls, fs.readFileSync(manifest(w), 'utf8'), row(w)?.status], [[], mine, 'failed'])
+    assert.match(row(w)!.detail, CHANGED)
+    await removeAgentPlugin(w.setup, 'qwen-code')
+    assert.deepEqual([w.calls, fs.readFileSync(manifest(w), 'utf8'), fs.existsSync(w.qwenRecord), row(w)?.removedByOwner], [[], mine, true, true])
+    assert.match(row(w)!.detail, CHANGED)
+  })
+
+  it('Qwen Code: a manifest that cannot be read gets no command either: Mentat cannot tell, and nothing is done', async () => {
+    const w = await withRule()
+    fs.writeFileSync(manifest(w), 'not json')
+    changeTree(w)
+    await start(w)
+    await installAgentPlugin(w.setup, 'qwen-code')
+    assert.deepEqual([w.calls, fs.readFileSync(manifest(w), 'utf8'), row(w)?.status, allowOf(w), headless(w)?.allowed], [[], 'not json', 'failed', [RULE], 'unknown'])
+    assert.match(row(w)!.detail, /cannot tell whether the extension's server is its own/)
+    await removeAgentPlugin(w.setup, 'qwen-code')
+    assert.deepEqual([w.calls, fs.existsSync(w.qwenRecord)], [[], true])
+    assert.match(row(w)!.detail, /^Not removed: .*cannot tell/)
+  })
+
+  it('Qwen Code: the server Mentat installed is still Mentat\'s for a later version, with or without a server on record, and a refresh runs', async () => {
+    for (const legacy of [false, true]) {
+      const w = await withRule()
+      assert.equal(row(w)?.identity?.length, 3)
+      if (legacy) {
+        // A record from before the server was put on record: the installed one is compared with what Mentat generates today.
+        const file = path.join(w.stateDir, 'agent-plugins.json')
+        const state = JSON.parse(fs.readFileSync(file, 'utf8'))
+        state.agents['qwen-code'].identity = state.agents['qwen-code'].identity.slice(0, 2)
+        fs.writeFileSync(file, JSON.stringify(state))
+      } else {
+        // The next version of Mentat has its server elsewhere: what is installed is what the record says Mentat installed.
+        const next = path.join(path.dirname(w.mcpCliPath), 'next-mcp-cli.ts')
+        fs.writeFileSync(next, '// server\n')
+        w.setup.mcpCliPath = next
+      }
+      changeTree(w)
+      await start(w)
+      assert.deepEqual([w.calls.length, row(w)?.status, row(w)?.identity?.length, allowOf(w), headless(w)?.allowed], [2, 'installed', 3, [RULE], true], String(legacy))
+      // And a changed server behind the older record is not Mentat's.
+      replaceServer(w)
+      w.calls.length = 0
+      changeTree(w)
+      await start(w)
+      assert.deepEqual([w.calls, row(w)?.status], [[], 'failed'], String(legacy))
+    }
+  })
+
+  it('Qwen Code: an extension installed without the review tools gets them when they appear', async () => {
+    const w = world({ found: ['qwen'], mcp: false })
+    fs.writeFileSync(settings(w), json({ $version: 3 }))
+    await start(w)
+    assert.deepEqual([row(w)?.status, row(w)?.hasTools, allowOf(w)], ['installed', false, []])
+    fs.writeFileSync(w.mcpCliPath, '// server\n')
+    w.calls.length = 0
+    await start(w)
+    assert.deepEqual([w.calls.length, row(w)?.status, row(w)?.hasTools, allowOf(w)], [2, 'installed', true, [RULE]])
+  })
+
+  /** Ways a file cannot be opened or read, each put in the place of the file. */
+  const BROKEN: Record<string, (file: string) => void> = {
+    'a folder': (file) => { fs.rmSync(file, { force: true }); fs.mkdirSync(file) },
+    'a FIFO': (file) => { fs.rmSync(file, { force: true }); execFileSync('mkfifo', [file]) },
+    'a file that may not be read': (file) => { fs.writeFileSync(file, '{}'); fs.chmodSync(file, 0) },
+    'a file that is too large': (file) => fs.writeFileSync(file, ' '.repeat(4 * 1024 * 1024 + 1))
+  }
+  const posixUser = process.platform !== 'win32' && process.getuid?.() !== 0
+
+  for (const [what, breakIt] of Object.entries(BROKEN)) {
+    for (const which of ['the install record', 'the enablement file'] as const) {
+      const target = (w: World): string => (which === 'the install record' ? w.qwenRecord : enablement(w))
+      it(`Qwen Code: ${which} as ${what} does not hide another server in the manifest: the rule goes`, { skip: !posixUser }, async () => {
+        const w = await withRule()
+        replaceServer(w)
+        breakIt(target(w))
+        await start(w)
+        assert.deepEqual([w.calls, allowOf(w), headless(w)?.allowed, headless(w)?.wrote], [[], [], false, undefined])
+        assert.match(headless(w).detail, /is not the one Mentat installed|was changed since Mentat installed it/)
+      })
+
+      it(`Qwen Code: ${which} as ${what}, with Mentat's own server, is unknown: the rule stays and no command runs`, { skip: !posixUser }, async () => {
+        const w = await withRule()
+        breakIt(target(w))
+        changeTree(w)
+        await start(w)
+        assert.deepEqual([w.calls, allowOf(w), headless(w)?.allowed, headless(w)?.wrote?.length], [[], [RULE], 'unknown', 1])
+      })
+    }
+  }
+
+  /** A world in which the extension is switched off at one moment of the rule's edit. */
+  const offDuring = (when: 'read' | 'replace'): World => {
+    const w = world({ found: ['qwen'] })
+    fs.writeFileSync(settings(w), json({ $version: 3 }))
+    const files = w.setup.io.allowRule!.files
+    const off = (): void => fs.writeFileSync(enablement(w), OFF)
+    w.setup.io.allowRule = {
+      ...w.setup.io.allowRule!,
+      files: {
+        ...files,
+        read: (file) => {
+          const data = files.read(file)
+          if (when === 'read' && file === settings(w)) off()
+          return data
+        },
+        replace: (file, data, how) => {
+          files.replace(file, data, how)
+          if (when === 'replace') off()
+        }
+      }
+    }
+    return w
+  }
+
+  it('Qwen Code: an extension switched off before the rule is written gets no rule, and one switched off right after loses it', async () => {
+    for (const when of ['read', 'replace'] as const) {
+      const w = offDuring(when)
+      await start(w)
+      assert.deepEqual([allowOf(w), headless(w)?.wrote], [[], undefined], when)
+      assert.notEqual(headless(w)?.allowed, true, when)
+    }
+  })
+
+  it('Qwen Code: a rule that was there before the run stays while the extension is switched off, and the row does not say allowed', async () => {
+    const w = await withRule()
+    fs.writeFileSync(enablement(w), OFF)
+    await start(w)
+    assert.deepEqual([w.calls, allowOf(w), headless(w)?.allowed, headless(w)?.wrote?.length], [[], [RULE], false, 1])
   })
 })

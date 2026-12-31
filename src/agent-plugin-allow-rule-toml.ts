@@ -235,10 +235,17 @@ const TOOL_LIST = "has a list of the plugin's tools (enabled_tools or disabled_t
  */
 function toolNames(value: string): string[] | null {
   const names: string[] = []
-  let pos = /^\s*\[/.exec(value)?.[0].length ?? -1
-  if (pos < 0) return null
+  // By position: a pattern run on the rest of the text at every name would copy that rest each time.
+  const blanksFrom = (from: number): number => {
+    let at = from
+    while (at < value.length && /\s/.test(value[at])) at += 1
+    return at
+  }
+  let pos = blanksFrom(0)
+  if (value[pos] !== '[') return null
+  pos += 1
   for (;;) {
-    pos += /^\s*/.exec(value.slice(pos))![0].length
+    pos = blanksFrom(pos)
     if (value[pos] === ']') return value.slice(pos + 1).trim() ? null : names
     const quote = value[pos]
     if ((quote !== '"' && quote !== "'") || value.startsWith(quote.repeat(3), pos)) return null
@@ -250,7 +257,7 @@ function toolNames(value: string): string[] | null {
     } catch {
       return null
     }
-    pos = end + 1 + /^\s*/.exec(value.slice(end + 1))![0].length
+    pos = blanksFrom(end + 1)
     if (value[pos] === ',') pos += 1
     else if (value[pos] !== ']') return null
   }

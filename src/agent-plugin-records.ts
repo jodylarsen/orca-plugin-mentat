@@ -232,22 +232,6 @@ function qwenServer(folder: string): Pick<ToolRecord, 'server' | 'serverProblem'
 }
 
 function stateOf(id: Exclude<ToolRecordAgent, 'antigravity'>, file: string, text: string): ToolRecord {
-  if (id === 'qwen-code') {
-    // Three facts, each told by itself: where the extension came from, what runs as `mentat` in it, and whether it is switched off. One that cannot be read does not take the others along.
-    const server = qwenServer(path.dirname(file))
-    let origin: { source: string; kind: string }
-    try {
-      origin = qwenRecordOrigin(text)
-    } catch (err: unknown) {
-      return { state: 'unreadable', path: file, reason: reasonOf(err), ...server }
-    }
-    const enablement = path.join(path.dirname(path.dirname(file)), 'extension-enablement.json')
-    try {
-      return { state: qwenRecordState(text, boundedText(enablement)), path: file, ...origin, ...server }
-    } catch (err: unknown) {
-      return { state: 'unreadable', path: file, reason: `${enablement}: ${reasonOf(err)}`, ...origin, ...server }
-    }
-  }
   if (id === 'hermes') {
     const read = hermesRecord(text)
     return read.state === 'unreadable' ? { state: 'unreadable', path: file, reason: 'it has mcp_servers or the server mentat in a form Mentat does not know' } : { state: read.state, path: file, ...(read.entry ? { entry: read.entry } : {}) }
@@ -275,13 +259,51 @@ function isThere(target: string): boolean {
 }
 
 /** Reads the record on this machine. Never throws: what cannot be read is `unreadable`, never `absent`. */
+/**
+ * Qwen Code's record: three facts, each from its own file and each read in its own try, so that
+ * one that cannot be opened, read or understood never keeps another from being told: where the
+ * extension came from (the install record), what runs as `mentat` in it (the manifest) and whether
+ * it is switched off (the enablement file).
+ */
+function qwenRecord(file: string): ToolRecord {
+  const folder = path.dirname(file)
+  const server = qwenServer(folder)
+  const unreadable = (reason: string, more: Partial<ToolRecord> = {}): ToolRecord => ({ state: 'unreadable', path: file, reason, ...more, ...server })
+  let text: string | null
+  try {
+    text = boundedText(file)
+  } catch (err: unknown) {
+    return unreadable(reasonOf(err))
+  }
+  if (text === null) {
+    try {
+      // No record at all: no extension. Something under the name without one is not an install Mentat made.
+      return isThere(folder) ? unreadable(QWEN_NO_RECORD, { noRecord: true }) : { state: 'absent', path: file }
+    } catch (err: unknown) {
+      return unreadable(reasonOf(err))
+    }
+  }
+  let origin: { source: string; kind: string }
+  try {
+    origin = qwenRecordOrigin(text)
+  } catch (err: unknown) {
+    return unreadable(reasonOf(err))
+  }
+  const enablement = path.join(path.dirname(folder), 'extension-enablement.json')
+  try {
+    return { state: qwenRecordState(text, boundedText(enablement)), path: file, ...origin, ...server }
+  } catch (err: unknown) {
+    return unreadable(`${enablement}: ${reasonOf(err)}`, origin)
+  }
+}
+
 export function readToolRecord(id: ToolRecordAgent, place: ToolRecordPlace): ToolRecord {
   const file = toolRecordPath(id, place)
   if (!file) return { state: 'unreadable', path: '', reason: id === 'antigravity' ? 'its place is unknown' : configHomeProblem(id) }
+  if (id === 'qwen-code') return qwenRecord(file)
   try {
     if (id === 'antigravity') return fs.statSync(file).isDirectory() ? { state: 'present', path: file } : { state: 'unreadable', path: file, reason: 'it is not a folder' }
     const text = boundedText(file)
-    if (text === null && id === 'qwen-code' && isThere(path.dirname(file))) return { state: 'unreadable', path: file, reason: QWEN_NO_RECORD, noRecord: true }
     // No record at all: the tool has no plugin. Anything else says nothing about the plugin.
     return text === null ? { state: 'absent', path: file } : stateOf(id, file, text)
   } catch (err: unknown) {

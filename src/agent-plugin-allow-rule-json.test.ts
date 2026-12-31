@@ -3,6 +3,7 @@
  * leaves every other byte as it is; adding stays as strict as it was.
  */
 import assert from 'node:assert/strict'
+import * as jsonRules from './agent-plugin-allow-rule-json'
 import { describe, it } from 'node:test'
 import { addJsonRule, dropJsonRule, jsonRule } from './agent-plugin-allow-rule-json'
 
@@ -52,5 +53,22 @@ describe('JSON allow rule: taking it out of any layout', () => {
 
   it('adding stays strict: no rule is written into a layout Mentat cannot write back', () => {
     assert.throws(() => addJsonRule('{"permissions":{"allow":["a"]}}', RULE), /is not written the way Mentat can write it back/)
+  })
+})
+
+describe('allow rule in JSON settings, review of the whole diff, round 8', () => {
+  it('finds the line ends at the end of a file by one scan from the end', () => {
+    const tail = (jsonRules as unknown as { newlineTail(text: string, step?: () => void): string }).newlineTail
+    const count = (text: string): [string, number] => {
+      let steps = 0
+      return [tail(text, () => { steps += 1 }), steps]
+    }
+    assert.deepEqual(count('{}\n'), ['\n', 1])
+    assert.deepEqual(count('{}\r\n\n\r\n'), ['\r\n\n\r\n', 3])
+    assert.deepEqual(count('{}'), ['', 0])
+    assert.deepEqual(count('{}\r\r\n'), ['\r\n', 1])
+    // A long run of line ends that is not at the end is never looked at.
+    assert.deepEqual(count(`{}${'\n'.repeat(200_000)} `), ['', 0])
+    assert.deepEqual(count(`{}${'\n'.repeat(200_000)} \n`), ['\n', 1])
   })
 })
