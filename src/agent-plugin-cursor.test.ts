@@ -707,3 +707,47 @@ describe('Cursor: a worker that stops in the middle', () => {
     assert.deepEqual(staged(w), [])
   })
 })
+
+describe('Cursor: the record of the folders beside the plugin', () => {
+  const nameOf = (index: number): string => `.mentat.tmp-${String(index).padStart(8, '0')}${UUID.slice(8)}`
+  const entries = (count: number, dir: string): StagedFolder[] => Array.from({ length: count }, (_, index) => ({ dir, name: nameOf(index), kind: 'staging' as const }))
+  const fileOf = (w: World): string => path.join(stateOf(w), CURSOR_STAGING_FILE)
+
+  it('never writes more folders than it reads, and keeps the record it has', () => {
+    const w = world()
+    const ledger = ledgerOf(w)
+    ledger.write(entries(64, w.local))
+    assert.equal(ledger.read().length, 64)
+    const before = fs.readFileSync(fileOf(w), 'utf8')
+    assert.throws(() => ledger.write(entries(65, w.local)), /more than 64 folders/)
+    assert.equal(fs.readFileSync(fileOf(w), 'utf8'), before)
+    assert.equal(ledger.read().length, 64)
+  })
+
+  it('never writes a record larger than it reads, and keeps the record it has', () => {
+    const w = world()
+    const ledger = ledgerOf(w)
+    const sized = (extra: number): StagedFolder[] => entries(1, `${path.parse(w.local).root}${'d'.repeat(extra)}`)
+    const sizeOf = (list: StagedFolder[]): number => {
+      ledger.write(list)
+      return fs.statSync(fileOf(w)).size
+    }
+    // A folder name long enough that the record is exactly as large as the reader takes, then one byte more.
+    const fits = sized(1 + 64 * 1024 - sizeOf(sized(1)))
+    assert.equal(sizeOf(fits), 64 * 1024)
+    assert.deepEqual(ledger.read(), fits)
+    const before = fs.readFileSync(fileOf(w), 'utf8')
+    assert.throws(() => ledger.write(sized(fits[0].dir.length)), /too large/)
+    assert.equal(fs.readFileSync(fileOf(w), 'utf8'), before)
+    assert.deepEqual(ledger.read(), fits)
+  })
+
+  it('places nothing when the name of a new folder does not fit on the record, and leaves the record readable', () => {
+    const w = world()
+    // Folders of another place fill the record: this run clears none of them.
+    ledgerOf(w).write(entries(64, path.join(w.home, 'elsewhere')))
+    const done = cursorPut(w.dir, wantedOf(w), nodeTreeFs, how(w))
+    assert.match(done.problem, /more than 64 folders/)
+    assert.deepEqual([done.acted, fs.existsSync(w.local), staged(w).length], [false, false, 64])
+  })
+})

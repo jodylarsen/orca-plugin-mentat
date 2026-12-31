@@ -22,6 +22,8 @@ const MAX_RECORD_BYTES = 64 * 1024
 /** More than a few stopped runs leave; a longer list is not Mentat's writing. */
 const MAX_ENTRIES = 64
 const FILE_MODE = 0o600
+const TOO_MANY = `it names more than ${MAX_ENTRIES} folders`
+const TOO_LARGE = 'it is too large'
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 const NAMES = { staging: new RegExp(`^\\.mentat\\.tmp-${UUID}$`), aside: new RegExp(`^\\.mentat\\.tmp-${UUID}\\.old$`) } as const
 /** A fingerprint of a whole folder in a form Mentat stores (`treeFingerprint`). */
@@ -44,7 +46,7 @@ export interface StagedFolder {
 export interface CursorLedger {
   /** Every folder on record. Throws when the record cannot be used. */
   read(): StagedFolder[]
-  /** Replaces the record. Throws when it cannot be written. */
+  /** Replaces the record. Throws when it cannot be written, and before anything is written when the new record would be one `read` refuses (too many folders, too large). */
   write(entries: readonly StagedFolder[]): void
 }
 
@@ -65,7 +67,7 @@ function entryFrom(raw: unknown): StagedFolder {
 function parse(text: string): StagedFolder[] {
   const value = JSON.parse(text) as { schema?: unknown; entries?: unknown } | null
   if (value === null || typeof value !== 'object' || value.schema !== SCHEMA || !Array.isArray(value.entries)) throw new Error('it is not in the form Mentat writes')
-  if (value.entries.length > MAX_ENTRIES) throw new Error(`it names more than ${MAX_ENTRIES} folders`)
+  if (value.entries.length > MAX_ENTRIES) throw new Error(TOO_MANY)
   return value.entries.map(entryFrom)
 }
 
@@ -80,12 +82,18 @@ export function cursorLedger(stateDir: string, tfs: Pick<TreeFs, 'kind' | 'read'
         if (kind === 'missing') return []
         if (kind !== 'file') throw new Error('it is not a file')
         const data = tfs.readBounded ? tfs.readBounded(file, MAX_RECORD_BYTES) : tfs.read(file)
-        if (data.length > MAX_RECORD_BYTES) throw new Error('it is too large')
+        if (data.length > MAX_RECORD_BYTES) throw new Error(TOO_LARGE)
         return parse(data.toString('utf8'))
       } catch (err: unknown) {
         throw unusable(err instanceof Error ? err.message : String(err))
       }
     },
-    write: (entries) => tfs.write(file, Buffer.from(`${JSON.stringify({ schema: SCHEMA, entries: entries.map(entryFrom) }, null, 2)}\n`), { tmpDir: stateDir, mode: FILE_MODE })
+    write: (entries) => {
+      // Nothing is written that the read would refuse: the record that is there stays readable.
+      if (entries.length > MAX_ENTRIES) throw unusable(`${TOO_MANY}, and no more go on it`)
+      const data = Buffer.from(`${JSON.stringify({ schema: SCHEMA, entries: entries.map(entryFrom) }, null, 2)}\n`)
+      if (data.length > MAX_RECORD_BYTES) throw unusable(`${TOO_LARGE}, and no more goes on it`)
+      tfs.write(file, data, { tmpDir: stateDir, mode: FILE_MODE })
+    }
   }
 }
