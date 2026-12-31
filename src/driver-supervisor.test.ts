@@ -215,4 +215,14 @@ describe('a restart that gives the picked session another handle', () => {
     const res = await pass()
     assert.deepEqual([watch.sender(), res.view.noSender], ['term_back', undefined])
   })
+
+  it('with a damaged record still protects the picked session from being driven', async () => {
+    const { paths, world, pass } = setup(PICK, null, [session('sup'), DIRTY], [session('s1'), DIRTY])
+    fs.mkdirSync(path.join(paths.stateDir, 'driver'), { recursive: true })
+    fs.writeFileSync(path.join(paths.stateDir, 'driver', 'supervisor-identity.json'), '{')
+    const res = await pass()
+    assert.deepEqual(res.view.sessions.map((s) => s.key), ['local:s1'])
+    assert.match(res.view.noSender ?? '', /cannot be read/)
+    assert.deepEqual(world.sent, [])
+  })
 })
