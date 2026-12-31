@@ -14,7 +14,7 @@
  * folder; `docs/agent-plugins.md` has the record.
  */
 import * as path from 'node:path'
-import { mcpFileEntry, mcpServerEntry, prepareStableCopy, wantedTree, type StableCopy, type TreeFs, type WantedTree } from './agent-plugin-copy'
+import { MCP_FILES, mcpFileEntry, mcpServerEntry, prepareStableCopy, wantedTree, type StableCopy, type TreeFs, type WantedTree } from './agent-plugin-copy'
 import { headlessAfterInstall, headlessAfterRemove, headlessSettled, keepHeadless, toldWrote, type AllowRuleIo, type HeadlessReview, type RuleLedger } from './agent-plugin-allow-rule'
 import { canonicalJson, type ToolRecord } from './agent-plugin-records'
 import { AGENT_PLUGIN_AGENTS, HEADLESS_BY_DEFAULT, NAMED_MENTAT_ONLY, RECORD_ONLY_WITH_TOOLS, agentDef, installSteps, refreshSteps, removeSteps, type AgentDef, type AgentPluginAgentId, type CommandStep, type McpArgs, type RunResult } from './agent-plugin-commands'
@@ -263,6 +263,25 @@ function noteSelfRemoval(setup: AgentPluginSetup, id: AgentPluginAgentId): strin
   }
 }
 
+type Shows = (seen: ToolRecord, whole: boolean) => boolean
+const writesServer = (step: CommandStep): boolean => step.answer === 'hermes-set'
+/** A launcher Windows starts through cmd.exe, which cannot be given an argument with a double quote (`spawnPlan`). */
+const CMD_LAUNCHER = /\.(cmd|bat)$/i
+
+/**
+ * Whether the entry is what this attempt's writes may have left: after those that went well (the
+ * arguments after one, the whole entry after two), or after the one that was tried and failed,
+ * which may have written all the same.
+ */
+const leftByWrites = (done: { serverTried: number; serverDone: number }, shows: Shows, seen: ToolRecord): boolean =>
+  [done.serverDone, done.serverTried].some((count) => (count === 1 && shows(seen, false)) || (count === 2 && shows(seen, true)))
+
+/** What the owner is told when the tool's launcher cannot carry the server's arguments: where the entry is, and where it goes. */
+function byHandServer(setup: AgentPluginSetup, agent: AgentDef, seen: ToolRecord): string {
+  const entry = path.join(stableCopyDir(setup.stateDir), ...MCP_FILES[0].split('/'))
+  return `${agent.label} is started through a .cmd launcher here, which cannot be given the server's arguments. Add the server by hand: copy the entry "mentat" of ${entry} (command and args) to mcp_servers in ${seen.path || `${agent.label}'s configuration`}, then press Install`
+}
+
 /**
  * The install or refresh of one tool: nothing over what is not Mentat's, nothing at a start over
  * what the owner switched off, the intent on record before a plan that removes, and after a failed
@@ -284,21 +303,26 @@ async function runInstall(setup: AgentPluginSetup, agent: AgentDef, executable: 
   // The whole entry is compared, every key of it: one that another added (`enabled`) makes it another's.
   const mcp = ownershipFacts(setup).mcp
   const was = before.state === 'present' ? before.entry : undefined
-  const shows = (seen: ToolRecord, whole: boolean): boolean => mcp !== null && showsEntry(seen, expectedEntry(was, mcp.args, whole))
+  const shows: Shows = (seen, whole) => mcp !== null && showsEntry(seen, expectedEntry(was, mcp.args, whole))
   const written = (whole: boolean): boolean => shows(toolRecordOf(setup, agent.id), whole)
+  // A .cmd launcher cannot carry the arguments (a JSON list, with double quotes): they are not sent, and the rest is installed once the entry is there.
+  const viaLauncher = CMD_LAUNCHER.test(executable) && steps.some(writesServer)
+  if (viaLauncher && !shows(before, true)) return refused(say(setup, byHandServer(setup, agent, before)))
   const CHANGED = `the server mentat in ${agent.label}'s configuration was changed by another while Mentat was installing, so Mentat wrote nothing more`
-  const host: PlanHost = { ...hostOf(setup), guard: (step, soFar) => (step.answer === 'hermes-set' && soFar.serverTouched && !written(false) ? sentence(CHANGED) : '') }
-  const ran = await runPlan(host, agent, executable, steps)
-  const done = !ran.problem && ran.serverTouched && !written(true) ? { ...ran, problem: say(setup, CHANGED) } : ran
+  const host: PlanHost = { ...hostOf(setup), guard: (step, soFar) => (writesServer(step) && soFar.serverTouched && !written(false) ? sentence(CHANGED) : '') }
+  const ran = await runPlan(host, agent, executable, viaLauncher ? steps.filter((step) => !writesServer(step)) : steps)
+  // A difference after the last command is one more read-back that refused.
+  const done = !ran.problem && ran.serverTouched && !written(true) ? { ...ran, refused: true, problem: say(setup, CHANGED) } : ran
   if (!done.problem) return { problem: '', ran: done.ran, removed: false }
   // A removal that was started and failed may have taken effect: there before, gone now, is this run's doing.
   const wasThere = before.state === 'present' || before.state === 'disabled'
   const removed = done.removed || (done.removalFailed && wasThere && toolRecordOf(setup, agent.id).state === 'absent')
+  // Once a read-back refused, the server is not this attempt's any more, whatever it looks like later: it is not read again, not taken back and not put on record.
+  const now = done.serverTouched && !done.refused ? toolRecordOf(setup, agent.id) : null
+  const mine = now !== null && leftByWrites(done, shows, now)
   // An entry there before stays, half written as it may be: it is on record as what this attempt wrote, so that a later version still knows it for Mentat's.
-  const now = done.serverTouched ? toolRecordOf(setup, agent.id) : null
-  const mine = now !== null && (shows(now, false) || shows(now, true))
   const identity = mine && before.state !== 'absent' ? (identityWritten(agent.id, ownershipFacts(setup)) ?? undefined) : undefined
-  // Another session of the tool may have put its own server there meanwhile, or changed this one: only an entry that is, key for key, what this attempt wrote is taken back, and only where none was before.
+  // Taken back only where none was before, and only an entry that is, key for key, what the commands that ran would have left.
   const takes = mine && before.state === 'absent'
   const changed = `the server mentat in ${agent.label}'s configuration is not what this attempt wrote, so Mentat left it as it is`
   const foreignNow = !now || before.state !== 'absent' || now.state === 'absent' || mine ? '' : foreignProblem(setup, agent.id, now, undefined) || changed
@@ -409,7 +433,9 @@ function withHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record: A
 function withoutHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentPluginRecord): AgentPluginRecord {
   const stored = halted(setup) ? null : load(setup)
   if (!stored || stored.problem) return record
-  return { ...record, ...toldWrote(headlessAfterRemove(setup.io, id, scrubDetail, stored.state[id]?.headless, ruleLedger(setup, id, record))) }
+  const out = toldWrote(headlessAfterRemove(setup.io, id, scrubDetail, stored.state[id]?.headless, ruleLedger(setup, id, record)))
+  // A rule that was seen and could not be taken out is in force: the record must not say that reviews cannot start.
+  return { ...record, ...(out.headless?.active ? { headless: { ...out.headless, allowed: 'unknown' as const } } : out) }
 }
 
 /**

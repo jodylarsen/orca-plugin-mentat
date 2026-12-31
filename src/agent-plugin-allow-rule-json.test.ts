@@ -43,6 +43,13 @@ describe('JSON allow rule: taking it out of any layout', () => {
     assert.throws(() => dropJsonRule('{"permissions":', RULE), /is not JSON/)
   })
 
+  it('is proved without going down into the rest of the file: tens of thousands of nested lists elsewhere', () => {
+    const DEPTH = 50000
+    const deep = `${'['.repeat(DEPTH)}${']'.repeat(DEPTH)}`
+    const before = `{"x":${deep},"permissions":{"allow":["a",${R}]},"y":${deep}}`
+    assert.equal(dropJsonRule(before, RULE), `{"x":${deep},"permissions":{"allow":["a"]},"y":${deep}}`)
+  })
+
   it('adding stays strict: no rule is written into a layout Mentat cannot write back', () => {
     assert.throws(() => addJsonRule('{"permissions":{"allow":["a"]}}', RULE), /is not written the way Mentat can write it back/)
   })

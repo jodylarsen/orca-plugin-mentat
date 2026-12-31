@@ -433,6 +433,10 @@ describe('agent tool records, review of the whole diff, round 2', () => {
     const twice = count(`mcp_servers:\n${'  mentat:\n'.repeat(LINES)}`)
     assert.equal(twice.state, 'unreadable')
     assert.ok(twice.visits <= 4, `visited ${twice.visits} lines`)
+    // The lines behind the second one are not read at all, not even cut out of the text.
+    const tail = count(`mcp_servers:\n  mentat:\n    command: node\n  mentat:\n${'    x: 1\nother: 2\n'.repeat(LINES)}`)
+    assert.equal(tail.state, 'unreadable')
+    assert.ok(tail.visits > 0 && tail.visits <= 6, `consumed ${tail.visits} lines`)
     const long = count(`mcp_servers:\n  mentat:\n    command: node\n${'    env_x: 1\n'.repeat(LINES)}${'  other:\n    command: x\n'.repeat(LINES)}`)
     assert.equal(long.state, 'present')
     assert.ok(long.visits > LINES && long.visits <= 3 * LINES * 3, `visited ${long.visits} lines`)

@@ -58,16 +58,24 @@ const ESCAPED_KEY = /^(?:"[^"]*\\|'[^']*'')/
 const ENTRY_KEY = /^([A-Za-z_][\w-]*)\s*:(?:\s+(.*))?$/
 const withoutComment = (value: string): string => value.replace(/(^|\s)#.*$/, '').trim()
 
-function linesOf(text: string): Line[] {
-  return text
-    .replace(/^\uFEFF/, '')
-    .split(/\r?\n/)
-    .flatMap((raw): Line[] => {
-      const trimmed = raw.trim()
-      if (!trimmed || trimmed.startsWith('#')) return []
-      const lead = raw.slice(0, raw.length - raw.trimStart().length)
-      return [{ indent: lead.length, text: trimmed, tab: lead.includes('\t') }]
-    })
+/**
+ * The lines that say something (not empty, not a comment), one at a time and only as far as they
+ * are asked for: nothing behind the line the reader stops at is cut out of the text or looked at.
+ * `visit` is called for every line taken from the text.
+ */
+function* linesOf(text: string, visit: () => void): Generator<Line, void, undefined> {
+  let at = text.startsWith('\uFEFF') ? 1 : 0
+  while (at < text.length) {
+    const nl = text.indexOf('\n', at)
+    const stop = nl < 0 ? text.length : nl
+    const raw = text.slice(at, stop > at && text[stop - 1] === '\r' ? stop - 1 : stop)
+    at = stop + 1
+    visit()
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const lead = raw.slice(0, raw.length - raw.trimStart().length)
+    yield { indent: lead.length, text: trimmed, tab: lead.includes('\t') }
+  }
 }
 
 /** A scalar as Hermes writes it: plain, or quoted without an escape sequence. Null when it is anything else. */
@@ -88,7 +96,7 @@ function scalar(raw: string): string | null {
  * `enabled` in the plain form makes it not `plain`. Null when it has more arguments than are read
  * (`MAX_ENTRY_ARGS`): whose such an entry is, is not told.
  */
-function entryOf(inline: string, lines: readonly Line[], visit: () => void): HermesEntry | null {
+function entryOf(inline: string, lines: readonly Line[]): HermesEntry | null {
   const base: HermesEntry = { off: false, plain: withoutComment(inline) === '' }
   if (!lines.length) return base
   const depth = lines[0].indent
@@ -97,7 +105,6 @@ function entryOf(inline: string, lines: readonly Line[], visit: () => void): Her
   let args: string[] | null = null
   let inArgs = false
   for (const line of lines) {
-    visit()
     const item = /^-(?:\s+(.*))?$/.exec(line.text)
     if (inArgs && args && item && line.indent >= depth) {
       const value = scalar(item[1] ?? '')
@@ -134,21 +141,31 @@ function marginLine(text: string): 'block' | 'none' | 'open' | 'other' | 'unknow
   return OPEN_KEY.test(text) ? 'open' : 'other'
 }
 
-/** `visit` is called once for every look at a line: a test counts the work with it. */
+/** One pass from the first line on, which ends at the second server of the name. `visit` is called once for every line taken from the text: a test counts the work with it. */
 export function hermesRecord(text: string, visit: () => void = () => undefined): HermesReading {
-  const all = linesOf(text)
-  // The mark that opens the one document; a later one starts a document this reader does not follow.
-  const lines = all[0]?.indent === 0 && all[0].text === '---' ? all.slice(1) : all
-  // A root that is indented as a whole has no line at the left margin to read it by.
-  if (lines.length && (lines[0].indent > 0 || lines[0].tab)) return { state: 'unreadable' }
+  const lines = linesOf(text, visit)
+  // One line may be taken and handed back: the one that ends an entry.
+  let held: Line | null = null
+  const next = (): Line | null => {
+    const line = held ?? lines.next().value ?? null
+    held = null
+    return line
+  }
+  let before: 'mark' | 'root' | '' = 'mark'
   let inServers = false
   let underOpenKey = false
   let childIndent = -1
   let unknownForm = false
-  const found: HermesEntry[] = []
-  for (let at = 0; at < lines.length; at += 1) {
-    const line = lines[at]
-    visit()
+  let found: HermesEntry | null = null
+  for (let line = next(); line; line = next()) {
+    if (before) {
+      // The mark that opens the one document; a later one starts a document this reader does not follow.
+      const mark: boolean = before === 'mark' && line.indent === 0 && line.text === '---'
+      before = mark ? 'root' : ''
+      if (mark) continue
+      // A root that is indented as a whole has no line at the left margin to read it by.
+      if (line.indent > 0 || line.tab) return { state: 'unreadable' }
+    }
     if (line.tab) {
       if (inServers) unknownForm = true
       continue
@@ -170,17 +187,21 @@ export function hermesRecord(text: string, visit: () => void = () => undefined):
     if (line.indent < childIndent || ODD.test(line.text) || ESCAPED_KEY.test(line.text) || (!server && SERVER_LIKE.test(line.text))) unknownForm = true
     if (!server) continue
     // The same name twice: which one Hermes takes is not Mentat's to guess, and nothing more is read.
-    if (found.length) return { state: 'unreadable' }
-    // The entry ends at the next line that is no deeper: looked for from here on, never from the start.
-    let end = at + 1
-    while (end < lines.length && lines[end].indent > childIndent) {
-      visit()
-      end += 1
+    if (found) return { state: 'unreadable' }
+    // The entry's lines are the deeper ones that follow; the first that is no deeper is handed back.
+    const own: Line[] = []
+    for (let deeper = next(); deeper; deeper = next()) {
+      if (deeper.indent <= childIndent) {
+        held = deeper
+        break
+      }
+      if (deeper.tab) unknownForm = true
+      own.push(deeper)
     }
-    const entry = entryOf(server[1] ?? '', lines.slice(at + 1, end), visit)
-    if (entry) found.push(entry)
+    const entry = entryOf(server[1] ?? '', own)
+    if (entry) found = entry
     else unknownForm = true
   }
   if (unknownForm) return { state: 'unreadable' }
-  return found.length ? { state: 'present', entry: found[0] } : { state: 'absent' }
+  return found ? { state: 'present', entry: found } : { state: 'absent' }
 }

@@ -15,6 +15,7 @@ import { installAgentPlugin, noteRemoveWish, readAgentPluginState, removeAgentPl
 import { nodeSettingsFiles } from './agent-plugin-allow-rule'
 import { readToolRecord } from './agent-plugin-records'
 import { nodeLinkFs } from './agent-plugin-skill-link'
+import { spawnPlan } from './agent-plugins-node'
 import { agentPluginsView } from './agent-plugins-view'
 
 const tempDirs: string[] = []
@@ -1200,5 +1201,118 @@ describe('review of the whole diff, round 2', () => {
     await start(w)
     assert.equal(stored(w).hermes?.status, 'installed')
     assert.match(config(w), /enabled: false/)
+  })
+})
+
+describe('review of the whole diff, round 3: the Hermes plan against what another session does', () => {
+  const short = (w: World): string[] => w.calls.map((call) => call.split(' ').slice(0, 4).join(' '))
+  const NONE = '_config_version: 52\n'
+  const args = (w: World): string[] => ['--use-system-ca', w.mcpCliPath, '--config', path.join(w.stateDir, 'pr-review.json')]
+  /** What the other session does to the entry as it finds it. */
+  const OTHERS: Record<string, (w: World) => void> = {
+    'removes it': (w) => fs.writeFileSync(w.hermesConfig, NONE),
+    'adds a key': (w) => fs.writeFileSync(w.hermesConfig, config(w).replace('_config_version', '    enabled: false\n_config_version')),
+    'changes the arguments': (w) => fs.writeFileSync(w.hermesConfig, config(w).replace('      - --use-system-ca\n', '      - --inspect\n')),
+    'sets the command': (w) => fs.writeFileSync(w.hermesConfig, yamlOf({ args: args(w), command: 'node' })),
+    'replaces it whole': (w) => fs.writeFileSync(w.hermesConfig, FOREIGN_SERVER)
+  }
+  const SET_ARGS = 'hermes config set mcp_servers.mentat.args'
+  const SET_COMMAND = 'hermes config set mcp_servers.mentat.command'
+
+  for (const [name, act] of Object.entries(OTHERS)) {
+    it(`first install, between the two commands another session ${name}: no second write, nothing of the server taken back`, async () => {
+      const w = world({ found: ['hermes'] })
+      let left = ''
+      w.answer.fn = (exe, a) => {
+        const done = w.tool(exe, a)
+        act(w)
+        left = config(w)
+        return done
+      }
+      await installAgentPlugin(w.setup, 'hermes')
+      assert.deepEqual([short(w), config(w), linked(w), stored(w).hermes?.status, stored(w).hermes?.identity], [[SET_ARGS], left, false, 'failed', undefined])
+      assert.match(stored(w).hermes!.detail, /changed by another while Mentat was installing/)
+    })
+
+    it(`first install, after the last command another session ${name}: not installed, nothing of the server taken back`, async () => {
+      const w = world({ found: ['hermes'] })
+      let left = ''
+      w.answer.fn = (exe, a) => {
+        const done = w.tool(exe, a)
+        if (a[2] !== 'mcp_servers.mentat.command') return done
+        act(w)
+        left = config(w)
+        return done
+      }
+      await installAgentPlugin(w.setup, 'hermes')
+      // The other session's "sets the command" leaves what Mentat wrote: that one is installed.
+      const same = name === 'sets the command'
+      assert.deepEqual([short(w), config(w), stored(w).hermes?.status], [[SET_ARGS, SET_COMMAND], left, same ? 'installed' : 'failed'])
+      if (!same) assert.match(stored(w).hermes!.detail, /changed by another while Mentat was installing/)
+    })
+
+    it(`first install, second command failed and another session ${name}: taken back only when it is what the commands that ran would have left`, async () => {
+      const w = world({ found: ['hermes'] })
+      let left = ''
+      w.answer.fn = (exe, a) => {
+        if (a[2] !== 'mcp_servers.mentat.command') return a[0] === 'mcp' ? undefined : w.tool(exe, a)
+        act(w)
+        left = config(w)
+        return fail('boom')
+      }
+      await installAgentPlugin(w.setup, 'hermes')
+      // A finished entry is what the failed command would have left had it written: Mentat cannot tell the two apart, and takes it back.
+      const takes = name === 'sets the command'
+      assert.deepEqual([w.calls.includes('hermes mcp remove mentat'), config(w), linked(w), stored(w).hermes?.status], [takes, takes ? NONE : left, false, 'failed'])
+    })
+
+    it(`refresh, between the two commands another session ${name}: no second write, and what is stored as Mentat's is not changed`, async () => {
+      const w = world({ found: ['hermes'] })
+      await start(w)
+      const was = stored(w).hermes?.identity
+      changeTree(w)
+      const cli = path.join(w.home, 'plugin', 'src', 'next.ts')
+      fs.writeFileSync(cli, '// server\n')
+      w.setup.mcpCliPath = cli
+      w.calls.length = 0
+      let left = ''
+      w.answer.fn = (exe, a) => {
+        const done = w.tool(exe, a)
+        act(w)
+        left = config(w)
+        return done
+      }
+      await start(w)
+      // Also "sets the command": that one writes the entry of the version before, so the arguments are not this attempt's.
+      assert.deepEqual([short(w).length, stored(w).hermes?.status, config(w), stored(w).hermes?.identity], [1, 'failed', left, was])
+    })
+  }
+
+  it('Hermes through a .cmd launcher: no command, a stable refusal with where the entry is, and an install once the entry is there by hand', async () => {
+    const CMD = 'C:\\Users\\u\\AppData\\Local\\hermes\\bin\\hermes.cmd'
+    // What the launcher guard refuses: a double quote ends cmd.exe's quoting, and the arguments go as a JSON list.
+    assert.match((spawnPlan(CMD, ['config', 'set', 'mcp_servers.mentat.args', '["--use-system-ca"]'], 'win32', undefined) as { problem: string }).problem, /cannot be passed to a \.cmd launcher safely/)
+    const w = world({ found: ['hermes'] })
+    w.setup.io.which = (command) => (command === 'hermes' ? CMD : null)
+    await installAgentPlugin(w.setup, 'hermes')
+    await start(w)
+    assert.deepEqual([w.calls, linked(w), stored(w).hermes?.status, fs.existsSync(w.hermesConfig)], [[], false, 'failed', false])
+    assert.match(stored(w).hermes!.detail, /Hermes is started through a \.cmd launcher here, which cannot be given the server's arguments\. Add the server by hand: .*\.mcp\.json/)
+    fs.writeFileSync(w.hermesConfig, yamlOf({ args: args(w), command: 'node' }))
+    await installAgentPlugin(w.setup, 'hermes')
+    assert.deepEqual([w.calls, linked(w), stored(w).hermes?.status, stored(w).hermes?.headless?.allowed], [[], true, 'installed', true])
+  })
+
+  it('Qwen Code: a rule the owner\'s Remove could not take out is not said to keep reviews from starting', async () => {
+    const w = world({ found: ['qwen'] })
+    const settings = path.join(path.dirname(path.dirname(path.dirname(w.qwenRecord))), 'settings.json')
+    fs.writeFileSync(settings, '{\n  "$version": 3\n}')
+    await start(w)
+    const files = w.setup.io.allowRule!.files
+    w.setup.io.allowRule = { ...w.setup.io.allowRule!, files: { ...files, replace: () => { throw new Error('EROFS: read-only file system') } } }
+    await removeAgentPlugin(w.setup, 'qwen-code')
+    const headless = stored(w)['qwen-code']?.headless
+    assert.deepEqual([headless?.allowed, headless?.wrote?.length], ['unknown', 1])
+    assert.match(headless.detail, /^The allow rule Mentat wrote for headless Qwen Code reviews is still active in /)
   })
 })

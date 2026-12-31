@@ -158,21 +158,36 @@ function partsOf(text: string, open: number): Array<Span & { key?: string }> {
 /** The value JSON reads for `key` in the object at `open`: of a key written twice, the last. */
 const memberOf = (text: string, open: number, key: string): Span | undefined => partsOf(text, open).filter((part) => part.key === key).at(-1)
 
+/** Where JSON reads `permissions.allow` in the text, and its entries; null when it is no list there. */
+function allowSpans(text: string): { allow: Span; entries: Span[] } | null {
+  const permissions = memberOf(text, skipWs(text, 0), 'permissions')
+  const allow = permissions && text[permissions.start] === '{' ? memberOf(text, permissions.start, 'allow') : undefined
+  return allow && text[allow.start] === '[' ? { allow, entries: partsOf(text, allow.start) } : null
+}
+
 /**
  * The text without the first entry of `permissions.allow` that is `rule`, every other byte as it
  * is: the entry goes with the comma and the space up to the next entry, the last entry with the
  * comma before it, the only entry with all between the brackets. Null when the entry is not found
- * where JSON reads it.
+ * where JSON reads it, or when the result is not proved: outside the list every byte is as it was,
+ * and the list has the entries it had, each byte for byte, less that one. The proof looks at the
+ * text only and never goes down into a value, so nothing in the rest of the file can make it fail.
  */
 function cutRule(text: string, rule: string): string | null {
-  const permissions = memberOf(text, skipWs(text, 0), 'permissions')
-  const allow = permissions && text[permissions.start] === '{' ? memberOf(text, permissions.start, 'allow') : undefined
-  if (!allow || text[allow.start] !== '[') return null
-  const entries = partsOf(text, allow.start)
+  const found = allowSpans(text)
+  if (!found) return null
+  const { allow, entries } = found
   const at = entries.findIndex((entry) => text[entry.start] === '"' && JSON.parse(text.slice(entry.start, entry.end)) === rule)
   if (at < 0) return null
   const [from, to] = entries.length === 1 ? [allow.start + 1, allow.end - 1] : at < entries.length - 1 ? [entries[at].start, entries[at + 1].start] : [entries[at - 1].end, entries[at].end]
-  return text.slice(0, from) + text.slice(to)
+  const cut = text.slice(0, from) + text.slice(to)
+  const after = allowSpans(cut)
+  const texts = (source: string, spans: readonly Span[]): string[] => spans.map((span) => source.slice(span.start, span.end))
+  const kept = texts(text, entries).filter((_entry, index) => index !== at)
+  const now = after ? texts(cut, after.entries) : null
+  const same = now !== null && after!.allow.start === allow.start && now.length === kept.length && now.every((entry, index) => entry === kept[index])
+  const outside = same && cut.slice(0, allow.start) === text.slice(0, allow.start) && cut.slice(after!.allow.end) === text.slice(allow.end)
+  return outside ? cut : null
 }
 
 /**
@@ -180,9 +195,9 @@ function cutRule(text: string, rule: string): string | null {
  * (`writerOf`) is written that way, and there a list or a `permissions` that this leaves empty
  * goes too when Mentat made it (`made`): an empty one the owner had stays. Any other layout of a
  * valid file (compact, a list on one line, a number or an escape written another way, a key twice)
- * loses the entry's own bytes and nothing else, and keeps its containers. Either way the result is
- * proved before it is returned: it reads as the settings that were there, less that one entry.
- * Throws when the file is not JSON or the proof fails; then nothing may be written.
+ * loses the entry's own bytes and nothing else, and keeps its containers; that cut is proved on the
+ * text before it is returned (`cutRule`). Throws when the file is not JSON or the proof fails; then
+ * nothing may be written, and the caller says that the rule is still active.
  */
 export function dropJsonRule(text: string, rule: string, made: readonly MadeContainer[] = []): string {
   const parsed = parseSettings(text)
@@ -197,7 +212,7 @@ export function dropJsonRule(text: string, rule: string, made: readonly MadeCont
   try {
     write = writerOf(text, root)
   } catch {
-    // Not a layout Mentat writes: the entry is cut out of the text below.
+    // Not a layout Mentat writes, or a file too deep to write whole: the entry is cut out of the text below.
   }
   if (write) {
     const { allow: _allow, ...others } = (root.permissions ?? {}) as Json
@@ -206,16 +221,6 @@ export function dropJsonRule(text: string, rule: string, made: readonly MadeCont
     return write(Object.keys(permissions).length || !made.includes('permissions') ? { ...root, permissions } : rest)
   }
   const cut = cutRule(text, rule)
-  const wanted = JSON.stringify({ ...root, permissions: { ...(root.permissions as Json), allow: left } })
-  if (cut === null || !reads(cut, wanted)) throw new Error('has the rule where Mentat cannot take it out without changing the rest of the file')
+  if (cut === null) throw new Error('has the rule where Mentat cannot take it out without changing the rest of the file')
   return cut
-}
-
-/** Whether `text` is JSON that reads as `wanted` (the text of the value, keys in their order). */
-function reads(text: string, wanted: string): boolean {
-  try {
-    return JSON.stringify(JSON.parse(text)) === wanted
-  } catch {
-    return false
-  }
 }

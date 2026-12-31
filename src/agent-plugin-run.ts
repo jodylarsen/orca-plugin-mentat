@@ -31,6 +31,11 @@ export interface PlanResult {
   removalFailed: boolean
   /** A step that writes the tool's server entry was tried: the entry may be there now. */
   serverTouched: boolean
+  /** How many steps that write the server entry were tried, and how many of them went well: what this attempt may have left there. */
+  serverTried: number
+  serverDone: number
+  /** A read-back found the server entry changed by another (`guard`): from then on it is not this attempt's, whatever it looks like later. */
+  refused: boolean
   /** This run put the skills link where nothing was. */
   linkMade: boolean
 }
@@ -57,7 +62,7 @@ async function command(host: PlanHost, executable: string, step: CommandStep): P
 }
 
 export async function runPlan(host: PlanHost, agent: AgentDef, executable: string, steps: readonly CommandStep[]): Promise<PlanResult> {
-  let result: PlanResult = { problem: '', ran: [], removed: false, removalFailed: false, serverTouched: false, linkMade: false }
+  let result: PlanResult = { problem: '', ran: [], removed: false, removalFailed: false, serverTouched: false, serverTried: 0, serverDone: 0, refused: false, linkMade: false }
   for (const step of steps) {
     if (host.stopped()) return { ...result, problem: STOPPING }
     const line = stepLine(agent.command, step)
@@ -69,12 +74,13 @@ export async function runPlan(host: PlanHost, agent: AgentDef, executable: strin
       continue
     }
     const halt = host.guard?.(step, result) ?? ''
-    if (halt) return { ...result, ran: result.ran.slice(0, -1), problem: host.scrub(halt) }
-    if (step.answer === 'hermes-set') result = { ...result, serverTouched: true }
+    if (halt) return { ...result, ran: result.ran.slice(0, -1), refused: true, problem: host.scrub(halt) }
+    const writes = step.answer === 'hermes-set'
+    if (writes) result = { ...result, serverTouched: true, serverTried: result.serverTried + 1 }
     const res = await command(host, executable, step)
     const problem = stepProblem(step, res)
     if (problem) return { ...result, removalFailed: step.removal === true && !res.error, problem: host.scrub(`${line} ${problem}`) }
-    result = { ...result, removed: result.removed || tookOut(step, res) }
+    result = { ...result, removed: result.removed || tookOut(step, res), serverDone: result.serverDone + (writes ? 1 : 0) }
   }
   return result
 }
