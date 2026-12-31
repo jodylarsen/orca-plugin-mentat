@@ -516,14 +516,21 @@ reader does not decode, it says that Mentat cannot tell. An empty list of argume
 
 For both tools, before a rule is written or anything is said to be allowed, at every start with
 automatic installation on (also when no command is due) and at every Install, what is named
-`mentat` in the tool must be Mentat's by the test under "Only what is Mentat's". When it is
-another's, also when an install or refresh was refused for that reason and the record is a failed
-one, Mentat writes no rule, takes out the rule its record says it wrote for its own server, keeps
-no rule on record, and the row says that headless sessions cannot start a review with Mentat's
-tools, and why. A folder, link or file named `extensions/mentat` without Qwen Code's install
-record counts as another's here. While the tool's record cannot be read otherwise, nothing is
-changed and the row says that Mentat cannot tell. With automatic installation off, a start looks
-at nothing. Mentat edits no settings file of Hermes;
+`mentat` in the tool must be Mentat's by the test under "Only what is Mentat's". The test needs
+neither the tree nor the copy: it also runs for the failed record of a start or an Install whose
+copy could not be made, whose tree could not be read, or that was refused. When the thing is
+another's, Mentat writes no rule, takes out the rule its record says it wrote for its own server
+(never one the owner added), and the row says that headless sessions cannot start a review with
+Mentat's tools, and why. A folder, link or file named `extensions/mentat` without Qwen Code's
+install record counts as another's here. While the tool's record cannot be read otherwise, or
+Hermes' entry is in a form the reader does not decode, nothing is changed and the row says that
+Mentat cannot tell, on every one of these paths. With automatic installation off, a start looks
+at nothing.
+
+What Mentat wrote (`headless.wrote`) is forgotten only by the code that looked for the rule and
+says it is out: every record is stored through `keepHeadless`, which carries the stored list into
+any record that states none, and only a result of the allow-rule code states one (`toldWrote`),
+an empty one included. A record that only says something of headless reviews cannot drop it. Mentat edits no settings file of Hermes;
 `config.yaml` is changed only by Hermes' own commands.
 
 ## The state file
