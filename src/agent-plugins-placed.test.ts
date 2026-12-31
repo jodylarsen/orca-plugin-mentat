@@ -295,6 +295,58 @@ describe('agent plugins: Cursor', () => {
     assert.match(stored(lost).cursor!.detail, /^Not removed: .*cannot be used/)
   })
 
+  it('keeps a folder it left on its record until the row that names it is stored', async () => {
+    const w = world({ found: ['cursor-agent'] })
+    await start(w)
+    const local = path.dirname(w.cursorDir)
+    const ledger = (): Array<{ name: string; kind: string }> => JSON.parse(fs.readFileSync(path.join(w.stateDir, 'agent-plugin-cursor-staging.json'), 'utf8')).entries
+    const stateFile = path.join(w.stateDir, 'agent-plugins.json')
+    let moved = false
+    // The folder changes right before it is moved out and cannot go back; and what the run then says is never stored: the worker is gone.
+    const dying: World = {
+      ...w,
+      setup: {
+        ...w.setup,
+        io: {
+          ...w.setup.io,
+          fs: {
+            ...nodeTreeFs,
+            rename: (from, to) => {
+              const out = from === w.cursorDir
+              if (out) fs.writeFileSync(path.join(from, 'saved-meanwhile.md'), 'the owner\'s')
+              nodeTreeFs.rename(from, to)
+              if (out) fs.mkdirSync(path.join(from, 'another'), { recursive: true })
+              moved = moved || out
+            },
+            write: (file, data, how) => (moved && file === stateFile ? (() => { throw new Error('the worker stopped') })() : nodeTreeFs.write(file, data, how))
+          }
+        }
+      }
+    }
+    const before = fs.readFileSync(stateFile, 'utf8')
+    await removeAgentPlugin(dying.setup, 'cursor')
+    const [name] = fs.readdirSync(local).filter((one) => one.endsWith('.old'))
+    assert.equal(typeof name, 'string')
+    // Nothing of that run's words is stored (only the wish, written before the move), and the record still has the folder.
+    assert.equal(fs.readFileSync(stateFile, 'utf8').includes(name), false)
+    assert.notEqual(fs.readFileSync(stateFile, 'utf8'), before)
+    assert.deepEqual(ledger(), [{ dir: local, name, kind: 'left' }])
+    // The next press names it, and only then does it come off the record. The folder is never deleted.
+    await removeAgentPlugin(w.setup, 'cursor')
+    assert.equal(stored(w).cursor!.detail.includes(name), true)
+    assert.deepEqual(ledger(), [])
+    assert.equal(fs.existsSync(path.join(local, name, 'saved-meanwhile.md')), true)
+    // After Install and at a start it is the same: named in the stored row, then off the record.
+    const fresh = world({ found: ['cursor-agent'] })
+    await start(fresh)
+    newTree(fresh)
+    const sticky: World = { ...fresh, setup: { ...fresh.setup, io: { ...fresh.setup.io, fs: { ...nodeTreeFs, remove: (target) => (target.endsWith('.old') ? undefined : nodeTreeFs.remove(target)) } } } }
+    await start(sticky)
+    const [kept] = fs.readdirSync(path.dirname(fresh.cursorDir)).filter((one) => one.endsWith('.old'))
+    assert.equal(stored(fresh).cursor!.detail.includes(kept), true)
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(fresh.stateDir, 'agent-plugin-cursor-staging.json'), 'utf8')).entries, [])
+  })
+
   it('leaves a folder the owner changed, at a refresh, at Reinstall and at Remove', async () => {
     const w = world({ found: ['cursor-agent'] })
     await start(w)

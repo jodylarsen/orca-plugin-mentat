@@ -6,6 +6,8 @@
  * goes on this record before its folder is made or moved to and comes off once the folder is
  * gone, and Mentat deletes only a folder this record names, and only as the state of its record
  * allows (`isAsRecorded` in `agent-plugin-cursor.ts`). A folder of such a name that is not on the record is never touched.
+ * A folder Mentat could not clear, or must not, stays on the record as `left`: every run names
+ * it to the owner and none deletes it, until the row that names it is stored.
  *
  * The record is a file of its own in Mentat's state folder, so that nothing that builds or
  * replaces the record of an agent tool can lose it. A record that cannot be read whole, or that
@@ -25,7 +27,7 @@ const FILE_MODE = 0o600
 const TOO_MANY = `it names more than ${MAX_ENTRIES} folders`
 const TOO_LARGE = 'it is too large'
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
-const NAMES = { staging: new RegExp(`^\\.mentat\\.tmp-${UUID}$`), aside: new RegExp(`^\\.mentat\\.tmp-${UUID}\\.old$`) } as const
+const NAMES = { staging: new RegExp(`^\\.mentat\\.tmp-${UUID}$`), aside: new RegExp(`^\\.mentat\\.tmp-${UUID}\\.old$`), left: new RegExp(`^\\.mentat\\.tmp-${UUID}(?:\\.old)?$`) } as const
 /** A fingerprint of a whole folder in a form Mentat stores (`treeFingerprint`). */
 const PRINT = /^(?:2:)?[0-9a-f]{64}$/
 
@@ -34,7 +36,8 @@ export interface StagedFolder {
   dir: string
   /** Its name there. */
   name: string
-  kind: 'staging' | 'aside'
+  /** `left`: a folder of either name that Mentat left to the owner. It is never deleted, only named, until the owner's row is known to name it (`cursorTold`). */
+  kind: 'staging' | 'aside' | 'left'
   /**
    * What makes the folder one Mentat may delete. A staging folder: its fingerprint once it was
    * built and compared. An aside: the fingerprint by which the gate found the moved folder to be
@@ -57,7 +60,7 @@ export const asideNameOf = (staging: string): string => `${staging}.old`
 function entryFrom(raw: unknown): StagedFolder {
   const value = (raw !== null && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   const { dir, name, kind, fingerprint } = value
-  if (kind !== 'staging' && kind !== 'aside') throw new Error('an entry is of no kind Mentat writes')
+  if (kind !== 'staging' && kind !== 'aside' && kind !== 'left') throw new Error('an entry is of no kind Mentat writes')
   if (typeof dir !== 'string' || !path.isAbsolute(dir)) throw new Error('an entry names no folder of local plugins')
   if (typeof name !== 'string' || !NAMES[kind].test(name)) throw new Error('an entry names a folder Mentat does not make')
   if (fingerprint !== undefined && (typeof fingerprint !== 'string' || !PRINT.test(fingerprint))) throw new Error('an entry has no fingerprint Mentat writes')

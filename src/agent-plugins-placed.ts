@@ -6,11 +6,12 @@
  * Never throws.
  */
 import { agentDef, type PlacedAgentId } from './agent-plugin-commands'
-import { cursorPut, cursorRemove, type CursorHow } from './agent-plugin-cursor'
+import * as path from 'node:path'
+import { cursorLeftText, cursorPut, cursorRemove, cursorTold, type CursorHow } from './agent-plugin-cursor'
 import { cursorLedger } from './agent-plugin-cursor-staging'
 import { opencodeOwn, opencodePut, opencodeRemove } from './agent-plugin-opencode'
 import type { PlaceResult } from './agent-plugin-run'
-import type { AgentPluginRecord } from './agent-plugin-state'
+import { scrubDetail, type AgentPluginRecord } from './agent-plugin-state'
 import { cursorOwns, cursorWants, noteIdentity } from './agent-plugins-gate'
 import { errorText, load, opencodeIoOf, opencodeWantOf, toolRecordOf, type AgentPluginSetup } from './agent-plugins-setup'
 
@@ -41,6 +42,41 @@ function opencodeStep(setup: AgentPluginSetup, what: 'put' | 'remove', executabl
   const own = opencodeOwn(load(setup).state.opencode?.identity, want)
   if (what === 'remove') return opencodeRemove(io, own)
   return opencodePut(io, want, own, { intent: (identity) => noteIdentity(setup, 'opencode', executable, identity), byHand: BY_HAND })
+}
+
+/** The name every folder begins with that Mentat makes beside Cursor's plugin. */
+const BESIDE = '.mentat.tmp-'
+
+/**
+ * Called once Cursor's row is stored with `detail`: the folders Mentat left to the owner that the
+ * row names come off Mentat's record of them (`cursorTold`). Until then every run names them
+ * again, so a worker that stops between leaving a folder and storing the row loses no word of
+ * it. Never throws.
+ */
+export function cursorRowStored(setup: AgentPluginSetup, detail: string | undefined): void {
+  if (!detail?.includes(BESIDE)) return
+  try {
+    cursorTold(cursorLedger(setup.stateDir, setup.io.fs), detail)
+  } catch {
+    // The record of those folders is looked at again by the next run.
+  }
+}
+
+/**
+ * Cursor's record as it is stored, with every folder Mentat left beside the plugin's place that
+ * its line does not name yet, in front of what the line says: a run whose step did not get as far
+ * as its record of those folders (the gate refused, nothing was due) tells the owner all the
+ * same. A record of those folders that cannot be used adds nothing here; the step says so.
+ */
+export function withCursorLeft(setup: AgentPluginSetup, record: AgentPluginRecord): AgentPluginRecord {
+  try {
+    const unnamed = cursorLedger(setup.stateDir, setup.io.fs).read().filter((one) => one.kind === 'left' && !record.detail.includes(one.name))
+    if (!unnamed.length) return record
+    const text = cursorLeftText(unnamed.map((one) => path.join(one.dir, one.name)))
+    return { ...record, detail: scrubDetail(record.detail ? `${text} ${record.detail}` : text, setup.io.home) }
+  } catch {
+    return record
+  }
 }
 
 /**

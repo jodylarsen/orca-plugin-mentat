@@ -162,6 +162,7 @@ interface Local {
   ledger: CursorLedger
 }
 const NOT_FORGOTTEN = '; Mentat could not take it off its record'
+const NOT_NOTED = '; Mentat could not put that on its record'
 
 const sameFolder = (a: StagedFolder, b: Pick<StagedFolder, 'dir' | 'name'>): boolean => a.dir === b.dir && a.name === b.name
 
@@ -184,6 +185,37 @@ function forget(local: Local, name: string): string {
 }
 
 /**
+ * Puts on the record that a folder stays where it is and is the owner's from now on (`left`): no
+ * run deletes it, and every run names it, until the row that names it is stored (`cursorTold`).
+ * The words of the run that left it may never be stored: the worker can stop first. '' or what
+ * to add to what the owner is told; then the folder is on the record as it was, which a later
+ * run goes by.
+ */
+function leave(local: Local, name: string): string {
+  try {
+    remember(local, { name, kind: 'left' })
+    return ''
+  } catch {
+    return NOT_NOTED
+  }
+}
+
+/**
+ * Takes off the record the folders that were left to the owner and that `text` names: `text` is
+ * the line of the owner's row as it is stored now. A folder the line does not name (the line is
+ * cut at a length) stays on the record, and the next run names it. Never throws.
+ */
+export function cursorTold(ledger: CursorLedger, text: string): void {
+  try {
+    const all = ledger.read()
+    const rest = all.filter((one) => one.kind !== 'left' || !text.includes(one.name))
+    if (rest.length !== all.length) ledger.write(rest)
+  } catch {
+    // The record cannot be used: nothing is placed or removed by it either, and the row says so.
+  }
+}
+
+/**
  * Whether a folder on Mentat's record may be deleted, by the state of its record
  * (`docs/agent-plugins.md`, "The record of folders beside Cursor's plugin"):
  *   - with a fingerprint (a folder that was built and compared, or one that was moved and then
@@ -191,9 +223,11 @@ function forget(local: Local, name: string): string {
  *   - a folder a copy was being built in, without one: while it holds nothing but files Mentat
  *     places (`wanted`), each with its bytes;
  *   - a folder that was moved out of the plugin's place and never verified: never. What the gate
- *     saw before the move says nothing of what was moved.
+ *     saw before the move says nothing of what was moved;
+ *   - a folder that was left to the owner (`left`): never, whatever it holds.
  */
 function isAsRecorded(entry: Omit<StagedFolder, 'dir'>, at: string, tfs: TreeFs, wanted: ReadonlyMap<string, Buffer> | null): boolean {
+  if (entry.kind === 'left') return false
   if (entry.fingerprint) return treeFingerprint(at, tfs, versionOf(entry.fingerprint)).hash === entry.fingerprint
   if (entry.kind !== 'staging' || !wanted) return false
   try {
@@ -206,8 +240,8 @@ function isAsRecorded(entry: Omit<StagedFolder, 'dir'>, at: string, tfs: TreeFs,
 
 /**
  * Deletes a folder on Mentat's record when its record allows that (`isAsRecorded`), and takes it
- * off the record: a folder that stays is the owner's from then on. Returns '' when no folder is
- * left, else why it was kept. Never throws.
+ * off the record. A folder that stays is the owner's from then on, and is on the record as left
+ * (`leave`). Returns '' when no folder is left, else why it was kept. Never throws.
  */
 function discard(local: Local, entry: Omit<StagedFolder, 'dir'>, wanted: ReadonlyMap<string, Buffer> | null): string {
   const at = path.join(local.dir, entry.name)
@@ -222,8 +256,12 @@ function discard(local: Local, entry: Omit<StagedFolder, 'dir'>, wanted: Readonl
   } catch (err: unknown) {
     kept = shortError(err)
   }
-  const left = forget(local, entry.name)
-  return kept ? `${kept}${left}` : ''
+  if (!kept) {
+    forget(local, entry.name)
+    return ''
+  }
+  // One that is on the record as left already stays as it is there.
+  return entry.kind === 'left' ? kept : `${kept}${leave(local, entry.name)}`
 }
 
 /**
@@ -250,10 +288,13 @@ function alsoSaying(result: PlaceResult, text: string): PlaceResult {
   return { ...result, problem: result.removed ? `${result.problem}. ${text}` : `${text} ${upperFirst(result.problem)}` }
 }
 
-/** What a put says when it left folders of earlier runs. */
+/** What the owner is told of folders earlier runs left beside the plugin's place, each by its whole path. */
+export const cursorLeftText = (left: readonly string[]): string =>
+  `${left.join(' and ')} in Cursor's local plugins is left from an earlier run of Mentat's, and Mentat cannot tell that nothing but its own is in there, so it did not delete it: look into it and delete it yourself.`
+
+/** What a put or a Remove says when it left folders of earlier runs. */
 function withLeft(result: PlaceResult, left: readonly string[]): PlaceResult {
-  if (!left.length) return result
-  return alsoSaying(result, `${left.join(' and ')} in Cursor's local plugins is left from an earlier run of Mentat's, and Mentat cannot tell that nothing but its own is in there, so it did not delete it: look into it and delete it yourself.`)
+  return left.length ? alsoSaying(result, cursorLeftText(left)) : result
 }
 
 const ask = (how: CursorHow, at: string): Owned => {
@@ -312,7 +353,7 @@ function setAside(local: Local, dir: string, name: string, how: CursorHow): Asid
   try {
     local.tfs.rename(at, dir)
   } catch (err: unknown) {
-    const left = forget(local, name)
+    const left = leave(local, name)
     return { problem: `${stranded(at)}${left}: ${why}; it could not be put back at ${dir} (${shortError(err)})`, acted: true, removed: true }
   }
   forget(local, name)
@@ -345,7 +386,7 @@ function putBack(local: Local, dir: string, aside: Aside, why: string): PlaceRes
   try {
     local.tfs.rename(aside.at, dir)
   } catch (back: unknown) {
-    const left = forget(local, aside.name)
+    const left = leave(local, aside.name)
     return { problem: `${stranded(aside.at)}${left}: ${why}, and the folder that was there could not be put back (${shortError(back)})`, acted: true, removed: true }
   }
   forget(local, aside.name)

@@ -9,7 +9,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { nodeTreeFs, type TreeFs } from './agent-plugin-copy'
-import { cursorBar, cursorPluginDir, cursorPut, cursorReadBack, cursorRecord, cursorRemove, cursorSeenAt, cursorWanted, type CursorHow } from './agent-plugin-cursor'
+import { cursorBar, cursorPluginDir, cursorPut, cursorReadBack, cursorRecord, cursorRemove, cursorSeenAt, cursorTold, cursorWanted, type CursorHow } from './agent-plugin-cursor'
 import { CURSOR_STAGING_FILE, cursorLedger, type StagedFolder } from './agent-plugin-cursor-staging'
 import { NO_FINGERPRINT, treeFingerprint } from './agent-plugin-fingerprint'
 
@@ -45,7 +45,10 @@ function world(): World {
 const wantedOf = (w: World) => cursorWanted(w.copy, nodeTreeFs)
 const stateOf = (w: World): string => path.join(w.home, 'state')
 const ledgerOf = (w: World) => cursorLedger(stateOf(w), nodeTreeFs)
-const staged = (w: World): StagedFolder[] => ledgerOf(w).read()
+/** The folders on the record that Mentat still clears or settles. */
+const staged = (w: World): StagedFolder[] => ledgerOf(w).read().filter((one) => one.kind !== 'left')
+/** The names of the folders on the record that Mentat left to the owner and only names. */
+const leftOf = (w: World): string[] => ledgerOf(w).read().filter((one) => one.kind === 'left').map((one) => one.name)
 /**
  * A gate: `owns` says why a folder is not Mentat's ('' when it is), `print` which fingerprint
  * makes it Mentat's. Without them: a gate that takes whatever is there for Mentat's, as it is.
@@ -210,10 +213,11 @@ describe('Cursor: putting the folder in place', () => {
     assert.match(done.problem, /EPERM/)
     assert.equal(done.problem.includes(path.join(w.local, built[0])), true)
     assert.match(done.problem, /delete it yourself/)
-    // It is off the record, and so the owner's from now on: no later run deletes it or names it again.
-    assert.deepEqual(staged(w), [])
+    // It is the owner's from now on: no later run deletes it, and once the row that names it is stored none names it again.
+    assert.deepEqual([staged(w), leftOf(w)], [[], built])
+    cursorTold(ledgerOf(w), done.problem)
     const later = cursorPut(w.dir, wantedOf(w), nodeTreeFs, how(w))
-    assert.deepEqual([later.problem, later.note], ['', undefined])
+    assert.deepEqual([later.problem, later.note, leftOf(w)], ['', undefined, []])
     assert.deepEqual(fs.readdirSync(w.local).sort(), [built[0], 'mentat'].sort())
     // The same when the folder went in: what could not be cleared of a build that failed is in the note or the problem.
     const second = world()
@@ -770,6 +774,79 @@ describe('Cursor: a worker that stops in the middle', () => {
       if (pass === 1) assert.equal((later.note ?? '').includes(path.join(w.local, path.dirname(found(w.local)[0]))), true)
     }
     assert.deepEqual(staged(w), [])
+  })
+})
+
+describe('Cursor: a folder that was left to the owner', () => {
+  /** A file is saved into the folder right before it is moved out, and its place is taken right after: it is not Mentat's any more, and cannot go back. */
+  const racing = (w: World): TreeFs => ({
+    ...nodeTreeFs,
+    rename: (from, to) => {
+      if (from === w.dir) fs.writeFileSync(path.join(from, 'saved-meanwhile.md'), 'the owner\'s')
+      nodeTreeFs.rename(from, to)
+      if (from === w.dir) fs.mkdirSync(path.join(w.dir, 'another'), { recursive: true })
+    }
+  })
+  const keptIn = (w: World): string[] => fs.readdirSync(w.local).filter((name) => name !== 'mentat')
+
+  for (const act of ['put', 'remove'] as const) {
+    it(`stays on the record, and is named by every later run, until the owner's row is known to name it (${act})`, () => {
+      const w = world()
+      placed(w)
+      const stored = printOf(w)
+      fs.writeFileSync(path.join(w.copy, 'plugin.json'), '{"name":"mentat","version":"0.2.0"}')
+      const first = act === 'put' ? cursorPut(w.dir, wantedOf(w), racing(w), gateOf(w, stored)) : cursorRemove(w.dir, racing(w), gateOf(w, stored), wantedOf(w))
+      const [name] = keptIn(w)
+      assert.equal(keptIn(w).length, 1)
+      assert.equal(first.problem.includes(path.join(w.local, name)), true)
+      // The worker stops here: what the run said was never stored. The record still has the folder.
+      assert.deepEqual([leftOf(w), staged(w)], [[name], []])
+      for (const later of ['put', 'remove', 'put'] as const) {
+        const out = later === 'put' ? cursorPut(w.dir, wantedOf(w), nodeTreeFs, gateOf(w, stored)) : cursorRemove(w.dir, nodeTreeFs, gateOf(w, stored), wantedOf(w))
+        assert.equal(`${out.problem} ${out.note ?? ''}`.includes(path.join(w.local, name)), true, later)
+        assert.deepEqual([leftOf(w), fs.existsSync(path.join(w.local, name, 'saved-meanwhile.md'))], [[name], true], later)
+      }
+      // A row that does not name it changes nothing; one that does takes it off the record, and the folder stays.
+      cursorTold(ledgerOf(w), 'The plugin folder was changed.')
+      assert.deepEqual(leftOf(w), [name])
+      cursorTold(ledgerOf(w), `What was in the plugin's place is now ~/.cursor/plugins/local/${name}, where Mentat leaves it`)
+      assert.deepEqual(leftOf(w), [])
+      const quiet = cursorRemove(w.dir, nodeTreeFs, gateOf(w, stored), wantedOf(w))
+      assert.equal(`${quiet.problem} ${quiet.note ?? ''}`.includes(name), false)
+      assert.equal(fs.existsSync(path.join(w.local, name, 'saved-meanwhile.md')), true)
+    })
+  }
+
+  it('comes off the record without a word once the owner deleted it, and is never deleted by Mentat', () => {
+    const w = world()
+    placed(w)
+    const stored = printOf(w)
+    cursorRemove(w.dir, racing(w), gateOf(w, stored), wantedOf(w))
+    const [name] = keptIn(w)
+    // A folder that is, file for file, Mentat's own all the same: left is left.
+    fs.rmSync(path.join(w.local, name, 'saved-meanwhile.md'))
+    fs.rmSync(w.dir, { recursive: true })
+    assert.equal(cursorPut(w.dir, wantedOf(w), nodeTreeFs, how(w)).problem, '')
+    assert.deepEqual([keptIn(w), leftOf(w)], [[name], [name]])
+    fs.rmSync(path.join(w.local, name), { recursive: true })
+    const out = cursorPut(w.dir, wantedOf(w), nodeTreeFs, how(w))
+    assert.deepEqual([out.problem, out.note, leftOf(w)], ['', undefined, []])
+  })
+
+  it('is on the record for every folder a run could not clear: the one it built, the one it set aside, one of an earlier run', () => {
+    const w = world()
+    placed(w)
+    fs.writeFileSync(path.join(w.copy, 'plugin.json'), '{"name":"mentat","version":"0.2.0"}')
+    // The folder set aside cannot be deleted.
+    const done = cursorPut(w.dir, wantedOf(w), { ...nodeTreeFs, remove: (target) => (target.endsWith('.old') ? undefined : nodeTreeFs.remove(target)) }, how(w))
+    assert.equal(done.problem, '')
+    assert.deepEqual(leftOf(w), keptIn(w))
+    assert.equal(leftOf(w).length, 1)
+    // Told once and stored: off the record, and no later run names or deletes it.
+    cursorTold(ledgerOf(w), done.note ?? '')
+    assert.deepEqual(leftOf(w), [])
+    const later = cursorPut(w.dir, wantedOf(w), nodeTreeFs, how(w))
+    assert.deepEqual([later.note, keptIn(w).length], [undefined, 1])
   })
 })
 

@@ -29,7 +29,7 @@ import { SKILLS_NOT_LINKED, keptSkillLink, skillLinkThere } from './agent-plugin
 import { MAX_DETAIL_CHARS, readAgentPluginState, scrubDetail, stableCopyDir, stateFile, type AgentPluginRecord, type AgentPluginState, type StoredAgentPluginState } from './agent-plugin-state'
 import { commandBar, cursorWants, knownRecord, noteIntent, stillThere } from './agent-plugins-gate'
 import { ruleRetried, withHeadless, withoutHeadless } from './agent-plugins-headless'
-import { placeAct } from './agent-plugins-placed'
+import { cursorRowStored, placeAct, withCursorLeft } from './agent-plugins-placed'
 import { errorText, foreignProblem, halted, load, mcpFor, ownedRecord, ownershipFacts, say, sentence, stamp, toolRecordOf, writeAgentPluginState, type AgentPluginSetup } from './agent-plugins-setup'
 
 export { AGENT_PLUGIN_COPY_DIR, AGENT_PLUGIN_STATE_FILE, MAX_DETAIL_CHARS, loadAgentPluginState, readAgentPluginState, scrubDetail, stableCopyDir, type AgentPluginRecord, type AgentPluginState, type AgentPluginStatus, type StoredAgentPluginState } from './agent-plugin-state'
@@ -80,6 +80,8 @@ function changeState(setup: AgentPluginSetup, change: (state: AgentPluginState) 
   // Whether Mentat wrote a tool's allow rule stays known through records written without it.
   const next = keepHeadless(from, change(from))
   writeAgentPluginState(setup.stateDir, next, setup.io.fs)
+  // The row is stored: a folder Mentat left beside Cursor's plugin that the row names is the owner's to find there, and comes off Mentat's own record.
+  cursorRowStored(setup, next.cursor?.detail)
   return { state: next, problem: '' }
 }
 
@@ -452,6 +454,8 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
     }
     // The commands took time: write only the agent tools this run looked at, over whatever is stored
     // now, and never over a Remove that was stored meanwhile.
+    const cursorRow = results.get('cursor')
+    if (cursorRow) results.set('cursor', withCursorLeft(setup, cursorRow))
     const stored = changeState(setup, (state) => {
       const next: AgentPluginState = { ...state }
       for (const [id, record] of results) {
@@ -517,6 +521,7 @@ export async function installAgentPlugin(setup: AgentPluginSetup, id: AgentPlugi
       ran.push(...done.ran)
       record = afterRun(setup, id, live, { found: true, executable, status: 'installed', treeHash: copy.treeHash, pluginVersion: copy.version, hasTools: copy.hasTools, detail: '', at, ...seen }, failure, done)
     }
+    if (id === 'cursor') record = withCursorLeft(setup, record)
     // The earlier Remove was taken back above. One stored now was pressed while the commands ran, and stays.
     const stored = changeState(setup, (state) => ({ ...state, [id]: state[id]?.removedByOwner ? { ...record, detail: record.detail || REMOVE_PENDING, removedByOwner: true } : record }), id)
     return { state: stored.state, tree: copy ? { treeHash: copy.treeHash, version: copy.version, hasTools: copy.hasTools } : null, problem: copyProblem, stateProblem: stored.problem, ran }
@@ -628,7 +633,8 @@ export async function removeAgentPlugin(setup: AgentPluginSetup, id: AgentPlugin
     // With `none` nothing on record describes what is there: the identity goes too.
     const unsure = after === NO_FINGERPRINT ? { identity: undefined } : {}
     const { identity: stays, ...failedRecord } = { ...failedWith(kept, outcome), ...print, ...unsure }
-    const record = withoutHeadless(setup, id, problem ? { ...failedRecord, ...(stays ? { identity: stays } : {}) } : outcome)
+    const settled = withoutHeadless(setup, id, problem ? { ...failedRecord, ...(stays ? { identity: stays } : {}) } : outcome)
+    const record = id === 'cursor' ? withCursorLeft(setup, settled) : settled
     const stored = changeState(setup, (state) => ({ ...state, [id]: record }), id)
     return { state: stored.state, tree: currentTree(setup).tree, problem: '', stateProblem: stored.problem, ran }
   } catch (err: unknown) {
