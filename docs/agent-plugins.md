@@ -28,7 +28,9 @@ tool.
    It is written to `mentat/.mcp.json` (read by Claude Code and by Codex, which needs no manifest
    key for it, and by Qwen Code) and to `mentat/mcp_config.json` (read by Antigravity, which
    ignores `.mcp.json`). Hermes reads neither: its entry is set in its own configuration with
-   `hermes config set` (see "Qwen Code and Hermes" under Commands).
+   `hermes config set` (see "Qwen Code and Hermes" under Commands). Cursor reads `.mcp.json` from
+   its own copy of the plugin's folder, and opencode reads neither: its entry is written into its
+   configuration file (see "Cursor and opencode" under Commands).
    Without the entry file the plugin is installed with its skills only, and the card says so. The
    source tree never ships an MCP file: the entry names a path on this machine.
    **The stamped version.** The copy's three manifests carry the Orca plugin's version and a suffix
@@ -65,7 +67,8 @@ output stream, no terminal, and `NO_COLOR=1`. It runs with the worker's own envi
 plugin goes into the configuration the tool would use for the owner (on a machine with several
 agent accounts, the one that is selected when Mentat starts). The record reader, the allow rule
 and the skills link take the configuration folder from that same environment
-(`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `QWEN_HOME`, `HERMES_HOME`): `trustedEnvironment` changes PATH
+(`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `QWEN_HOME`, `HERMES_HOME`, and for the tools that get no
+command `HOME`, `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`): `trustedEnvironment` changes PATH
 and nothing else, so what Mentat reads is what the tool it starts uses (a test holds this).
 
 The one thing changed in that environment is PATH. The commands run in the state folder, so the
@@ -519,6 +522,367 @@ Hermes has no plugin record of its own, so **the MCP entry for Hermes is in Herm
 `config.yaml`**, not only in the copy: it names the entry file in Mentat's plugin folder, as the
 copy's `.mcp.json` does, and is set again with every changed tree.
 
+### Cursor and opencode
+
+Mentat runs **no command** of these two tools (`isPlaced` in `src/agent-plugin-commands.ts`). Their
+plan is one step that puts Mentat's own files or entries where the tool reads them, and one that
+takes them out; the log names it `cursor-agent: put Mentat's plugin where the tool reads it (no
+command)`. The step stands behind the same gate, the same intent on record and the same record
+as a command of another tool.
+
+| | Cursor (`cursor-agent`, id `cursor`) | opencode (`opencode`, id `opencode`) |
+| --- | --- | --- |
+| Install | a copy by content of `<copy>/mentat`, without its `hooks` folder, as the folder `~/.cursor/plugins/local/mentat` | two entries in opencode's global configuration file: the server `mcp.servers.mentat` = `{ "type": "local", "command": ["node", <the arguments of the MCP entry>] }` (only with the review tools) and `<copy>/mentat/skills` in the list `skills`. **Only on the owner's press** where the file has neither yet: a start writes no first entries ("Which opencode reads Mentat's entries") |
+| Refresh after the tree changed | a new folder is built whole and takes the place of the old one | the server's entry is replaced when it changed (the entry file moves with every Mentat version); the skills are read from the copy, so nothing else changes |
+| Remove | the folder is deleted | the two entries are taken out, and the containers Mentat made for them when they are empty |
+| Where it lands | `<home>/.cursor/plugins/local/mentat/` | `opencode.json` or `opencode.jsonc` in `OPENCODE_CONFIG_DIR`, else `<XDG_CONFIG_HOME>/opencode`, else `~/.config/opencode` |
+| Found by | `cursor-agent` on the trusted PATH | `opencode` on the trusted PATH |
+
+**Cursor.** What was found, with `cursor-agent` 2026.12.29-c9d2c23 on Linux, in a throwaway `HOME`,
+not logged in and with no model run. `/usr/bin/cursor-agent` is a wrapper that starts
+`/usr/lib/cursor-cli/cursor-agent --disable-auto-update`.
+
+Seen by running it:
+
+- There is no command that installs or removes a plugin from a folder. `cursor-agent plugin` has
+  only `marketplace add|list|remove|update`, and a marketplace is a git URL.
+- `cursor-agent mcp list` works without a login and shows the servers of `.cursor/mcp.json` and
+  `~/.cursor/mcp.json` only; a plugin's servers are not in that list.
+- `cli-config.json` is written to `$CURSOR_CONFIG_DIR`, else `$XDG_CONFIG_HOME/cursor`, else
+  `~/.cursor` (all three seen). A fresh one has `"permissions": { "allow": ["Shell(ls)"], "deny": [] }`
+  and `"approvalMode": "allowlist"`.
+
+Read in the program's bundled source, **not seen running** (it loads plugins only in a session,
+which needs a login):
+
+- Local plugins are the folders under `<HOME>/.cursor/plugins/local`, with `HOME` from the
+  environment; the folder's name is the plugin's name, and a name that starts with a dot is
+  skipped.
+- A link there is taken only when its target lies inside `~/.cursor/plugins/local`. A link to
+  Mentat's stable copy would therefore not be loaded: this is why Cursor gets a copy by content,
+  the one tool that is not pointed at the stable copy itself. The copy is made from the stable
+  copy and never from the plugin's own folder.
+- The manifest is the first of `.cursor-plugin/plugin.json`, `.claude-plugin/plugin.json`,
+  `plugin.json`; the MCP servers come from `.mcp.json` or `mcp.json` (`mcpServers`, stdio only);
+  the plugin's server is named `plugin-mentat-mentat`.
+- The loader maps Claude Code hooks onto Cursor's. Mentat's hooks (the command guard) were written
+  for Claude Code's hook input and were not tried in Cursor, so `hooks/` is **left out** of what
+  is placed: Cursor sessions get the skills and the review tools, not the command guard.
+- Loading of local plugins may depend on a claim of the logged-in account
+  (`readUserLocalPluginImportsAllowedForClaim`).
+
+So whether a Cursor session shows the plugin's skills and tools after Mentat placed the folder is
+**not verified**; what is verified is what Mentat does to the folder.
+
+The folder is among the owner's own plugins, so it gets what Qwen Code's installed extension has
+(see "Only what is Mentat's" and "The life of the fingerprint"): Mentat stores a fingerprint of
+the whole folder (every name, kind, permission bits, every file's bytes) after it placed and read
+it back, and replaces or removes the folder only while it still has that fingerprint. The gate is
+the same one (`commandBar` in `src/agent-plugins-gate.ts`), asked before the intent is stored and
+once more right before the folder is touched.
+
+| What is at `plugins/local/mentat` | Mentat's record | What Mentat does |
+| --- | --- | --- |
+| nothing | anything | places the folder |
+| a folder | no fingerprint (Mentat never placed one) | nothing: "a folder named mentat is in Cursor's local plugins that is not Mentat's"; Install fails with that, Remove leaves it |
+| a folder with the stored fingerprint | `2:<hash>` | replaces or removes it |
+| a folder that differs from the stored fingerprint | `2:<hash>` | nothing: "was changed since Mentat placed it" |
+| a folder | `none` | nothing: Mentat cannot tell, and says so |
+| a folder | `inFlight` (a run was started and the worker stopped) | its own only when it is, file for file, what that run places from the copy as it is now; otherwise nothing, and the row says that it may be the unfinished run or the owner's change |
+| a link or a file | anything | nothing: it is not a folder and not Mentat's |
+| the folder is gone where Mentat placed it | `toolRecord` | the owner removed it: `removed`, left out until Install |
+
+How it is placed: the new folder is built whole beside the place as
+`.mentat.tmp-<uuid>` (Cursor skips names that start with a dot), compared with what was wanted,
+and moved in by a rename. Cursor therefore never reads half a plugin, and a run that stops leaves
+the old folder, the new one, or nothing (which the record's `selfRemoved` tells from the owner's
+removal). Files are `0600`, folders `0700`. Every folder of the copy is made, one that holds no
+file too: the folder is read back against the whole copy, folders included.
+
+**Nothing is deleted under the name the owner's programs know.** A fingerprint and a delete are
+two steps, and a file saved into the folder between them would be deleted with it. So, for a
+Reinstall, a refresh and a Remove alike (`setAside` in `src/agent-plugin-cursor.ts`):
+
+1. the gate is asked for the folder at its place;
+2. the name `.mentat.tmp-<uuid>.old` goes on Mentat's record as *moved, not verified*, and the
+   folder is moved to it in one rename;
+3. the gate is asked again, for the folder under its new name: it must be Mentat's own by the
+   install's fingerprint on record (or, after a run that was stopped, file for file what that run
+   places). Only then does the record say *moved and verified*, with that fingerprint. Nothing
+   the gate saw before the move, and no hash taken around the move, stands for what was moved;
+4. only then is it deleted (a Remove), or deleted after the new folder is in place (a put).
+
+| What happens | What Mentat does |
+| --- | --- |
+| the folder under its new name is not what it was, or not Mentat's | it is moved back to its place; nothing is deleted; the row says that it was changed |
+| it cannot be moved back (the place is taken meanwhile) | it stays as `.mentat.tmp-<uuid>.old`; the row's line begins with that path; Mentat never deletes it |
+| the new folder cannot be moved in | the old one is moved back; when that fails too it stays as `.mentat.tmp-<uuid>.old` and the row's line begins with the path |
+| the folder set aside cannot be deleted, or changed after the new one was moved in | it stays; the row of the installed plugin names the path and says to delete it by hand |
+| the folder the new copy was built in can neither be moved in nor deleted | it stays as `.mentat.tmp-<uuid>`; the row names the path and says to delete it by hand (it holds only Mentat's copy) |
+
+A folder that is not Mentat's goes back to its place **first**, and its name comes off the record
+after that. A run that stops between the two leaves a name on the record with no folder, which
+the next run takes off; a run that stops before the move back leaves the folder on the record as
+*moved, not verified*, and the next run names it to the owner. The other order would leave a
+folder with the owner's files that no record and no row names.
+
+A Remove looks at the record of those folders first, as a put does, also when the plugin folder
+itself is gone: it may be the first run after one that stopped. It clears what is Mentat's own
+by the record, names what it leaves, and with a record it cannot use it removes nothing.
+
+**Where a folder is comes first in the row's line.** A row's line is cut at 400 characters
+(`scrubDetail`), and the reason a folder was left can be long by itself. So a problem about the
+folder that was in the plugin's place begins with its path ("What was in the plugin's place is now
+`<path>`, where Mentat leaves it: …"), the sentences about folders Mentat built or an earlier run
+left stand in front of any other problem, and a failed move or delete is said by its error code
+(`EPERM`) where the error has one: Node's text of a failed rename carries both paths in full.
+What cannot be promised: with several folders left at once (the folder of this run and more than
+one of earlier runs), the line can still be cut before the last of them.
+
+**What Mentat made beside the place is told by a record, never by a name or an age.** Another
+program, or the owner, can make a folder named `.mentat.tmp-<uuid>`. The names of the folders
+Mentat makes there are kept in `<state folder>/agent-plugin-cursor-staging.json`
+(`src/agent-plugin-cursor-staging.ts`: `{ "schema": 1, "entries": [{ "dir", "name", "kind":
+"staging" | "aside" | "left", "fingerprint"? }] }`, `0600`, written atomically). A name goes on that record
+before its folder is made or moved to, and comes off once the folder is gone. What an earlier run
+left is cleared at the next put only when the record names it and the state of its record allows
+it:
+
+| State on the record | How it comes about | What a later run does |
+| --- | --- | --- |
+| `staging`, no fingerprint, no folder | the name was recorded and the run stopped before it made the folder | takes the name off the record |
+| `staging`, no fingerprint, a folder (*building*) | the run stopped while it wrote the files | deletes it only when every file in it is one Mentat places, with the same bytes; else leaves it |
+| `staging` with a fingerprint (*built and verified*) | the folder was built and compared, and the run stopped before it moved it in, or could not | deletes it while it has that fingerprint; else leaves it |
+| `aside`, no fingerprint (*moved, not verified*) | the name was recorded, and the run stopped before the move (no folder), after the move and before the gate's second answer, after an answer of "no" and before the folder was moved back, after it was moved back and before the name came off (no folder), or the folder could neither be moved back nor taken off the record | **never deletes it**, whatever it holds, and names it to the owner; with no folder the name comes off the record |
+| `aside` with a fingerprint (*moved and verified*) | the gate found the moved folder to be Mentat's by that fingerprint, and the run stopped before the delete, or could not delete | deletes it while it has that fingerprint; else leaves it |
+| `left` | a folder of either name that a run could not clear or must not: one that could not be moved back, one that could not be deleted, one of the rows above that a later run left | **never deletes it**; every run names it in the row, until the row that names it is stored; then it comes off the record. With no folder (the owner deleted it) the name comes off without a word |
+| not on the record | another's folder of such a name; or one Mentat left and the owner's row named | never touched |
+
+A folder that is left is the owner's from then on, and the row names its path and says to look
+into it and delete it by hand (also in the row of a plugin that is installed:
+`PlaceResult.note`, carried into the record's `detail`). That holds for the folder a run built
+itself and could not clear, too. **What a run says may never be stored**: the worker can stop
+between the step and the write of the row. So a folder that is left stays on the record as
+`left`, which no run deletes, and comes off only once Cursor's row is stored with its name in
+it (`cursorRowStored`, called where the state file is written; a name the 400 characters of the
+line cut off stays on the record). Until then every run names it again: a put and a Remove by
+their own look at the record, and every other run (one the gate refused, a start with nothing
+due) by `withCursorLeft`, which puts the folders the row does not name yet in front of its
+line. A record that cannot be
+read, or that names anything but a folder of those two forms, is no record: nothing is placed or
+removed for Cursor until the owner deletes the file (the row says which). The record is read
+only up to 64 folders and 64 KiB, and **never written past either**: a write that would make it
+larger is refused before the file is touched, so the record that is there stays readable, and a
+put that cannot record the name of its new folder places nothing.
+
+A stop after every single step (each write of the record, each rename, each delete) of a put and
+of a Remove is tried in `src/agent-plugin-cursor.test.ts`, with a file saved into the folder
+right after the gate's first look: no later run deletes that file, and the first later run
+names every folder that is left beside the plugin's place.
+
+**opencode.** What was found, with opencode 2.7.0 on Linux (the runtime Orca bundles; no
+`opencode` is on PATH on this machine), in a throwaway `HOME` with throwaway XDG folders, with no
+login and no model run.
+
+Seen by running it:
+
+- The global configuration folder is `OPENCODE_CONFIG_DIR` when set, else
+  `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`: `opencode mcp add --global` wrote
+  `opencode.json` into each of the three in turn (tried again 2026-12-31).
+- Both `opencode.json` and `opencode.jsonc` are read there; `config.json` is not. Comments and a
+  trailing comma are accepted.
+- `opencode mcp add --global <name> -- <command...>` writes
+  `"mcp": { "servers": { "<name>": { "type": "local", "command": [...] } } }`, keeps the file's
+  comments, and makes `opencode.json` when there is no file. There is **no `mcp remove`**.
+- With `"skills": ["<folder>"]` in the global file, `opencode api skill.list` listed the plugin's
+  17 skills from that folder, and `api mcp.list` showed a server written to `mcp.servers.mentat`.
+- `opencode debug config` started a background service (`opencode serve --service`) and wrote a
+  `service.json` with a password for it. Even `opencode --version` appends to its log and touches
+  its database under `~/.local/share/opencode`.
+
+From the published schema (`https://opencode.ai/config.json`, fetched 2026-12-31): `mcp.servers.<name>`
+is the present key and `mcp.<name>` the deprecated one; a local server is
+`{ type: "local", command: [...], cwd?, environment?, disabled?, ... }` with no further keys
+allowed; `skills` is a list of strings (the object form `{ paths, urls }` is deprecated);
+`permissions` is an ordered list of `{ action, resource, effect }`.
+
+#### Which opencode reads Mentat's entries
+
+Mentat writes the present form: the server under `mcp.servers`, and `skills` as a list. Read in
+opencode's sources (repository `anomalyco/opencode`, which `sst/opencode` redirects to; tags read
+through the GitHub API on 2026-12-31) and in the migration guide
+(`https://opencode.ai/docs/migrate-v1.md`); **no older opencode was run**:
+
+| opencode | What it does with `mcp.servers.<name>` and `skills: [...]` | Source |
+| --- | --- | --- |
+| 2.0.0 and later | reads them: this is its own form | `packages/core/src/config/normalize.ts`; the bundled 2.7.0 was run (above) |
+| 1.18.24 to 1.19.x | reads them through a compatibility layer | commit `03afae5b95` "feat(opencode): load supported v2 config in v1 (#45421)", `packages/opencode/src/config/v2-compat.ts` (`normalizeMcp`, `normalizeSkills`); first tag that has the file is v1.18.24 |
+| 1.18.23 and older | **refuses the whole configuration**: `mcp` is a record of servers, each `local` or `remote` by its `type`, or `{ enabled }`, and `skills` is `{ paths?, urls? }`; a file that does not fit throws `InvalidError` when it is parsed | `packages/core/src/v1/config/config.ts`, `ConfigParse.schema` at tag v1.18.23. What the owner then sees was not tried |
+
+Both lines are started as `opencode` and read the same files; the migration guide says not to
+point version 1 at files in the form of version 2.
+
+**The version of the `opencode` on PATH cannot be told without starting it.** An install from
+npm has a `package.json` beside the launcher, but the install script and Orca's runtime put one
+program file there (the bundled 2.7.0 is a single binary of about 270 MB with no package file
+beside it), and starting opencode is what Mentat does not do (`--version` writes to its log and
+its database). So Mentat takes the route that fails closed:
+
+- **A start puts nothing into a configuration that has nothing of Mentat's.** The row is
+  `failed` and says so: "Mentat writes its entries in the form opencode 1.18.24 and later read …
+  Press Install if yours is 1.18.24 or later", with what to add by hand. No file is made.
+  This is decided twice, and the second time **on the very read the edit is made from**
+  (`OpencodePutHow.atStart`): a start goes on only when its first look found entries of Mentat's
+  (a file that cannot be read then stops it, with why), and its step writes only when a file in
+  the read it edits holds something of Mentat's. A file another saved, emptied or deleted
+  between the two looks gets no first entries, and none is made.
+- **A start does not put back one entry the owner took out by hand.** With the skills folder
+  there and the server gone (or the reverse), the entry that is there is kept current and the
+  other is left out; the row says "… was taken out of opencode's configuration by hand, so
+  Mentat did not put it back. Press Install to have it again", and what was Mentat's stays on
+  record, so that the next start leaves it out again. A server goes in at a start only when
+  the plugin on record had no review tools and no server of Mentat's is on record: then it is
+  new, not removed.
+  The record then says what the files have, not what the plugin brings (`PlaceResult.holds`):
+  with the skills folder there and the server held back the row is one without the review
+  tools (`hasTools: false`, no line about headless reviews). When such a start leaves nothing
+  of Mentat's in any file (the skills folder was taken out, and the plugin has no review tools
+  any more, so its server goes), the row is `removed` as the owner's removal, with nothing on
+  record as Mentat's, and no start writes again until Install.
+- **The owner's Install writes**, whatever the version: the owner was told which versions read it.
+- **A start keeps entries current that are there** (the server's arguments move with every
+  Mentat version): entries of Mentat's in the file are in this form already, by the owner's
+  press, so a refresh brings no form in that was not there.
+- The panel's row for opencode says the same before anything is pressed.
+
+A file with both forms. An owner's older servers `mcp.<name>` beside `mcp.servers` are still
+read: 2.7.0 merges the two (read in the bundled program: on one name `servers` wins, with a
+diagnostic), and the compatibility layer of 1.18.24 and later keeps both (there the old-form
+entry wins on one name). So a file with old-form servers of other names is edited like any
+other; only an old-form entry named `mentat` stops an Install (below). A mixed file was not run.
+
+Decisions that follow:
+
+- **No opencode command is run**, not even `mcp add`: there is none for the removal, none for the
+  skills folder, a command may start the background service, and a file edit can be proved where
+  a command's effect can only be read back. The tool is still looked up on PATH, as the sign that
+  the owner uses it.
+- **Only `opencode` on the trusted PATH counts.** The runtime Orca bundles
+  (`<Orca's configuration>/agent-runtimes/opencode2/<version>/opencode`) is not looked up: it is
+  inside Orca's own versioned folders, which the plugin must not depend on, and its presence does
+  not say that the owner uses opencode. It reads the same global configuration, so an owner who
+  wants the plugin in Orca's opencode sessions has it as soon as `opencode` is on PATH and
+  installed here.
+- Not verified: whether opencode passes the worker's environment on to a local server (the
+  variables of `MCP_ENV_VARS`), what it reads beside `OPENCODE_CONFIG_DIR` when that is set, and
+  anything on Windows or macOS (the folder is taken from the same variables there).
+
+The file is the owner's, edited by hand and by opencode, with comments. So it is **never written
+again from what was parsed**:
+
+1. Both files are read once each: a regular file of the user's own, never through a link, at most
+   1 MiB, UTF-8. The reader (`src/agent-plugin-jsonc.ts`) takes JSON with `//` and `/* */`
+   comments and one trailing comma, white space of space, tab and line ends only, and at most 64
+   levels; it is one pass by position with no pattern that can be tried again. A line ends at a
+   line feed, with or without a carriage return in front, and at nothing else. Other readers
+   (`jsonc-parser`, which opencode 1.x uses; JavaScript's own rules) also end a line, and a `//`
+   comment with it, at a carriage return by itself and at U+2028 and U+2029; U+0085 is a line end
+   in Unicode. Text behind one of those would be comment to Mentat and a key (`"mcp"`, a second
+   `"command"`) to opencode. So **the file is not read at all**, and so not edited, when it has a
+   carriage return that no line feed follows, anywhere, or one of U+2028, U+2029 and U+0085
+   inside a `//` comment. Inside a text and inside a `/* */` comment those three end nothing and
+   are read.
+2. The change is worked out as text edits (`src/agent-plugin-jsonc-edit.ts`,
+   `src/agent-plugin-opencode-edit.ts`): a member is inserted behind the last one of its
+   container, in the file's own indentation and line ends, or taken out with its comma and its
+   line. Every other byte stays, the byte order mark and Windows line ends included.
+3. **Every edit is proved before it is used**: the new text is read again, its settings must be
+   the old settings plus or minus exactly Mentat's entries (compared as canonical JSON), and its
+   comments must be the same ones in the same order. An edit that cannot be proved is refused.
+4. What is Mentat's is put on record **before** the write (`identity`: the servers and skills
+   folders it wrote, as `s:<canonical JSON>` and `k:<path>`), and after a write that was read back
+   the record is exactly what is there, with the containers Mentat made, **for each file by
+   itself, by its path** (`m:<path of the file>:mcp`, `…:mcp.servers`, `…:skills`): a container
+   of the same name in the other file, or in a file of another configuration folder, is the
+   owner's, and Remove leaves it. A mark that names no file says nothing.
+5. The file is written only in the place of the very bytes that were read
+   (`SettingsFiles.replace`, the same compare-before-replace as the allow rule's files, keeping
+   the file's mode), or made where nothing was (`create`). It is read back afterwards.
+6. An edit whose result would be larger than the 1 MiB Mentat reads is refused before anything is
+   put on record or written: Mentat could not read its own file afterwards.
+
+How a file is made (`create` in `src/agent-plugin-allow-rule.ts`): the file's own name is never
+opened, written or removed, because another program can put its file there at any moment and a
+name cannot be proved to be still Mentat's. The content is written whole to a temporary file
+under a random name in the same folder, made exclusively with mode `0600`, and that file gets the
+name by a **hard link**, which fails when anything has the name (a link included) and replaces
+nothing. Whatever happens, only the temporary name is removed. Node's `link` makes hard links for
+files on NTFS too. Where the file system makes none (FAT, exFAT, some network shares) no file is
+made and the row says why, with what to add by hand: a copy or a rename there could write over
+another's file. Not tried on Windows.
+
+Two files, one write. Mentat writes one file in a run. When the other file holds an entry of
+Mentat's too (the owner copied it), that entry is not brought up to date, and what makes it
+Mentat's stays on record for as long as that file holds it: the server it has there (`s:`), the
+skills folder (`k:`) and the containers Mentat made in that file. So after the review tool moved
+and the first file was refreshed, the older entry in the second file is still Mentat's: it does
+not stop a Reinstall, and Remove takes it out. (Refreshing both files in one run was the other
+choice; a run stopped or refused between the two writes would need the same kept record, so the
+record alone is used.)
+
+One exception: **a plugin without the review tools has no server in any file.** When the wanted
+tree has none, Mentat's server is taken out of the other file too (its skills folder there is
+left as it is). One that cannot be taken out (a comment inside it, a write that fails) makes
+the run fail with that file's name, and stays Mentat's on record.
+
+**Marks of containers do not outlive the entries.** A file that holds nothing of Mentat's when
+an Install writes into it has no container of Mentat's, whatever the record says it once made
+there (the owner wrote the file again): only what that Install makes is on record. And after a
+Remove that failed in one file, the record keeps the containers only of the files that may
+still hold something of Mentat's; a file that was cleared has none.
+
+Mentat writes into the file that holds its entries already, else `opencode.json` when it is
+there, else `opencode.jsonc` when it is there, else a new `opencode.json`.
+
+| What the file holds | What Mentat does |
+| --- | --- |
+| no server `mentat` | Install adds its entries |
+| the server Mentat wrote (by its record) or writes today | Install replaces it when it changed; Remove takes it out |
+| a server `mentat` that is neither, under `mcp.servers` or the old key `mcp.mentat`, in either file | **never changed, never removed.** Install fails: "A server named mentat is in <file> that Mentat did not write". Remove still takes Mentat's skills folder out and the row says which entry was left, in which file, and why |
+| an entry `mcp.servers.mentat` with a key twice inside it, at any depth | another's, whatever it reads as: read as JSON the later key wins, so it could compare as Mentat's and go with the value the owner wrote before it. Never changed, never removed; the row says "a key is there twice inside it" |
+| an entry under the old key `mcp.mentat` beside Mentat's own `mcp.servers.mentat` | the two are judged each by itself: Remove takes Mentat's own entry and its skills folder out and leaves the old-key entry, and the row says so ("the old key, which Mentat never writes"). Install beside it is still refused |
+| Mentat's skills folder in `skills` | Remove takes that entry out, and no other |
+| a file that is no JSON with comments, not UTF-8, over 1 MiB, a link, a folder, another user's, or one with a line end Mentat does not read as one (a carriage return by itself; U+2028, U+2029 or U+0085 in a `//` comment) | nothing: the row says which file and why, with what to add by hand |
+| a layout the edits do not cover: any key twice in the object `mcp`, `servers`, `mentat` or `skills` is looked up in, the empty name `""` included (opencode's reader would take one of them, and Mentat does not guess which), `mcp`, `mcp.servers` that is no object, `skills` that is no list of text (the older object form included), an entry of Mentat's own with a comment inside, more than eight skills folders of Mentat's own in the list, the folder of today counted among them | nothing, with the reason, from Install and from Remove alike |
+| Mentat's skills folder in `skills` more than once, up to eight times, older folders of its own included | Install leaves one: the first that is the folder of today, else the first of its own, which becomes the folder of today in its place; the others are taken out. Remove takes all of them out |
+
+What is added by hand, in the nested form the file has (a key written `"mcp.servers.mentat"`
+would be one property of that name, which opencode does not read):
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "mentat": { "type": "local", "command": ["node", /* the args of "mentat" in <copy>/mentat/.mcp.json, each a text of its own */] }
+    }
+  },
+  "skills": ["<copy>/mentat/skills"]
+}
+```
+
+Merged into a file that has an `mcp`, a `servers` or a `skills` already, only the member that is
+missing is added inside it: the `mentat` member inside the `servers` that is there, the folder in
+the `skills` list that is there. Entries the owner added that way are equal to what Mentat
+writes today, so Mentat treats them as its own. A row whose install failed (not one whose Remove
+failed: the owner asked for the entries to go) shows this snippet
+with the paths of the machine (`opencodeByHand`, the view's `byHand`; the arguments stay a
+placeholder with the path of `.mcp.json`, since a row writes the home folder as `~`), and the
+failure's own line only says that the row shows it: a line is cut at 400 characters.
+
+Whether the plugin is still there (see "Is the plugin still there?") is told by these entries:
+`present` with Mentat's server or its skills folder in either file, `absent` with neither (the
+owner took them out: left out until Install), and not readable when a file is not.
+
 ## Is the plugin still there?
 
 A refresh is an install for Codex and Antigravity, and what follows a failed run is the whole
@@ -946,6 +1310,29 @@ record carries along from an older one. What a record says of headless reviews (
 again from what is read now, or left out. Mentat edits no settings file of Hermes;
 `config.yaml` is changed only by Hermes' own commands.
 
+### Cursor and opencode
+
+**No rule is written for either tool**, and the row says "Mentat cannot tell whether headless
+sessions may start a review" with the reason. The owner's decision was a rule for `review_work`
+and nothing broader, and a rule is written only where it is known what a headless session does
+without one and that the rule is enough. Neither could be established without running a model:
+
+- **Cursor.** From the bundled source: a permission entry has the form `Mcp(<server>:<tool>)`, so
+  the rule would be `Mcp(plugin-mentat-mentat:review_work)` in `permissions.allow` of
+  `cli-config.json`, and with `approvalMode` `allowlist` a call of an MCP tool that is not allowed
+  "needs approval". But a plugin's MCP server also needs an approval in each project
+  (`mcp-approvals.json`; `--approve-mcps`, `mcp enable`), which a rule does not give and which
+  Mentat cannot give for projects it does not know. So the rule alone cannot be shown to let a
+  headless session start a review, and none of this was seen running.
+- **opencode.** `permissions` is an ordered list of `{ action, resource, effect }`, and
+  `opencode run --auto` "auto-approves permissions that are not explicitly denied". Which action
+  and resource a call of an MCP server's tool has, and what a headless `opencode run` does with
+  it when no rule is there, is in neither the schema nor anything that could be run without a
+  model.
+
+The texts are fixed ones (`NO_RULE_WRITTEN` in `src/agent-plugins-headless.ts`); no settings file
+of either tool is read or written for this, and nothing of the allow-rule code runs for them.
+
 ### The order of what is known
 
 What a row says of headless reviews, and what happens to the rule, is decided by one ordered
@@ -993,8 +1380,8 @@ not JSON, a write that fails) stays on record and is said to be still active.
 agent tool: `found`, `executable`, `status` (`installed`, `failed`, `not-found`, `removed`, `off`),
 `treeHash`, `pluginVersion`, `hasTools`, `detail` (the last problem), `at`, `toolRecord`,
 `identity` (Qwen Code and Hermes: what Mentat's last install that went well put there, see "Only
-what is Mentat's"), `fingerprint` (Qwen Code: `2:<hash>` of the installed folder as Mentat's own run left and verified it, a bare `<hash>` of the first version, or `none`; missing only in a record from before fingerprints, and a value that is there and is none of these reads as `none`; see "The life of the fingerprint"), `inFlight` (Qwen Code: a plan that can put the extension there or take it out was started and has not been settled; stored before its first command and gone with what the run settles, see "The intent is on record before the first command"), `selfRemoved` (Mentat took the plugin out itself to put it in again and nothing is there, see above) and, for
-Codex, Antigravity, Qwen Code and Hermes (which has no `wrote`), `headless` (`allowed`: `true`, `false` or `"unknown"`; `detail`: why the
+what is Mentat's"; opencode: the servers and skills folders Mentat wrote into the configuration files and, for each file, the containers it made in it, as `s:`, `k:` and `m:<path of the file>:<container>` parts, stored before the file is written), `fingerprint` (Qwen Code and Cursor: `2:<hash>` of the installed folder as Mentat's own run left and verified it, a bare `<hash>` of the first version, or `none`; missing only in a record from before fingerprints, and a value that is there and is none of these reads as `none`; see "The life of the fingerprint"), `inFlight` (Qwen Code and Cursor: a plan that can put the extension or the folder there or take it out was started and has not been settled; stored before its first command and gone with what the run settles, see "The intent is on record before the first command"), `selfRemoved` (Mentat took the plugin out itself to put it in again and nothing is there, see above) and, for
+Codex, Antigravity, Qwen Code, and Hermes, Cursor and opencode (which have no `wrote`), `headless` (`allowed`: `true`, `false` or `"unknown"`; `detail`: why the
 allow rule could not be written or taken out, or why Mentat cannot tell; `wrote`: the rules Mentat
 wrote, each with its `file`, the containers it `made` there, and `pending` until confirmed);
 `removedByOwner` is set by the card's Remove, or when the plugin was removed in the tool itself,
@@ -1041,10 +1428,10 @@ later write wins for the tools it looked at. Within one worker every run goes th
 
 One row per agent tool: its state in words, the installed plugin version, whether it has the
 review tools, for Codex, Antigravity and Qwen Code whether headless sessions may start a review
-(for Hermes that they may, without a rule), the last problem, and **Install** (or **Reinstall**) and **Remove**. Remove asks for
+(for Hermes that they may, without a rule; for Cursor and opencode that Mentat cannot tell, with the reason), for Cursor and opencode a line that says how the plugin gets there with no command, the last problem, and **Install** (or **Reinstall**) and **Remove**. Remove asks for
 a second press. Install on a tool that was not found looks for it on PATH again. The handlers
 `agentPlugins.install` and `agentPlugins.remove` take `{ agent }`, one of `claude`, `codex`,
-`antigravity`, `qwen-code`, `hermes`; `agentPlugins.setAutoInstall` takes `{ enabled }`. None takes a path or a command.
+`antigravity`, `qwen-code`, `hermes`, `cursor`, `opencode`; `agentPlugins.setAutoInstall` takes `{ enabled }`. None takes a path or a command.
 
 ## The command guard
 
@@ -1511,6 +1898,44 @@ that names a file never made the look-up fail; the test for it is kept.
   `fs.readlink` names its target there, the JSON list of `hermes config set … args` through a
   `.cmd` launcher (a part with `"` is refused by Mentat's own launcher rule, so the install would
   fail with that reason), and macOS.
+- **Cursor: not seen running.** That Cursor loads `~/.cursor/plugins/local/mentat`, what it makes
+  of the manifest and the MCP file, and whether it writes anything into that folder is read from
+  its source only. If a Cursor version writes into the folder, the fingerprint no longer matches
+  and every refresh and Remove is refused as "changed since Mentat placed it" until the owner
+  deletes the folder. Cursor sessions do not get the command guard (`hooks/` is left out).
+- **Cursor: what is left of the window.** A file saved into the folder up to the rename that sets
+  it aside is seen there and the folder is put back. Not seen: a write into the folder after it
+  was compared under its `.mentat.tmp-<uuid>.old` name and before the delete, by a program that
+  holds the folder open or looks its new name up; and a folder (it can only be an empty one) put at
+  the place between the look that found it free and the rename that moves the new folder in.
+- **Cursor: the folders Mentat leaves.** A folder set aside that could not be put back or deleted,
+  and one a stopped run moved and never verified (also when it is in fact Mentat's own), stays as
+  `.mentat.tmp-<uuid>.old` in Cursor's local plugins until the owner deletes it; Cursor does not
+  load it (the name starts with a dot). The row names it until a row with its name is stored,
+  and not after that: the next run's line replaces it, and Mentat does not find the folder again.
+  The same for a folder `.mentat.tmp-<uuid>` a run built and could not delete. With several such
+  folders left at once the row's line (400 characters) may not have room for all their paths;
+  those it cuts off stay on the record and are named by the next run.
+- **Cursor: a run that was stopped and a tree that changed since.** The folder such a run left is
+  taken for Mentat's only when it is what the copy places now. After an update of Mentat in
+  between it is not, and the owner deletes the folder and presses Install.
+- **opencode: the version is not known.** Mentat writes the form opencode 1.18.24 and later
+  read and cannot tell the version of the `opencode` on PATH without starting it. A start
+  therefore writes no first entries; the owner's Install does, also for an older opencode, which
+  then does not load its configuration until the entries are taken out again (Remove). What an
+  older opencode does was read in its source, not tried.
+- **opencode: one file is written.** When both configuration files hold entries of Mentat's (the
+  owner copied them), Install brings only the first up to date; the entry in the other stays as it
+  is and stays Mentat's by the record; Remove takes them out of both.
+- **opencode: the containers Mentat made** (`mcp`, `mcp.servers`, `skills`) are taken out again
+  only when they are empty, hold no comment and are on record as made in that file; one that holds
+  a comment stays, empty, with its comment. After a run that was stopped between its write and
+  its record they stay as empty containers.
+- **opencode: a file that cannot be made.** On a file system without hard links Mentat makes no
+  `opencode.json`; the owner makes it (an empty `{}` is enough) and presses Install.
+- **opencode: what is not found by the write.** As for the allow rule's files: a program that
+  puts a new file in the place between the last look and the rename.
+- Cursor and opencode were tried on Linux only, and never with a login or a model.
 - Remove with `hermes` not on PATH removes nothing, the link included.
 - The skills link is looked at and then changed: a program that puts something else under the name
   between the two is not noticed. The removal itself removes a link only, never a folder.
@@ -1551,10 +1976,25 @@ pattern.
   out and what an install made, and takes back what a failed first install made.
 - `src/agent-plugin-ownership.ts`: whose the extension or server named `mentat` is, and what is
   said of headless reviews in a tool that asks for no approval.
-- `src/agent-plugin-fingerprint.ts`: the fingerprint of Qwen Code's installed folder, what it
-  authorises (`qwenFolderBar`) and the read-back after an install (`qwenReadBack`).
+- `src/agent-plugin-fingerprint.ts`: the fingerprint of a folder Mentat stands behind (Qwen
+  Code's installed extension, the folder placed for Cursor), what it authorises (`folderBar`,
+  `qwenFolderBar`) and the read-back after an install (`qwenReadBack`).
 - `src/agent-plugin-qwen-landed.ts`: whether Qwen Code's installed folder is, file for file, what
   an install of the copy leaves (`qwenLanded`), for a run that was started and never settled.
+- `src/agent-plugins-gate.ts`: the one gate before every act that removes or replaces
+  (`commandBar`), the intent stored first (`noteIntent`, `noteIdentity`), `knownRecord`.
+- `src/agent-plugins-placed.ts`: the steps of the tools Mentat runs no command of (`placeAct`).
+- `src/agent-plugin-cursor.ts`: Cursor's plugin folder: where it is, what goes into it, the gate
+  in Cursor's words, how it is built, moved in, read back and removed (set aside under a name of
+  the run's own, verified there, then deleted).
+- `src/agent-plugin-cursor-staging.ts`: the record of the folders Mentat makes beside that place
+  (`agent-plugin-cursor-staging.json`).
+- `src/agent-plugin-opencode.ts`: opencode's configuration on disk: which file, the read, the
+  write in the place of what was read, the record of what is Mentat's.
+- `src/agent-plugin-opencode-edit.ts`: Mentat's two entries put in and taken out of a JSONC text,
+  with the proof of each edit (pure).
+- `src/agent-plugin-jsonc.ts` and `src/agent-plugin-jsonc-edit.ts`: the reader of JSON with
+  comments that keeps every position, and the edits that keep every other byte (pure).
 - `src/agent-plugin-held-back.ts`: what a start does about a tool that had the plugin, before any
   command (`heldBack`, pure).
 - `src/agent-plugin-hermes-record.ts`: the line reader of Hermes' `config.yaml`.

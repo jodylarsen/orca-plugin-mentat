@@ -45,7 +45,7 @@ export interface ToolRecord {
   serverProblem?: string
   /** Qwen Code: that manifest has a server under another name too, which is not Mentat's. */
   otherServers?: true
-  /** Qwen Code, `unreadable`: something has the extension's name and no install record. Not a record that could not be read: it is known not to be an install Mentat made. */
+  /** Qwen Code, `unreadable`: something has the extension's name and no install record. Not a record that could not be read: it is known not to be an install Mentat made. Cursor: what has the plugin folder's name is no folder (a link, a file). */
   noRecord?: true
   /** Qwen Code: where the extension was installed from, and the kind of install (`local` for a folder), as its install record says. */
   source?: string

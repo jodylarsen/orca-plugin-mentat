@@ -114,15 +114,32 @@ export const qwenExtensionDir = (seen: Pick<ToolRecord, 'path'>): string => (see
 
 const YOURSELF = 'remove or reinstall it in Qwen Code yourself'
 export const QWEN_FOLDER_CHANGED = `the installed extension was changed since Mentat installed it, so Mentat left it as it is; ${YOURSELF}`
-const cannotTell = (why: string): string => `Mentat cannot tell whether the installed extension is still what Mentat installed (${why}), so it left it as it is; ${YOURSELF}`
+
+/** The words of the gate for one tool's folder. */
+export interface FolderWords {
+  /** The folder is known to be changed since Mentat's run left it. */
+  changed: string
+  /** Mentat cannot tell (`why`) whether the folder is still its own. */
+  cannotTell(why: string): string
+  /** What a run that was not finished did, as the subject of a sentence: "a run of Mentat's that put the extension there". */
+  unfinished: string
+  /** A record without a fingerprint, with something there. */
+  noPrint(seen: ToolRecord): CommandBar
+}
+const QWEN_WORDS: FolderWords = {
+  changed: QWEN_FOLDER_CHANGED,
+  cannotTell: (why) => `Mentat cannot tell whether the installed extension is still what Mentat installed (${why}), so it left it as it is; ${YOURSELF}`,
+  unfinished: "a run of Mentat's that put the extension there",
+  // A record from before fingerprints: the manifest must hold no server but `mentat`.
+  noPrint: (seen) => (seen.otherServers ? { problem: QWEN_FOLDER_CHANGED, unknown: false } : FREE)
+}
 
 /** Why no removing command may run, and whether that is only for not knowing (`unknown`). */
 export interface CommandBar {
   problem: string
   unknown: boolean
 }
-const FREE: CommandBar = { problem: '', unknown: false }
-const unknown = (why: string): CommandBar => ({ problem: cannotTell(why), unknown: true })
+export const FREE: CommandBar = { problem: '', unknown: false }
 
 /**
  * Whether the installed extension, whose origin and server are Mentat's (`notMentatsProblem` said
@@ -133,17 +150,27 @@ const unknown = (why: string): CommandBar => ({ problem: cannotTell(why), unknow
  * and never settled (the worker stopped). What is there then, when it is not the folder on record,
  * is Mentat's only when it is file for file what an install of the copy leaves (`landed`: '' or why not).
  */
-export function qwenFolderBar(stored: string | undefined, seen: ToolRecord, now: (version: FingerprintVersion) => Fingerprint, inFlight?: { landed: () => string }): CommandBar {
+export const qwenFolderBar = (stored: string | undefined, seen: ToolRecord, now: (version: FingerprintVersion) => Fingerprint, inFlight?: { landed: () => string }): CommandBar =>
+  folderBar(QWEN_WORDS, stored, seen, now, inFlight)
+
+/**
+ * The same gate for any tool whose thing is a folder Mentat stands behind by a fingerprint
+ * (`FOLDER_PRINT`), in that tool's words. What a record without a fingerprint means is the tool's
+ * own (`words.noPrint`): for Qwen Code a record from before fingerprints, for a folder Mentat
+ * places itself a folder Mentat never placed.
+ */
+export function folderBar(words: FolderWords, stored: string | undefined, seen: ToolRecord, now: (version: FingerprintVersion) => Fingerprint, inFlight?: { landed: () => string }): CommandBar {
+  const unknown = (why: string): CommandBar => ({ problem: words.cannotTell(why), unknown: true })
   if (seen.state === 'absent') return FREE
-  if (stored === undefined) return seen.otherServers ? { problem: QWEN_FOLDER_CHANGED, unknown: false } : FREE
+  if (stored === undefined) return words.noPrint(seen)
   if (stored !== NO_FINGERPRINT) {
     const print = now(versionOf(stored))
     if (print.hash === undefined) return unknown(print.problem)
     if (print.hash === stored) return FREE
-    if (!inFlight) return { problem: QWEN_FOLDER_CHANGED, unknown: false }
+    if (!inFlight) return { problem: words.changed, unknown: false }
   } else if (!inFlight) return unknown('Mentat has no verified install of its own on record for what is there')
   const why = inFlight.landed()
-  return why ? unknown(`a run of Mentat's that put the extension there was not finished, and ${why}: this may be its own unfinished install or your change`) : FREE
+  return why ? unknown(`${words.unfinished} was not finished, and ${why}: this may be its own unfinished install or your change`) : FREE
 }
 
 export interface ReadBack {

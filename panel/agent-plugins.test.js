@@ -255,3 +255,43 @@ test('agent plugins: a Hermes whose server is switched off or cannot be read is 
   assert.match(row(blind, 'hermes'), /Mentat cannot tell whether headless sessions may start a review/)
   assert.doesNotMatch(row(blind, 'hermes'), /asks for no approval/)
 })
+
+test('agent plugins: rows for Cursor and opencode say how the plugin gets there, and that headless reviews are not known', () => {
+  const agents = [
+    agent({ id: 'cursor', label: 'Cursor', executable: '/usr/bin/cursor-agent', placed: true, headless: 'unknown', headlessDetail: 'Mentat writes no allow rule for Cursor: why.', headlessByDefault: false }),
+    agent({ id: 'opencode', label: 'opencode', executable: '/usr/bin/opencode', placed: true, headless: 'unknown', headlessDetail: `Mentat writes no allow rule for opencode: ${XSS}`, headlessByDefault: false })
+  ]
+  const html = agentPluginsHtml(view({ agents }), {})
+  for (const id of ['cursor', 'opencode']) {
+    assert.match(row(html, id), /Installed/, id)
+    assert.match(row(html, id), new RegExp(`data-agent-plugins-action="install" data-agent="${id}"[^>]*>Reinstall<`))
+    assert.match(row(html, id), new RegExp(`data-agent-plugins-action="remove" data-agent="${id}"`))
+    assert.match(row(html, id), /Mentat cannot tell whether headless sessions may start a review/, id)
+    assert.match(row(html, id), /Mentat runs no command of this tool/, id)
+  }
+  assert.match(row(html, 'cursor'), /a copy of the plugin in the folder plugins\/local\/mentat of Cursor/)
+  assert.match(row(html, 'opencode'), /its server and its skills folder in opencode&#39;s configuration file/)
+  // Which opencode reads what Mentat writes, and that the first entries wait for the owner's press.
+  assert.match(row(html, 'opencode'), /opencode 1\.18\.24 and later/)
+  assert.match(row(html, 'opencode'), /only when you press Install/)
+  assert.doesNotMatch(row(html, 'cursor'), /1\.18\.24/)
+  // Why no rule is written is an explanation, not a failure.
+  assert.match(row(html, 'cursor'), /<div class="ins-k">Mentat writes no allow rule for Cursor: why\.<\/div>/)
+  assert.doesNotMatch(row(html, 'cursor'), /c-error/)
+  assert.doesNotMatch(html, /<img/)
+  // A row of another tool has neither line, and its headless problem is still one.
+  const other = agentPluginsHtml(view({ agents: [agent({ id: 'codex', label: 'Codex', headless: 'unknown', headlessDetail: 'The rule could not be written.' })] }), {})
+  assert.doesNotMatch(row(other, 'codex'), /runs no command/)
+  assert.match(row(other, 'codex'), /<div class="ins-k c-error">The rule could not be written\.<\/div>/)
+  // Not installed: only how it would get there.
+  const off = agentPluginsHtml(view({ agents: [agent({ id: 'cursor', label: 'Cursor', status: 'off', placed: true, headless: '' })] }), {})
+  assert.match(row(off, 'cursor'), /Mentat runs no command of this tool/)
+  assert.doesNotMatch(row(off, 'cursor'), /headless/)
+  // What to add by hand is shown as it is, escaped.
+  const failed = agentPluginsHtml(view({ agents: [agent({ id: 'opencode', label: 'opencode', status: 'failed', placed: true, headless: '', detail: 'It is too large.', byHand: 'Merge { "mcp": { "servers": { "mentat": ["<args>"] } } } into it.' })] }), {})
+  assert.match(row(failed, 'opencode'), /<div class="ins-k">Merge \{ &quot;mcp&quot;: \{ &quot;servers&quot;: \{ &quot;mentat&quot;: \[&quot;&lt;args&gt;&quot;\] \} \} \} into it\.<\/div>/)
+  assert.doesNotMatch(row(html, 'opencode'), /Merge/)
+  // Removing the folder is said before the second press.
+  assert.match(row(agentPluginsHtml(view({ agents }), { confirmRemove: 'cursor' }), 'cursor'), /deletes the folder/)
+  assert.match(row(agentPluginsHtml(view({ agents }), { confirmRemove: 'opencode' }), 'opencode'), /takes Mentat&#39;s two entries out/)
+})

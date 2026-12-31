@@ -16,7 +16,9 @@ export const AGENT_PLUGIN_AGENTS = [
   { id: 'codex', label: 'Codex', command: 'codex' },
   { id: 'antigravity', label: 'Antigravity', command: 'agy' },
   { id: 'qwen-code', label: 'Qwen Code', command: 'qwen' },
-  { id: 'hermes', label: 'Hermes', command: 'hermes' }
+  { id: 'hermes', label: 'Hermes', command: 'hermes' },
+  { id: 'cursor', label: 'Cursor', command: 'cursor-agent' },
+  { id: 'opencode', label: 'opencode', command: 'opencode' }
 ] as const
 
 /**
@@ -26,6 +28,20 @@ export const AGENT_PLUGIN_AGENTS = [
 export const HEADLESS_BY_DEFAULT: readonly AgentPluginAgentId[] = ['hermes']
 
 export type AgentPluginAgentId = (typeof AGENT_PLUGIN_AGENTS)[number]['id']
+
+/**
+ * The tools Mentat runs no command of (`docs/agent-plugins.md` says why for each): it puts its own
+ * folder or its own entries where the tool reads them, and takes them out again. Cursor has no
+ * command that installs a local plugin; opencode's commands start a background service.
+ */
+export type PlacedAgentId = 'cursor' | 'opencode'
+export const isPlaced = (id: AgentPluginAgentId): id is PlacedAgentId => id === 'cursor' || id === 'opencode'
+/**
+ * The tools in which what is named `mentat` is a whole folder that a removal deletes: Mentat
+ * stands behind it by a fingerprint (`agent-plugin-fingerprint.ts`) and removes or replaces it only
+ * while it still has that. Qwen Code's installed extension, and the folder Mentat places for Cursor.
+ */
+export const FOLDER_PRINT: readonly AgentPluginAgentId[] = ['qwen-code', 'cursor']
 export type AgentDef = (typeof AGENT_PLUGIN_AGENTS)[number]
 
 export const isAgentPluginAgentId = (value: unknown): value is AgentPluginAgentId =>
@@ -65,6 +81,11 @@ export interface CommandStep {
    * removed (`agent-plugin-skill-link.ts`). `args` is empty.
    */
   link?: 'make' | 'remove'
+  /**
+   * No command, for a tool of `isPlaced`: Mentat's folder or entries are put where the tool reads
+   * them, or taken out (`agent-plugins-placed.ts`). `args` is empty.
+   */
+  place?: 'put' | 'remove'
 }
 
 /** The node arguments of the review tool's MCP server (`mcpServerEntry`), or null when this Mentat has none. */
@@ -73,6 +94,7 @@ export type McpArgs = { readonly args: readonly string[] } | null
 /** A step as the log and a problem name it: the command line, or what a link step does. */
 export function stepLine(command: string, step: CommandStep): string {
   if (step.link) return step.link === 'make' ? `${command}: link skills/${AGENT_PLUGIN_NAME} to the copy` : `${command}: remove the link skills/${AGENT_PLUGIN_NAME}`
+  if (step.place) return step.place === 'put' ? `${command}: put Mentat's plugin where the tool reads it (no command)` : `${command}: take Mentat's plugin out (no command)`
   return `${command} ${step.args.join(' ')}`
 }
 
@@ -170,6 +192,8 @@ export function installSteps(id: AgentPluginAgentId, stableDir: string, pathApi:
       : [{ args: ['mcp', 'remove', AGENT_PLUGIN_NAME], answer: 'hermes-removed', removal: true }]
     return [{ args: [], link: 'make' }, ...server]
   }
+  // No command of these tools is run, whatever the list below says for a tool it does not name.
+  if (isPlaced(id)) return [{ args: [], place: 'put' }]
   // Antigravity takes the plugin's own folder, not a marketplace.
   return [{ args: ['plugin', 'install', pathApi.join(stableDir, AGENT_PLUGIN_NAME)] }]
 }
@@ -210,6 +234,7 @@ export function removeSteps(id: AgentPluginAgentId): CommandStep[] {
   }
   if (id === 'qwen-code') return [{ args: ['extensions', 'uninstall', AGENT_PLUGIN_NAME], removal: true, gone: GONE.qwen }]
   if (id === 'hermes') return [hermesServerRemoval(), { args: [], link: 'remove' }]
+  if (isPlaced(id)) return [{ args: [], place: 'remove' }]
   return [{ args: ['plugin', 'uninstall', AGENT_PLUGIN_NAME], removal: true, gone: GONE.antigravity }]
 }
 

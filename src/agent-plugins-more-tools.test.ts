@@ -334,7 +334,7 @@ describe('agent plugins: Hermes', () => {
     const w = world()
     const out = await syncAgentPlugins(w.setup, { autoInstall: true })
     const view = agentPluginsView({ state: out.state, tree: out.tree, problem: '', autoInstall: true, stateDir: w.stateDir, available: true })
-    assert.deepEqual(view.agents.map((a) => a.id), ['claude', 'codex', 'antigravity', 'qwen-code', 'hermes'])
+    assert.deepEqual(view.agents.map((a) => a.id), ['claude', 'codex', 'antigravity', 'qwen-code', 'hermes', 'cursor', 'opencode'])
     const hermes = view.agents.find((a) => a.id === 'hermes')!
     assert.deepEqual([hermes.label, hermes.status, hermes.headless, hermes.headlessByDefault, hermes.headlessDetail], ['Hermes', 'installed', 'allowed', true, ''])
     const qwen = view.agents.find((a) => a.id === 'qwen-code')!

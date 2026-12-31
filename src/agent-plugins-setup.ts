@@ -6,8 +6,11 @@
  */
 import { mcpFileEntry, mcpServerEntry, type TreeFs } from './agent-plugin-copy'
 import type { AllowRuleIo } from './agent-plugin-allow-rule'
-import { canonicalJson, type ToolRecord } from './agent-plugin-records'
-import { NAMED_MENTAT_ONLY, type AgentPluginAgentId, type RunResult } from './agent-plugin-commands'
+import { canonicalJson, type ToolRecord, type ToolRecordPlace } from './agent-plugin-records'
+import { NAMED_MENTAT_ONLY, isPlaced, type AgentPluginAgentId, type PlacedAgentId, type RunResult } from './agent-plugin-commands'
+import { cursorRecord } from './agent-plugin-cursor'
+import { opencodeOwn, opencodeRecord, opencodeWant, type OpencodeIo } from './agent-plugin-opencode'
+import type { OpencodeWant } from './agent-plugin-opencode-edit'
 import { notMentatsProblem, type OwnershipFacts } from './agent-plugin-ownership'
 import type { SkillLinkIo } from './agent-plugin-skill-link'
 import { STATE_FILE_MODE, loadAgentPluginState, scrubDetail, stableCopyDir, stateFile, type AgentPluginState, type StoredAgentPluginState } from './agent-plugin-state'
@@ -18,12 +21,14 @@ export interface AgentPluginIo {
   which(command: string): string | null
   /** Runs a program with an argument array and no shell. Never throws. */
   run(executable: string, args: string[], options: { timeoutMs: number; cwd: string }): Promise<RunResult>
-  /** Whether the plugin is in the agent tool, read from the tool's own local record and never by running the tool. */
-  pluginRecord(id: AgentPluginAgentId): ToolRecord
+  /** Whether the plugin is in the agent tool, read from the tool's own local record and never by running the tool. The tools Mentat runs no command of are not asked here: what it placed for them is read through `fs` and `allowRule.files` (`toolRecordOf`). */
+  pluginRecord(id: Exclude<AgentPluginAgentId, PlacedAgentId>): ToolRecord
   /** The settings files of Codex, Antigravity and Qwen Code, for the allow rule of `review_work` (`agent-plugin-allow-rule.ts`). Without it no settings file is read or written. */
   allowRule?: AllowRuleIo
   /** Hermes' skills folder, for the link to the copy's skills (`agent-plugin-skill-link.ts`). Without it no link is made or removed, and an install that needs one fails. */
   links?: SkillLinkIo
+  /** The environment and home folder the agent tools run with, for the tools Mentat runs no command of (Cursor's plugin folder, opencode's configuration). Without it, that of `allowRule` or `links`. */
+  place?: ToolRecordPlace
   /** Milliseconds since the epoch. */
   now(): number
   /** The user's home folder, taken out of every problem text that is stored or shown. */
@@ -67,7 +72,7 @@ export const say = (setup: AgentPluginSetup, text: string): string => scrubDetai
 /** The tool's record for the ownership check; a tool that needs none is not asked. */
 export const NOT_ASKED: ToolRecord = { state: 'present', path: '' }
 
-export const ownedRecord = (setup: AgentPluginSetup, id: AgentPluginAgentId): ToolRecord => (NAMED_MENTAT_ONLY.includes(id) ? toolRecordOf(setup, id) : NOT_ASKED)
+export const ownedRecord = (setup: AgentPluginSetup, id: AgentPluginAgentId): ToolRecord => (NAMED_MENTAT_ONLY.includes(id) || isPlaced(id) ? toolRecordOf(setup, id) : NOT_ASKED)
 
 /** The stable copy, this Mentat's MCP entry and the server entry it generates for an agent tool to copy: what Mentat writes today. */
 export function ownershipFacts(setup: AgentPluginSetup): Pick<OwnershipFacts, 'stableDir' | 'mcp' | 'server'> {
@@ -87,9 +92,35 @@ export function foreignProblem(setup: AgentPluginSetup, id: AgentPluginAgentId, 
   return notMentatsProblem(id, seen, { ...ownershipFacts(setup), stored })
 }
 
+/** Where the tools Mentat runs no command of keep what it places; null when this Mentat was not told. */
+export const placeOf = (io: AgentPluginIo): ToolRecordPlace | null => io.place ?? io.allowRule?.place ?? io.links?.place ?? null
+
+/** What Mentat writes into opencode's configuration today: the server only with the review tools. */
+export const opencodeWantOf = (setup: AgentPluginSetup): OpencodeWant => opencodeWant(stableCopyDir(setup.stateDir), ownershipFacts(setup).mcp)
+
+/** opencode's configuration file as the installer reaches it, or why it cannot. */
+export function opencodeIoOf(setup: AgentPluginSetup): OpencodeIo | string {
+  const place = placeOf(setup.io)
+  const files = setup.io.allowRule?.files
+  if (!place) return NO_PLACE
+  return files ? { files, place } : 'this Mentat cannot read or write settings files'
+}
+const NO_PLACE = 'this Mentat does not know where the tool keeps its configuration'
+
+/** What Mentat placed for a tool it runs no command of, read now: Cursor's folder, or Mentat's own entries in opencode's configuration (by what its record says is its own, and what it writes today). */
+function placedRecord(setup: AgentPluginSetup, id: PlacedAgentId): ToolRecord {
+  if (id === 'cursor') {
+    const place = placeOf(setup.io)
+    return place ? cursorRecord(place, setup.io.fs) : { state: 'unreadable', path: '', reason: NO_PLACE }
+  }
+  const io = opencodeIoOf(setup)
+  if (typeof io === 'string') return { state: 'unreadable', path: '', reason: io }
+  return opencodeRecord(io, opencodeOwn(load(setup).state[id]?.identity, opencodeWantOf(setup)))
+}
+
 export function toolRecordOf(setup: AgentPluginSetup, id: AgentPluginAgentId): ToolRecord {
   try {
-    return setup.io.pluginRecord(id)
+    return isPlaced(id) ? placedRecord(setup, id) : setup.io.pluginRecord(id)
   } catch (err: unknown) {
     return { state: 'unreadable', path: '', reason: errorText(err) }
   }

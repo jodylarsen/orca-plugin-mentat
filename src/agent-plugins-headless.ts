@@ -6,7 +6,7 @@
  */
 import { headlessAfterInstall, headlessAfterRemove, headlessIfForbidden, toldWrote, type HeadlessReview, type RuleLedger } from './agent-plugin-allow-rule'
 import type { ToolRecord } from './agent-plugin-records'
-import { HEADLESS_BY_DEFAULT, NAMED_MENTAT_ONLY, agentDef, type AgentPluginAgentId } from './agent-plugin-commands'
+import { HEADLESS_BY_DEFAULT, NAMED_MENTAT_ONLY, agentDef, isPlaced, type AgentPluginAgentId, type PlacedAgentId } from './agent-plugin-commands'
 import { headlessVerdict, type HeadlessVerdict } from './agent-plugin-headless-order'
 import { headlessWithoutRule, knownForeign, qwenServerProblem } from './agent-plugin-ownership'
 import { scrubDetail, type AgentPluginRecord } from './agent-plugin-state'
@@ -76,6 +76,23 @@ export function afterAdd(setup: AgentPluginSetup, id: AgentPluginAgentId, bare: 
 }
 
 /**
+ * Why Mentat writes no allow rule for the tools it runs no command of. What a headless session of
+ * either does with a call of the review tool when no rule is there could not be established
+ * without running a model (`docs/agent-plugins.md`), and the owner's decision was a rule for
+ * `review_work` and nothing broader: so no rule, and the row says that Mentat cannot tell.
+ */
+export const NO_RULE_WRITTEN: Record<PlacedAgentId, string> = {
+  cursor: "Mentat writes no allow rule for Cursor: it could not establish what a headless Cursor session does with the review tool, and Cursor asks for an approval of a plugin's server in each project besides.",
+  opencode: 'Mentat writes no allow rule for opencode: it could not establish what a headless opencode session does with a tool of an MCP server when no rule is there.'
+}
+
+/** Headless reviews for a tool of `isPlaced`: unknown while the plugin is there with the review tools, and nothing said otherwise. No settings file is read or written. */
+function placedHeadless(id: PlacedAgentId, record: AgentPluginRecord): AgentPluginRecord {
+  const { headless: _earlier, ...bare } = record
+  return record.status === 'installed' && record.hasTools ? { ...bare, headless: { allowed: 'unknown', detail: NO_RULE_WRITTEN[id] } } : bare
+}
+
+/**
  * What a record says of headless reviews, and the allow rule with it, by the one ordered list of
  * `headlessVerdict` (`agent-plugin-headless-order.ts`): what is known to make the rule wrong takes
  * it out, and only then does something unknown leave things as they are. A problem with the rule
@@ -86,6 +103,7 @@ export function afterAdd(setup: AgentPluginSetup, id: AgentPluginAgentId, bare: 
  */
 export function withHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentPluginRecord, again = false): AgentPluginRecord {
   if (record.removedByOwner || halted(setup)) return record
+  if (isPlaced(id)) return placedHeadless(id, record)
   const stored = load(setup)
   const live = stored.state[id]
   if (stored.problem || live?.removedByOwner) return record
@@ -122,6 +140,8 @@ export function withHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, re
 
 /** A tool whose plugin is out, by the owner's Remove or in the tool itself: a rule Mentat wrote goes too. Nothing once the worker is stopping, or while Mentat's own record cannot be read. */
 export function withoutHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentPluginRecord): AgentPluginRecord {
+  // No rule was ever written for these tools, so none is looked for.
+  if (isPlaced(id)) return record
   const stored = halted(setup) ? null : load(setup)
   if (!stored || stored.problem) return record
   const out = toldWrote(headlessAfterRemove(setup.io, id, scrubDetail, stored.state[id]?.headless, ruleLedger(setup, id, record)))
