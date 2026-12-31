@@ -7,7 +7,7 @@
 import * as path from 'node:path'
 import { AGENT_PLUGIN_NAME } from './agent-plugin-copy'
 import { FOLDER_PRINT, type AgentPluginAgentId } from './agent-plugin-commands'
-import { cursorBar, cursorReadBack, cursorSeenAt, cursorWanted } from './agent-plugin-cursor'
+import { cursorBar, cursorReadBack, cursorSeenAt, cursorWanted, type Owned } from './agent-plugin-cursor'
 import { FREE, NO_FINGERPRINT, qwenExtensionDir, qwenFolderBar, treeFingerprint, versionOf, type CommandBar } from './agent-plugin-fingerprint'
 import { knownForeign } from './agent-plugin-ownership'
 import { qwenLanded } from './agent-plugin-qwen-landed'
@@ -62,9 +62,20 @@ export function commandBar(setup: AgentPluginSetup, id: AgentPluginAgentId, seen
 /**
  * The gate for Cursor's plugin folder wherever it is now: at its place, or under the name a run
  * moved it to before deleting it (`setAside` in `agent-plugin-cursor.ts`). The same judgement as
- * `commandBar`, by the same record, about the folder at `at`.
+ * `commandBar`, by the same record, about the folder at `at`, and with it the fingerprint by
+ * which the folder is Mentat's: the one of the install on record while the folder has it, else
+ * that of a folder that is, file for file, what an unfinished run places. Never a hash of
+ * whatever is there.
  */
-export const cursorOwns = (setup: AgentPluginSetup, prev: AgentPluginRecord | undefined) => (at: string): string => commandBar(setup, 'cursor', cursorSeenAt(at, setup.io.fs), prev).problem
+export const cursorOwns = (setup: AgentPluginSetup, prev: AgentPluginRecord | undefined) => (at: string): Owned => {
+  const seen = cursorSeenAt(at, setup.io.fs)
+  const problem = commandBar(setup, 'cursor', seen, prev).problem
+  if (problem || seen.state === 'absent') return { problem }
+  const stored = prev?.fingerprint
+  if (stored !== undefined && stored !== NO_FINGERPRINT && treeFingerprint(at, setup.io.fs, versionOf(stored)).hash === stored) return { problem: '', fingerprint: stored }
+  const back = cursorReadBack(at, cursorWants(setup), setup.io.fs)
+  return back.fingerprint ? { problem: '', fingerprint: back.fingerprint } : { problem: `Mentat cannot tell whether the folder ${at} is its own (${back.problem})` }
+}
 
 /** What a record says that was written before a first install and never replaced. */
 export const IN_FLIGHT = 'An install of the plugin was started and has not finished.'

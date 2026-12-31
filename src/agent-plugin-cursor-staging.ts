@@ -3,9 +3,9 @@
  * folder a new copy is built in (`staging`) and the folder what was there is moved to before it
  * is deleted (`aside`). Their names (`.mentat.tmp-<uuid>`, with `.old` for an aside) say nothing
  * of whose they are: another program, or the owner, can make a folder of such a name. So a name
- * goes on this record before its folder is made and comes off once the folder is gone, and Mentat
- * deletes only a folder this record names, after it compared what is in it
- * (`agent-plugin-cursor.ts`). A folder of such a name that is not on the record is never touched.
+ * goes on this record before its folder is made or moved to and comes off once the folder is
+ * gone, and Mentat deletes only a folder this record names, and only as the state of its record
+ * allows (`isAsRecorded` in `agent-plugin-cursor.ts`). A folder of such a name that is not on the record is never touched.
  *
  * The record is a file of its own in Mentat's state folder, so that nothing that builds or
  * replaces the record of an agent tool can lose it. A record that cannot be read whole, or that
@@ -24,8 +24,8 @@ const MAX_ENTRIES = 64
 const FILE_MODE = 0o600
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 const NAMES = { staging: new RegExp(`^\\.mentat\\.tmp-${UUID}$`), aside: new RegExp(`^\\.mentat\\.tmp-${UUID}\\.old$`) } as const
-/** A fingerprint of a whole folder with its permission bits (`treeFingerprint`, version 2). */
-const PRINT = /^2:[0-9a-f]{64}$/
+/** A fingerprint of a whole folder in a form Mentat stores (`treeFingerprint`). */
+const PRINT = /^(?:2:)?[0-9a-f]{64}$/
 
 export interface StagedFolder {
   /** Cursor's local plugins folder the folder is in. */
@@ -33,7 +33,11 @@ export interface StagedFolder {
   /** Its name there. */
   name: string
   kind: 'staging' | 'aside'
-  /** What it held when Mentat last knew it whole: an aside always, a staging folder once it is built. */
+  /**
+   * What makes the folder one Mentat may delete. A staging folder: its fingerprint once it was
+   * built and compared. An aside: the fingerprint by which the gate found the moved folder to be
+   * Mentat's own; without one it was moved and never verified, and is never deleted.
+   */
   fingerprint?: string
 }
 
@@ -55,7 +59,6 @@ function entryFrom(raw: unknown): StagedFolder {
   if (typeof dir !== 'string' || !path.isAbsolute(dir)) throw new Error('an entry names no folder of local plugins')
   if (typeof name !== 'string' || !NAMES[kind].test(name)) throw new Error('an entry names a folder Mentat does not make')
   if (fingerprint !== undefined && (typeof fingerprint !== 'string' || !PRINT.test(fingerprint))) throw new Error('an entry has no fingerprint Mentat writes')
-  if (kind === 'aside' && fingerprint === undefined) throw new Error('a folder set aside is on record without its fingerprint')
   return { dir, name, kind, ...(fingerprint === undefined ? {} : { fingerprint }) }
 }
 

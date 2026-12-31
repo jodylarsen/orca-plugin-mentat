@@ -46,10 +46,22 @@ const wantedOf = (w: World) => cursorWanted(w.copy, nodeTreeFs)
 const stateOf = (w: World): string => path.join(w.home, 'state')
 const ledgerOf = (w: World) => cursorLedger(stateOf(w), nodeTreeFs)
 const staged = (w: World): StagedFolder[] => ledgerOf(w).read()
-/** The gate of a folder that is Mentat's wherever it is; `owns` gives another answer. */
-const how = (w: World, owns: (at: string) => string = () => ''): CursorHow => ({ owns, ledger: ledgerOf(w) })
+/**
+ * A gate: `owns` says why a folder is not Mentat's ('' when it is), `print` which fingerprint
+ * makes it Mentat's. Without them: a gate that takes whatever is there for Mentat's, as it is.
+ */
+const how = (w: World, owns: (at: string) => string = () => '', print: (at: string) => string | undefined = (at) => treeFingerprint(at, nodeTreeFs).hash): CursorHow => ({
+  owns: (at) => {
+    const problem = owns(at)
+    if (problem) return { problem }
+    return fs.existsSync(at) ? { problem: '', fingerprint: print(at) } : { problem: '' }
+  },
+  ledger: ledgerOf(w)
+})
 /** The gate by a stored fingerprint, as the installer asks it. */
 const byPrint = (stored: string) => (at: string): string => cursorBar(stored, cursorSeenAt(at, nodeTreeFs), (version) => treeFingerprint(at, nodeTreeFs, version)).problem
+/** The gate of the installer: a folder is Mentat's while it has the fingerprint on record, and by that fingerprint. */
+const gateOf = (w: World, stored: string): CursorHow => how(w, byPrint(stored), () => stored)
 const UUID = '01234567-89ab-cdef-0123-456789abcdef'
 const files = (dir: string): string[] => {
   const out: string[] = []
@@ -269,7 +281,7 @@ describe('Cursor: putting the folder in place', () => {
         nodeTreeFs.rename(from, to)
       }
     }
-    const done = cursorPut(w.dir, wantedOf(w), racing, how(w, byPrint(stored)))
+    const done = cursorPut(w.dir, wantedOf(w), racing, gateOf(w, stored))
     assert.match(done.problem, /changed/)
     assert.deepEqual([done.acted, done.removed], [false, undefined])
     assert.equal(fs.readFileSync(path.join(w.dir, 'saved-meanwhile.md'), 'utf8'), 'the owner\'s')
@@ -290,6 +302,42 @@ describe('Cursor: putting the folder in place', () => {
     assert.deepEqual(staged(w), [])
     placed(w)
     assert.deepEqual(fs.readdirSync(w.local).sort(), [kept[0], 'mentat'].sort())
+  })
+
+  it('does with each folder on its record only what the state of that record allows', () => {
+    const name = (n: number, old = false): string => `.mentat.tmp-${n}${UUID.slice(1)}${old ? '.old' : ''}`
+    const rows: { what: string; entry: (print: string) => Omit<StagedFolder, 'dir'>; make?: 'own' | 'changed' | 'partial'; left: boolean }[] = [
+      { what: 'on record, not made', entry: () => ({ name: name(1), kind: 'staging' }), left: false },
+      { what: 'building, only files Mentat places', entry: () => ({ name: name(2), kind: 'staging' }), make: 'partial', left: false },
+      { what: 'building, with anything else', entry: () => ({ name: name(3), kind: 'staging' }), make: 'changed', left: true },
+      { what: 'built and verified, unchanged', entry: (print) => ({ name: name(4), kind: 'staging', fingerprint: print }), make: 'own', left: false },
+      { what: 'built and verified, changed since', entry: (print) => ({ name: name(5), kind: 'staging', fingerprint: print }), make: 'partial', left: true },
+      { what: 'moved, not verified: never deleted, whatever it holds', entry: () => ({ name: name(6, true), kind: 'aside' }), make: 'own', left: true },
+      { what: 'moved, not verified, and gone', entry: () => ({ name: name(7, true), kind: 'aside' }), left: false },
+      { what: 'moved and verified, unchanged', entry: (print) => ({ name: name(8, true), kind: 'aside', fingerprint: print }), make: 'own', left: false },
+      { what: 'moved and verified, changed since', entry: (print) => ({ name: name(9, true), kind: 'aside', fingerprint: print }), make: 'changed', left: true }
+    ]
+    for (const row of rows) {
+      const w = world()
+      placed(w)
+      const print = printOf(w)
+      const entry = row.entry(print)
+      const at = path.join(w.local, entry.name)
+      if (row.make) {
+        fs.cpSync(w.dir, at, { recursive: true })
+        for (const sub of ['', '.claude-plugin', 'skills', path.join('skills', 'tdd')]) fs.chmodSync(path.join(at, sub), 0o700)
+        if (row.make === 'own') assert.equal(treeFingerprint(at, nodeTreeFs).hash, print, row.what)
+        if (row.make === 'changed') fs.writeFileSync(path.join(at, 'mine.txt'), 'x')
+        if (row.make === 'partial') fs.rmSync(path.join(at, 'plugin.json'))
+      }
+      ledgerOf(w).write([{ ...entry, dir: w.local }])
+      const done = cursorPut(w.dir, wantedOf(w), nodeTreeFs, gateOf(w, print))
+      assert.deepEqual([done.problem, done.acted], ['', true], row.what)
+      assert.equal(fs.existsSync(at), row.left, row.what)
+      // Left, it is the owner's: off the record, and the owner is told where it is.
+      assert.deepEqual(staged(w), [], row.what)
+      assert.equal((done.note ?? '').includes(at), row.left, row.what)
+    }
   })
 
   it('refuses a place that is no folder, and a wanted tree that is empty', () => {
@@ -420,7 +468,7 @@ describe('Cursor: taking the folder out', () => {
         nodeTreeFs.rename(from, to)
       }
     }
-    const done = cursorRemove(w.dir, racing, how(w, byPrint(stored)))
+    const done = cursorRemove(w.dir, racing, gateOf(w, stored))
     assert.match(done.problem, /changed/)
     assert.deepEqual([done.acted, done.removed], [false, undefined])
     assert.deepEqual(files(w.dir), [...PLACED, 'saved-meanwhile.md'].sort())
@@ -440,7 +488,7 @@ describe('Cursor: taking the folder out', () => {
         if (from === w.dir) fs.mkdirSync(w.dir)
       }
     }
-    const done = cursorRemove(w.dir, racing, how(w, byPrint(stored)))
+    const done = cursorRemove(w.dir, racing, gateOf(w, stored))
     const kept = fs.readdirSync(w.local).filter((name) => name.endsWith('.old'))
     assert.equal(kept.length, 1)
     assert.equal(done.problem.includes(path.join(w.local, kept[0])), true)
@@ -456,6 +504,145 @@ describe('Cursor: taking the folder out', () => {
     const kept = fs.readdirSync(w.local).filter((name) => name.endsWith('.old'))
     assert.equal(done.problem.includes(path.join(w.local, kept[0] ?? 'none')), true)
     assert.deepEqual([done.acted, done.removed, fs.existsSync(w.dir)], [true, true, false])
+    assert.deepEqual(staged(w), [])
+  })
+})
+
+describe('Cursor: a worker that stops in the middle', () => {
+  class Stopped extends Error {}
+  const OWNERS = 'saved-meanwhile.md'
+  const found = (dir: string): string[] => (fs.existsSync(dir) ? files(dir).filter((file) => file.endsWith(OWNERS)) : [])
+
+  /**
+   * A worker that is gone after `allowed` steps (a write of the record, a rename, a delete): the
+   * next step and every call after it fail, so that no cleanup of the stopped run does anything.
+   * `saves`: the owner's program saves a file into the plugin folder right after the gate looked
+   * at it there and before anything else happens.
+   */
+  function stopping(w: World, stored: string, allowed: number, saves: boolean): { tfs: TreeFs; how: CursorHow; dead: () => boolean; saved: () => boolean } {
+    let steps = 0
+    let dead = false
+    let saved = !saves
+    const alive = (): void => {
+      if (dead) throw new Stopped('stopped')
+    }
+    const step = (): void => {
+      alive()
+      if ((steps += 1) > allowed) {
+        dead = true
+        throw new Stopped('stopped')
+      }
+    }
+    const gate = gateOf(w, stored)
+    const tfs: TreeFs = {
+      ...nodeTreeFs,
+      kind: (target) => (alive(), nodeTreeFs.kind(target)),
+      list: (dir) => (alive(), nodeTreeFs.list(dir)),
+      read: (file) => (alive(), nodeTreeFs.read(file)),
+      readBounded: (file, limit) => (alive(), nodeTreeFs.readBounded!(file, limit)),
+      mode: (target) => (alive(), nodeTreeFs.mode!(target)),
+      write: (file, data, opts) => (alive(), nodeTreeFs.write(file, data, opts)),
+      rename: (from, to) => (step(), nodeTreeFs.rename(from, to)),
+      remove: (target) => (step(), nodeTreeFs.remove(target))
+    }
+    const how: CursorHow = {
+      owns: (at) => {
+        alive()
+        const out = gate.owns(at)
+        if (!saved && at === w.dir && !out.problem) {
+          saved = true
+          fs.writeFileSync(path.join(w.dir, OWNERS), 'the owner\'s')
+        }
+        return out
+      },
+      ledger: { read: () => (alive(), gate.ledger.read()), write: (entries) => (step(), gate.ledger.write(entries)) }
+    }
+    return { tfs, how, dead: () => dead, saved: () => saves && saved }
+  }
+
+  for (const act of ['put', 'remove'] as const) {
+    it(`never loses a file saved into the folder, wherever a ${act} stops and whatever a later run finds`, () => {
+      let stops = 0
+      for (let allowed = 0; ; allowed += 1) {
+        const w = world()
+        placed(w)
+        const stored = printOf(w)
+        fs.writeFileSync(path.join(w.copy, 'plugin.json'), '{"name":"mentat","version":"0.2.0"}')
+        const run = stopping(w, stored, allowed, true)
+        if (act === 'put') cursorPut(w.dir, wantedOf(w), run.tfs, run.how)
+        else cursorRemove(w.dir, run.tfs, run.how)
+        // A run that stopped before the gate looked at the folder: nobody saved anything yet.
+        const there = run.saved() ? 1 : 0
+        assert.equal(found(w.local).length, there, `${act} stopped after ${allowed} steps`)
+        // Later runs, with the worker back: what the stopped one left is never deleted with the owner's file in it.
+        for (const pass of [1, 2]) {
+          cursorPut(w.dir, wantedOf(w), nodeTreeFs, gateOf(w, stored))
+          assert.equal(found(w.local).length, there, `${act} stopped after ${allowed} steps, later run ${pass}`)
+        }
+        if (!run.dead()) break
+        stops += there
+        assert.ok(stops < 40, 'the run never ends')
+      }
+      // Stops with the owner's file in the folder: after the record took the name, after the move, after the move back.
+      assert.ok(stops >= 2, `${stops} stops`)
+    })
+
+    it(`leaves the plugin folder or a folder a later run can stand behind, wherever a ${act} stops without anybody else writing`, () => {
+      for (let allowed = 0; ; allowed += 1) {
+        const w = world()
+        placed(w)
+        const stored = printOf(w)
+        const run = stopping(w, stored, allowed, false)
+        if (act === 'put') cursorPut(w.dir, wantedOf(w), run.tfs, run.how)
+        else cursorRemove(w.dir, run.tfs, run.how)
+        const later = cursorPut(w.dir, wantedOf(w), nodeTreeFs, gateOf(w, stored))
+        assert.deepEqual([later.problem, later.acted], ['', true], `${act} stopped after ${allowed} steps`)
+        assert.equal(printOf(w), stored)
+        // Nothing stays on the record, and what stays beside the place is at most the one folder that was moved and never verified.
+        assert.deepEqual(staged(w), [])
+        const beside = fs.readdirSync(w.local).filter((name) => name !== 'mentat')
+        assert.ok(beside.length <= 1 && beside.every((name) => name.endsWith('.old') && (later.note ?? '').includes(name)), `${act} stopped after ${allowed} steps: ${beside.join(', ')}`)
+        if (!run.dead()) break
+        assert.ok(allowed < 40, 'the run never ends')
+      }
+    })
+  }
+
+  it('never deletes a folder it moved and could not verify, also when it could neither take it off its record nor move it back', () => {
+    const w = world()
+    placed(w)
+    const stored = printOf(w)
+    const gate = gateOf(w, stored)
+    let writes = 0
+    let saved = false
+    const how: CursorHow = {
+      owns: (at) => {
+        const out = gate.owns(at)
+        if (!saved && at === w.dir) {
+          saved = true
+          fs.writeFileSync(path.join(w.dir, OWNERS), 'the owner\'s')
+        }
+        return out
+      },
+      // The record takes the name of the folder to move, and nothing after that.
+      ledger: { read: gate.ledger.read, write: (entries) => ((writes += 1) > 1 ? (() => { throw new Error('ENOSPC') })() : gate.ledger.write(entries)) }
+    }
+    const taken: TreeFs = {
+      ...nodeTreeFs,
+      rename: (from, to) => {
+        nodeTreeFs.rename(from, to)
+        if (from === w.dir) fs.mkdirSync(w.dir)
+      }
+    }
+    const done = cursorRemove(w.dir, taken, how)
+    assert.notEqual(done.problem, '')
+    assert.equal(staged(w).length, 1)
+    fs.rmdirSync(w.dir)
+    for (const pass of [1, 2]) {
+      const later = cursorPut(w.dir, wantedOf(w), nodeTreeFs, gateOf(w, stored))
+      assert.equal(found(w.local).length, 1, `later run ${pass}`)
+      if (pass === 1) assert.equal((later.note ?? '').includes(path.join(w.local, path.dirname(found(w.local)[0]))), true)
+    }
     assert.deepEqual(staged(w), [])
   })
 })
