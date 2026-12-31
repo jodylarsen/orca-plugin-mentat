@@ -271,6 +271,10 @@ test('agent plugins: rows for Cursor and opencode say how the plugin gets there,
   }
   assert.match(row(html, 'cursor'), /a copy of the plugin in the folder plugins\/local\/mentat of Cursor/)
   assert.match(row(html, 'opencode'), /its server and its skills folder in opencode&#39;s configuration file/)
+  // Which opencode reads what Mentat writes, and that the first entries wait for the owner's press.
+  assert.match(row(html, 'opencode'), /opencode 1\.18\.24 and later/)
+  assert.match(row(html, 'opencode'), /only when you press Install/)
+  assert.doesNotMatch(row(html, 'cursor'), /1\.18\.24/)
   // Why no rule is written is an explanation, not a failure.
   assert.match(row(html, 'cursor'), /<div class="ins-k">Mentat writes no allow rule for Cursor: why\.<\/div>/)
   assert.doesNotMatch(row(html, 'cursor'), /c-error/)

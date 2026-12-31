@@ -171,6 +171,21 @@ function foreignIn(one: Seen, own: OpencodeOwnAll): string[] {
 const BY_HAND_ARGS = '<args>'
 
 /**
+ * The first opencode that reads what Mentat writes (`mcp.servers`, `skills` as a list): 1.18.24
+ * of the 1.x line, and every 2.x. An older one refuses the whole configuration for them
+ * (`docs/agent-plugins.md`, "Which opencode reads Mentat's entries").
+ */
+export const OPENCODE_SINCE = '1.18.24'
+
+/**
+ * Why a start puts nothing into a configuration that has nothing of Mentat's. Which opencode is
+ * on PATH cannot be told without starting it (an install by its script or of its one-file
+ * program has no package file beside it), so the first entries wait for the owner's press;
+ * entries of Mentat's that are there are in that form already, and a start keeps them current.
+ */
+export const OPENCODE_FIRST_INSTALL = `Mentat writes its entries in the form opencode ${OPENCODE_SINCE} and later read (mcp.servers and a list of skills folders). An older opencode does not load a configuration that has them, and Mentat cannot tell the version of the one on PATH without starting it. Press Install if yours is ${OPENCODE_SINCE} or later`
+
+/**
  * How the owner adds Mentat's entries to opencode's configuration by hand: a snippet in the
  * nested form the file has (never a dotted key, which would be one property of that name), with
  * the skills folder of the stable copy, and where the server's arguments are. They are not in

@@ -41,7 +41,7 @@ const PLACED = {
     remove: 'Removing deletes the folder plugins/local/mentat of Cursor, as long as it is still what Mentat placed there.'
   },
   opencode: {
-    how: "Mentat runs no command of this tool: it keeps its server and its skills folder in opencode's configuration file, and changes nothing else in it.",
+    how: "Mentat runs no command of this tool: it keeps its server and its skills folder in opencode's configuration file, and changes nothing else in it. It writes them in the form opencode 1.18.24 and later read, and cannot tell the version of yours, so it puts them into a file that has none of them only when you press Install.",
     remove: "Removing takes Mentat's two entries out of opencode's configuration file; a server named mentat that Mentat did not write stays."
   }
 }

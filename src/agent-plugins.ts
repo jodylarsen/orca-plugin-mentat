@@ -22,6 +22,7 @@ import { AGENT_PLUGIN_AGENTS, FOLDER_PRINT, LINKS_SKILLS, RECORD_ONLY_WITH_TOOLS
 import { cursorReadBack } from './agent-plugin-cursor'
 import { NO_FINGERPRINT, qwenReadBack, qwenSettled, treeFingerprint, type ReadBack } from './agent-plugin-fingerprint'
 import { heldBack } from './agent-plugin-held-back'
+import { OPENCODE_FIRST_INSTALL } from './agent-plugin-opencode'
 import { expectedEntry, identityThere, identityWritten, showsEntry } from './agent-plugin-ownership'
 import { launcherBlocked, launcherRefusal, leftByWrites, runPlan, takeBack, writesServer, type PlanHost, type Shows } from './agent-plugin-run'
 import { SKILLS_NOT_LINKED, keptSkillLink, skillLinkThere } from './agent-plugin-skill-link'
@@ -258,6 +259,8 @@ async function runInstall(setup: AgentPluginSetup, agent: AgentDef, executable: 
   if (foreign) return refused(say(setup, foreign))
   // Installing switches it on again: only the owner's press does that.
   if (atStart && before.state === 'disabled') return refused(say(setup, `the plugin is switched off in ${agent.label}, and installing it would switch it on again. Press Install to do both`))
+  // The first entries in opencode's configuration are the owner's press too: an older opencode does not load a configuration that has them.
+  if (atStart && agent.id === 'opencode' && before.state === 'absent') return refused(say(setup, OPENCODE_FIRST_INSTALL))
   // The server's entry is written by more than one command, and the tool has no lock: before every one after the first, and after the last, the entry must be what this attempt wrote. What another saved in between is not written over.
   // The whole entry is compared, every key of it: one that another added (`enabled`) makes it another's.
   const mcp = ownershipFacts(setup).mcp

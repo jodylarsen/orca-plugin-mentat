@@ -102,7 +102,9 @@ const printOf = (w: World): string => treeFingerprint(w.cursorDir, nodeTreeFs).h
 const skillsOf = (w: World): string => path.join(stableCopyDir(w.stateDir), 'mentat', 'skills')
 /** An error as Node's rename gives it: the code, and a text with both paths. */
 const renameError = (code: string, what: string, from: string, to: string): Error => Object.assign(new Error(`${code}: ${what}, rename '${from}' -> '${to}'`), { code, syscall: 'rename', path: from, dest: to })
-const rowOf = (w: World, id: AgentPluginAgentId) => agentPluginsView({ state: stored(w), tree: null, problem: '', autoInstall: true, stateDir: w.stateDir, available: true }).agents.find((agent) => agent.id === id)!
+/** A row of the card; `hasTools`: with the plugin of today known to the view, as the worker's view has it. */
+const rowOf = (w: World, id: AgentPluginAgentId, hasTools?: boolean) =>
+  agentPluginsView({ state: stored(w), tree: hasTools === undefined ? null : { treeHash: 'tree', version: '0.1.0', hasTools }, problem: '', autoInstall: true, stateDir: w.stateDir, available: true }).agents.find((agent) => agent.id === id)!
 
 describe('agent plugins: Cursor', () => {
   it('gets a copy of the plugin without its hooks at start-up, with no command run', async () => {
@@ -395,9 +397,41 @@ describe('agent plugins: Cursor', () => {
 describe('agent plugins: opencode', () => {
   const server = (w: World) => ({ type: 'local', command: ['node', '--use-system-ca', w.setup.mcpCliPath, '--config', path.join(w.stateDir, 'pr-review.json')] })
 
-  it('gets the server and the skills folder of the copy in its configuration at start-up, with no command run', async () => {
+  /** A start, and the owner's Install: a start alone puts nothing into a configuration that has nothing of Mentat's. */
+  const begin = async (w: World) => {
+    await start(w)
+    return installAgentPlugin(w.setup, 'opencode')
+  }
+
+  it('writes nothing at a start into a configuration that has nothing of Mentat\'s: it cannot tell which opencode will read it', async () => {
     const w = world({ found: ['opencode'] })
-    const out = await start(w)
+    const before = '{\n  "theme": "x"\n}\n'
+    fs.mkdirSync(w.opencodeDir, { recursive: true })
+    fs.writeFileSync(w.json, before)
+    for (const _pass of [1, 2]) {
+      const out = await start(w)
+      assert.deepEqual([out.ran, w.calls, fs.readFileSync(w.json, 'utf8')], [[], [], before])
+      const record = stored(w).opencode!
+      assert.deepEqual([record.status, record.found, record.identity, record.toolRecord], ['failed', true, undefined, undefined])
+      // The row says which opencode reads what Mentat writes, and that the owner's press does it.
+      assert.match(record.detail, /opencode 1\.18\.24 and later/)
+      assert.match(record.detail, /cannot tell the version/)
+      assert.match(record.detail, /Press Install/)
+      assert.notEqual(rowOf(w, 'opencode').byHand, '')
+    }
+    // Without a file it makes none.
+    const bare = world({ found: ['opencode'] })
+    await start(bare)
+    assert.deepEqual([fs.existsSync(bare.opencodeDir), stored(bare).opencode!.status], [false, 'failed'])
+    // With the plugin switched to manual installs there is nothing to say.
+    const manual = world({ found: ['opencode'] })
+    await syncAgentPlugins(manual.setup, { autoInstall: false })
+    assert.notEqual(stored(manual).opencode?.status, 'failed')
+  })
+
+  it('gets the server and the skills folder of the copy in its configuration on Install, with no command run, and is kept current at a start from then on', async () => {
+    const w = world({ found: ['opencode'] })
+    const out = await begin(w)
     assert.deepEqual(w.calls, [])
     assert.deepEqual(out.ran, ["opencode: put Mentat's plugin where the tool reads it (no command)"])
     assert.deepEqual(valueOf(w.json), { mcp: { servers: { mentat: server(w) } }, skills: [skillsOf(w)] })
@@ -410,17 +444,24 @@ describe('agent plugins: opencode', () => {
     const mtime = fs.statSync(w.json).mtimeMs
     const again = await start(w)
     assert.deepEqual([again.ran, fs.statSync(w.json).mtimeMs], [[], mtime])
+    // Entries of its own that are there are in the form it writes: a start brings them up to date.
+    const moved = path.join(w.home, 'plugin', 'src', 'moved-cli.ts')
+    fs.writeFileSync(moved, '// server\n')
+    const later: World = { ...w, setup: { ...w.setup, mcpCliPath: moved } }
+    const refreshed = await start(later)
+    assert.deepEqual(refreshed.ran, ["opencode: put Mentat's plugin where the tool reads it (no command)"])
+    assert.deepEqual(valueOf(w.json).mcp.servers.mentat, server(later))
   })
 
   it('says that it cannot tell whether headless sessions may start a review, and writes no permission', async () => {
     const w = world({ found: ['opencode'] })
-    await start(w)
+    await begin(w)
     const headless = stored(w).opencode!.headless!
     assert.equal(headless.allowed, 'unknown')
     assert.match(headless.detail, /Mentat writes no allow rule for opencode/)
     assert.equal(valueOf(w.json).permissions, undefined)
     const bare = world({ found: ['opencode'], mcp: false })
-    await start(bare)
+    await begin(bare)
     assert.deepEqual(valueOf(bare.json), { skills: [skillsOf(bare)] })
     assert.deepEqual([stored(bare).opencode!.status, stored(bare).opencode!.hasTools, stored(bare).opencode!.headless], ['installed', false, undefined])
   })
@@ -431,7 +472,7 @@ describe('agent plugins: opencode', () => {
     const jsonc = path.join(w.opencodeDir, 'opencode.jsonc')
     fs.mkdirSync(w.opencodeDir, { recursive: true })
     fs.writeFileSync(jsonc, before)
-    await start(w)
+    await begin(w)
     assert.equal(fs.existsSync(w.json), false)
     assert.deepEqual(valueOf(jsonc).mcp.servers.mentat, server(w))
     const out = await removeAgentPlugin(w.setup, 'opencode')
@@ -448,7 +489,7 @@ describe('agent plugins: opencode', () => {
     const w = world({ found: ['opencode'] })
     fs.mkdirSync(w.opencodeDir, { recursive: true })
     fs.writeFileSync(w.json, '{\n  "theme": "x"\n}\n')
-    await start(w)
+    await begin(w)
     const moved = path.join(w.home, 'plugin', 'src', 'moved-cli.ts')
     fs.writeFileSync(moved, '// server\n')
     const later: World = { ...w, setup: { ...w.setup, mcpCliPath: moved } }
@@ -464,19 +505,19 @@ describe('agent plugins: opencode', () => {
     const theirs = `{ "skills": ["/mine"], "mcp": { "servers": { "mentat": { "type": "local", "command": ["python3", "mine.py"] } } } }`
     fs.mkdirSync(w.opencodeDir, { recursive: true })
     fs.writeFileSync(w.json, theirs)
-    await start(w)
+    await begin(w)
     const record = stored(w).opencode!
     assert.equal(record.status, 'failed')
     assert.match(record.detail, /server named mentat/i)
     assert.match(record.detail, /by hand/)
     assert.equal(fs.readFileSync(w.json, 'utf8'), theirs)
     // The row has what to add by hand, in the nested form opencode reads; an installed row has none.
-    const hint = rowOf(w, 'opencode').byHand
+    const hint = rowOf(w, 'opencode', true).byHand
     const snippet = JSON.parse(hint.slice(hint.indexOf('{'), hint.lastIndexOf('}') + 1))
     assert.deepEqual(snippet, { mcp: { servers: { mentat: { type: 'local', command: ['node', '<args>'] } } }, skills: [skillsOf(w)] })
     assert.equal(rowOf(w, 'cursor').byHand, '')
     const fine = world({ found: ['opencode'] })
-    await start(fine)
+    await begin(fine)
     assert.equal(rowOf(fine, 'opencode').byHand, '')
     await removeAgentPlugin(w.setup, 'opencode')
     const after = stored(w).opencode!
@@ -487,7 +528,7 @@ describe('agent plugins: opencode', () => {
 
   it('says on Remove both what failed in one file and what was left in the other', async () => {
     const w = world({ found: ['opencode'] })
-    await start(w)
+    await begin(w)
     fs.writeFileSync(path.join(w.opencodeDir, 'opencode.jsonc'), `{ "mcp": { "mentat": { "type": "local", "command": ["mine"] } }, "skills": [ /* kept */ ${JSON.stringify(skillsOf(w))} ] }`)
     const held = fs.readFileSync(w.json, 'utf8').replace('"type"', '/* mine */ "type"')
     fs.writeFileSync(w.json, held)
@@ -500,7 +541,7 @@ describe('agent plugins: opencode', () => {
 
   it('takes entries deleted by hand for the owner\'s removal, and leaves them out until Install', async () => {
     const w = world({ found: ['opencode'] })
-    await start(w)
+    await begin(w)
     fs.writeFileSync(w.json, '{}\n')
     newTree(w)
     await start(w)
@@ -513,7 +554,7 @@ describe('agent plugins: opencode', () => {
 
   it('holds back while the configuration cannot be read, and says why', async () => {
     const w = world({ found: ['opencode'] })
-    await start(w)
+    await begin(w)
     fs.writeFileSync(w.json, '{ "theme": ')
     newTree(w)
     await start(w)
@@ -529,7 +570,7 @@ describe('agent plugins: opencode', () => {
 
   it('stores the Remove wish before anything, and keeps what is known while opencode is not on PATH', async () => {
     const w = world({ found: ['opencode'] })
-    await start(w)
+    await begin(w)
     const identity = stored(w).opencode!.identity
     assert.equal(noteRemoveWish(w.setup, 'opencode').state.opencode?.removedByOwner, true)
     const gone: World = { ...w, setup: { ...w.setup, io: { ...w.setup.io, which: () => null } } }
