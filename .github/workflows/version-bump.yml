@@ -6,9 +6,9 @@ name: Version bump
 # workflow_dispatch run, which the GITHUB_TOKEN may start), and only then is a pull request for it
 # merged (rebase) and the merge commit tagged. (GitHub refuses a direct push to main, even one that
 # has the check; opening the pull request needs the repository setting "Allow GitHub Actions to
-# create and approve pull requests".) A merge made with GITHUB_TOKEN starts no workflow, so the bump commit cannot start another bump; the check on the
-# commit message and author below says the same in words. The version goes up one step for every
-# commit that landed on main since the last bump (the part is BUMP_PART below), so a bump covers
+# create and approve pull requests".) A merge made with GITHUB_TOKEN starts no workflow, so the bump commit cannot start another bump, and
+# a run on a main that already carries the bump counts no step and does nothing. The version goes up
+# one step for every commit that landed on main since the last bump (the part is BUMP_PART below), so a bump covers
 # merges that land together, a rerun does nothing, and if another merge lands while CI runs the
 # attempt is thrown away and made again on the new main.
 
@@ -34,8 +34,6 @@ env:
 jobs:
   bump:
     name: Bump version
-    # Skip only the bump commit this workflow made: its exact message and its author.
-    if: "${{ !(startsWith(github.event.head_commit.message, 'chore: bump version to ') && github.event.head_commit.author.name == 'github-actions[bot]') }}"
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -92,10 +90,12 @@ jobs:
               claimed="$(git log -1 --format=%s "$candidate")"
               claimed="${claimed#chore: bump version to }"
               claimed="${claimed%% *}"
-              held="$(git show "$candidate:orca-plugin.json" | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")"
+              # A commit whose manifest cannot be read is no bump: skip it rather than stop on it.
+              held="$(git show "$candidate:orca-plugin.json" 2>/dev/null | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version" 2>/dev/null)" || continue
+              [ "$claimed" = "$held" ] || continue
               # It must have changed the version, not only hold it: an empty commit with the right words is no bump.
-              before="$(git show "$candidate^:orca-plugin.json" | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")"
-              if [ "$claimed" = "$held" ] && [ "$before" != "$held" ]; then last_bump="$candidate"; break; fi
+              before="$(git show "$candidate^:orca-plugin.json" 2>/dev/null | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version" 2>/dev/null)" || continue
+              if [ "$before" != "$held" ]; then last_bump="$candidate"; break; fi
             done
             found_bump=yes
             if [ -z "$last_bump" ]; then
@@ -157,7 +157,7 @@ jobs:
               # GitHub refuses a direct push to main whatever CI said, so the bump goes in as a pull
               # request. Its head already has the required check (the dispatched run above). A rebase
               # merge keeps the commit's author and subject, which is how the next run finds it.
-              pr="$(gh pr create --base main --head "$branch" --title "chore: bump version to $version" --body "Automatic version bump from $steps commit(s) on main. Made and merged by the version-bump workflow.")"
+              pr="$(gh pr create --base main --head "$branch" --title "chore: bump version to $version" --body "$(printf 'Automatic version bump from %s commit(s) on main. Made and merged by the version-bump workflow.\n\nCounted-through: %s' "$steps" "$base")")"
               # GitHub works out whether a new pull request can merge after it is made, so a refusal
               # is asked about and tried again before the attempt is given up.
               settled=''
@@ -184,7 +184,8 @@ jobs:
               done
               [ -n "$merged" ] || { echo "::error::the pull request merged, but GitHub names no merge commit; no tag was made"; exit 1; }
               git fetch -q origin main
-              if ! git merge-base --is-ancestor "$merged" origin/main || [ "$(git log -1 --format=%s "$merged")" != "chore: bump version to $version" ]; then
+              merged_subject="$(git log -1 --format=%s "$merged")"
+              if ! git merge-base --is-ancestor "$merged" origin/main || [ "${merged_subject%% (#*}" != "chore: bump version to $version" ]; then
                 echo "::error::the merged commit $merged is not the bump on main; no tag was made"; exit 1
               fi
               git tag -a "v$version" -m "Mentat $version" "$merged"

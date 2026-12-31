@@ -184,20 +184,10 @@ describe('the real manifests and the workflow', () => {
     assert.equal(new Set(versions).size, 1)
     assert.doesNotThrow(() => planBump(VERSION_FILES.map((path) => ({ path, text: readFileSync(join(REPO, path), 'utf8') })), 'minor'))
   })
-  it('does not start on its own bump commit, and bumps one at a time', () => {
-    assert.match(workflow, /startsWith\(github\.event\.head_commit\.message, 'chore: bump version to '\) && github\.event\.head_commit\.author\.name == 'github-actions\[bot\]'/)
-    assert.match(workflow, /git commit -q -am "chore: bump version to \$version"/)
+  it('has no job condition: a run on a main that already carries the bump does nothing, which the flow tests prove', () => {
+    assert.doesNotMatch(workflow, /^ {4}if:/m)
+    assert.match(workflow, /git commit -q -am "chore: bump version to \$version" -m "Counted-through: \$base"/)
     assert.match(workflow, /cancel-in-progress: false/)
-  })
-  it('quotes its condition, since the text holds a colon and a bare one is not YAML', () => {
-    assert.match(workflow, /^ {4}if: "\$\{\{ .*\}\}"$/m)
-  })
-  it('counts the commits since the last bump, does nothing when there are none, and tags a bump that lost its tag', () => {
-    assert.match(workflow, /rev-list --first-parent --count "\$since\.\.\$base"/)
-    assert.match(workflow, /Counted-through: \$base/)
-    assert.match(workflow, /"\$steps" -eq 0 \]; then echo .*exit 0/)
-    assert.match(workflow, /--steps "\$steps"/)
-    assert.match(workflow, /git tag -a -f "v\$caught_up" -m "Mentat \$caught_up" "\$last_bump"/)
   })
   it('keeps the part in one line, defaulting to minor', () => {
     assert.match(workflow, /^ {2}BUMP_PART: minor$/m)
@@ -216,8 +206,9 @@ describe('the real manifests and the workflow', () => {
     assert.doesNotMatch(workflow, /\[ -[nz] "\$\(remote_tag_commit/)
   })
   it('tags the head of main only after checking it is the bump commit', () => {
-    assert.match(workflow, /git log -1 --format=%s "\$merged"\)" != "chore: bump version to \$version"/)
-    assert.ok(workflow.indexOf('--format=%s "$merged"') < workflow.indexOf('git tag -a "v$version" -m "Mentat $version" "$merged"'))
+    assert.match(workflow, /merged_subject="\$\(git log -1 --format=%s "\$merged"\)"/)
+    assert.match(workflow, /"\$\{merged_subject%% \(#\*\}" != "chore: bump version to \$version"/)
+    assert.ok(workflow.indexOf('merged_subject=') < workflow.indexOf('git tag -a "v$version" -m "Mentat $version" "$merged"'))
     assert.ok(workflow.indexOf('git tag -a "v$version" -m "Mentat $version" "$merged"') < workflow.indexOf('git push -q origin "refs/tags/v$version"'))
   })
   it('finds the last bump in a long history without dying of SIGPIPE under pipefail', { skip: process.platform === 'win32' }, () => {
