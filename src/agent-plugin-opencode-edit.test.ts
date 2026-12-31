@@ -5,6 +5,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { jsoncValue, parseJsonc } from './agent-plugin-jsonc'
+import { insertMember, renderValue } from './agent-plugin-jsonc-edit'
 import { canonicalJson } from './agent-plugin-records'
 import { NOT_MENTATS_SERVER, opencodeEntries, withMentat, withoutMentat, type OpencodeEdit, type OpencodeOwn, type OpencodeWant } from './agent-plugin-opencode-edit'
 
@@ -267,5 +268,36 @@ describe('opencode: what a file holds', () => {
     assert.deepEqual(opencodeEntries('{ "mcp": { "mentat": { "enabled": false } }, "skills": ["/a"] }'), { oldKeyServer: true, skills: ['/a'] })
     assert.throws(() => opencodeEntries('{ "mcp": 5 }'), /"mcp" is not an object/)
     assert.throws(() => opencodeEntries('{'), /cannot be read as JSON with comments/)
+  })
+})
+
+describe('opencode: a file with very many comments', () => {
+  const COMMENTS = 200_000
+  const crowded = `{\n  "theme": "x"${'/**/'.repeat(COMMENTS)}\n}`
+
+  it('finds the end of a line behind its comments in steps that grow with their number, not with its square', () => {
+    const doc = parseJsonc(crowded)
+    assert.equal(doc.comments.length, COMMENTS)
+    // Every look at a comment is counted, and the edit is stopped when it looks far more often than there are comments.
+    let looks = 0
+    const counted = new Proxy(doc.comments, {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key) && ++looks > COMMENTS * 20) throw new Error('looked at the comments too often')
+        return Reflect.get(target, key, receiver) as unknown
+      }
+    })
+    const text = insertMember({ ...doc, comments: counted }, doc.root, (how) => `"a": ${renderValue(1, how)}`)
+    assert.deepEqual(valueOf(text), { theme: 'x', a: 1 })
+    assert.ok(looks <= COMMENTS * 20)
+  })
+
+  it('gets Mentat\'s entries in time', () => {
+    const started = Date.now()
+    const edit = good(withMentat(crowded, WANT, NONE))
+    assert.deepEqual(valueOf(edit.text), { theme: 'x', mcp: { servers: { mentat: SERVER } }, skills: [SKILLS] })
+    assert.equal(comments(edit.text).length, COMMENTS)
+    // Seconds at most on a loaded machine; the square of the comments took minutes.
+    assert.ok(Date.now() - started < 30_000, 'took too long')
+    assert.equal(good(withoutMentat(edit.text, ownAfter(edit.made))).text, crowded)
   })
 })

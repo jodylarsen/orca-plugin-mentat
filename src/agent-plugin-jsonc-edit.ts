@@ -35,9 +35,26 @@ function ownLine(text: string, at: number): string | null {
   return text.slice(start, at)
 }
 
-/** The end of the line `from` is on (before its line end) when only blanks and whole comments stand between; -1 otherwise. */
+/** The index of the first comment that starts at `at` or behind it. The comments are in the order of the text, so half of them are left out at every step. */
+function firstCommentFrom(comments: JsoncDoc['comments'], at: number): number {
+  let low = 0
+  let high = comments.length
+  while (low < high) {
+    const middle = (low + high) >>> 1
+    if (comments[middle].start < at) low = middle + 1
+    else high = middle
+  }
+  return low
+}
+
+/**
+ * The end of the line `from` is on (before its line end) when only blanks and whole comments stand
+ * between; -1 otherwise. One walk over the comments behind `from`, each looked at once: a file may
+ * have very many of them on a line.
+ */
 function cleanLineEnd(doc: JsoncDoc, from: number): number {
-  const { text } = doc
+  const { text, comments } = doc
+  let next = firstCommentFrom(comments, from)
   let at = from
   for (;;) {
     const ch = text[at]
@@ -45,9 +62,10 @@ function cleanLineEnd(doc: JsoncDoc, from: number): number {
     if (ch === '\r' && text[at + 1] === '\n') return at
     if (isBlank(ch)) at += 1
     else {
-      const comment = doc.comments.find((one) => one.start === at)
-      if (!comment) return -1
+      const comment = comments[next]
+      if (comment?.start !== at) return -1
       at = comment.end
+      next += 1
     }
   }
 }
