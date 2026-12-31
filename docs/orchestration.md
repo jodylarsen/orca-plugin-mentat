@@ -526,5 +526,8 @@ Still open:
    design on `feat/mentat-tasks`: the exact field name, the owner-only handler, and its validation of the
    `<tracker>:<id>` form.
 
+3. **`FENCED_PASSES_BEFORE_GATE`.** A new constant, proposed 3 (section 3); it needs the owner's confirmation and an
+   entry in the lifecycle engine's settings table, like the constants of decision 11.
+
 To correct elsewhere: `docs/pr-lifecycle-engine.md` §6.4 assumes a deterministic key can be passed as Orca's
 request id; the CLI has no such flag. The owner chose a separate small docs PR for that correction.
