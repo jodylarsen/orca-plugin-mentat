@@ -61,6 +61,8 @@ interface Sim {
   run(env?: Record<string, string>): { status: number | null; out: string }
   land(message: string): void
   tags(): string[]
+  tagTarget(tag: string): string
+  head(): string
   /** What a new run's fresh checkout looks like: no tag made by an earlier run is left in the work tree. */
   freshCheckout(): void
   branches(): string[]
@@ -87,6 +89,8 @@ function makeSim(): Sim {
   for (const file of COPIED) {
     mkdirSync(dirname(join(work, file)), { recursive: true })
     cpSync(join(REPO, file), join(work, file))
+    // A fixed starting version, so that the tests do not depend on how often the real one was bumped.
+    if (file.endsWith('.json')) writeFileSync(join(work, file), readFileSync(join(work, file), 'utf8').replace(/^(\s*"version"\s*:\s*")[^"]*(")/m, '$10.1.7$2'))
   }
   sh(work, 'add', '-A')
   sh(work, 'commit', '-q', '-m', 'init')
@@ -118,6 +122,8 @@ function makeSim(): Sim {
       sh(work, 'push', '-q', 'origin', 'HEAD:main')
     },
     freshCheckout: () => { for (const tag of sh(work, 'tag', '-l').split('\n').filter(Boolean)) sh(work, 'tag', '-d', tag) },
+    tagTarget: (tag) => gitOrigin('rev-parse', `${tag}^{commit}`),
+    head: () => gitOrigin('rev-parse', 'main'),
     tags: () => gitOrigin('tag', '-l').split('\n').filter(Boolean).sort(),
     branches: () => gitOrigin('branch', '--format=%(refname:short)').split('\n').filter((name) => name !== 'main' && name !== ''),
     version: () => (JSON.parse(gitOrigin('show', 'main:orca-plugin.json')) as { version: string }).version,
@@ -139,6 +145,7 @@ describe('the version-bump step, run against a local remote', { skip: process.pl
     assert.equal(sim.version(), '0.3.0') // the workflow's own merge and the one after it: two steps from 0.1.7
     assert.deepEqual(sim.tags(), ['v0.3.0'])
     assert.equal(sim.subjects()[0], 'chore: bump version to 0.3.0')
+    assert.equal(sim.tagTarget('v0.3.0'), sim.head(), 'the tag is on the commit the pull request put on main')
     assert.deepEqual(sim.branches(), [])
   }))
 

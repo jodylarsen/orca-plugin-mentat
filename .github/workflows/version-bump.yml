@@ -81,7 +81,11 @@ jobs:
             case "$behind" in
               "chore: bump version to "*)
                 caught_up="${behind#chore: bump version to }"
-                if [ -z "$(git tag -l "v$caught_up")" ]; then
+                if [ -n "$(git tag -l "v$caught_up")" ]; then
+                  if [ "$(git rev-parse "v$caught_up^{commit}")" != "$last_bump" ]; then
+                    echo "::error::tag v$caught_up exists but is not on the bump commit $last_bump; fix it by hand"; exit 1
+                  fi
+                else
                   git tag -a "v$caught_up" -m "Mentat $caught_up" "$last_bump"
                   if ! git push -q origin "refs/tags/v$caught_up" && [ -z "$(git ls-remote --tags origin "refs/tags/v$caught_up")" ]; then
                     echo "::error::the bump to $caught_up has no tag and the tag could not be pushed; nothing is bumped until it is"; exit 1
@@ -122,7 +126,16 @@ jobs:
               pr="$(gh pr create --base main --head "$branch" --title "chore: bump version to $version" --body "Automatic version bump from $steps commit(s) on main. Made and merged by the version-bump workflow.")"
               if ! gh pr merge "$pr" --rebase --match-head-commit "$sha"; then
                 # A refused merge is not always a failed one: ask what became of the pull request.
-                if [ "$(gh pr view "$pr" --json state --jq .state || true)" != MERGED ]; then
+                state=''
+                for _ in 1 2 3; do
+                  state="$(gh pr view "$pr" --json state --jq .state)" && break
+                  state=''
+                  sleep 5
+                done
+                if [ -z "$state" ]; then
+                  echo "::error::could not tell whether the bump pull request $pr merged; it and its branch are left as they are"; branch=''; exit 1
+                fi
+                if [ "$state" != MERGED ]; then
                   echo "::warning::the bump pull request was not merged (attempt $attempt)"
                   drop_branch
                   continue
@@ -141,7 +154,12 @@ jobs:
                 echo "::error::the merged commit $merged is not the bump on main; no tag was made"; exit 1
               fi
               git tag -a "v$version" -m "Mentat $version" "$merged"
-              git push -q origin "refs/tags/v$version"
+              pushed=''
+              for _ in 1 2 3; do
+                git push -q origin "refs/tags/v$version" && { pushed=yes; break; }
+                sleep 5
+              done
+              [ -n "$pushed" ] || { echo "::error::main is at $version but the tag v$version could not be pushed; the next run tags it first"; exit 1; }
               echo "main is at $version"
               exit 0
             fi
