@@ -174,12 +174,13 @@ function tagExists(io: ReleaseIo, root: string, tag: string): boolean {
 async function tagThePreviousRelease(io: ReleaseIo, root: string, current: string, base: string): Promise<boolean> {
   const tag = `v${current}`
   if (remoteTagExists(io, root, tag)) {
-    const peeled = io.run('git', ['ls-remote', 'origin', `refs/tags/${tag}^{}`, `refs/tags/${tag}`], root).stdout.trim().split('\n').pop()?.split('\t')[0]
+    const read = io.run('git', ['ls-remote', 'origin', `refs/tags/${tag}^{}`, `refs/tags/${tag}`], root)
+    const peeled = read.code === 0 ? read.stdout.trim().split('\n').pop()?.split('\t')[0] : undefined
     const onMain = peeled !== undefined && /^[0-9a-f]{40}$/.test(peeled) && io.run('git', ['merge-base', '--is-ancestor', peeled, base], root).code === 0
-    if (!onMain) io.say(`Warning: ${tag} is on origin, but at ${peeled ?? 'a commit that could not be read'}, which is not a commit of ${BASE} (or is not known here): look at it before you rely on it.`)
-    return
+    if (!onMain) io.say(`Warning: ${tag} is on origin, but ${peeled ? `at ${peeled}, which is not a commit of ${BASE} (or is not known here)` : 'its commit could not be read'}: look at it before you rely on it.`)
+    return false
   }
-  const found = io.run('git', ['log', base, '--first-parent', '-1', '--format=%H %s', `-S"version": "${current}"`, '--', 'orca-plugin.json'], root)
+  const found = io.run('git', ['log', base, '--no-show-signature', '--first-parent', '-1', '--format=%H %s', `-S"version": "${current}"`, '--', 'orca-plugin.json'], root)
   const [commit, ...subject] = found.stdout.trim().split(' ')
   if (found.code !== 0 || !/^[0-9a-f]{40}$/.test(commit ?? '')) {
     io.say(`${tag} has no tag on origin, and the commit that brought it could not be found: tag it by hand if it was released.`)
@@ -201,9 +202,11 @@ async function tagThePreviousRelease(io: ReleaseIo, root: string, current: strin
   }
   if (!(await io.ask(`${tag} (the version of main) has no tag on origin. Tag ${commit.slice(0, 12)} "${subject.join(' ')}" as ${tag} first?`))) return false
   const local = io.run('git', ['rev-list', '-n1', `refs/tags/${tag}`], root)
+  if (local.code === 0 && io.run('git', ['cat-file', '-t', `refs/tags/${tag}`], root).stdout.trim() !== 'tag') throw new ReleaseError(`${tag} exists in this repository as a lightweight tag: remove it with git tag -d ${tag} and run again, so that an annotated tag is made`)
   if (local.code === 0 && local.stdout.trim() !== commit) throw new ReleaseError(`${tag} exists in this repository at ${local.stdout.trim()}, not at ${commit}: remove it with git tag -d ${tag} and run again`)
   if (local.code !== 0) need(io.run('git', ['tag', '-a', tag, '-m', `Release ${tag}`, commit], root), `tagging ${tag}`)
-  need(io.run('git', ['push', '--quiet', '--no-follow-tags', 'origin', `refs/tags/${tag}`], root), `pushing ${tag} (the tag stays in this repository; run make release again to push it)`)
+  const pushed = io.run('git', ['push', '--quiet', '--no-follow-tags', 'origin', `refs/tags/${tag}`], root)
+  if (pushed.code !== 0 && !remoteTagPeelsTo(io, root, tag, commit)) need(pushed, `pushing ${tag} (the tag stays in this repository; run make release again to push it)`)
   io.say(`Tagged ${tag} at ${commit}. Run make release again for the next version.`)
   return true
 }

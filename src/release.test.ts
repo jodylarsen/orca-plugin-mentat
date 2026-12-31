@@ -21,7 +21,7 @@ interface Sim {
   gh: string[][]
   answer: boolean
   /** Failures to inject: `checks` (a failed check), `merge` (a refused merge), `nocheckyet` (n times "no checks reported"). */
-  fail: { checks?: boolean; merge?: boolean; mergeLost?: boolean; mergeLostAndUnreadable?: boolean; mergeLostClosed?: boolean; badJson?: boolean; tagAnswerLost?: boolean; createFails?: boolean; nocheckyet?: number; onAsk?: () => void }
+  fail: { checks?: boolean; merge?: boolean; mergeLost?: boolean; mergeLostAndUnreadable?: boolean; mergeLostClosed?: boolean; badJson?: boolean; tagAnswerLost?: boolean; mergeOther?: boolean; onChecks?: () => void; createFails?: boolean; nocheckyet?: number; onAsk?: () => void }
   lostMerge?: boolean
   checksBeforeAsk?: number
   git: string[][]
@@ -69,6 +69,7 @@ function sim(): Sim {
       return ok('https://example.test/pull/' + prs.length)
     }
     if (a === 'pr' && b === 'checks') {
+      s.fail.onChecks?.()
       if (s.fail.nocheckyet) { s.fail.nocheckyet -= 1; return { code: 1, stdout: '', stderr: "no checks reported on the 'x' branch" } }
       return s.fail.checks ? { code: 1, stdout: 'Validate and test plugin\tfail', stderr: '' } : ok('pass')
     }
@@ -91,7 +92,7 @@ function sim(): Sim {
     if (a === 'pr' && b === 'view') {
       const pr = prs[Number(args[2]) - 1]
       if (s.lostMerge && args.includes('state') && !args.includes('state,baseRefName,headRefOid') && s.fail.mergeLostAndUnreadable) return { code: 1, stdout: '', stderr: 'network' }
-      return ok(JSON.stringify({ state: pr.state, baseRefName: 'main', headRefOid: sh(bare, 'rev-parse', pr.branch), mergeCommit: pr.merge ? { oid: pr.merge } : null }))
+      return ok(JSON.stringify({ state: pr.state, baseRefName: 'main', headRefOid: sh(bare, 'rev-parse', pr.branch), mergeCommit: pr.merge ? { oid: s.fail.mergeOther ? sh(bare, 'rev-parse', `${pr.merge}^1`) : pr.merge } : null }))
     }
     return { code: 1, stdout: '', stderr: `unexpected gh ${args.join(' ')}` }
   }
@@ -442,6 +443,59 @@ describe('make release (src/release.ts)', () => {
       assert.equal(result.tagged, true)
       assert.equal(sh(s.bare, 'rev-list', '-n1', 'v0.2.0'), sh(s.bare, 'rev-parse', 'main'))
       assert.match(s.said.join('\n'), /reported an error, but v0\.2\.0 is on origin/)
+    } finally { done(s) }
+  })
+  it('moves nothing and tags nothing when the pull request head changes while its check is watched', async () => {
+    const s = sim()
+    try {
+      s.fail.onChecks = () => {
+        s.fail.onChecks = undefined
+        sh(s.root, 'fetch', '-q', 'origin', 'release/v0.2.0')
+        sh(s.root, 'switch', '-q', '--detach', 'FETCH_HEAD')
+        sh(s.root, 'commit', '-q', '--allow-empty', '-m', 'during the watch')
+        sh(s.root, 'push', '-q', 'origin', 'HEAD:refs/heads/release/v0.2.0')
+        sh(s.root, 'switch', '-q', 'main')
+      }
+      await assert.rejects(release(s.io, s.root), /changed while its check was watched/)
+      assert.equal(s.asked.length, 0)
+    } finally { done(s) }
+  })
+  it('does not tag a merge commit that is not the merge of the head shown', async () => {
+    const s = sim()
+    try {
+      s.fail.mergeOther = true
+      await assert.rejects(release(s.io, s.root), /Do not tag it/)
+      assert.equal(sh(s.bare, 'tag', '-l', 'v0.2.*'), '')
+    } finally { done(s) }
+  })
+  it('warns when the tag of main is on origin at a commit outside main, and goes on', async () => {
+    const s = sim()
+    try {
+      sh(s.root, 'checkout', '-q', '--detach', 'main')
+      writeFileSync(join(s.root, 'stray.txt'), 'x')
+      sh(s.root, 'add', '-A')
+      sh(s.root, 'commit', '-q', '-m', 'stray')
+      sh(s.root, 'tag', '-f', '-a', 'v0.1.7', '-m', 'moved')
+      sh(s.root, 'push', '-q', '-f', 'origin', 'refs/tags/v0.1.7')
+      sh(s.root, 'checkout', '-q', 'main')
+      s.answer = false
+      await release(s.io, s.root)
+      assert.match(s.said.join('\n'), /Warning: v0\.1\.7 is on origin, but at [0-9a-f]{40}, which is not a commit of main/)
+    } finally { done(s) }
+  })
+  it('recovery refuses a lightweight local tag, and counts a lost push answer as done when origin has the tag', async () => {
+    const s = sim()
+    try {
+      await release(s.io, s.root)
+      sh(s.root, 'tag', '-d', 'v0.2.0')
+      sh(s.root, 'push', '-q', 'origin', ':refs/tags/v0.2.0')
+      sh(s.root, 'tag', 'v0.2.0', sh(s.bare, 'rev-parse', 'main'))
+      await assert.rejects(release(s.io, s.root), /lightweight tag/)
+      sh(s.root, 'tag', '-d', 'v0.2.0')
+      s.fail.tagAnswerLost = true
+      const result = await release(s.io, s.root)
+      assert.equal(result.version, '0.2.0')
+      assert.equal(sh(s.bare, 'cat-file', '-t', 'v0.2.0'), 'tag')
     } finally { done(s) }
   })
   it('never forces a push, bypasses protection, or merges without naming the head the owner was shown', () => {
