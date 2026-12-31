@@ -85,22 +85,39 @@ the user's home stay: an account wrapper there (`claude`, `codex`) is found as b
 A good answer is exit 0 and, where the tool answers in JSON, `outcome: "ok"` (Claude Code) or
 `pluginId: "mentat@mentat"` (Codex `plugin add`). Anything else is a failure, recorded with the
 command and the start of its output, with secrets and the home folder taken out. A removal that
-only says there was nothing to remove counts as done, and only in the words of that tool for
-that operation (`gone` of the step in `src/agent-plugin-commands.ts`); any other failure of a
-removal is a failure, also one whose words resemble them ("Required dependency is not
-installed"). The words, each from a run in a throwaway configuration with nothing installed:
+only says there was nothing to remove counts as done, and only by the whole answer of that tool
+for that operation (`gone` of the step in `src/agent-plugin-commands.ts`): what it printed on
+each stream must be the recorded answer and nothing else. Blanks and line ends around a line are
+taken off (a Windows line end too); no prefix, suffix or further line is allowed, because none
+was seen. So the sentence inside a larger failure
+(`Error: Extension not found. Failed to read extension registry: EACCES`), beside another line
+(a warning, a stack trace), on the other stream, or from another tool's table row is a failure,
+as is any other failure of a removal, also one whose words resemble them ("Required dependency
+is not installed"). The answers, each from a run in a throwaway configuration with nothing
+installed:
 
-| Tool and command | Exit | Answer | Counts as already gone by |
-| --- | --- | --- | --- |
-| Claude Code 2.1.358, `plugin uninstall mentat@mentat --scope user --json` | 1 | `{"command":"uninstall","outcome":"failed",...,"message":"Plugin \"mentat@mentat\" not found in installed plugins","failureCode":"not_installed"}` | `failureCode` `not_installed` in the JSON answer |
-| Claude Code 2.1.358, `plugin marketplace remove mentat --json` | 1 | `{"command":"marketplace-remove",...,"message":"Marketplace 'mentat' not found","failureCode":"not_configured"}` | `failureCode` `not_configured` in the JSON answer |
-| Codex 0.180.0, `plugin remove mentat@mentat --json` | 0 | the plugin's JSON, as after a removal | nothing: it does not fail |
-| Codex 0.180.0, `plugin marketplace remove mentat --json` | 1 | ``Error: marketplace `mentat` is not configured or installed`` | that sentence, without `Error: ` |
-| Antigravity 1.6.7, `plugin uninstall mentat` | 1 | `Error: error uninstalling plugin: plugin "mentat" is not installed` | `plugin "mentat" is not installed` |
-| Qwen Code 0.35.0, `extensions uninstall mentat` | 1 | `Extension not found. Use uninstall --slot to target another installed version.` | `Extension not found.` |
-| Hermes, `mcp remove mentat` | 0 | `✗ Server 'mentat' not found in config.` | nothing: every failure is a failure. Hermes cannot be run here; from its source, `cmd_mcp_remove` in `hermes_cli/mcp_config.py` prints that line and returns in both cases |
- `codex plugin list` is never called: it
-reaches for remote marketplaces and can hang.
+| Tool and command | Exit | Output (stdout) | Error stream (stderr) | Counts as already gone by |
+| --- | --- | --- | --- | --- |
+| Claude Code 2.1.358, `plugin uninstall mentat@mentat --scope user --json` | 1 | one line: `{"command":"uninstall","outcome":"failed",...,"message":"Plugin \"mentat@mentat\" not found in installed plugins","failureCode":"not_installed"}` | `✘ Failed to uninstall plugin "mentat@mentat": Plugin "mentat@mentat" not found in installed plugins` | stdout is one JSON object with `outcome` `failed` and `failureCode` `not_installed`, and stderr is that line |
+| Claude Code 2.1.358, `plugin marketplace remove mentat --json` | 1 | one line: `{"command":"marketplace-remove",...,"message":"Marketplace 'mentat' not found","failureCode":"not_configured"}` | `✘ Failed to remove marketplace: Marketplace 'mentat' not found` | the same, with `failureCode` `not_configured` and that line |
+| Codex 0.180.0, `plugin remove mentat@mentat --json` | 0 | the plugin's JSON, as after a removal | nothing | nothing: it does not fail |
+| Codex 0.180.0, `plugin marketplace remove mentat --json` | 1 | nothing | ``Error: marketplace `mentat` is not configured or installed`` | stdout empty and stderr that line |
+| Antigravity 1.6.7, `plugin uninstall mentat` | 1 | nothing | `Error: error uninstalling plugin: plugin "mentat" is not installed` | stdout empty and stderr that line |
+| Qwen Code 0.35.1, `extensions uninstall mentat` | 1 | nothing | `Extension not found. Use uninstall --slot to target another installed version.` | stdout empty and stderr that line |
+| Hermes, `mcp remove mentat` | 0 | `✗ Server 'mentat' not found in config.` | not seen | nothing: every failure is a failure. Hermes cannot be run here; from its source, `cmd_mcp_remove` in `hermes_cli/mcp_config.py` prints that line and returns in both cases |
+
+In the probe Codex also printed a `WARNING` line about its configuration folder being under
+`/tmp`; that line came from the probe's own `CODEX_HOME` and is not allowed beside the answer.
+
+**These answers are from one version of each tool.** A version that words its answer otherwise,
+or adds a line, is not recognised: the removal step then counts as failed, the plan stops there,
+and nothing is taken as removed (fail closed). What the owner sees: at an install or refresh of
+Qwen Code, whose plan starts with the uninstall, the row is `failed` with the command and the
+start of the tool's words, and the install that would follow did not run; at Remove, the row is
+`failed` with "Not removed: ..." and the same words. Nothing was changed in either case. The
+way on is to add the new answer to `GONE` after seeing it in a throwaway configuration.
+
+`codex plugin list` is never called: it reaches for remote marketplaces and can hang.
 
 These were found out by running each tool in a throwaway configuration folder (Claude Code
 2.1.358 with `CLAUDE_CONFIG_DIR`, Codex 0.180.0 with `CODEX_HOME`, Antigravity 1.6.5 with `HOME`),
@@ -112,7 +129,7 @@ on Linux. Installing again over an existing install is safe in all three.
 | --- | --- | --- |
 | Install | `extensions uninstall mentat` (nothing there counts as done), then `extensions install <copy>/mentat --consent` | first, with no command, the link `<HERMES_HOME or ~/.hermes>/skills/mentat` to `<copy>/mentat/skills`. Then, with the review tools: `config set mcp_servers.mentat.args '<JSON list>'` with the arguments of the MCP entry (`--use-system-ca`, the entry file, `--config`, `<state folder>/pr-review.json`) and then `config set mcp_servers.mentat.command node` (the command last: a server with a command and no arguments is one Hermes would start); without them: `mcp remove mentat` |
 | Refresh after the tree changed | the same two commands (Qwen Code keeps its own copy of the extension) | the same steps (Hermes reads the skills through the link, so only the server's entry is set again) |
-| Remove | `extensions uninstall mentat` | `mcp remove mentat`, then the link is removed when it is a link that leads into the copy |
+| Remove | `extensions uninstall mentat` | `mcp remove mentat` (left out when Hermes' configuration shows no server `mentat`), then the link is removed when it is a link that leads into the copy |
 | Where it lands | `<QWEN_HOME or ~/.qwen>/extensions/mentat/` (a copy of the folder, with `.qwen-extension-install.json`) and an entry in `extensions/extension-enablement.json` | `mcp_servers.mentat` in `<HERMES_HOME or ~/.hermes>/config.yaml`, and the link in `skills/` |
 
 What each command did, by hand on Linux on 2026-12-30, Qwen Code 0.35.0 with `QWEN_HOME=<throwaway>`
@@ -234,43 +251,98 @@ authorises a removing command (a refresh, a Reinstall, Remove) is the whole fold
 fingerprints, and nothing else. Whenever a run of Mentat's may have put or left a folder there
 that it could not verify, and whenever Mentat saw its extension gone, the stored value is `none`:
 no command until the owner acts in Qwen Code (uninstall it there; with nothing under the name
-every install runs). "Verified" is the read-back of `qwenReadBack`: the install record names
+an install runs, at the next start or, where the row then says the extension was removed there,
+when Install is pressed). "Verified" is the read-back of `qwenReadBack`: the install record names
 Mentat's origin, the manifest has the server this attempt installs (none without the review
 tools), and two fingerprints of the folder, one before and one after that look, both exist and
 agree. What is stored after a run is decided in one place (`qwenSettled`), and both final stores
 write it.
 
-| Event | Stored afterwards | Record | What the gate does next |
-| --- | --- | --- | --- |
-| First install, the command went well, the read-back verified | `2:<hash>` of the folder | `installed` | equal: commands run; an owner's change: "was changed", none run |
-| Refresh or Reinstall went well and verified | the new `2:<hash>` | `installed` | the same |
-| The command went well, the read-back did not verify: nothing there; no install record; another origin or server; the manifest unreadable, also for a moment; a link or special file in the folder, a manifest that is a link; the folder changed between the two fingerprints | `none` (the old fingerprint only if the old folder is still exactly there) | `failed`, "qwen reported that the extension was installed, but ..."; no allow rule is written | nothing there: the install runs. Something there: cannot tell, no command |
-| The install command counted as failed (time limit, exit code, an answer Mentat cannot read) behind an empty place (nothing there before, or this run's uninstall took it out), and the folder is there and verifies | the `2:<hash>` of what landed | `failed`, with the command's problem and the mark of Mentat's own removal; the retry is due at the next start | equal: the retry (uninstall, install) and Remove both run |
-| The same, and what is there does not verify | `none` | `failed` | cannot tell, no command |
-| The same, and nothing is there | `none` | `failed`, with the mark when this run's uninstall took the old one out | nothing there: the next start installs again (the mark keeps it from being read as the owner's removal) |
-| The uninstall failed and the old folder is exactly as it was | the old fingerprint | `failed` | equal: commands run |
-| The uninstall failed and the folder is no longer the one on record (half removed), or the record had no fingerprint | `none` | `failed` | cannot tell, no command |
-| The run was refused before its first command (not Mentat's, changed, cannot tell, switched off at a start, the launcher) | what was stored, also nothing for a record from before fingerprints | `failed` | as before the run |
-| The worker stopped behind the mark of its own removal (`noteSelfRemoval` stored the mark with the old fingerprint) | the old fingerprint and the mark, as stored | as stored | folder as on record: commands run. Nothing there: the install runs. Another folder: cannot tell, "Mentat's record says it was taking the extension out to put it in again: this may be its own unfinished install or your change", no command |
-| Remove took the extension out, or found nothing | `none` | `removed` | nothing there: Install installs. Something put there since: cannot tell, no command |
-| Remove was refused (not Mentat's, changed) and left the extension | what was stored: the fingerprint and the identity, each by itself | `removed`, and why it was left | an Install pressed later is judged by the same record: no command |
-| Remove could not tell (unreadable, `none`, behind the mark) | what was stored, with the mark | `failed`, "Not removed: ..." | as before |
-| Remove's uninstall failed | the old fingerprint when the folder is exactly as it was, else `none` | `failed`, "Not removed: ..." | equal: commands run; else cannot tell |
-| Remove pressed while a start was refreshing (only the wish is stored yet) | what the run settled, as above, with `identity` and `toolRecord` | what the run left, with `removedByOwner` and "You pressed Remove, and it has not finished" | the Remove that follows finds the folder the run verified and uninstalls it |
-| The extension was found removed in Qwen Code at a start | `none` | `removed`, `removedByOwner` | as after Remove |
-| The stored value is there and is no fingerprint (damaged: any other text, a number, `null`, a list) | read as `none`; the record is kept, since refusing the whole state would stop every other tool | as stored | cannot tell, no command |
-| A fingerprint of the first version (bare `<hash>`) | stays until the next install that goes well stores `2:<hash>` | as stored | compared without the permission bits: equal runs, different is "was changed" |
-| A record from before fingerprints (the property is missing) | nothing, until a command of Mentat's runs; then one of the rows above | as stored | the origin and the server `mentat` as before, and the manifest's `mcpServers` must hold no other key. What else was changed in such a folder is not seen |
+**The intent is on record before the first command.** Before the first command of every plan
+for Qwen Code that can put the extension there or take it out (a first install, a refresh, a
+Reinstall, Remove), `noteIntent` stores `inFlight` in the tool's record, at once and into
+whatever is stored now, with the fingerprint of the folder as it was, or `none` when there is no
+fingerprint (a first install gets a `failed` record saying "An install of the plugin was started
+and has not finished."). What the run settles replaces it. So a record of this version that a
+command ran behind always has a fingerprint, and `inFlight` is still there at a start only when
+the worker was stopped between the first command and the final store. Then what is under the
+name is Mentat's only when it is the folder on record (the run was stopped before its uninstall)
+or, file for file, what an install of the present copy leaves (`qwenLanded` in
+`src/agent-plugin-qwen-landed.ts`): time has passed, so the origin, the server and two agreeing
+hashes are not enough, since none of them sees a file the owner added. Anything else is "Mentat
+cannot tell ... a run of Mentat's that put the extension there was not finished, and
+<the first difference>: this may be its own unfinished install or your change", and no command
+runs, for a start, an Install and a Remove alike.
+
+The fingerprint, the identity (`identity`), the place (`toolRecord`) and the mark of Mentat's own
+removal (`selfRemoved`) are about one folder: the one this run verified, the old one that is
+untouched, or none of them. `afterRun` stores the four together for a failed run.
+
+| Event | `fingerprint` stored | `identity` stored | `selfRemoved` stored | Record | What the gate does next |
+| --- | --- | --- | --- | --- | --- |
+| First install, the command went well, the read-back verified | `2:<hash>` of the folder | what this run installed | no | `installed` | equal: commands run; an owner's change: "was changed", none run |
+| Refresh or Reinstall went well and verified | the new `2:<hash>` | what this run installed | no | `installed` | the same |
+| The command went well, the read-back did not verify: nothing there; no install record; another origin or server; the manifest unreadable, also for a moment; a link or special file in the folder, a manifest that is a link; the folder changed between the two fingerprints | `none` (the old fingerprint only if the old folder is still exactly there) | none (the old one with the old fingerprint) | only when this run's uninstall, or an earlier one of Mentat's, took the extension out and nothing is there now | `failed`, "qwen reported that the extension was installed, but ..."; no allow rule is written | nothing there: the install runs. Something there: cannot tell, no command |
+| The install command counted as failed (time limit, exit code, an answer Mentat cannot read) behind an empty place (nothing there before, or this run's uninstall took it out), and the folder is there and verifies | the `2:<hash>` of what landed | what this run installed (the new version's, not the old record's), with the place it is seen in now | no: the folder is there, so its absence later is the owner's doing | `failed`, with the command's problem; the retry is due at the next start by the status | equal: the retry (uninstall, install) and Remove both run, also after the tree changed once more. The owner uninstalls it in Qwen Code: the next start stores removed by the owner and runs nothing |
+| The same, and what is there does not verify | `none` | none | no: something is there | `failed` | cannot tell, no command. The owner uninstalls it in Qwen Code: the next start stores removed by the owner; Install installs |
+| The same, and nothing is there | `none` | none | yes when this run's uninstall took the old one out, or an earlier mark stood | `failed` | nothing there: the next start installs again (the mark keeps it from being read as the owner's removal) |
+| The uninstall failed and the old folder is exactly as it was | the old fingerprint | the old one | no: the folder is there | `failed` | equal: commands run |
+| The uninstall failed and the folder is no longer the one on record (half removed), or the record had no fingerprint | `none` | none | no: something is there. (An uninstall that counted as failed and took everything out is the row "nothing is there": the mark) | `failed` | cannot tell, no command |
+| The run was refused before its first command (not Mentat's, changed, cannot tell, switched off at a start, the launcher) | what was stored, also nothing for a record from before fingerprints | what was stored | what was stored | `failed`; `inFlight` as stored | as before the run |
+| **In flight**: the intent was stored and the worker stopped before the final store | the fingerprint as it was before the run, or `none` (a first install, a record without one) | as it was before the run | yes for a refresh or Reinstall of an extension that was seen; no for a first install and for Remove | as stored, with `inFlight`; a first install: `failed`, "An install of the plugin was started and has not finished." | Never taken as up to date. Nothing there: the install runs. The folder on record (stopped before the uninstall): commands run. Another folder that is file for file an install of the copy: verified, the retry (uninstall, install) runs at once and its read-back stores the record; Remove uninstalls. Anything else (an owner's file added, changed or removed, a changed manifest, a copy that moved on): cannot tell, no command, and the record stays as it is |
+| Remove took the extension out, or found nothing | `none` | none | no | `removed` | nothing there: Install installs. Something put there since: cannot tell, no command |
+| Remove was refused (not Mentat's, changed) and left the extension | what was stored | what was stored | what was stored | `removed`, and why it was left | an Install pressed later is judged by the same record: no command |
+| Remove could not tell (unreadable, `none`, an unfinished run) | what was stored | what was stored | what was stored, and `inFlight` | `failed`, "Not removed: ..." | as before |
+| Remove's uninstall failed | the old fingerprint when the folder is exactly as it was, else `none` | the old one with the old fingerprint, none with `none` | no: the owner's Remove settles Mentat's own removal | `failed`, "Not removed: ..." | equal: commands run; else cannot tell |
+| Remove pressed while a start was refreshing (only the wish is stored yet) | what the run settled, as above | what the run settled, with `toolRecord` | what the run settled | what the run left, with `removedByOwner` and "You pressed Remove, and it has not finished" | the Remove that follows finds the folder the run verified and uninstalls it |
+| The extension was found removed in Qwen Code at a start | `none` | none | no | `removed`, `removedByOwner` | as after Remove |
+| The stored value is there and is no fingerprint (damaged: any other text, a number, `null`, a list) | read as `none`; the record is kept, since refusing the whole state would stop every other tool | as stored | as stored | as stored | cannot tell, no command |
+| A fingerprint of the first version (bare `<hash>`) | stays until the next install that goes well stores `2:<hash>` | as stored | as stored | as stored | compared without the permission bits: equal runs, different is "was changed" |
+| A record from before fingerprints (the property is missing) | nothing, until the first command of Mentat's is due; then `none` with `inFlight`, and one of the rows above | as stored | as stored | as stored | the origin and the server `mentat` as before, and the manifest's `mcpServers` must hold no other key. What else was changed in such a folder is not seen |
 
 Not in the table because no record of Mentat's says anything: an extension with Mentat's origin
 and server on a machine where Mentat has no record of Qwen Code at all, a record that only says
-the tool was not found or installation is off, or a record that was lost. It is judged like a
-record from before fingerprints. A record after a failed run is never in that state.
+the tool was not found or installation is off, a failed record of a first install that never
+started a command, or a record that was lost. It is judged like a record from before
+fingerprints. A record behind which a command ran is never in that state.
+
+**What `qwenLanded` compares** (Qwen Code 0.35.1, a throwaway `QWEN_HOME`, no model run; the
+folder after `qwen extensions install <copy>/mentat --consent` was compared with the copy file
+by file). Qwen Code copies every file and folder of the source as it is and writes three files
+itself:
+
+| File in the installed folder | What Qwen Code writes |
+| --- | --- |
+| `.qwen-extension-install.json` | `{"source":"<copy>/mentat","type":"local","originSource":"Claude","externalContent":false}` |
+| `qwen-extension.json` | `name`, `version` and `description` of the copy's `.claude-plugin/plugin.json`, and `mcpServers` of the copy's `.mcp.json` when it has one |
+| `.claude-plugin/plugin.json` | written again: the copy's object with those `mcpServers` added |
+
+The three are compared as JSON values against what the present copy gives (how they are spaced
+and ordered is nothing of the owner's), every other file byte for byte, and no name may be
+missing or more; the comparison stands between two fingerprints of the installed folder that
+both exist and agree. Permission bits are not compared: the copy is the owner's alone, the
+installed folder is not. A version of Qwen Code that writes the three otherwise is not verified:
+the row says that Mentat cannot tell, no command runs, and the owner uninstalls the extension in
+Qwen Code. The same holds for a folder a stopped run installed from a copy that has changed
+since (a new version of Mentat started before the unfinished run was seen).
+
+**The order in `heldBack`.** Mentat's own unfinished removal (`selfRemoved`, with the place the
+extension was seen in) is asked before "removed where it was seen". That order is right only
+because the mark now stands only with nothing there: it is stored with a failed run when Mentat's
+uninstall took the extension out and the record shows it absent afterwards, and with the intent
+of a refresh, where a stopped worker leaves either the folder on record or nothing or a folder
+judged by `qwenLanded`. Every row that leaves something there stores no mark, so an absence
+later is recorded as the owner's removal. One case is left where the mark stands with a folder
+there: the worker stopped between the intent of a refresh and its uninstall (see "Not covered"
+under "Is the plugin still there?").
 
 A failed run with a folder that verifies stays `failed` and is not turned into `installed`: the
 tool said it failed, and the read-back proves where the folder came from, what its server is and
 that it held still, not that every file was copied. The fingerprint is stored so that the retry,
-which is an uninstall and an install, is allowed to run instead of being refused for ever.
+which is an uninstall and an install, is allowed to run instead of being refused for ever. The
+identity and the place of that folder are stored with it, and the mark of Mentat's own removal is
+not: a refresh from one version to the next that landed and counted as failed is refreshed again
+by a third version, and removed by Remove, by its own server and not the first version's.
 
 Probe (Qwen Code 0.35.0, and again with the permission bits on 0.35.1; a throwaway `QWEN_HOME`,
 no model run): after `qwen extensions install <copy>/mentat --consent` the folder
@@ -310,16 +382,27 @@ Mentat's deletes, so nothing was changed here.
 
 **Hermes: the skills link at a start with the same tree.** A start that runs no command for
 Hermes (the tree is the one installed, automatic installation on, the copy intact) still looks
-at the link (`keptSkillLink`, through `makeSkillLink`): a link that is missing is made again, and
-the log names it; a link of Mentat's that leads elsewhere in the copy is set right. A folder, a
-file or a link that leads elsewhere under the name is left, the plugin stays `installed`, and
+at the link (`keptSkillLink`): a link that is right is left without any write, whatever the
+server is; a link that is missing is made again, and the log names it; a link of Mentat's that
+leads elsewhere in the copy (a folder of the copy that is not its skills) is set right. A folder,
+a file or a link that leads elsewhere under the name is left, the plugin stays `installed`, and
 the row says "The skills of the plugin are not linked into Hermes: ..." until it is gone. No
-server command runs. With the review tools installed, a missing link is made again only while
-Hermes' configuration shows the server `mentat` and it is Mentat's own, by the test that stands
-before every command (`foreignProblem` with the stored identity). An entry that is gone, another's,
-in a form the reader does not decode, or in a file that cannot be read may be the owner taking
-the plugin out or putting their own server there, so no link is made and the row says that
-Mentat cannot tell, with Reinstall and Remove as the ways on.
+server command runs. With the review tools installed, both writes, making a link and replacing
+one, happen only while Hermes' configuration shows the server `mentat` and it is Mentat's own,
+by the test that stands before every command (`foreignProblem` with the stored identity). An
+entry that is gone, another's, in a form the reader does not decode, or in a file that cannot be
+read may be the owner taking the plugin out or putting their own server there, so the link is
+left as it is, missing or stale, and the row says that Mentat cannot tell, with Reinstall and
+Remove as the ways on.
+
+**Hermes: Remove runs no command it has no reason for.** Hermes' record is its server entry.
+When that record shows no server `mentat` (also when there is no `config.yaml`), Remove leaves
+out `hermes mcp remove mentat`: there is nothing for it to take out, and for a Hermes that never
+ran it would be Hermes' first command, which sets up its runtime (about 880 MB) and is ended by
+the time limit. The link step runs only when something is under the link's name. So Remove on a
+Hermes that never ran (no configuration, no `skills` folder, the row failed with the advice to
+start Hermes once) runs nothing and stores `removed`. A record that cannot be read is not
+"absent": the server step runs as before.
 
 **Nothing at a start over what the owner switched off.** An extension that is switched off in
 Qwen Code is not installed over by any start, with or without a record of Mentat's, since the
@@ -473,23 +556,32 @@ wish included, which still wins: a tool the owner removed is left alone whatever
 Then:
 
 - the worker dies between the removal and the install, or the install fails behind a removal that
-  took the plugin out: the mark stays, the next start finds the plugin gone where it was seen,
-  and installs again. That holds for a start with the same tree too (a Reinstall cut short): a
-  record with the mark is never taken as up to date;
+  took the plugin out and leaves nothing: the mark stays, the next start finds the plugin gone
+  where it was seen, and installs again. That holds for a start with the same tree too (a
+  Reinstall cut short): a record with the mark is never taken as up to date;
 - a removal step that failed (a time limit, an error code) may have taken effect all the same:
   Mentat reads the tool's record again, and there before, gone now, is this run's removal;
 - the removal step could not be started or found nothing to take out ("Extension not found"), and
   no earlier run left the mark: the failed record has no mark, and an absence at the next start is
   read as the owner's removal, as for every other tool;
-- anything fails before or after (the copy cannot be made, the install fails again): the mark, the
-  place the plugin was seen in and the stored identity are carried into every failed record by one
-  function (`failedWith`), with the fingerprint, until an install goes well or the owner presses Remove. A Remove that
-  fails keeps the place and the identity and drops the mark: the owner's wish settles it;
+- Qwen Code, a failed run that leaves something there (the folder that landed and verified, a
+  folder that does not verify, the old folder untouched): the failed record has no mark, whatever
+  was stored before. The mark says "Mentat took it out and nothing is there"; with something
+  there, an absence later is the owner's uninstall, and the next start stores removed by the
+  owner and runs nothing. A record of Qwen Code's that cannot be read right after the run does
+  not show that nothing is there, so the mark goes then too;
+- for the other tools, anything that fails before or after (the copy cannot be made, the install
+  fails again): the mark, the place the plugin was seen in and the stored identity are carried
+  into every failed record by one function (`failedWith`), until an install goes well or the
+  owner presses Remove. For Qwen Code `afterRun` stores them with the fingerprint by the table in
+  "The life of the fingerprint". A Remove that fails keeps the place and the identity (for Qwen
+  Code the identity only with a fingerprint that is not `none`) and drops the mark: the owner's
+  wish settles it;
 - the install goes well: the new record has no mark.
 
 Not covered: a worker that dies after the mark was stored and before the removal ran leaves the
 mark with the plugin still there. If the owner then removes the plugin in the tool before Mentat
-starts again with something due, that start installs it once more.
+starts again, that start installs it once more.
 
 Hermes' record is the server's entry, which is there only with the review tools. For a Hermes
 that has the skills only and no stored place of a server, the absence of the entry therefore says nothing and holds nothing back:
@@ -887,7 +979,7 @@ not JSON, a write that fails) stays on record and is said to be still active.
 agent tool: `found`, `executable`, `status` (`installed`, `failed`, `not-found`, `removed`, `off`),
 `treeHash`, `pluginVersion`, `hasTools`, `detail` (the last problem), `at`, `toolRecord`,
 `identity` (Qwen Code and Hermes: what Mentat's last install that went well put there, see "Only
-what is Mentat's"), `fingerprint` (Qwen Code: `2:<hash>` of the installed folder as Mentat's own run left and verified it, a bare `<hash>` of the first version, or `none`; missing only in a record from before fingerprints, and a value that is there and is none of these reads as `none`; see "The life of the fingerprint"), `selfRemoved` (Mentat is taking the plugin out itself to put it in again, see above) and, for
+what is Mentat's"), `fingerprint` (Qwen Code: `2:<hash>` of the installed folder as Mentat's own run left and verified it, a bare `<hash>` of the first version, or `none`; missing only in a record from before fingerprints, and a value that is there and is none of these reads as `none`; see "The life of the fingerprint"), `inFlight` (Qwen Code: a plan that can put the extension there or take it out was started and has not been settled; stored before its first command and gone with what the run settles, see "The intent is on record before the first command"), `selfRemoved` (Mentat took the plugin out itself to put it in again and nothing is there, see above) and, for
 Codex, Antigravity, Qwen Code and Hermes (which has no `wrote`), `headless` (`allowed`: `true`, `false` or `"unknown"`; `detail`: why the
 allow rule could not be written or taken out, or why Mentat cannot tell; `wrote`: the rules Mentat
 wrote, each with its `file`, the containers it `made` there, and `pending` until confirmed);
@@ -1320,8 +1412,19 @@ that names a file never made the look-up fail; the test for it is kept.
   hash and `qwen extensions uninstall mentat`, or between the install and its read-back, is not
   seen; the read-back's two hashes only make sure that the record checked and the folder stored
   are the same. A record without a fingerprint (from before this, a tool Mentat has no record of,
-  or after Mentat's record was lost) sees a second server in the manifest and nothing else. The
+  a first install that failed before any command, or after Mentat's record was lost) sees a
+  second server in the manifest and nothing else. The
   permission bits are read by name, not through the descriptor the bytes are read through.
+
+- **Qwen Code: an unfinished run and a newer copy.** A folder that a stopped run installed is
+  recognised only against the present copy and the three files Qwen Code 0.35.1 writes. When
+  Mentat was updated before the unfinished run was seen, or Qwen Code writes its files otherwise,
+  the row says that Mentat cannot tell and nothing runs until the owner uninstalls the extension
+  in Qwen Code. A worker stopped after the uninstall of a Remove and before the store is seen as
+  nothing there, which every plan may act on.
+
+- **The already-gone answers are from one version of each tool** (see "Commands"): another
+  wording is a failed removal, never a silent success.
 
 - **Qwen Code: what authorises a command.** Mentat's commands for Qwen Code remove the extension
   (a refresh and a Reinstall are an uninstall and an install; Remove is an uninstall), so one
@@ -1436,6 +1539,8 @@ pattern.
   said of headless reviews in a tool that asks for no approval.
 - `src/agent-plugin-fingerprint.ts`: the fingerprint of Qwen Code's installed folder, what it
   authorises (`qwenFolderBar`) and the read-back after an install (`qwenReadBack`).
+- `src/agent-plugin-qwen-landed.ts`: whether Qwen Code's installed folder is, file for file, what
+  an install of the copy leaves (`qwenLanded`), for a run that was started and never settled.
 - `src/agent-plugin-held-back.ts`: what a start does about a tool that had the plugin, before any
   command (`heldBack`, pure).
 - `src/agent-plugin-hermes-record.ts`: the line reader of Hermes' `config.yaml`.
