@@ -5,6 +5,7 @@
  * Passes, the end of a gate job and the owner's actions all change records in one synchronous step
  * (`changeRecord`), so none can lose another's change and the owner never waits for a pass.
  */
+import { pairedNote, pairedRows, readPaired, type PairedRead } from './driver-paired'
 import { turnOutcomeFromEvent } from './driver-facts'
 import { cleanUpDriverFiles, type CleanupFs } from './driver-cleanup'
 import { createDeliveryLedger } from './driver-deliveries'
@@ -127,6 +128,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
   let look: LastLook | null = null
   /** Its rows for the supervisor's check, uncut. */
   let rows: DriverSessionView[] = []
+  let paired: PairedRead | undefined
   /** Why the last pass sent nothing, or null. */
   let blocked: string | null = null
   /** Keys of the records the owner changed while a pass was running. */
@@ -265,6 +267,19 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     const late = lastMs > LONG_PASS_MS ? [`the pass before took ${Math.round(lastMs / 60_000)} minutes`] : []
     const settings = deps.settings()
     const result = await runDriverPass(passDeps(settings, late))
+    let nextPaired: PairedRead | undefined
+    const world = result.look?.world
+    if (settings.pairedHosts && world?.holds && !result.blocked && !result.look?.unsafeFolder) {
+      const seen = await readPaired(deps.facts.cli, began)
+      const holds = deps.facts.holds({ agents: [], terminals: [], paired: seen.sessions }, memory.repoNames ?? undefined)
+      if ('sources' in holds && !holds.sources.unread) {
+        const views = pairedRows(seen, settings, holds.sources, world.roles, began, false)
+        result.view.paired = views
+        nextPaired = { ...seen, sessions: [] }
+      } else seen.problems.push('Could not verify holds for paired worktrees.')
+      result.view.pairedProblems = seen.problems
+    }
+    paired = nextPaired
     lastEndedAt = deps.now()
     lastMs = lastEndedAt - began
     last = { ...result.view, gates: gatesNow() }
@@ -454,8 +469,18 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       // The rows come from records that anybody may have written, then or now.
       if (look?.unsafeFolder || memory.folder.unsafe || unsafeFolder()) return ''
       const list = driverNote(rows.filter((r) => !isObserved(settings, r.project)), { now, stallMinutes: settings.stallMinutes })
-      const drives = blocked || watchdog.problem() ? '' : drivesLine(settings, list !== '')
-      return drives || list ? [NOTE_HEADING, NOTE_RULE, drives, list].filter(Boolean).join('\n') : ''
+      const ready = !blocked && !watchdog.problem()
+      const holds = ready && paired && look && settings.pairedHosts ? deps.facts.holds(undefined, settings.repoNames ?? undefined) : undefined
+      const remote = paired && look && holds && 'sources' in holds
+        ? pairedRows(paired, settings, holds.sources, look.world.roles, look.world.at, true) : []
+      const drives = ready ? drivesLine(settings, list !== '') : ''
+      const unread = paired && (!holds || !('sources' in holds) || holds.sources.unread)
+      const problems = ready && settings.pairedHosts && drives
+        ? [...(unread ? ['Could not verify holds for paired worktrees.'] : []), ...(last.pairedProblems ?? [])] : []
+      if (!drives && !list && !remote.length) return ''
+      const local = [NOTE_HEADING, NOTE_RULE, drives, list].filter(Boolean).join('\n')
+      const more = pairedNote(remote, problems, look?.world.at ?? now, MAX_CHECK_NOTE_CHARS - local.length - 1)
+      return more ? local + '\n' + more : local
     },
     onAgentStatusEvent(payload: unknown): void {
       const ended = turnOutcomeFromEvent(payload)
@@ -499,7 +524,7 @@ function drivesLine(settings: DriverRuntimeSettings, stuck: boolean): string {
   if (driven.length === 0) return ''
   const chats = driveChats ? ' It sends nothing to a chat whose whole last message it could not read.' : ' It sends nothing to chats.'
   const off = disabledRules?.size ? ` It does not send these kinds of next step: ${[...disabledRules].join(', ')}.` : ''
-  return `The driver sends the next step to the sessions of these projects itself, so you need not: ${projectNames(driven)}.${chats}${off} ${stuck ? 'The sessions it could not move are listed below.' : 'None is stuck now.'}`
+  return `The driver sends the next step to the local sessions of these projects itself, so you need not: ${projectNames(driven)}.${chats}${off} ${stuck ? 'The sessions it could not move are listed below.' : 'None is stuck now.'}`
 }
 
 export const NOTE_HEADING = 'Mentat driver: work that needs a decision'

@@ -1,3 +1,4 @@
+import { pairedHost } from './agent-pause'
 import type {
   AgentState,
   CoverageRow,
@@ -186,6 +187,7 @@ export async function collectOrcaMindMap(
   }
 
   const hosts = ['local']
+  const holdHosts = new Map<string, string>()
   // Whether every host that could hold a copy of a project was read. A project is called hidden
   // only then: a host whose list failed may hold a copy that is still shown in its sidebar.
   let projectCopiesComplete = true
@@ -193,7 +195,10 @@ export async function collectOrcaMindMap(
     const envRes = await tryCall(['environment', 'list'], 'environment list')
     if (!Array.isArray(envRes?.environments)) projectCopiesComplete = false
     for (const env of safeArray(envRes?.environments)) {
+      const id = pairedHost(env ?? {})
+      if (id === 'local') continue
       const name = env?.name || env?.id
+      if (name && id) holdHosts.set(name, id)
       if (name && !hosts.includes(name)) hosts.push(name)
     }
   }
@@ -519,6 +524,7 @@ export async function collectOrcaMindMap(
       subtitle: `${a.agent || 'agent'} · ${a.workspace || a.repo || a._host}${branch ? ` (${branch})` : ''}`,
       state,
       host: a._host,
+      ...(holdHosts.has(a._host) ? { holdHost: holdHosts.get(a._host) } : {}),
       agentType: a.agent || undefined,
       workspaceId: a.worktreeId || undefined,
       workspaceName: a.workspace || undefined,

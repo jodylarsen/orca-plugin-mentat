@@ -69,6 +69,8 @@ export const GATE_RETRY_MS = 30 * 60_000
 
 /** What the driver remembers between passes. Losing it costs a repeated journal line or a longer idle wait, nothing else. */
 export interface DriverMemory {
+  /** Session, work and tip absent from the last complete retirement check. */
+  absentRetirements?: ReadonlySet<string>
   /** Per session key: its status and since when. */
   statusSince: Map<string, { status: AgentState; since: number }>
   /** Per pane key: how the last turn ended. */
@@ -389,6 +391,8 @@ export interface Target {
   noRepository?: true
   /** The session is gone and so is its worktree. */
   worktreeGone?: boolean
+  /** The folder is gone but Orca has not confirmed its removal. */
+  retirementProblem?: string
 }
 
 /** The facts that need git, the forge or the review tool; what the record decides is added by `completeFacts`. */
@@ -698,6 +702,7 @@ export function completeFacts(input: FactInput): SessionFacts & PinFact {
     review,
     reviewSource,
     gates: gatesFact(input),
+    ...(target.retirementProblem ? { retirementProblem: target.retirementProblem } : {}),
     ...(target.worktreeGone ? { worktreeGone: true } : {}),
     ...(remote.worktreeOn !== undefined ? { worktreeOn: remote.worktreeOn } : {}),
     ...(target.noRepository ? { noRepository: true } : {}),

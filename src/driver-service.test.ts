@@ -1603,3 +1603,113 @@ describe('the clean-up', () => {
     assert.ok(fs.existsSync(old))
   })
 })
+
+describe('paired worktrees', () => {
+  it('keeps the paired supervisor note empty before the first pass', () => {
+    const s = setup({ driverMode: 'act', driverActProjects: 'example', includePairedHosts: true, driverPairedHosts: true })
+    assert.equal(s.service.view(), undefined)
+    assert.equal(s.service.note(), '')
+  })
+
+  it('puts idle paired work in the next check without treating its path as local or sending an unverified nudge', async () => {
+    const s = setup({ includePairedHosts: true, driverPairedHosts: true })
+    const local = s.deps.facts.cli
+    const agent = { state: 'done', stateStartedAt: T0 - HOUR, address: 'term_1', orcaSessionId: 'remote1', paneKey: 'pane1', agentWait: null }
+    const tree = { repo: 'example', repoId: 'r', worktreeId: 'r::/work/s1', workspaceKind: 'git', branch: 'refs/heads/fix-alert', isMainWorktree: false, defaultBranch: false, isArchived: false, hostId: 'local', agents: [agent] }
+    let truncated = false
+    const hosts = [{ name: 'Mac mini', id: 'builder' }, { id: 'local', name: 'workstation' }]
+    const trees = [tree]
+    const repos = [{ id: 'r', displayName: 'example' }]
+    s.deps.facts.cli = async (args, options) => {
+      if (args.join(' ') === 'environment list') return { environments: hosts }
+      if (args[0] === 'repo' && args.includes('builder')) return { repos }
+      if (args.includes('builder')) {
+        assert.deepEqual(args, ['worktree', 'ps', '--environment', 'builder', '--agent-wait', '--limit', '2000'])
+        return { worktrees: trees, truncated }
+      }
+      return local(args, options)
+    }
+    await s.service.passNow()
+    assert.match(s.service.note(), /Mac mini.*example.*fix-alert.*r::\/work\/s1/)
+    const holds = s.deps.facts.holds
+    s.deps.facts.holds = (lists, names) => lists ? holds(lists, names) : { error: 'unavailable' }
+    assert.match(s.service.note(), /verify holds/)
+    assert.doesNotMatch(s.service.note(), /fix-alert/)
+    s.deps.facts.holds = holds
+    trees.push({ ...tree, agents: [{ ...agent, state: 'working' }] })
+    await s.service.passNow()
+    assert.doesNotMatch(s.service.note(), /fix-alert/)
+    trees.pop()
+    agent.stateStartedAt = s.world.now - 9 * MINUTE
+    await s.service.passNow()
+    s.world.now += 2 * MINUTE
+    assert.doesNotMatch(s.service.note(), /fix-alert/)
+    agent.stateStartedAt = T0 - HOUR
+    hosts[0].name = 'renamed'
+    s.world.pausedAgents.add('builder:term_1')
+    await s.service.passNow()
+    assert.doesNotMatch(s.service.note(), /fix-alert/)
+    s.world.pausedAgents.clear()
+    assert.match(s.service.note(), /renamed.*fix-alert/)
+    agent.address = 'orca_session_id:remote1'
+    await s.service.passNow()
+    assert.doesNotMatch(s.service.note(), /fix-alert/)
+    s.state.plugin.driverDriveChats = true
+    assert.match(s.service.note(), /fix-alert/)
+    s.world.pausedAgents.add('agent:renamed:pane1')
+    assert.doesNotMatch(s.service.note(), /fix-alert/)
+    s.world.pausedAgents.clear()
+    agent.address = 'term_1'
+    hosts[0].name = 'Mac mini'
+    s.deps.facts.holds = (lists, names) => {
+      const read = holds(lists, names)
+      if (lists?.paired && 'sources' in read) read.sources.unread = { pauses: true, questions: 'all' }
+      return read
+    }
+    await s.service.passNow()
+    assert.match(s.service.view()?.pairedProblems?.join() ?? '', /verify holds/)
+    assert.doesNotMatch(s.service.note(), /fix-alert/)
+    s.deps.facts.holds = holds
+    await s.service.passNow()
+    assert.equal(s.service.view()?.paired?.length, 1)
+    assert.equal(s.service.view()?.sessionTotal, 0)
+    assert.deepEqual(s.world.sent, [])
+    s.world.questions.add('term_1')
+    assert.doesNotMatch(s.service.note(), /fix-alert/)
+    s.world.questions.clear()
+    s.world.pausedAgents.add('agent:builder:pane1')
+    assert.doesNotMatch(s.service.note(), /fix-alert/)
+    await s.service.passNow()
+    s.world.pausedAgents.clear()
+    assert.match(s.service.note(), /Last observed .*UTC[\s\S]*fix-alert/)
+    s.state.plugin.driverMode = 'observe'
+    assert.equal(s.service.note(), '')
+    s.state.plugin.driverMode = 'act'
+    tree.agents.push({ ...agent, state: 'working', orcaSessionId: 'remote2' })
+    await s.service.passNow()
+    assert.deepEqual(s.service.view()?.paired, [])
+    tree.agents.pop()
+    await s.service.passNow()
+    assert.match(s.service.note(), /fix-alert/)
+    s.state.plugin.driverActProjects = 'other'
+    assert.doesNotMatch(s.service.note(), /fix-alert/)
+    s.state.plugin.driverActProjects = 'app-web'
+    tree.repo = repos[0].displayName = 'App Web'
+    await s.service.passNow()
+    assert.match(s.service.note(), /app web.*fix-alert/)
+    tree.repo = repos[0].displayName = 'app.web'
+    repos.push({ id: 'r2', displayName: 'app-web' })
+    await s.service.passNow()
+    assert.doesNotMatch(s.service.note(), /fix-alert/)
+    repos.pop()
+    await s.service.passNow()
+    assert.match(s.service.note(), /fix-alert/)
+    hosts[0].name = 'station'
+    truncated = true
+    await s.service.passNow()
+    assert.deepEqual(s.service.view()?.paired, [])
+    assert.doesNotMatch(s.service.note(), /fix-alert/)
+    assert.match(s.service.view()?.pairedProblems?.join() ?? '', /truncated/)
+    assert.match(s.service.note(), /station.*truncated/)
+  })
+})

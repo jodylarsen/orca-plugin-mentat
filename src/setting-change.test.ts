@@ -81,7 +81,7 @@ describe('callerProblem', () => {
 describe('setting definitions', () => {
   it('has every setting of the manifest', () => {
     assert.deepEqual([...definitions.keys()], declared.map((d) => d.key))
-    assert.equal(definitions.size, 51)
+    assert.equal(definitions.size, 53)
   })
 
   it('refuses a manifest it cannot judge by', () => {

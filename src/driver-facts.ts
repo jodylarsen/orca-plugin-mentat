@@ -14,6 +14,7 @@
  *
  * What was not read is `null` or `unknown`, never "none".
  */
+import { holdName, terminalPaused } from './agent-pause'
 import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -317,7 +318,8 @@ export function isPausedAsWorker(handle: string | undefined, sources: HoldSource
   if (handle === undefined || !sources.coordinators) return false
   // An excluded project is not supervised, so a pause of it says nothing.
   const isPausedProject = (project: string): boolean => findProjectName(sources.pausedProjects, project) !== undefined && !isExcludedProject(project, sources)
-  return isPausedWithCoordinator(handle, sources.coordinators, (c) => sources.pausedAgents.has(c.handle) || c.projects.some(isPausedProject))
+  // Orchestration gives only the terminal UUID, including when the coordinator is on a paired host.
+  return isPausedWithCoordinator(handle, sources.coordinators, (c) => terminalPaused(sources.pausedAgents, c.handle) || c.projects.some(isPausedProject))
 }
 
 /**
@@ -326,12 +328,17 @@ export function isPausedAsWorker(handle: string | undefined, sources: HoldSource
  * enough: a session is never let go because the hold is also known to be another's. A worker is paused with its coordinator.
  */
 export function holdFact(identity: SessionIdentity, sources: HoldSources): HoldFact {
-  const pauseKeys = [identity.handle, `agent:${identity.host}:${identity.paneKey ?? identity.sessionId}`]
+  const id = holdName(identity.host, identity.sessionId)
+  const handle = identity.handle && holdName(identity.host, identity.handle)
+  // Explicit pauses and owner questions may already be stored under the Orca terminal UUID.
+  // Only host-scoped bindings can follow a paired session across reconnects.
+  const pane = identity.paneKey ?? identity.sessionId
+  const pauseKeys = [identity.handle, handle, `agent:${identity.host}:${pane}`, identity.hostLabel && `agent:${identity.hostLabel}:${pane}`]
   return {
     projectPaused: findProjectName(sources.pausedProjects, identity.project) !== undefined,
-    agentPaused: sources.heldSessions?.paused.has(identity.sessionId) === true || pauseKeys.some((k) => k !== undefined && sources.pausedAgents.has(k)) || isPausedAsWorker(identity.handle, sources),
+    agentPaused: sources.heldSessions?.paused.has(id) === true || pauseKeys.some((k) => k !== undefined && sources.pausedAgents.has(k)) || isPausedAsWorker(identity.handle, sources),
     projectExcluded: isExcludedProject(identity.project, sources),
-    ownerQuestionOpen: sources.heldSessions?.asked.has(identity.sessionId) === true || (identity.handle !== undefined && sources.openQuestionHandles.has(identity.handle))
+    ownerQuestionOpen: sources.heldSessions?.asked.has(id) === true || [identity.handle, handle].some((key) => key !== undefined && sources.openQuestionHandles.has(key))
   }
 }
 
@@ -589,6 +596,8 @@ async function orNull<T>(read: () => T | Promise<T>): Promise<T | null> {
 
 /** What `listSessions` read, as far as roles need it. */
 export interface SessionLists {
+  /** Additional names to bind to holds. Paired sessions are never local agent or terminal rows. */
+  paired?: readonly Pick<SessionIdentity, 'key' | 'host' | 'hostLabel' | 'sessionId' | 'paneKey' | 'handle'>[]
   agents: readonly unknown[]
   terminals: readonly unknown[]
   ambiguous?: ReadonlySet<string>

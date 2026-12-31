@@ -224,7 +224,17 @@ function worktreeMoved(ctx: Context): Verdict | null {
   const { worktreeOn: on } = facts
   if (on === undefined || !work) return null
   const where = `The session is gone, and the worktree is now on ${on === '' ? 'no branch' : `another branch (${quoteName(on)})`}`
-  if (finishedBefore(record, record?.lastTip)) return { state: 'done', rule: 'done', reason: `${where}${unacknowledged.length > 0 ? `, and ${mergesText(unacknowledged)}` : ''}.` }
+  const prior = finishedBefore(record, record?.lastTip)
+  const detachedMerge = on === '' && prior !== 'done' && ctx.input.settings.verifyRetirement &&
+    (prior === 'merged' || (work.retirementTip && work.retirementTip === record?.lastTip) ||
+      (isFinished(ctx) && MERGE_KINDS.some((kind) => wants(ctx, kind))))
+  if (detachedMerge) {
+    return pausedRule(ctx) ?? {
+      state: 'blocked', rule: 'exit-routine', reason: `${where}. Cleanup is unverified.`,
+      next: 'inspect the detached worktree before cleanup', escalate: true, newsKey: newsAbout('detached-retirement', work, facts.git)
+    }
+  }
+  if (prior) return { state: 'done', rule: 'done', reason: `${where}${unacknowledged.length > 0 ? `, and ${mergesText(unacknowledged)}` : ''}.` }
   if (isPaused(facts.holds)) return null
   const finished = facts.git && finishedRules({ ...ctx, git: facts.git, work })
   if (finished) return { ...finished, reason: `${where}. ${finished.reason}` }
@@ -269,6 +279,18 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   const carrier = carriedBy(ctx.input)
   const { doubleHeld }: SessionFact & SiblingListing = ctx.input.facts.session
   if (carrier !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${quoteName(carrier, 80)}.`)
+  if (ctx.input.settings.verifyRetirement && ctx.input.facts.worktreeGone && ctx.work?.retirementDirty) {
+    return pausedRule(ctx) ?? {
+      state: 'session_lost', rule: 'session-lost', reason: 'The merged worktree disappeared with uncommitted changes at the last check.',
+      next: 'look for the lost edits', escalate: true, newsKey: newsAbout('lost-edits', ctx.work, git)
+    }
+  }
+  if (ctx.input.facts.retirementProblem) {
+    return pausedRule(ctx) ?? {
+      state: 'blocked', rule: 'session-lost', reason: ctx.input.facts.retirementProblem, next: 'verify the branch and its registration in Orca',
+      escalate: true, newsKey: newsAbout('retirement', ctx.work, git)
+    }
+  }
   const moved = worktreeMoved(ctx)
   if (moved) return moved
   // A pause is known whatever git says: what cannot be read is no news while the owner wants nothing done.
@@ -285,7 +307,15 @@ function finishedRules(ctx: WorkContext): Verdict | null {
   if (present && ctx.mergesInWorktree.length > 0) {
     return unacknowledgedMerge(ctx)
   }
-  if (present && MERGE_KINDS.some((kind) => wants(ctx, kind))) {
+  const merged = MERGE_KINDS.some((kind) => wants(ctx, kind))
+  if (merged && ctx.input.settings.verifyRetirement && ctx.input.facts.worktreeOn === undefined && !ctx.input.facts.worktreeGone) {
+    const gone = goneText(ctx.input.facts.session)
+    if (gone) return {
+      state: 'blocked', rule: 'exit-routine', reason: `${gone} and the merged worktree remains.`,
+      next: 'verify the worktree and finish cleanup', escalate: true, newsKey: newsAbout('cleanup', ctx.work, ctx.git)
+    }
+  }
+  if (present && merged) {
     // The exit routine may remove the worktree.
     if (ctx.git.treeUnknown !== undefined) return treeUnknown(ctx.git.treeUnknown)
     return nudge('merged', 'exit-routine', `The work is merged${ctx.unverified.length > 0 ? ` without ${ctx.unverified.join(', ')}` : ''} and its session is still open.`, exitRoutineStep(ctx.git.tip))
@@ -644,6 +674,8 @@ function unsureAfterMerge({ git, work, input: { facts } }: WorkContext, verdict:
 /** The verdict, and the fix-round cap to remember, also while something else hides it. */
 export interface Judged {
   verdict: Verdict
+  /** The merge criterion was met before guards or session holds decided what to do. */
+  retirementDue?: boolean
   roundCap?: RoundCap
   /** The rule of the step the work itself needs, whatever hides it. */
   workStep?: RuleId
@@ -656,7 +688,11 @@ export interface Judged {
 export function applyRules(ctx: Context): Judged {
   const alone = leaveAloneRules(ctx)
   const keep = ctx.roundCap ? { roundCap: ctx.roundCap } : {}
-  if (alone) return { verdict: alone, ...keep }
+  if (alone) {
+    // A pause suppresses the action, but must not erase a merge first seen during the pause.
+    const pausedMerge = alone.rule === 'paused' && !!ctx.work && isFinished(ctx) && MERGE_KINDS.some((kind) => wants(ctx, kind))
+    return { verdict: alone, retirementDue: alone.rule === 'exit-routine' || pausedMerge, ...keep }
+  }
   const { git } = ctx.input.facts
   if (!git || !ctx.work) return { verdict: gitUnknown(ctx.input.facts), ...keep }
   const withWork: WorkContext = { ...ctx, git, work: ctx.work }
@@ -665,7 +701,8 @@ export function applyRules(ctx: Context): Judged {
     const { state } = finished
     // An outage that is not over must not lose that the work was finished.
     const isKept = ctx.input.record?.unread !== undefined && (state === 'merged' || state === 'done')
-    return { verdict: finishedSession(withWork, finished, state) ?? finished, ...(isKept ? { finished: state } : {}), ...chatReading(withWork, finished, true) }
+    const retirementDue = state === 'merged' || finished.rule === 'exit-routine'
+    return { verdict: finishedSession(withWork, finished, state) ?? finished, retirementDue, ...(isKept ? { finished: state } : {}), ...chatReading(withWork, finished, true) }
   }
   // The step the work needs comes first: a question may be answered only when it is about that step.
   const pipeline = cappedPipeline(withWork)

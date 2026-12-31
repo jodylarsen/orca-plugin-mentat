@@ -11,6 +11,7 @@
 import type { AgentState } from './protocol'
 import type { FactSource, ForgeFailure, ForgePart, RequiredRefusal } from './driver-forge-types'
 import type { MergeHistory } from './driver-record-types'
+export type { PairedWorktree } from './driver-view-types'
 import type { NoWorkCode } from './driver-view-types'
 
 /** `off`: no passes. `observe`: passes read and journal what they would do. `act`: passes also do it. */
@@ -86,8 +87,12 @@ export interface WorkItem extends MergeHistory {
   acceptedTip?: string
   /** Increases when the criteria or the acceptance change, so an owner action can name the work it was shown. */
   rev?: number
-  /** The tip the exit routine was asked for. It is asked once for a work item and tip. */
+  /** The tip the exit routine was asked for. A retry also needs a confirmed delivery for this work and tip. */
   exitAskedTip?: string
+  /** The completed merge waiting for retirement, even before a cleanup message is allowed. */
+  retirementTip?: string
+  /** Uncommitted work seen after a merge. Disappearance cannot prove a clean retirement. */
+  retirementDirty?: boolean
   /** Merges of this work that went ahead before its checks were met, one for each pull request, oldest first, capped. */
   uncheckedMerges?: UncheckedMerge[]
   uncheckedMerge?: UncheckedMerge // The one the previous version stored: only read, the next pass moves it.
@@ -344,6 +349,8 @@ export interface SessionFacts {
   gates: GatesFact | null
   /** The session is gone and so is its worktree: nothing about its work can change any more. */
   worktreeGone?: boolean
+  /** The folder is gone but Orca has not confirmed its removal. */
+  retirementProblem?: string
   /** The session is gone and its worktree is on this branch now, not on that of the work; empty: on none. `git` then says what was last seen of the work's own branch, or is null. */
   worktreeOn?: string
   /** `file-exists` criteria: path to "exists and is not empty". A path missing here was not looked at. */
@@ -355,6 +362,8 @@ export type MessageClass = 'question' | 'waiting-owner' | 'blocker' | 'none'
 
 /** Who a session is, from Orca. */
 export interface SessionIdentity {
+  /** Earlier paired pauses used the environment display name instead of the host ID. */
+  hostLabel?: string
   /** `${host}:${sessionId}`. */
   key: string
   host: string
@@ -556,6 +565,8 @@ export interface DriverSettings {
   answerNextStep: boolean
   /** Act on chats too. The owner's unsent text in a chat cannot be read, so without this they are only observed. */
   driveChats?: boolean
+  /** Keep a merged worktree pending until retirement is verified. */
+  verifyRetirement?: boolean
   /** Kinds of nudge the owner switched off, by the rule that sends them. Their states, alarms and escalations stay. */
   disabledRules?: ReadonlySet<RuleId>
 }

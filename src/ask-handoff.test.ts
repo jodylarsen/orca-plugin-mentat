@@ -88,6 +88,14 @@ describe('ask hand-off plan', () => {
     assert.match(held.held[0].reason, /cooldown/)
   })
 
+  it('holds a question when the bare terminal is paused on a paired host', () => {
+    const plan = planAskHandoff({
+      statuses: [status('beta', [draft('B1', { terminal: 'term_b' })])], briefPath,
+      liveSessions: new Set(['term_b']), pausedAgents: new Set(['builder:term_b'])
+    })
+    assert.deepEqual(plan.held.map((h) => h.id), ['B1'])
+  })
+
   it('hands out nothing of a paused project, a paused agent, an item on hold, or one an earlier answer may settle', () => {
     const plan = planAskHandoff({
       statuses: [

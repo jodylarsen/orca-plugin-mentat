@@ -232,7 +232,7 @@ its project is not excluded, HEAD is on a branch other than the base, the worktr
 main checkout sitting on the base branch, and the branch has a commit the base lacks or the tree
 is dirty. A session that Orca no longer lists and that carries no work adopts none, and takes none of its
 earlier branches up again. A clean branch with nothing ahead of the base is adopted as finished work, and asked for the
-exit routine once, when a pull request into the base was merged with exactly this tip. Otherwise the session is `unmanaged`, and it is counted under "without completion
+exit routine (§4.2), when a pull request into the base was merged with exactly this tip. Otherwise the session is `unmanaged`, and it is counted under "without completion
 criteria" when it has uncommitted or unmerged work.
 
 **Sessions without a work item** get no message and no gate run, in any mode, but their stops are
@@ -298,7 +298,7 @@ action is due, subject to the guards in §4.2.
 | 4 | No work item and adoption does not apply | `unmanaged` | `no-work` | none |
 | 5 | Project or agent paused; comes before 3, not before 3a or 4 | `paused` | `paused` | none; never in the supervisor's check (§4.5) |
 | 5a | Every criterion met or merged without it (§3), session still open, and this work, work on an earlier branch of the session or work of another session in the same worktree was merged without a check, which the owner has not acknowledged. Rules 9 to 11 come before it; a question in the last message (14) does not | `merged` | `merged-unverified` | none; on the list, unless only another session's merge is waited for (§3) |
-| 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | ask once per tip for the full `cleanup-merged-worktree` skill after the driver and retirement checks (§4.2) |
+| 6 | Every criterion met or merged without it (§3), merge criterion among them, session still open | `merged` | `exit-routine` | ask for the full `cleanup-merged-worktree` skill after the driver and retirement checks (§4.2) |
 | 7 | Every criterion met or merged without it. For a session that is listed and can be reached, rules 9 to 12 come before it; a question in the agent's last messages (14) does not | `done` | `done` | none |
 | 8 | Session not listed or not reachable, and a criterion is known to be unmet, or what is not known can never be read (no forge set up, no CI) | `session_lost` | `session-lost` | escalate |
 | 8a | As 8, no criterion is known to be unmet, and one is not known because its fact was not read | `unknown` | `facts-unknown` | none; on the list after `stallMinutes` |
@@ -463,8 +463,12 @@ reason and, once per facts key, the journal gets a `would` entry.
 4. No earlier action for this session is unconfirmed (`intent`).
 5. Fewer than `maxNudgesPerFacts` (2) nudges went out for this step (its progress key, below), and
    the last was more than `renudgeMinutes` (60) ago. A message to a cut-off turn also counts the ones about
-   the step it names: once both went out it is held, inside their waiting time too. The exit routine is asked for once for a work
-   item and tip.
+   the step it names: once both went out it is held, inside their waiting time too. By default the exit routine is requested once per work item and tip. With
+   `driverVerifyRetirement` on, the same budget allows one retry, only for a confirmed delivery on
+   that step. An unknown delivery, a missing receipt or a marker inherited without the corresponding
+   delivery holds the request for attention. The owner can clear an uncertain delivery through the
+   existing control. Without a matching receipt there is no reset to offer. Every retry repeats all
+   retirement and driver checks.
 6. Fewer than `driverMaxNudgesPerDay` (8) nudges went to this session in 24 hours.
 7. Runner caps: at most 3 nudges per pass and 12 per hour over all sessions, oldest idle first.
 8. Just before sending, the session, its git facts and its pull request are read again and decided
@@ -520,8 +524,17 @@ reason and the nudge both say that the driver has not checked a review.
 In `observe` mode the journal gets a `would` entry only for a nudge that `act` mode would really send
 then, so an entry means a message.
 
-At a cap in 5 or 6 the state becomes `blocked` with rule `nudge-cap`. Finished work never does: its
-exit routine is just not asked for.
+At a cap in 5 or 6 the state becomes `blocked` with rule `nudge-cap`. With retirement verification off, an exit
+routine at the cap leaves the work merged. With it on, a cleanup that reaches this cap or loses
+its owning session while the worktree remains is escalated. The driver retains the outstanding
+work beyond the usual archive deadline. After Orca stops listing the session and the folder
+disappears, two successive passes must confirm removal from Orca. Each pass checks both lists
+twice. A return or an incomplete read cancels the earlier observation. Orca supplies separate
+snapshots, so changes after the last observation can still go unseen. Uncommitted edits seen
+after the merge keep lost work visible. A worktree reused on another branch is never a target
+for the old cleanup.
+These checks verify the worktree’s removal. They cannot prove that the agent updated its notes
+or removed a local branch.
 
 The **facts key** is a hash of the state and the facts behind it (tip, dirty flags, remote branches
 and their distance, base, pull request number, head, base and CI state, draft and conflict flags, verdict and
@@ -1160,6 +1173,8 @@ driver's folder: the owner is told of that at once and by itself (§6), and the 
 | `driverRunGates` | false | The driver runs quality gates (act mode) |
 | `driverPolicyFile` | empty | Project rules file; empty is `<home>/.mentat/driver-projects.json` |
 | `driverAnswerNextStep` | true | Send the next-step nudge to a session that asked about or offered that same step |
+| `driverVerifyRetirement` | false | Verify removal of merged worktrees, allow one guarded retry and escalate outstanding cleanup (§4.2) |
+| `driverPairedHosts` | false | With `includePairedHosts` on, show idle paired worktrees and flag enabled projects for on-host verification (§10) |
 | `driverDriveChats` | false | Send to chats too, although their unsent text cannot be seen (§10); not to one whose whole last message could not be read (§4.2, guard 14) |
 | `driverDisabledRules` | empty | Comma-separated kinds of nudge that are not sent: `interrupted`, `continue`, `commit`, `fix-gates`, `push`, `open-pr`, `resolve-conflict`, `fix-ci`, `run-review`, `fix-review`, `undraft`, `merge`, `exit-routine` (§4.2) |
 | `driverNudgeMerge` | false | Ask a session to merge once every criterion before the merge is met, and say yes to its offer to. Off, because the default criteria do not check a review (§4.2) |
@@ -1326,7 +1341,14 @@ and from files in the state folder, and the worker runs as the same user as the 
 - A session is not sent to, and no gate runs in its worktree, while another session there is in a turn
   or waits for input.
 - Paused and excluded projects are never acted on.
-- Local sessions only. Sessions on paired hosts are not listed and not judged.
+- Only local sessions receive nudges and gate runs. With both paired host settings on, a pass reads
+  each paired host’s worktree list. The Driver tab shows non-default branches where every listed
+  session has been idle long enough. A busy sibling, a hold or an incomplete listing keeps a
+  worktree out. Pauses use stable environment IDs. Older pane names and unscoped session
+  bindings remain effective, including all possible matches of an ambiguous legacy pause.
+  Only act projects are included in the supervisor check, subject to the chat switch.
+  These entries need verification on their host. A branch name cannot establish whether a tree is
+  clean, a pull request has merged or cleanup is safe. No remote path is passed to local git.
 - A nudge is sent as the supervisor session, as every mail from Mentat is. With no supervisor session
   nothing is sent, and the journal, the heartbeat and the Driver tab say so (§7).
 - The Forgejo or Gitea address and token file are the ones in the `prReview*` settings. The GitHub
@@ -1510,8 +1532,7 @@ Sessions:
 - Whether another session of a worktree is blocked by its words (§4.2) goes by the listed start of a chat's message.
 - A session that is `blocked` only from its words still counts as busy for the others in its worktree.
 - Over finished work a refusal in plain words, without a line `BLOCKED: ...`, is no blocker: it does not hold the exit
-  routine, and is not put on the list for it. The exit routine is asked for once for a tip, so a refusal that is the
-  reply to that message brings no second one.
+  routine, and is not put on the list for it. With retirement verification on, the usual guard and retry rules still apply (§4.2).
 - A session left waiting or blocked holds its worktree until it moves.
 - Repositories of Orca whose names differ only in case or in characters such as `_`, `.` and `é` are not driven until one is
   renamed or the others are excluded (§8). Of a group in which one has the canonical name, only that one can be left by exclusions.

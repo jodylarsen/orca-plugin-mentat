@@ -6,13 +6,14 @@
  * job can come at any time without being lost.
  */
 import { isDeepStrictEqual } from 'node:util'
+import { resolveThroughLinks } from './open-target'
 import { chatReadsText, earlierReadsText } from './driver-chat-message'
 import type { ChatReadCounts } from './driver-chat-types'
 import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
 import { storedSender, storedStretch, trackSender, trackStandstill, type SenderHealth, type Stretch } from './driver-sender'
 import { shownClosing, trackFolder, type FolderHealth, type FolderState } from './driver-folder-health'
-import { bootTimeMs, orcaRuntimeId } from './driver-facts'
+import { bootTimeMs, orcaRuntimeId, readList, listSessions } from './driver-facts'
 import { judge, type Bench, type LastLook } from './driver-judge'
 import { carryOut } from './driver-pass-actions'
 import {
@@ -209,27 +210,96 @@ function mayBeMerged({ work }: DriverRecord, remote: RemoteFacts): boolean {
 /** How long after its session was last seen a record is kept. In a worktree that is there, unfinished work can still be lost, and the next session goes on with what the owner said. */
 const keptForMs = (record: DriverRecord, worktreeGone: boolean): number => (!worktreeGone && (isLost(record) || hasOwnersSay(record)) ? LOST_WORK_KEPT_MS : ARCHIVE_AFTER_MS)
 
+function retirementPending(record: DriverRecord): boolean {
+  const { work, lastTip, rule, state } = record
+  return !!work && state !== 'done' && (state === 'merged' || rule === 'exit-routine' ||
+    (lastTip !== undefined && (work.exitAskedTip === lastTip || work.retirementTip === lastTip)))
+}
+
+/** Each read covers all missing worktrees in the pass. */
+async function registeredWorktrees(run: PassRun): Promise<Set<string> | null> {
+  const result = await readList(run.deps.cli, ['worktree', 'list', '--environment', 'local', '--limit', '2000'], 'worktrees')
+  if (!result.ok || result.items.length >= 2000) return null
+  const paths = new Set<string>()
+  for (const entry of result.items) {
+    if (!entry || typeof entry !== 'object' || !('hostId' in entry) || typeof entry.hostId !== 'string' || !entry.hostId) return null
+    if (entry.hostId !== LOCAL_HOST) continue
+    if (!('path' in entry) || typeof entry.path !== 'string' || !entry.path) return null
+    const place = resolveThroughLinks(entry.path)
+    if (!('real' in place)) return null
+    paths.add(place.real)
+  }
+  return paths
+}
+
 /** The records of sessions Orca no longer lists: those whose work is still looked at, and those whose time is over. A merge without its checks that the owner has not acknowledged keeps its record. */
-function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: ReadonlyMap<string, SessionIdentity>): { targets: Target[]; over: DriverRecord[] } {
+async function goneTargets(run: PassRun, records: readonly DriverRecord[], driven: ReadonlyMap<string, SessionIdentity>): Promise<{ targets: Target[]; over: DriverRecord[] }> {
   const { deps, now, world } = run
   const over: DriverRecord[] = []
-  const targets = records
-    .filter((r) => r.host === LOCAL_HOST && !world.listed.has(r.sessionId))
-    .flatMap((record): Target[] => {
-      const identity = goneIdentity(record)
-      const worktreeGone = !deps.worktreeExists(identity.worktreePath)
-      const settled = FINISHED.has(record.state) && !isLost(record) && worktreeGone
-      const waitsForOwner = openMerges(record).length > 0
-      const goneMs = now - record.lastSeenAt
-      if (!waitsForOwner && (settled || goneMs >= keptForMs(record, worktreeGone))) {
-        over.push(record)
-        return []
+  const previous = deps.memory.absentRetirements
+  const removals = new Set<string>()
+  deps.memory.absentRetirements = removals
+  const missing = records.filter((r) => r.host === LOCAL_HOST && !world.listed.has(r.sessionId))
+  const absent = new Set(missing.filter((r) => !deps.worktreeExists(goneIdentity(r).worktreePath)))
+  const verify = deps.settings.verifyRetirement
+  // A merge and exit can both happen between passes. Verify registration even if no merge was
+  // observed, without treating that disappearance as evidence of a merge.
+  const check = new Set(verify ? [...absent].filter((r) => retirementPending(r) ||
+    r.work?.criteria.some((c) => c.kind === 'pr-merged' || c.kind === 'merged-to-base')) : [])
+  // Two complete scans, shared by all candidates. Any returned session, registration, or
+  // failed read vetoes retirement. Orca does not expose an atomic snapshot of both lists.
+  const back = new Set<string>()
+  const registered = new Set<string>()
+  let confirmed = false
+  for (let scan = 0; check.size && scan < 2; scan++) {
+    const listed = await registeredWorktrees(run)
+    if (!listed) break
+    for (const place of listed) registered.add(place)
+    const fresh = await listSessions(deps.cli)
+    if (!fresh.ok) {
+      run.errors.push(`Could not recheck session removal: ${fresh.reason}`)
+      break
+    }
+    for (const row of fresh.agents) {
+      if (row && typeof row === 'object' && 'orcaSessionId' in row && typeof row.orcaSessionId === 'string') back.add(row.orcaSessionId)
+    }
+    confirmed = scan === 1
+  }
+  const targets = missing.flatMap((record): Target[] => {
+    const identity = goneIdentity(record)
+    const pending = verify && retirementPending(record)
+    const checking = check.has(record)
+    if (checking && back.has(record.sessionId)) return []
+    const worktreeGone = absent.has(record) && (!checking || !deps.worktreeExists(identity.worktreePath))
+    const place = canonicalPath(identity.worktreePath)
+    const other = driven.get(place)
+    const target = { identity, entry: null, ...(other ? { shadowedBy: sessionLabel(other) } : {}) }
+    if (checking && worktreeGone && (pending || now - record.lastSeenAt < ARCHIVE_AFTER_MS)) {
+      const resolved = resolveThroughLinks(identity.worktreePath)
+      if ('real' in resolved && registered.has(resolved.real)) {
+        return [{ ...target, retirementProblem: 'Orca still lists the worktree after its folder disappeared.' }]
       }
-      // Without a work item nothing is lost, and a session that is gone is given no new one. Finished work is only kept for the next session after a day.
-      if (!waitsForOwner && (!record.work || (!isLost(record) && goneMs >= ARCHIVE_AFTER_MS))) return []
-      const other = driven.get(canonicalPath(identity.worktreePath))
-      return [{ identity, entry: null, ...(worktreeGone ? { worktreeGone } : {}), ...(other ? { shadowedBy: sessionLabel(other) } : {}) }]
-    })
+      if (!confirmed || !('real' in resolved)) return [{ ...target, retirementProblem: 'Mentat could not verify removal of the worktree in Orca.' }]
+    }
+    if (pending && worktreeGone && !openMerges(record).length) {
+      // Agent and registration reads are separate. Require absence across passes too.
+      if (record.work?.retirementDirty || record.state === 'needs_commit') return [{ ...target, worktreeGone }]
+      const key = JSON.stringify([record.key, place, record.work?.key, record.lastTip])
+      removals.add(key)
+      if (!previous?.has(key)) return []
+    }
+    const settled = worktreeGone && (pending || (FINISHED.has(record.state) && !isLost(record)))
+    const waitsForOwner = openMerges(record).length > 0
+    const goneMs = now - record.lastSeenAt
+    const awaitingCleanup = pending && !worktreeGone
+    if (!waitsForOwner && !awaitingCleanup && (settled || goneMs >= keptForMs(record, worktreeGone))) {
+      over.push(record)
+      return []
+    }
+    // Without a work item nothing is lost, and a session that is gone is given no new one. Finished work is only kept for the next session after a day.
+    if (!waitsForOwner && !awaitingCleanup && (!record.work || (!isLost(record) && goneMs >= ARCHIVE_AFTER_MS))) return []
+    return [{ ...target, ...(worktreeGone ? { worktreeGone } : {}) }]
+  })
   return { targets, over }
 }
 
@@ -276,7 +346,7 @@ async function judgeSessions(run: PassRun, bench: Bench): Promise<ChatReadCounts
   enterLostMessages(run, listed.records)
   const records = new Map(listed.records.map((r) => [r.key, r]))
   const driven = drivenByWorktree(world.entries, records)
-  const gone = goneTargets(run, listed.records, driven)
+  const gone = await goneTargets(run, listed.records, driven)
   // A record whose time is over hands nothing on, also when no pass came to archive it in time.
   const inTime = new Map([...records].filter(([, record]) => !gone.over.includes(record)))
   const live = liveTargets(world, driven, records)

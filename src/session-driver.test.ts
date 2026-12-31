@@ -832,6 +832,22 @@ describe('nudge caps', () => {
     assert.equal(run(many(8, 24 * 60)).decision.state, 'needs_commit')
   })
 
+  it('holds a lost cleanup receipt until the owner clears that exact delivery', () => {
+    const input = { facts: MERGED, settings: settings({ verifyRetirement: true }) }
+    const { record, decision } = decide(input)
+    const uncertain = recordNudge(record, { at: NOW, rule: 'exit-routine', factsKey: decision.factsKey, progressKey: decision.progressKey, result: 'unknown' })
+    const now = NOW + 100 * MIN
+    const held = decide({ ...input, record: uncertain, now })
+    assert.deepEqual(held.record.holds, ['uncertain'])
+    assert.equal(held.decision.actions.length, 0)
+    const cleared = withOwnerReset(held.record, now, 'uncertain')
+    assert.match(body(decide({ ...input, now, record: cleared })), /cleanup-merged-worktree/)
+    const missing = decide({ ...input, now, record: { ...cleared, nudges: [] } })
+    assert.equal(missing.decision.state, 'blocked')
+    assert.ok(!missing.record.holds?.length)
+    assert.ok(!missing.decision.actions.some((a) => a.kind === 'nudge'))
+  })
+
   it('asks for the exit routine once and never calls finished work blocked', () => {
     const open = decide({ facts: MERGED })
     assert.match(body(open), /nudge 1 of 1/)

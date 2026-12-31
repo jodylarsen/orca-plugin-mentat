@@ -4,7 +4,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { MAX_SESSIONS_PER_HOLD } from './driver-held-sessions'
+import { MAX_SESSIONS_PER_HOLD, noteAgentPause, pauseHoldKey, pausesOf, readHeldSessions } from './driver-held-sessions'
 import { runDriverPass, type DriverPassResult } from './driver-runner'
 import { driverPaths, readJournalTail } from './driver-store'
 import type { JournalEntry } from './driver-types'
@@ -122,6 +122,58 @@ describe('a paused session', () => {
     await pass()
     world.sessions.push({ ...s1, handle: 'term_2' })
     assert.equal((await pass()).sent, 0)
+  })
+
+  it('keeps a paired pause click scoped when the clicked row is no longer shown', () => {
+    const { home } = setup()
+    noteAgentPause(home, 'builder:term_9', true, [], { sessionId: 's1', wasPaused: false })
+    assert.deepEqual(readHeldSessions(home).get(pauseHoldKey('builder:term_9'))?.sessions, ['builder:s1'])
+  })
+
+  it('scopes a paired pause button to its own host while still offering to lift a legacy pause', () => {
+    const node = { id: 'agent:builder:pane', sessionId: 's1', host: 'builder', terminalHandle: 'term_1' }
+    assert.equal(pausesOf(node, new Set(), new Map()).button, 'builder:term_1')
+    const renamed = { ...node, host: 'renamed', holdHost: 'builder' }
+    assert.equal(pausesOf(renamed, new Set(), new Map()).button, 'builder:term_1')
+    assert.deepEqual(pausesOf(renamed, new Set(['builder:term_1']), new Map()).keys, ['builder:term_1'])
+    assert.deepEqual(pausesOf(node, new Set(['term_1']), new Map()).keys, ['term_1'])
+    assert.deepEqual(pausesOf({ ...node, host: 'local' }, new Set(['builder:term_1']), new Map()).keys, [])
+  })
+
+  it('rebinds a paired pane pause under its former display key and a raw session after reconnect', () => {
+    const { home, wiring, pause } = setup()
+    const pane = 'agent:station:pane1'
+    const row = { key: 'builder:s1', sessionId: 's1', host: 'builder', hostLabel: 'station', paneKey: 'pane1', handle: 'term_new' }
+    const read = () => readHolds(wiring, { agents: [], terminals: [], paired: [row] })
+    pause(pane)
+    const byName = read()
+    assert.ok('sources' in byName && byName.sources.heldSessions?.paused.has(row.key))
+    pause(pane)
+    pause('term_old')
+    noteAgentPause(home, 'term_old', true, [], { sessionId: 's1', wasPaused: false })
+    const reconnect = read()
+    assert.ok('sources' in reconnect && reconnect.sources.heldSessions?.paused.has(row.key))
+    assert.ok(reconnect.sources.pausedAgents.has('builder:term_new'))
+    assert.deepEqual(pausesOf({ id: 'agent:station:pane1', host: 'station', holdHost: 'builder', sessionId: 's1' },
+      new Set(['term_old']), readHeldSessions(home)).keys, ['term_old'])
+  })
+
+  it('binds a paired session to its pause while busy and after a handle change, only on its host', () => {
+    const { wiring, pause } = setup()
+    const row = (handle: string) => ({
+      agents: [], terminals: [], paired: [{ key: 'builder:s1', sessionId: 's1', host: 'builder', paneKey: 'pane1', handle }]
+    })
+    pause('term_1')
+    const local = readHolds(wiring, row('term_1'))
+    assert.ok('sources' in local && !local.sources.heldSessions?.paused.has('builder:s1'))
+    pause('agent:builder:pane1')
+    readHolds(wiring, row('term_1'))
+    readHolds(wiring, { agents: [], terminals: [] })
+    const after = readHolds(wiring, row('term_2'))
+    assert.ok('sources' in after && after.sources.pausedAgents.has('builder:term_2'))
+    assert.ok(!after.sources.pausedAgents.has('term_2'))
+    assert.ok(after.sources.heldSessions?.paused.has('builder:s1'))
+    assert.ok(!after.sources.heldSessions?.paused.has('s1'))
   })
 
   it('that is a chat stays paused in another pane', async () => {

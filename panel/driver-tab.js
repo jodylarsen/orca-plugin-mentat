@@ -252,12 +252,25 @@ function recentHtml(view, machine) {
 }
 
 /** The whole tab. */
+function pairedHtml(view) {
+  if (!view.paired && !view.pairedProblems?.length) return ''
+  const rows = (view.paired || []).map((w) =>
+    `<li><strong>${esc(w.host)} / ${esc(w.project)}</strong> · ${esc(w.branch)} · ${esc(String(w.sessions))} idle<br><code>${esc(w.worktreeId)}</code></li>`)
+  return `<section class="card" aria-label="Paired worktrees">
+    <h3>Paired worktrees</h3>
+    <p class="ins-k">Idle branches need verification on their own host. In act mode, the supervisor receives those in enabled projects. The local driver sends no remote nudges.</p>
+    ${(view.pairedProblems || []).map(warningHtml).join('')}
+    ${rows.length ? `<ul class="driver-list driver-recent">${rows.join('')}</ul>` : '<div class="ins-k">No eligible idle branches reported.</div>'}
+  </section>`
+}
+
 export function driverTabHtml(view, ui = {}, { machine, nowMs = Date.now() } = {}) {
   if (!view) return '<section class="card"><div class="ins-k">The driver has not reported yet.</div></section>'
   return [
     headerHtml(view, ui, nowMs),
     countsHtml(view, machine, nowMs),
     escalationsHtml(view, ui, machine),
+    pairedHtml(view),
     sessionsHtml(view, ui, machine),
     projectRulesHtml(view.gates, ui, criterionLabel),
     diagramHtml(machine, ui),

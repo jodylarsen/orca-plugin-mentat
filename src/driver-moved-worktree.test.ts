@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { lastMergeBase, lastSeenFiles, lastSeenGit } from './driver-moved-worktree'
 import type { CriterionKind, DriverRecord, GateReceipt, SessionFacts } from './driver-types'
-import { MIN, NOW, OTHER, TIP, decide, facts, gates, git, holds, pr, review, session, sha, withKinds } from './session-driver-fixtures'
+import { MIN, NOW, OTHER, TIP, decide, facts, gates, git, holds, pr, review, session, settings, sha, withKinds } from './session-driver-fixtures'
 
 const KINDS: CriterionKind[] = ['committed', 'pushed', 'gates-pass', 'pr-open', 'ci-green', 'review-clean', 'pr-merged']
 const HERE = git({ branch: 'other', tip: OTHER, dirty: 3 })
@@ -31,6 +31,53 @@ describe('lastSeenGit', () => {
 })
 
 describe('the work after its worktree moved', () => {
+  it('holds cleanup of a detached worktree after its session is gone', () => {
+    const record = first(merged)
+    const { decision } = decide({ record, now: NOW + MIN, settings: settings({ verifyRetirement: true }),
+      facts: facts({ session: gone, worktreeOn: '', git: lastSeenGit(record, record.work!, TIP, HERE), ...merged }) })
+    assert.equal(decision.state, 'blocked')
+    assert.equal(decision.rule, 'exit-routine')
+    assert.ok(!decision.actions.some((a) => a.kind === 'nudge'))
+  })
+
+  it('records retirement when the merge is first read after HEAD detached', () => {
+    const record = first()
+    const result = decide({ record, now: NOW + MIN, settings: settings({ verifyRetirement: true }),
+      facts: facts({ session: gone, worktreeOn: '', git: lastSeenGit(record, record.work!, TIP, HERE), ...merged }) })
+    assert.equal(result.decision.state, 'blocked')
+    assert.match(result.decision.reason, /no branch/)
+    assert.equal(result.record.work?.retirementTip, TIP)
+  })
+
+  it('remembers a detached merge while paused beyond the retirement deadline', () => {
+    const record = first()
+    const paused = decide({ record, now: NOW + MIN, settings: settings({ verifyRetirement: true }),
+      facts: facts({ session: gone, worktreeOn: '', holds: holds({ projectPaused: true }), git: lastSeenGit(record, record.work!, TIP, HERE), ...merged }) })
+    assert.equal(paused.decision.state, 'paused')
+    assert.deepEqual(paused.decision.actions, [])
+    assert.equal(paused.record.work?.retirementTip, TIP)
+    const later = decide({ record: paused.record, now: NOW + 48 * 60 * MIN, settings: settings({ verifyRetirement: true }),
+      facts: facts({ session: gone, worktreeOn: '', git: lastSeenGit(paused.record, paused.record.work!, TIP, HERE), pr: null }) })
+    assert.equal(later.decision.rule, 'exit-routine')
+  })
+
+  it('keeps reused work settled when HEAD later detaches', () => {
+    const record = after(first(), merged).record
+    assert.equal(record.state, 'done')
+    const next = decide({ record, now: NOW + 2 * MIN, settings: settings({ verifyRetirement: true }),
+      facts: facts({ session: gone, worktreeOn: '', git: lastSeenGit(record, record.work!, TIP, HERE), ...merged }) })
+    assert.deepEqual([next.decision.state, next.decision.actions], ['done', []])
+  })
+
+  it('never escalates cleanup of a reused worktree when the old work merges later', () => {
+    const record = first()
+    const { decision } = decide({
+      record, now: NOW + MIN, settings: settings({ verifyRetirement: true }),
+      facts: facts({ session: gone, worktreeOn: 'other', git: lastSeenGit(record, record.work!, TIP, HERE), ...merged })
+    })
+    assert.deepEqual([decision.state, decision.actions], ['done', []])
+  })
+
   it('is finished by a merge of its last tip, and marked with the checks that were missing', () => {
     const clean = after(first(), merged)
     assert.deepEqual([clean.decision.state, clean.record.work?.uncheckedMerges], ['done', undefined])

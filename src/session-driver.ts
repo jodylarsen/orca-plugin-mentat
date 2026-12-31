@@ -126,13 +126,13 @@ function dueStep({ input, work }: Context, rule: RuleId, factsKey: string): DueS
   return { rule, factsKey, progressKey: progressKey(rule, input.facts, work?.key ?? '') }
 }
 
-/** At a nudge cap the work is blocked. Finished work is not: only its exit routine is not asked for. */
-function atNudgeCap(verdict: Verdict, { rule, reason, daily }: NonNullable<NudgeBudget['capped']>, step: DueStep, short: string): Guarded {
+/** At a nudge cap only an optional exit routine leaves work finished. */
+function atNudgeCap(verdict: Verdict, { rule, reason, daily }: NonNullable<NudgeBudget['capped']>, step: DueStep, short: string, verifyRetirement?: boolean): Guarded {
   const hold = daily ? {} : { hold: 'cap' as const }
   const newsKey = `${rule}:${step.progressKey}`
   const guards: GuardId[] = [daily ? 'daily-limit' : rule]
-  if (verdict.rule === 'exit-routine') return { verdict: { ...verdict, alarm: rule, newsKey }, actions: [], held: reason, guards, step, ...hold }
-  const text = `${reason}. Still due: ${short}.`
+  if (verdict.rule === 'exit-routine' && !verifyRetirement) return { verdict: { ...verdict, alarm: rule, newsKey }, actions: [], held: reason, guards, step, ...hold }
+  const text = verdict.rule === 'exit-routine' ? `Worktree cleanup is still pending. ${reason}.` : `${reason}. Still due: ${short}.`
   return { verdict: { state: 'blocked', rule, reason: text, next: verdict.next, alarm: rule, escalate: true, newsKey }, actions: [], guards, step, ...hold }
 }
 
@@ -165,7 +165,12 @@ function applyGuards(ctx: Context, ruled: Verdict, factsKey: string): Guarded {
   // Before the caps: a nudge that is not wanted does not block the work.
   if (off.length > 0) return { verdict, actions: [], ...heldBy([...off, ...held]), step }
   const budget = budgetOf(ctx, verdict, step)
-  if (budget.capped) return atNudgeCap(verdict, budget.capped, step, afterTree(tree, due.step.short))
+  if (budget.held?.guard === 'exit-asked' && ctx.input.settings.verifyRetirement) {
+    return { verdict: { state: 'blocked', rule: 'exit-routine', reason: budget.held.reason,
+      next: 'check cleanup in the owning session', escalate: true, newsKey: `receipt:${step.progressKey}` },
+      actions: [], ...heldBy([budget.held]), step }
+  }
+  if (budget.capped) return atNudgeCap(verdict, budget.capped, step, afterTree(tree, due.step.short), ctx.input.settings.verifyRetirement)
   // An uncertain message is the reason to tell: the other holds pass by themselves.
   const own = budget.held ? [budget.held] : []
   const why = budget.uncertain ? [...own, ...held] : [...held, ...own]
@@ -519,7 +524,7 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
   const facts = known ? withKnownMerge(given.facts, known) : given.facts
   const input: DecideInput = { ...given, facts }
   const ctx = buildContext(input, base, resolved)
-  const { verdict: ruled, roundCap, workStep, finished, chatReading } = withBaseNote(applyRules(ctx), ctx)
+  const { verdict: ruled, roundCap, workStep, finished, retirementDue, chatReading } = withBaseNote(applyRules(ctx), ctx)
   // The key of the state the rules gave: at a nudge cap it stays the key the nudges were counted for.
   const factsKey = computeFactsKey(ruled.state, facts, {
     asksForGates: ctx.criteria.some((c) => c.kind === 'gates-pass'),
@@ -579,9 +584,19 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
     ...(step ? { progressKey: step.progressKey } : {}),
     ...(unverified.length > 0 ? { unverified } : {})
   }
+  const kept = ctx.work && resolved.kept?.key === ctx.work.key ? ctx.work : resolved.kept
+  // An existing merge can predate verification. A failed registration check has no git
+  // facts and changes the verdict, so retain the earlier tip before that happens.
+  const previousMerge = kept && base.work?.key === kept.key && base.lastTip === tip &&
+    (base.state === 'merged' || base.rule === 'exit-routine' || kept.retirementTip === tip || kept.exitAskedTip === tip)
+  const retiring = kept && input.settings.verifyRetirement && tip && !facts.worktreeOn &&
+    (previousMerge || (retirementDue && facts.git))
+  const dirty = facts.git && facts.worktreeOn === undefined && facts.git.treeUnknown === undefined
+    ? facts.git.dirty + facts.git.untracked > 0
+    : kept?.retirementDirty || base.state === 'needs_commit'
   const record = nextRecord(input, base, {
     ctx,
-    kept: ctx.work && resolved.kept?.key === ctx.work.key ? ctx.work : resolved.kept,
+    kept: kept && retiring ? { ...kept, retirementTip: tip, retirementDirty: dirty } : kept,
     pastWork: resolved.pastWork,
     decision,
     stateSince,

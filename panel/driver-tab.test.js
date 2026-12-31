@@ -379,3 +379,13 @@ test('driver tab: says for how many sessions the messages before the last one we
   assert.doesNotMatch(render(view()), /Earlier messages/)
   assert.doesNotMatch(render(view({ earlierMessages: 'read for 3 sessions' })), /Long chat messages/)
 })
+
+test('paired branches are escaped and clearly separated from local actions', () => {
+  const html = render(view({ paired: [{ host: 'builder', project: 'app', branch: XSS, worktreeId: 'repo::' + XSS, sessions: 2, idleSince: T0 - 900000 }] }))
+  assert.match(html, /Paired worktrees/)
+  assert.ok(html.includes(esc(XSS)))
+  assert.ok(!html.includes(XSS))
+  assert.match(html, /2 idle/)
+  assert.ok(html.includes('repo::' + esc(XSS)))
+  assert.match(render(view({ pairedProblems: ['Could not verify holds.'] })), /Could not verify holds/)
+})
