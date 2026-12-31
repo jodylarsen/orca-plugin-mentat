@@ -213,6 +213,47 @@ command at present ("no dependency environment is committed for this install; ru
 repair`") and the repair would change the real installation, and `hermes mcp add` asks questions
 and cancels without a terminal (0.22.5). Mentat therefore keeps the two commands it has run.
 
+Each attempt keeps count of the server-writing commands it ran. Once a read-back finds a
+difference, the server is not this attempt's any more: no further write, and nothing of the
+server is taken back or put on record, whatever the entry looks like later (the skills link this
+attempt made still goes). Without such a refusal, the server is taken back after a failed first
+install only when the entry read right before the removal is, key for key, what the commands
+that ran would have left: the arguments alone after one, the whole entry after two; a command
+that was tried and failed may have written, so both its "before" and its "after" count.
+
+What another Hermes session can do to the entry, and what Mentat then does (first install; each
+cell has a test in `src/agent-plugins-ownership.test.ts`):
+
+| The other session | between the two commands | after the last command | after a failed second command |
+|---|---|---|---|
+| removes the entry | no second write; failed, "changed by another"; nothing taken back | failed, "changed by another"; nothing taken back | nothing there to take back |
+| adds a key (`enabled`) | the same | the same | left as it is; failed, "could not be taken back" |
+| changes the arguments | the same | the same | left as it is; failed, "could not be taken back" |
+| sets `command: node` itself | the same, although the entry now looks finished | the entry is what Mentat wrote: installed | looks like what the failed command would have left: taken back (Mentat cannot tell the two apart) |
+| replaces the whole entry | the same | failed, "changed by another"; nothing taken back | left as it is; failed, "could not be taken back" |
+
+In every failed cell the skills link this attempt made is removed and the stored `identity` is
+unchanged. On a refresh (a server of Mentat's was there before) the same read-backs stop the
+plan, and nothing is ever taken back; `identity` changes only when the entry is what this
+attempt's commands would have left. Before the first command there is no read-back beyond the
+ownership test: what another session saves between that test and the first command is written
+into (the known window, as within any one step).
+
+**Hermes through a `.cmd` launcher (Windows).** Hermes runs on native Windows (its README:
+"Native Windows is fully supported"), and its installer publishes `hermes.exe` in
+`%LOCALAPPDATA%\hermes\bin`, with a `hermes.cmd` only as the fallback when it cannot make the
+executable (`hermes_cli/_launchers.py` of the Hermes installed on this machine; read, not run).
+Mentat looks for `.exe` before `.cmd`, so the executable is used when it is there. A `.cmd` is
+started through `cmd.exe`, and `spawnPlan` refuses every argument with `"`, `%`, CR or LF, since
+`cmd.exe` ends its quoting at `"` and expands `%NAME%` inside it; the server's arguments go as a
+JSON list, which has double quotes. So with only a `.cmd` launcher Mentat sends no command at
+all and stores a failed record that says: "Hermes is started through a .cmd launcher here, which
+cannot be given the server's arguments. Add the server by hand: copy the entry "mentat" of
+`<copy>/mentat/.mcp.json` (command and args) to mcp_servers in `<config.yaml>`, then press
+Install". Every start says the same and runs nothing. Once the entry is there as Mentat would
+write it, the install makes the link, sends no server command, and is stored as installed. Not
+tried on a real Windows machine: the tests use the injected runner with a `.cmd` path.
+
 A refresh that fails after it wrote its arguments leaves an entry that is Mentat's and matches
 neither the version before nor a later one: what this attempt wrote is then stored as the
 record's `identity`, when the entry there is still exactly that.
@@ -540,12 +581,15 @@ and the row says how to add it by hand. Taking the rule out of such a file used 
 the same reason, which left a rule in force that Mentat reported as gone. Now the entry's own
 bytes are cut out of the text and every other byte stays: the entry with the comma and space up
 to the next one, the last entry with the comma before it, the only entry with all between the
-brackets. The result is proved before the write (it parses to the settings that were there, less
-that one entry), and such a file keeps a list or a `permissions` that the cut leaves empty.
+brackets. The result is proved before the write, on the text alone: outside the list every byte
+is as it was, and the list has the entries it had, byte for byte, less that one. The proof never
+goes down into a value, so nothing in the rest of the file (tens of thousands of nested lists)
+can make it fail. Such a file keeps a list or a `permissions` that the cut leaves empty.
 Whenever the rule Mentat wrote was seen in the file and could not be taken out (the write
 failed, the proof failed), the row begins "The allow rule Mentat wrote for headless … reviews is
 still active in <file>" and ends "Remove this line by hand: …"; it does not read as "cannot start
-a review", what Mentat wrote stays on record, and the next start tries again. Codex's rule is
+a review" (the record says `unknown`, also after the owner's Remove), what Mentat wrote stays on
+record, and the next start tries again. Codex's rule is
 taken out by whole lines of `config.toml` and never rewrote the rest of the file, so it has no
 such refusal; a rule in a form its reader does not follow was and is reported as possibly still
 there.
