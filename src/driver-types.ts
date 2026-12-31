@@ -89,6 +89,8 @@ export interface WorkItem extends MergeHistory {
   rev?: number
   /** The tip the exit routine was asked for. A retry also needs a confirmed delivery for this work and tip. */
   exitAskedTip?: string
+  /** The completed merge waiting for retirement, even before a cleanup message is allowed. */
+  retirementTip?: string
   /** Merges of this work that went ahead before its checks were met, one for each pull request, oldest first, capped. */
   uncheckedMerges?: UncheckedMerge[]
   uncheckedMerge?: UncheckedMerge // The one the previous version stored: only read, the next pass moves it.

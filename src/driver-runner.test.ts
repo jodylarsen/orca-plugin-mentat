@@ -121,6 +121,41 @@ describe('what a pass sends', () => {
     assert.throws(() => recordOf(dir, 's1'), /no record/)
   })
 
+  it('retains retirement over a daily cap even before the first request, and ignores other hosts', async () => {
+    const { world, pass, dir } = setup([session('s1'), tree()])
+    const settings = actSettings({ driverVerifyRetirement: true, driverMaxNudgesPerDay: 1 })
+    world.pr = pullRequest({ ci: 'success', mergeable: 'yes' })
+    await pass({ settings })
+    assert.equal(world.sent.length, 1)
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    world.now += 2 * MINUTE
+    await pass({ settings })
+    assert.equal(world.sent.length, 1)
+    assert.equal(recordOf(dir, 's1').rule, 'nudge-cap')
+    world.sessions = []
+    world.trees.clear()
+    world.worktrees = [{ hostId: 'local', path: '/work/s1' }]
+    world.now += 2 * MINUTE
+    assert.match((await pass({ settings })).view.escalations[0]?.reason ?? '', /still lists/)
+    world.worktrees = [{ hostId: 'other', path: '/work/s1' }]
+    await pass({ settings })
+    assert.throws(() => recordOf(dir, 's1'), /no record/)
+  })
+
+  it('keeps retirement pending when a folder returns during the registration read', async () => {
+    const { world, pass, dir, deps } = setup([session('s1'), tree()])
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    const settings = actSettings({ driverVerifyRetirement: true })
+    await pass({ settings })
+    world.sessions = []
+    world.trees.clear()
+    await pass({ settings, cli: async (args, opts) => {
+      if (args.slice(0, 2).join(' ') === 'worktree list') world.trees.set('/work/s1', tree())
+      return deps.cli(args, opts)
+    } })
+    assert.equal(recordOf(dir, 's1').state, 'blocked')
+  })
+
   it('does not infer retirement from a merged PR for an older tip', async () => {
     const { world, pass, dir } = setup([session('s1'), tree()])
     world.pr = pullRequest({ merged: true, closed: true, ci: 'success', head: BASE_SHA })

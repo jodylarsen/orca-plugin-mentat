@@ -1644,6 +1644,9 @@ describe('paired worktrees', () => {
     s.state.plugin.driverActProjects = 'other'
     assert.doesNotMatch(s.service.note(), /fix-alert/)
     s.state.plugin.driverActProjects = 'app-web'
+    tree.repo = repos[0].displayName = 'App Web'
+    await s.service.passNow()
+    assert.match(s.service.note(), /app web.*fix-alert/)
     tree.repo = repos[0].displayName = 'app.web'
     repos.push({ id: 'r2', displayName: 'app-web' })
     await s.service.passNow()

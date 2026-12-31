@@ -14,6 +14,10 @@ type Row = Record<string, unknown>
 const row = (value: unknown): Row => typeof value === 'object' && value !== null ? value as Row : {}
 const name = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(value) && cleanText(value) === value
 
+/** Unlike an environment or session ID, a repository display name can contain spaces and accents. */
+const displayName = (value: unknown): value is string =>
+  typeof value === 'string' && value.length > 0 && value.length <= 100 && oneLine(cleanText(value), 100) === value
+
 export interface PairedCandidate {
   view: PairedWorktree
   owners: SessionIdentity[]
@@ -36,7 +40,7 @@ function ownerOf(host: string, wt: Row, agent: Row): SessionIdentity | null {
 
 function idleWorktree(host: string, wt: Row, owners: SessionIdentity[], repoNames: readonly string[], now: number): PairedCandidate | null {
   if (wt.hostId !== 'local' || wt.workspaceKind !== 'git' || wt.isArchived !== false || wt.isMainWorktree !== false || wt.defaultBranch !== false) return null
-  if (!name(wt.repo) || !name(wt.repoId) || typeof wt.branch !== 'string' || !wt.branch.startsWith('refs/heads/') || !Array.isArray(wt.agents) || !wt.agents.length) return null
+  if (!displayName(wt.repo) || !name(wt.repoId) || typeof wt.branch !== 'string' || !wt.branch.startsWith('refs/heads/') || !Array.isArray(wt.agents) || !wt.agents.length) return null
   const branch = wt.branch.slice('refs/heads/'.length)
   if (!branch || branch.length > 160 || oneLine(cleanText(branch), 160) !== branch || /^(main|master|develop)$/i.test(branch)) return null
   if (owners.length !== wt.agents.length) return null
@@ -69,7 +73,7 @@ export async function readPaired(cli: CliRunner, now: number): Promise<PairedRea
       continue
     }
     const trees = result.items.map(row)
-    const repos = await readRepoNames(cli, trees.flatMap(({ repo }) => name(repo) ? [repo] : []), host)
+    const repos = await readRepoNames(cli, trees.flatMap(({ repo }) => displayName(repo) ? [repo] : []), host)
     if (!repos.ok) problems.push(`${host} could not be checked. Its repository list is unavailable.`)
     for (const wt of trees) {
       if (wt.hostId !== 'local' || !Array.isArray(wt.agents)) continue
@@ -111,5 +115,7 @@ export function pairedNote(rows: PairedWorktree[], room: number): string {
     lines.push(line)
   }
   const result = lines.join('\n')
-  return result.length <= room ? result : ''
+  if (result.length <= room) return result
+  const count = `${rows.length} idle paired worktrees on the Driver tab.`
+  return count.length <= room ? count : ''
 }

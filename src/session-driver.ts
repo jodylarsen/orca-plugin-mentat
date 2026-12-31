@@ -524,7 +524,7 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
   const facts = known ? withKnownMerge(given.facts, known) : given.facts
   const input: DecideInput = { ...given, facts }
   const ctx = buildContext(input, base, resolved)
-  const { verdict: ruled, roundCap, workStep, finished, chatReading } = withBaseNote(applyRules(ctx), ctx)
+  const { verdict: ruled, roundCap, workStep, finished, retirementDue, chatReading } = withBaseNote(applyRules(ctx), ctx)
   // The key of the state the rules gave: at a nudge cap it stays the key the nudges were counted for.
   const factsKey = computeFactsKey(ruled.state, facts, {
     asksForGates: ctx.criteria.some((c) => c.kind === 'gates-pass'),
@@ -584,9 +584,11 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
     ...(step ? { progressKey: step.progressKey } : {}),
     ...(unverified.length > 0 ? { unverified } : {})
   }
+  const kept = ctx.work && resolved.kept?.key === ctx.work.key ? ctx.work : resolved.kept
+  const retiring = kept && retirementDue && input.settings.verifyRetirement && facts.git && facts.worktreeOn === undefined
   const record = nextRecord(input, base, {
     ctx,
-    kept: ctx.work && resolved.kept?.key === ctx.work.key ? ctx.work : resolved.kept,
+    kept: kept && retiring ? { ...kept, retirementTip: tip } : kept,
     pastWork: resolved.pastWork,
     decision,
     stateSince,

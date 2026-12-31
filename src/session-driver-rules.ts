@@ -292,7 +292,7 @@ function finishedRules(ctx: WorkContext): Verdict | null {
     return unacknowledgedMerge(ctx)
   }
   const merged = MERGE_KINDS.some((kind) => wants(ctx, kind))
-  if (merged && ctx.input.settings.verifyRetirement && ctx.input.facts.worktreeOn === undefined) {
+  if (merged && ctx.input.settings.verifyRetirement && ctx.input.facts.worktreeOn === undefined && !ctx.input.facts.worktreeGone) {
     const gone = goneText(ctx.input.facts.session)
     if (gone) return {
       state: 'blocked', rule: 'exit-routine', reason: `${gone} and the merged worktree remains.`,
@@ -658,6 +658,8 @@ function unsureAfterMerge({ git, work, input: { facts } }: WorkContext, verdict:
 /** The verdict, and the fix-round cap to remember, also while something else hides it. */
 export interface Judged {
   verdict: Verdict
+  /** The merge criterion was met before guards or session holds decided what to do. */
+  retirementDue?: boolean
   roundCap?: RoundCap
   /** The rule of the step the work itself needs, whatever hides it. */
   workStep?: RuleId
@@ -679,7 +681,8 @@ export function applyRules(ctx: Context): Judged {
     const { state } = finished
     // An outage that is not over must not lose that the work was finished.
     const isKept = ctx.input.record?.unread !== undefined && (state === 'merged' || state === 'done')
-    return { verdict: finishedSession(withWork, finished, state) ?? finished, ...(isKept ? { finished: state } : {}), ...chatReading(withWork, finished, true) }
+    const retirementDue = state === 'merged' || finished.rule === 'exit-routine'
+    return { verdict: finishedSession(withWork, finished, state) ?? finished, retirementDue, ...(isKept ? { finished: state } : {}), ...chatReading(withWork, finished, true) }
   }
   // The step the work needs comes first: a question may be answered only when it is about that step.
   const pipeline = cappedPipeline(withWork)

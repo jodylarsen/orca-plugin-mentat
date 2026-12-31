@@ -212,7 +212,7 @@ const keptForMs = (record: DriverRecord, worktreeGone: boolean): number => (!wor
 function retirementPending(record: DriverRecord): boolean {
   const { work, lastTip, rule, state } = record
   return !!work && state !== 'done' && (state === 'merged' || rule === 'exit-routine' ||
-    (lastTip !== undefined && work.exitAskedTip === lastTip))
+    (lastTip !== undefined && (work.exitAskedTip === lastTip || work.retirementTip === lastTip)))
 }
 
 /** Read once, only when a merged session and its folder have both disappeared. */
@@ -221,8 +221,9 @@ async function registeredWorktrees(run: PassRun): Promise<Set<string> | null> {
   if (!result.ok || result.items.length >= 2000) return null
   const paths = new Set<string>()
   for (const entry of result.items) {
-    if (!entry || typeof entry !== 'object' || !('hostId' in entry) || entry.hostId !== LOCAL_HOST ||
-        !('path' in entry) || typeof entry.path !== 'string' || !entry.path) return null
+    if (!entry || typeof entry !== 'object' || !('hostId' in entry) || typeof entry.hostId !== 'string' || !entry.hostId) return null
+    if (entry.hostId !== LOCAL_HOST) continue
+    if (!('path' in entry) || typeof entry.path !== 'string' || !entry.path) return null
     paths.add(canonicalPath(entry.path))
   }
   return paths
@@ -238,8 +239,8 @@ async function goneTargets(run: PassRun, records: readonly DriverRecord[], drive
   const listed = verify && [...absent].some(retirementPending) ? await registeredWorktrees(run) : null
   const targets = missing.flatMap((record): Target[] => {
     const identity = goneIdentity(record)
-    const worktreeGone = absent.has(record)
     const pending = verify && retirementPending(record)
+    const worktreeGone = absent.has(record) && (!pending || !deps.worktreeExists(identity.worktreePath))
     if (pending && worktreeGone && (!listed || listed.has(canonicalPath(identity.worktreePath)))) {
       return [{ identity, entry: null, retirementProblem: listed
         ? 'Orca still lists the merged worktree after its folder disappeared.'

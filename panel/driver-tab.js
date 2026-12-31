@@ -253,8 +253,8 @@ function recentHtml(view, machine) {
 
 /** The whole tab. */
 function pairedHtml(view) {
-  if (!view.paired) return ''
-  const rows = view.paired.map((w) =>
+  if (!view.paired && !view.pairedProblems?.length) return ''
+  const rows = (view.paired || []).map((w) =>
     `<li><strong>${esc(w.host)} / ${esc(w.project)}</strong> · ${esc(w.branch)} · ${esc(String(w.sessions))} idle</li>`)
   return `<section class="card" aria-label="Paired worktrees">
     <h3>Paired worktrees</h3>

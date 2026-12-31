@@ -472,7 +472,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       const holds = ready && paired && look && settings.pairedHosts ? deps.facts.holds(undefined, settings.repoNames ?? undefined) : undefined
       const remote = paired && look && holds && 'sources' in holds
         ? pairedRows(paired, settings, holds.sources, look.world.roles, now, true) : []
-      const drives = ready ? drivesLine(settings, list !== '' || remote.length > 0) : ''
+      const drives = ready ? drivesLine(settings, list !== '') : ''
       if (!drives && !list && !remote.length) return ''
       const local = [NOTE_HEADING, NOTE_RULE, drives, list].filter(Boolean).join('\n')
       const more = pairedNote(remote, MAX_CHECK_NOTE_CHARS - local.length - 1)
