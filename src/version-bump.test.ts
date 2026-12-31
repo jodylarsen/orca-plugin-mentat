@@ -185,7 +185,7 @@ describe('the real manifests and the workflow', () => {
     assert.doesNotThrow(() => planBump(VERSION_FILES.map((path) => ({ path, text: readFileSync(join(REPO, path), 'utf8') })), 'minor'))
   })
   it('runs only from main (a run by hand can pick any branch), and a run on a bumped main does nothing, which the flow tests prove', () => {
-    assert.match(workflow, /^ {4}if: \$\{\{ github\.event_name == 'push' && github\.ref == 'refs\/heads\/main' \}\}$/m)
+    assert.match(workflow, /^ {4}if: \$\{\{ vars\.VERSION_BUMP == 'on' && github\.event_name == 'push' && github\.ref == 'refs\/heads\/main' \}\}$/m)
     assert.match(workflow, /^ {4}needs: plugin$/m)
     assert.match(workflow, /git commit -q -am "chore: bump version to \$version" -m "Counted-through: \$base"/)
     assert.match(workflow, /cancel-in-progress: false/)

@@ -125,7 +125,7 @@ describe('agent plugin tree: rules for unattended work', () => {
     assert.match(notice, /affaan-m\/ECC/)
     assert.match(notice, /Copyright \(c\) 2026 Affaan Mustafa/)
     // ECC is made of agents, hooks, commands and rules beside its skills: none of those folders is here.
-    // The one `hooks` folder is Mentat's own and is held to its two files in the test on manifests below.
+    // The one `hooks` folder is Mentat's own and is held to its eight files in the test on manifests below.
     const top = readdirSync(PLUGIN).filter((name) => !name.startsWith('.')).sort()
     assert.deepEqual(top.filter((name) => ['agents', 'commands', 'rules', 'contexts', 'scripts'].includes(name)), [])
     assert.deepEqual(filesUnder(PLUGIN).filter((path) => /hooks?\.json$/.test(path)).map(shown), ['mentat/hooks/hooks.json'])
@@ -170,11 +170,11 @@ describe('agent plugin tree: manifests and marketplaces', () => {
     assert.deepEqual(extra, [])
   })
 
-  it('ships one hook and nothing else of the kind: the one that switches off the built-in task tools (docs/tasks.md)', () => {
-    assert.deepEqual(readdirSync(join(PLUGIN, 'hooks')).sort(), ['block-builtin-tasks.mjs', 'hooks.json'])
+  it('ships two hooks and nothing else of the kind: the one that switches off the built-in task tools (docs/tasks.md) and the command guard (docs/agent-plugins.md)', () => {
+    assert.deepEqual(readdirSync(join(PLUGIN, 'hooks')).sort(), ['block-builtin-tasks.mjs', 'command-guard-git.mjs', 'command-guard-place.mjs', 'command-guard-rm.mjs', 'command-guard-rules.mjs', 'command-guard-shell.mjs', 'command-guard.mjs', 'hooks.json'])
     const registered = json(join(PLUGIN, 'hooks', 'hooks.json')).hooks
     assert.deepEqual(Object.keys(registered), ['PreToolUse'])
-    assert.equal(registered.PreToolUse.length, 1)
+    assert.deepEqual(registered.PreToolUse.map((entry: { matcher: string }) => entry.matcher), ['TaskCreate|TaskGet|TaskList|TaskUpdate|TodoWrite', 'Bash'])
   })
 })
 
