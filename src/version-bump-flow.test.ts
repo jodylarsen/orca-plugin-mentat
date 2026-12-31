@@ -35,7 +35,12 @@ git_in() { git -c user.name=gh -c user.email=gh@example.com "$@"; }
 # A file named "count" holds how many more times the switch of that name fires.
 fires() { [ -e "$S/$1" ] || return 1; n=$(cat "$S/$1"); [ "$n" -gt 0 ] || return 1; echo $((n - 1)) > "$S/$1"; }
 case "$1 $2" in
-  "workflow run") exit 0;;
+  "workflow run")
+    # The check counts on a pull request only when it is dispatched after the pull request exists.
+    while [ $# -gt 0 ]; do [ "$1" = --ref ] && ref="$2"; shift; done
+    [ -e "$S/head" ] && [ "$(cat "$S/head")" = "$ref" ] || { echo "dispatched before its pull request existed" >&2; exit 1; }
+    exit 0;;
+  "pr close") exit 0;;
   "run list") echo 99;;
   "run watch") exit \${SIM_CI_EXIT:-0};;
   "pr create") while [ $# -gt 0 ]; do [ "$1" = --head ] && echo "$2" > "$S/head"; shift; done; echo OPEN > "$S/state"; rm -f "$S/merged"; echo "https://example.com/pull/5";;

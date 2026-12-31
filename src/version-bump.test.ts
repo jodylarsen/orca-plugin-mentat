@@ -190,7 +190,8 @@ describe('the real manifests and the workflow', () => {
     assert.match(workflow, /git commit -q -am "chore: bump version to \$version" -m "Counted-through: \$base"/)
     assert.match(workflow, /cancel-in-progress: false/)
   })
-  it('never cancels a run on main, whose bump job may be midway', () => {
+  it('keeps runs by hand out of the group of the push runs, and never cancels a run on main', () => {
+    assert.match(workflow, /group: ci-\$\{\{ github\.event_name \}\}-\$\{\{ github\.ref \}\}/)
     assert.match(workflow, /cancel-in-progress: \$\{\{ github\.ref != 'refs\/heads\/main' \}\}/)
   })
   it('keeps the part in one line, defaulting to minor', () => {
@@ -200,6 +201,7 @@ describe('the real manifests and the workflow', () => {
     assert.doesNotMatch(workflow, /--force|--no-verify|--admin|git push\b[^\n]*(\s-[a-zA-Z]*f[a-zA-Z]*\b|\s["']?\+|:main|refs\/heads\/main|\smain\b)/)
     assert.match(workflow, /gh run watch "\$run_id" --exit-status/)
     assert.ok(workflow.indexOf('gh run watch') < workflow.indexOf('gh pr merge'))
+    assert.ok(workflow.indexOf('gh pr create') >= 0 && workflow.indexOf('gh workflow run ci.yml') >= 0)
     assert.ok(workflow.indexOf('gh pr create') < workflow.indexOf('gh workflow run ci.yml'), 'the check is dispatched after the pull request exists')
     assert.match(workflow, /git rev-parse origin\/main\)" = "\$base"/)
     assert.match(workflow, /gh pr merge "\$pr" --rebase --match-head-commit "\$sha"/)

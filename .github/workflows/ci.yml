@@ -11,7 +11,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # The event is in the name so that a run by hand on main cannot take the place of the push run
+  # that waits to bump (a group keeps one running and one pending run).
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   # A run on main is never cancelled: its bump job may be midway.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
@@ -101,8 +103,17 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           branch=''
+          pr=''
+          # Deleting the branch closes its pull request; when that fails, close the pull request itself.
           drop_branch() {
-            if [ -n "$branch" ]; then git push -q origin --delete "$branch" || true; branch=''; fi
+            [ -n "$branch" ] || return 0
+            for _ in 1 2 3; do
+              if git push -q origin --delete "$branch"; then branch=''; pr=''; return 0; fi
+              sleep 5
+            done
+            if [ -n "$pr" ] && gh pr close "$pr"; then branch=''; pr=''; return 0; fi
+            echo "::warning::could not remove the branch $branch or close its pull request ${pr:-}; remove them by hand"
+            branch=''; pr=''
           }
           trap drop_branch EXIT
           # The commit a tag of the remote names (an annotated tag peeled), empty when it has none.
@@ -194,6 +205,7 @@ jobs:
             branch="$candidate"
             # The pull request comes first and the check is dispatched after it: GitHub counts a check on the
             # pull request only when its run began after the pull request existed (seen on this repository).
+            pr=''
             pr="$(gh pr create --base main --head "$branch" --title "chore: bump version to $version" --body "$(printf 'Automatic version bump from %s commit(s) on main. Made and merged by the version-bump workflow.\n\nCounted-through: %s' "$steps" "$base")")"
             gh workflow run ci.yml --ref "$branch"
             run_id=''
