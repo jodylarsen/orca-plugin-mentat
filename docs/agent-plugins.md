@@ -168,10 +168,11 @@ nothing of that name is there or when it is its own:
 
 - it is what Mentat's last install that went well put there: Mentat stores the identity of what
   it installs with its record of the tool (`identity`: for Qwen Code the type and source of the
-  install record, for Hermes the command and arguments of the entry), and what is there now has
-  exactly that identity; or
+  install record and the server `mentat` of the installed `qwen-extension.json`, for Hermes the
+  command and arguments of the entry), and what is there now has exactly that identity; or
 - it is exactly what this Mentat writes today: an extension whose install record has
-  `"type": "local"` and the plugin's folder in the stable copy as `source`; a server with `node`
+  `"type": "local"` and the plugin's folder in the stable copy as `source`, and whose own server
+  `mentat` is the entry Mentat generates for the copy (or which has no such server); a server with `node`
   as its command and the arguments of this Mentat's MCP entry (or those arguments and no command
   yet, which is an install that was cut short after its first key).
 
@@ -720,7 +721,8 @@ unknown leave things as they are**, and the row then says `unknown`.
 | 0 | The owner removed the plugin (Remove, or found removed in the tool) | certain | taken out by Remove; tried again at every start while it is still on record | removed |
 | 0 | Mentat's own record cannot be read, or the worker is stopping | (nothing is done) | untouched: what Mentat wrote is not known | as before |
 | 1 | What is named `mentat` in the tool is not Mentat's (another source or kind in a readable install record, whatever the enablement file is, readable or not; a folder with no install record) | certain | taken out | cannot start a review with Mentat's tools, and why |
-| 2 | The installed extension's own server is not the one Mentat installed (Qwen Code); also a server that is there and is another behind an install record or an enablement file that cannot be read | certain | taken out | the same |
+| 1 | The extension's server is one Mentat did not install: not the one on Mentat's record and not the one it generates today (Qwen Code, behind an origin of Mentat's) | certain | taken out; and no command of Mentat's removes or replaces the extension | cannot start a review with Mentat's tools: the extension's server was changed since Mentat installed it |
+| 2 | The installed extension's own server is not the one Mentat generates today (Qwen Code: also Mentat's own of an older version, until the refresh that is due went well); also a server that is there and is another behind an install record or an enablement file that cannot be read | certain | taken out | the same |
 | 3 | The plugin is not in the tool's record (Qwen Code, Hermes) | certain | taken out | nothing of headless reviews |
 | 4 | The plugin is installed without the review tools (Qwen Code, Hermes) | certain | taken out | nothing |
 | S | The settings file defines a server `mentat` itself (Qwen Code) | certain | taken out, in rows 5 to 9 alike | cannot start a review with Mentat's tools, and why |
@@ -728,12 +730,14 @@ unknown leave things as they are**, and the row then says `unknown`.
 | 6 | The tool's own record cannot be read: for Qwen Code the install record (the origin), with or without an enablement file that says switched off, or the enablement file behind an origin that is Mentat's | unknown | left | cannot tell, and why |
 | 7 | The installed extension's manifest cannot be read (Qwen Code) | unknown | left | cannot tell, and why |
 | 8 | Not installed with the tools by Mentat's record (a failed install: a tree that cannot be read, a copy that cannot be made, a refused run), or the tool is off PATH | not looked at | left, none written | cannot tell: Mentat wrote a rule and did not look at it this time (nothing, when it wrote none) |
+| 9 | None of the above, and the plugin is switched off in the tool (Qwen Code's enablement file) | as installed, off | a rule that was there before stays; none is written, and one written in this run is taken out again | does not say allowed |
 | 9 | None of the above | all as installed | looked at; written when missing; with `mcpServers` not understood (S, unknown): left, cannot tell | may start, or why not |
 
-Qwen Code's record is three facts, each told by itself (`stateOf` in
+Qwen Code's record is three facts, each told by itself (`qwenRecord` in
 `src/agent-plugin-records.ts`): the origin (the install record), what runs as `mentat` (the
-manifest) and the switch (the enablement file). One that cannot be read makes the record
-`unreadable` and does not take the others along: a readable origin that is another's is row 1,
+manifest) and the switch (the enablement file). Each file is read in a try of its own, so that
+one that cannot be opened (a folder or a FIFO in its place, no permission, too large) or
+understood makes the record `unreadable` and does not take the others along: a readable origin that is another's is row 1,
 a readable server that is another's is row 2.
 
 Row S is read with the settings file and so cannot stand in the list with the others: it is
@@ -1179,6 +1183,23 @@ that names a file never made the look-up fail; the test for it is kept.
 
 ## Limits
 
+- **Qwen Code: what authorises a command.** Mentat's commands for Qwen Code remove the extension
+  (a refresh and a Reinstall are an uninstall and an install; Remove is an uninstall), so one
+  test stands before every plan, the owner's Install and Remove included (`notMentatsProblem`,
+  called through `foreignProblem` by `runInstall` and `removeAgentPlugin`): the origin in the
+  install record must be Mentat's, **and** the server `mentat` in the installed
+  `qwen-extension.json` must be one Mentat installed, that is the one on Mentat's record of its
+  last install that went well (`identity`, now kind, source and server) or the one it generates
+  today; an extension with no such server has nothing of the owner's to lose. A record from
+  before the server was kept is judged by today's alone, and every install that goes well
+  stores it. With another server no command runs, the extension stays, the rule goes, and the
+  row says "the extension's server was changed since Mentat installed it, so Mentat left it as
+  it is; remove or reinstall it in Qwen Code yourself". With a manifest that cannot be read
+  Mentat cannot tell, and does nothing. There is no way for the owner to override this in
+  Mentat. Hermes' entry was already judged whole by the same function (command and every
+  argument, in an entry with nothing else but `enabled`), also before `takeBack`, which only
+  ever removes a Hermes entry that is key for key what the attempt's commands left.
+
 - **Qwen Code's rule and what it is for are two files, checked and written in two steps.** Qwen
   Code has no permission bound to what a server is, and no way to check and grant in one step,
   so this is narrowed, not closed, like Hermes' two commands. The tool's record and the
@@ -1241,7 +1262,14 @@ Patterns in the readers: the readers by line (`src/agent-plugin-hermes-record.ts
 `codexRecordState`) use no pattern in which an unanchored, repeated class is followed by
 something that can fail and is then tried again at every position of a long run. `blankEnds`
 (both readers) scans once from each end, `opensKey` reads a key by position, and the
-indentation is counted by a loop. Looked at and left, since each is anchored at the start of
+indentation is counted by a loop. In the allow rule's editors: the line ends at the end of a JSON settings file are found by a
+scan from the end (`newlineTail`; the pattern `(\r?\n)*$` was tried again at every line end of
+a run that is not at the end), and the names of a TOML list are read by position (`toolNames`
+ran a pattern on a new copy of the rest of the text at every name). Looked at and left there:
+the indentation pattern and the single-character tests of the JSON code, and `rawLines`, the
+CR test and the line-end cut of the TOML scanner.
+
+Looked at and left, since each is anchored at the start of
 the line with classes that cannot give back to each other, or does a fixed amount of work at
 each position: the key patterns (`SERVERS`, `SERVER`, `SERVER_LIKE`, `ENTRY_KEY`), the scalar
 patterns, the comment cut `(^|[ \t])#.*$`, the list item, `ODD`, `ESCAPED_KEY`, Codex's table and
