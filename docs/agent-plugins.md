@@ -198,9 +198,13 @@ may save a server `mentat` of its own between them. So Mentat reads Hermes' reco
 the second command and goes on only when the entry is exactly what this attempt wrote so far
 (this Mentat's arguments, with the command it had or none), and reads it once more after the
 last command: `installed` is stored only when the entry is `node` with this Mentat's arguments.
+The comparison is of the whole entry, every key and value under `mcp_servers.mentat`: what was
+there before the plan (Mentat's own entry, with the owner's `enabled` if it has one, or nothing)
+with this attempt's arguments and, after the second command, `node`. A key another session added
+meanwhile (`enabled: false`) makes it another's, as does any key the reader does not decode.
 Anything else stops the plan with "the server mentat in Hermes' configuration was changed by
 another while Mentat was installing", nothing more is written, and what is there is taken back
-only if it is still exactly what this attempt wrote. Known and not closed: the time between one
+only if it is still, key for key, what this attempt wrote. Known and not closed: the time between one
 such read and the write of the same step, in which Hermes itself would write over the other's
 entry. A single command for the whole entry would not close that either. The source of the
 Hermes installed on this machine suggests one (`hermes config set mcp_servers.mentat '<JSON
@@ -526,6 +530,25 @@ Mentat made, are taken out again. Everything under "What Mentat does with it" ab
   both begin with (`mcp__mentat__*`, `mcp__*`, `*`) decides against the rule: nothing is written
   and the row names the entry. Which patterns Qwen Code itself follows was not tried; an entry that
   may cover the tool is taken as covering it.
+
+**Taking the rule out works on every layout** (Antigravity and Qwen Code, which share the JSON
+rule code in `src/agent-plugin-allow-rule-json.ts`). The rule is added only to a settings file
+that Mentat can write back byte for byte (two-space, tab or other indentation, LF or CRLF, with
+or without a final newline, Go's escapes): a compact file, a list on one line, a number written
+`1.0` or `1e2`, a `\u` escape Mentat would write otherwise, or a key written twice gets no rule
+and the row says how to add it by hand. Taking the rule out of such a file used to be refused for
+the same reason, which left a rule in force that Mentat reported as gone. Now the entry's own
+bytes are cut out of the text and every other byte stays: the entry with the comma and space up
+to the next one, the last entry with the comma before it, the only entry with all between the
+brackets. The result is proved before the write (it parses to the settings that were there, less
+that one entry), and such a file keeps a list or a `permissions` that the cut leaves empty.
+Whenever the rule Mentat wrote was seen in the file and could not be taken out (the write
+failed, the proof failed), the row begins "The allow rule Mentat wrote for headless … reviews is
+still active in <file>" and ends "Remove this line by hand: …"; it does not read as "cannot start
+a review", what Mentat wrote stays on record, and the next start tries again. Codex's rule is
+taken out by whole lines of `config.toml` and never rewrote the rest of the file, so it has no
+such refusal; a rule in a form its reader does not follow was and is reported as possibly still
+there.
 
 **Hermes** gets no rule. Its headless runs (`hermes -z`, `hermes chat -q`) called an MCP tool of
 the server `mentat` with no approval and no setting (Hermes Agent 0.22.5, `HERMES_HOME=<throwaway>`).
