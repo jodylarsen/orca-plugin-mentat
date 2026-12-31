@@ -122,7 +122,7 @@ export function keptSkillLink(io: SkillLinkIo | undefined, stableDir: string, pl
     // What cannot be looked at is told by `makeSkillLink`.
   }
   if (missing && !pluginSeen()) {
-    return { note: `${SKILLS_NOT_LINKED}the link ${at} is gone and Mentat does not see its server mentat in Hermes' configuration, so it cannot tell whether you took the plugin out there, and did not make the link again. Press Reinstall to have the plugin in Hermes, or Remove to leave it out`, made: false }
+    return { note: `${SKILLS_NOT_LINKED}the link ${at} is gone and Mentat does not see its own server mentat in Hermes' configuration, so it cannot tell whether you took the plugin out there, and did not make the link again. Press Reinstall to have the plugin in Hermes, or Remove to leave it out`, made: false }
   }
   const done = makeSkillLink(io, stableDir)
   return { note: done.problem ? `${SKILLS_NOT_LINKED}${done.problem}` : '', made: done.made }

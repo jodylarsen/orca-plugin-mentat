@@ -56,6 +56,8 @@ export interface CommandStep {
    * "Set <key>" (an unknown key exits 0) and "Removed 'mentat'" or "'mentat' not found".
    */
   answer?: 'claude-json' | 'codex-plugin-json' | 'qwen-installed' | 'hermes-set' | 'hermes-removed'
+  /** A removal: the answer of a failed run that only says there was nothing to remove. Without one, every failure is a failure. */
+  gone?: AlreadyGone
   /** A removal step: a failure that says the thing is not there counts as done. */
   removal?: boolean
   /**
@@ -75,12 +77,31 @@ export function stepLine(command: string, step: CommandStep): string {
 }
 
 /**
- * A failed removal that only says there was nothing to remove, in the words each agent tool uses:
- * Claude Code's `failureCode` (`not_installed`, `not_configured`) and messages, Codex's "is not
- * configured or installed", Antigravity's "is not installed", Qwen Code's "Extension not found". Narrow on purpose: a launcher that
- * fails with "node: not found" has removed nothing.
+ * A failed removal that only says there was nothing to remove, for one tool and one operation, in
+ * the exact words that tool gives; any other failure of a removal is a failure. Tried by hand in a
+ * throwaway configuration (`docs/agent-plugins.md`): Claude Code 2.1.358 answers in JSON with a
+ * `failureCode`, Codex 0.180.0, Antigravity 1.6.7 and Qwen Code 0.35.0 with one sentence. Codex's
+ * `plugin remove` exits 0 when there is nothing, and so does Hermes' `mcp remove` (its
+ * `cmd_mcp_remove` in `hermes_cli/mcp_config.py` returns after printing; read, since Hermes cannot
+ * be run here): neither has a failure that means "already gone". Narrow on purpose: a launcher that
+ * fails with "node: not found", or a tool that says a dependency "is not installed", has removed nothing.
  */
-const ALREADY_GONE = /not_installed|not_configured|is not installed|is not configured or installed|not found in installed plugins|marketplace '[^']*' not found|extension not found/i
+export type AlreadyGone = { failureCode: string } | { says: string }
+const GONE = {
+  claudePlugin: { failureCode: 'not_installed' },
+  claudeMarketplace: { failureCode: 'not_configured' },
+  codexMarketplace: { says: `marketplace \`${MARKETPLACE}\` is not configured or installed` },
+  antigravity: { says: `plugin "${AGENT_PLUGIN_NAME}" is not installed` },
+  qwen: { says: 'Extension not found.' }
+} as const satisfies Record<string, AlreadyGone>
+
+/** Whether a removal that failed gave the step's own "nothing to remove" answer. */
+function alreadyGone(step: CommandStep, res: RunResult): boolean {
+  const gone = step.gone
+  if (!step.removal || !gone) return false
+  if ('failureCode' in gone) return jsonAnswer(res.stdout)?.failureCode === gone.failureCode
+  return `${res.stdout}\n${res.stderr}`.split(/\r?\n/).some((line) => line.includes(gone.says))
+}
 
 /**
  * The commands of a first install, and of the owner's Install or Reinstall. Every one may be run
@@ -107,7 +128,7 @@ export function installSteps(id: AgentPluginAgentId, stableDir: string, pathApi:
   }
   if (id === 'qwen-code') {
     return [
-      { args: ['extensions', 'uninstall', AGENT_PLUGIN_NAME], removal: true },
+      { args: ['extensions', 'uninstall', AGENT_PLUGIN_NAME], removal: true, gone: GONE.qwen },
       { args: ['extensions', 'install', pathApi.join(stableDir, AGENT_PLUGIN_NAME), '--consent'], answer: 'qwen-installed' }
     ]
   }
@@ -149,19 +170,19 @@ export function refreshSteps(id: AgentPluginAgentId, stableDir: string, pathApi:
 export function removeSteps(id: AgentPluginAgentId): CommandStep[] {
   if (id === 'claude') {
     return [
-      { args: ['plugin', 'uninstall', PLUGIN_ID, '--scope', 'user', '--json'], answer: 'claude-json', removal: true },
-      { args: ['plugin', 'marketplace', 'remove', MARKETPLACE, '--json'], answer: 'claude-json', removal: true }
+      { args: ['plugin', 'uninstall', PLUGIN_ID, '--scope', 'user', '--json'], answer: 'claude-json', removal: true, gone: GONE.claudePlugin },
+      { args: ['plugin', 'marketplace', 'remove', MARKETPLACE, '--json'], answer: 'claude-json', removal: true, gone: GONE.claudeMarketplace }
     ]
   }
   if (id === 'codex') {
     return [
       { args: ['plugin', 'remove', PLUGIN_ID, '--json'], removal: true },
-      { args: ['plugin', 'marketplace', 'remove', MARKETPLACE, '--json'], removal: true }
+      { args: ['plugin', 'marketplace', 'remove', MARKETPLACE, '--json'], removal: true, gone: GONE.codexMarketplace }
     ]
   }
-  if (id === 'qwen-code') return [{ args: ['extensions', 'uninstall', AGENT_PLUGIN_NAME], removal: true }]
+  if (id === 'qwen-code') return [{ args: ['extensions', 'uninstall', AGENT_PLUGIN_NAME], removal: true, gone: GONE.qwen }]
   if (id === 'hermes') return [hermesServerRemoval(), { args: [], link: 'remove' }]
-  return [{ args: ['plugin', 'uninstall', AGENT_PLUGIN_NAME], removal: true }]
+  return [{ args: ['plugin', 'uninstall', AGENT_PLUGIN_NAME], removal: true, gone: GONE.antigravity }]
 }
 
 /** Takes Hermes' server out; also what takes back a server entry a failed first install made. */
@@ -229,7 +250,7 @@ export function stepProblem(step: CommandStep, res: RunResult): string {
   if (res.error) return `could not be started: ${res.error}`
   if (res.timedOut) return `did not finish in ${Math.round(AGENT_PLUGIN_TIMEOUT_MS / 1000)} s`
   if (res.code !== 0) {
-    if (step.removal && ALREADY_GONE.test(`${res.stdout}\n${res.stderr}`)) return ''
+    if (alreadyGone(step, res)) return ''
     return `failed (exit ${res.code ?? 'none'}): ${said}`
   }
   if (!step.answer) return ''

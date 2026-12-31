@@ -69,8 +69,28 @@ export function claudeRecordState(text: string): 'present' | 'absent' {
 
 /** TOML's white space is the space and the tab, and nothing else: no `trim()` and no `\s` in this reader, which in JavaScript also take U+00A0 and other Unicode spaces. */
 const T = '[ \\t]'
-/** A Unicode space that is none in TOML: a line of the plugin's table with one is not followed. */
+/** A Unicode space that is none in TOML. */
 const ODD_SPACE = /[^\S \t]/
+/**
+ * Whether a line of the plugin's table has such a space where TOML reads structure: outside a
+ * string and before a comment. In a string or a comment it is a character like any other. One scan,
+ * by position; a string that does not end on the line is read to the line's end.
+ */
+function oddSpaceInStructure(line: string): boolean {
+  let quote = ''
+  for (let at = 0; at < line.length; at += 1) {
+    const char = line[at]
+    if (quote) {
+      if (char === '\\' && quote === '"') at += 1
+      else if (char === quote) quote = ''
+      continue
+    }
+    if (char === '#') return false
+    if (char === '"' || char === "'") quote = char
+    else if (ODD_SPACE.test(char)) return true
+  }
+  return false
+}
 /** A TOML key as Codex writes it, or quoted either way. */
 const word = (name: string): string => `(?:${name}|"${name}"|'${name}')`
 const KEY = `(?:"${PLUGIN_ID}"|'${PLUGIN_ID}')`
@@ -118,7 +138,7 @@ export function codexRecordState(text: string): 'present' | 'absent' | 'disabled
     const mine = TABLE.test(table)
     const named = (PLUGINS_TABLE.test(table) && IN_PLUGINS.test(line)) || (table === '' && AT_ROOT.test(line))
     if (named) present = true
-    else if (NAMED.test(line) || (mine && ODD_SPACE.test(line))) unknownForm = true
+    else if (NAMED.test(line) || (mine && oddSpaceInStructure(line))) unknownForm = true
     if ((mine && OFF_LINE.test(line)) || (named && OFF_INLINE.test(line))) off = true
   }
   if (unknownForm) return 'unreadable'

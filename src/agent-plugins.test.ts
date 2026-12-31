@@ -693,7 +693,8 @@ describe('agent plugins: the owner installs and removes', () => {
     const w = world()
     w.answer.fn = (executable, args) => {
       if (executable === BIN.claude) return { code: 1, stdout: `${JSON.stringify({ outcome: 'failed', failureCode: args[1] === 'uninstall' ? 'not_installed' : 'not_configured' })}\n`, stderr: '', timedOut: false }
-      if (executable === BIN.codex) return fail('Error: marketplace `mentat` is not configured or installed')
+      // Codex 0.180.0 exits 0 for a plugin that is not there, and 1 for the marketplace.
+      if (executable === BIN.codex) return args[1] === 'marketplace' ? fail('Error: marketplace `mentat` is not configured or installed') : undefined
       return fail('Error: error uninstalling plugin: plugin "mentat" is not installed')
     }
     for (const id of ['claude', 'codex', 'antigravity'] as const) {

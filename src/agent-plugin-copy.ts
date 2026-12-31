@@ -61,6 +61,8 @@ export interface TreeFs {
   read(file: string): Buffer
   /** The bytes of a regular file of at most `limit` bytes, read through one descriptor and never through a link. Throws for anything else. */
   readBounded?(file: string, limit: number): Buffer
+  /** The mode of a file or folder, a link not followed. */
+  mode?(target: string): number
   /** Writes through a new temporary file in `how.tmpDir` and a rename; creates the folders, for the owner only. Never writes through a file or link that is already there. */
   write(file: string, data: Buffer, how: { tmpDir: string; mode: number }): void
   /** Removes a file, a link, or a folder with all it holds. */
@@ -325,6 +327,7 @@ export const nodeTreeFs: TreeFs = {
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
   read: (file) => fs.readFileSync(file),
   readBounded: (file, limit) => readRegularFile(file, limit, { follow: false }),
+  mode: (target) => fs.lstatSync(target).mode,
   write: (file, data, how) => {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: DIR_MODE })
     fs.mkdirSync(how.tmpDir, { recursive: true, mode: DIR_MODE })

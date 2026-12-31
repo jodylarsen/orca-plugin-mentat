@@ -3,6 +3,7 @@
  * tool's record is read by the caller (`agent-plugins.ts`).
  */
 import { RECORD_ONLY_WITH_TOOLS, type AgentDef } from './agent-plugin-commands'
+import { NO_FINGERPRINT } from './agent-plugin-fingerprint'
 import type { ToolRecord } from './agent-plugin-records'
 import type { AgentPluginRecord } from './agent-plugin-state'
 
@@ -30,7 +31,9 @@ export function heldBack(agent: AgentDef, prev: AgentPluginRecord, seen: ToolRec
   const say = how.scrub
   if (removedWhereSeen) {
     const detail = say(`The plugin is no longer in ${agent.label}'s own record${where}: it was removed there. Mentat leaves it out until you press Install.`)
-    return { found: true, executable, status: 'removed', treeHash: '', pluginVersion: '', hasTools: false, detail, at, removedByOwner: true }
+    // Qwen Code: whatever is under the name later is not an install Mentat verified.
+    const print = agent.id === 'qwen-code' ? { fingerprint: NO_FINGERPRINT } : {}
+    return { found: true, executable, status: 'removed', treeHash: '', pluginVersion: '', hasTools: false, detail, at, removedByOwner: true, ...print }
   }
   const why =
     seen.state === 'absent'

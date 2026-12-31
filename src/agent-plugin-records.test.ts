@@ -577,3 +577,22 @@ describe('agent tool records, review of the whole diff, round 7', () => {
     }
   })
 })
+
+describe('phase 2, round 1: Codex, a Unicode space in a line of the plugin\'s table', () => {
+  const NBSP = '\u00a0'
+  const table = (line: string): string => `[plugins."mentat@mentat"]\n${line}\n`
+
+  it('is a character like any other in a comment and in a string', () => {
+    assert.equal(codexRecordState(table(`enabled = true # a note${NBSP}of mine`)), 'present')
+    assert.equal(codexRecordState(table(`enabled = false #${NBSP}off for now`)), 'disabled')
+    assert.equal(codexRecordState(table(`enabled = true\nnote = "one${NBSP}two"`)), 'present')
+    assert.equal(codexRecordState(table(`enabled = true\nnote = 'one${NBSP}two' # and${NBSP}here`)), 'present')
+    assert.equal(codexRecordState(table(`enabled = false\nnote = "a \\" quote${NBSP}and # no comment"`)), 'disabled')
+  })
+
+  it('is not followed where TOML reads structure: before, between and after the key and the value', () => {
+    for (const line of [`enabled${NBSP}= true`, `enabled =${NBSP}false`, `${NBSP}enabled = false`, `enabled = false${NBSP}# off`, `note = "x"${NBSP}`, `note = 'x'${NBSP}# c`]) {
+      assert.equal(codexRecordState(table(line)), 'unreadable', JSON.stringify(line))
+    }
+  })
+})
