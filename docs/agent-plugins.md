@@ -527,10 +527,27 @@ Hermes' entry is in a form the reader does not decode, nothing is changed and th
 Mentat cannot tell, on every one of these paths. With automatic installation off, a start looks
 at nothing.
 
-What Mentat wrote (`headless.wrote`) is forgotten only by the code that looked for the rule and
-says it is out: every record is stored through `keepHeadless`, which carries the stored list into
-any record that states none, and only a result of the allow-rule code states one (`toldWrote`),
-an empty one included. A record that only says something of headless reviews cannot drop it. Mentat edits no settings file of Hermes;
+**The rule is there only while Mentat's own plugin is, with its review tools.** For Qwen Code the
+rule Mentat wrote is taken out, through the allow-rule code, when the tool's record no longer
+shows the extension (a refresh whose uninstall went well and whose install failed; an extension
+found gone on the path of a tree that cannot be read or a copy that cannot be made) and when the
+plugin is installed without the review tools. The next install that goes well writes it again.
+While Mentat's own extension is there, or its record cannot be read, a failed copy or a failed run
+leaves the rule where it is, and on record. For Codex and Antigravity nothing changed here: their
+rule goes when the plugin is found removed or the owner presses Remove.
+
+**A tool gone from PATH** keeps what is known of its plugin, and no command can run. At a start
+with automatic installation on and on Install, Mentat still reads the tool's record: a thing
+named `mentat` that is another's loses the rule Mentat wrote and is said not to be allowed, an
+extension that is gone loses the rule too, and for Mentat's own nothing is changed and no rule is
+written.
+
+What Mentat wrote (`headless.wrote`) is changed only by the code that looked for the rule: its
+results are marked (`toldWrote`; the mark is in memory only), and every record is stored through
+`keepHeadless`, which puts the stored list into any record without the mark, whatever list that
+record carries along from an older one. What a record says of headless reviews (`allowed`,
+`detail`) is never handed on from an older record by a start or an Install either: it is said
+again from what is read now, or left out. Mentat edits no settings file of Hermes;
 `config.yaml` is changed only by Hermes' own commands.
 
 ## The state file
