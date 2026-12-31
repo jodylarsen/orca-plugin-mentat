@@ -193,7 +193,8 @@ describe('the real manifests and the workflow', () => {
     assert.match(workflow, /^ {4}if: "\$\{\{ .*\}\}"$/m)
   })
   it('counts the commits since the last bump, does nothing when there are none, and tags a bump that lost its tag', () => {
-    assert.match(workflow, /rev-list --first-parent --count "\$last_bump\.\.\$base"/)
+    assert.match(workflow, /rev-list --first-parent --count "\$since\.\.\$base"/)
+    assert.match(workflow, /Counted-through: \$base/)
     assert.match(workflow, /"\$steps" -eq 0 \]; then echo .*exit 0/)
     assert.match(workflow, /--steps "\$steps"/)
     assert.match(workflow, /git tag -a "v\$caught_up" -m "Mentat \$caught_up" "\$last_bump"/)
@@ -213,6 +214,7 @@ describe('the real manifests and the workflow', () => {
   it('tags the head of main only after checking it is the bump commit', () => {
     assert.match(workflow, /git log -1 --format=%s "\$merged"\)" != "chore: bump version to \$version"/)
     assert.ok(workflow.indexOf('--format=%s "$merged"') < workflow.indexOf('git tag -a "v$version" -m "Mentat $version" "$merged"'))
+    assert.ok(workflow.indexOf('git tag -a "v$version" -m "Mentat $version" "$merged"') < workflow.indexOf('git push -q origin "refs/tags/v$version"'))
   })
   it('finds the last bump in a long history without dying of SIGPIPE under pipefail', { skip: process.platform === 'win32' }, () => {
     const line = workflow.split('\n').find((text) => text.trim().startsWith('last_bump="$(git log'))
