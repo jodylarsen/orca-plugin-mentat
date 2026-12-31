@@ -532,7 +532,7 @@ as a command of another tool.
 
 | | Cursor (`cursor-agent`, id `cursor`) | opencode (`opencode`, id `opencode`) |
 | --- | --- | --- |
-| Install | a copy by content of `<copy>/mentat`, without its `hooks` folder, as the folder `~/.cursor/plugins/local/mentat` | two entries in opencode's global configuration file: the server `mcp.servers.mentat` = `{ "type": "local", "command": ["node", <the arguments of the MCP entry>] }` (only with the review tools) and `<copy>/mentat/skills` in the list `skills` |
+| Install | a copy by content of `<copy>/mentat`, without its `hooks` folder, as the folder `~/.cursor/plugins/local/mentat` | two entries in opencode's global configuration file: the server `mcp.servers.mentat` = `{ "type": "local", "command": ["node", <the arguments of the MCP entry>] }` (only with the review tools) and `<copy>/mentat/skills` in the list `skills`. **Only on the owner's press** where the file has neither yet: a start writes no first entries ("Which opencode reads Mentat's entries") |
 | Refresh after the tree changed | a new folder is built whole and takes the place of the old one | the server's entry is replaced when it changed (the entry file moves with every Mentat version); the skills are read from the copy, so nothing else changes |
 | Remove | the folder is deleted | the two entries are taken out, and the containers Mentat made for them when they are empty |
 | Where it lands | `<home>/.cursor/plugins/local/mentat/` | `opencode.json` or `opencode.jsonc` in `OPENCODE_CONFIG_DIR`, else `<XDG_CONFIG_HOME>/opencode`, else `~/.config/opencode` |
@@ -614,9 +614,25 @@ Reinstall, a refresh and a Remove alike (`setAside` in `src/agent-plugin-cursor.
 | What happens | What Mentat does |
 | --- | --- |
 | the folder under its new name is not what it was, or not Mentat's | it is moved back to its place; nothing is deleted; the row says that it was changed |
-| it cannot be moved back (the place is taken meanwhile) | it stays as `.mentat.tmp-<uuid>.old`; the row names that path; Mentat never deletes it |
-| the new folder cannot be moved in | the old one is moved back; when that fails too it stays as `.mentat.tmp-<uuid>.old` and the row names the path |
+| it cannot be moved back (the place is taken meanwhile) | it stays as `.mentat.tmp-<uuid>.old`; the row's line begins with that path; Mentat never deletes it |
+| the new folder cannot be moved in | the old one is moved back; when that fails too it stays as `.mentat.tmp-<uuid>.old` and the row's line begins with the path |
 | the folder set aside cannot be deleted, or changed after the new one was moved in | it stays; the row of the installed plugin names the path and says to delete it by hand |
+| the folder the new copy was built in can neither be moved in nor deleted | it stays as `.mentat.tmp-<uuid>`; the row names the path and says to delete it by hand (it holds only Mentat's copy) |
+
+A folder that is not Mentat's goes back to its place **first**, and its name comes off the record
+after that. A run that stops between the two leaves a name on the record with no folder, which
+the next put takes off; a run that stops before the move back leaves the folder on the record as
+*moved, not verified*, and the next put names it to the owner. The other order would leave a
+folder with the owner's files that no record and no row names.
+
+**Where a folder is comes first in the row's line.** A row's line is cut at 400 characters
+(`scrubDetail`), and the reason a folder was left can be long by itself. So a problem about the
+folder that was in the plugin's place begins with its path ("What was in the plugin's place is now
+`<path>`, where Mentat leaves it: …"), the sentences about folders Mentat built or an earlier run
+left stand in front of any other problem, and a failed move or delete is said by its error code
+(`EPERM`) where the error has one: Node's text of a failed rename carries both paths in full.
+What cannot be promised: with several folders left at once (the folder of this run and more than
+one of earlier runs), the line can still be cut before the last of them.
 
 **What Mentat made beside the place is told by a record, never by a name or an age.** Another
 program, or the owner, can make a folder named `.mentat.tmp-<uuid>`. The names of the folders
@@ -632,19 +648,25 @@ it:
 | `staging`, no fingerprint, no folder | the name was recorded and the run stopped before it made the folder | takes the name off the record |
 | `staging`, no fingerprint, a folder (*building*) | the run stopped while it wrote the files | deletes it only when every file in it is one Mentat places, with the same bytes; else leaves it |
 | `staging` with a fingerprint (*built and verified*) | the folder was built and compared, and the run stopped before it moved it in, or could not | deletes it while it has that fingerprint; else leaves it |
-| `aside`, no fingerprint (*moved, not verified*) | the name was recorded, and the run stopped before the move (no folder), after the move and before the gate's second answer, or after an answer of "no" when the folder could not be moved back nor taken off the record | **never deletes it**, whatever it holds; with no folder the name comes off the record |
+| `aside`, no fingerprint (*moved, not verified*) | the name was recorded, and the run stopped before the move (no folder), after the move and before the gate's second answer, after an answer of "no" and before the folder was moved back, after it was moved back and before the name came off (no folder), or the folder could neither be moved back nor taken off the record | **never deletes it**, whatever it holds, and names it to the owner; with no folder the name comes off the record |
 | `aside` with a fingerprint (*moved and verified*) | the gate found the moved folder to be Mentat's by that fingerprint, and the run stopped before the delete, or could not delete | deletes it while it has that fingerprint; else leaves it |
 | not on the record | another's folder of such a name; or one Mentat left earlier | never touched |
 
 A folder that is left comes off the record, is the owner's from then on, and the row names its
 path and says to look into it and delete it by hand (also in the row of a plugin that is
-installed: `PlaceResult.note`, carried into the record's `detail`). A record that cannot be
+installed: `PlaceResult.note`, carried into the record's `detail`). That holds for the folder a
+run built itself and could not clear, too: the run that leaves it says where it is, since no
+later run will. A record that cannot be
 read, or that names anything but a folder of those two forms, is no record: nothing is placed or
-removed for Cursor until the owner deletes the file (the row says which).
+removed for Cursor until the owner deletes the file (the row says which). The record is read
+only up to 64 folders and 64 KiB, and **never written past either**: a write that would make it
+larger is refused before the file is touched, so the record that is there stays readable, and a
+put that cannot record the name of its new folder places nothing.
 
 A stop after every single step (each write of the record, each rename, each delete) of a put and
 of a Remove is tried in `src/agent-plugin-cursor.test.ts`, with a file saved into the folder
-right after the gate's first look: no later run deletes that file.
+right after the gate's first look: no later run deletes that file, and the first later run
+names every folder that is left beside the plugin's place.
 
 **opencode.** What was found, with opencode 2.7.0 on Linux (the runtime Orca bundles; no
 `opencode` is on PATH on this machine), in a throwaway `HOME` with throwaway XDG folders, with no
@@ -672,6 +694,43 @@ is the present key and `mcp.<name>` the deprecated one; a local server is
 allowed; `skills` is a list of strings (the object form `{ paths, urls }` is deprecated);
 `permissions` is an ordered list of `{ action, resource, effect }`.
 
+#### Which opencode reads Mentat's entries
+
+Mentat writes the present form: the server under `mcp.servers`, and `skills` as a list. Read in
+opencode's sources (repository `anomalyco/opencode`, which `sst/opencode` redirects to; tags read
+through the GitHub API on 2026-12-31) and in the migration guide
+(`https://opencode.ai/docs/migrate-v1.md`); **no older opencode was run**:
+
+| opencode | What it does with `mcp.servers.<name>` and `skills: [...]` | Source |
+| --- | --- | --- |
+| 2.0.0 and later | reads them: this is its own form | `packages/core/src/config/normalize.ts`; the bundled 2.7.0 was run (above) |
+| 1.18.24 to 1.19.x | reads them through a compatibility layer | commit `03afae5b95` "feat(opencode): load supported v2 config in v1 (#45421)", `packages/opencode/src/config/v2-compat.ts` (`normalizeMcp`, `normalizeSkills`); first tag that has the file is v1.18.24 |
+| 1.18.23 and older | **refuses the whole configuration**: `mcp` is a record of servers, each `local` or `remote` by its `type`, or `{ enabled }`, and `skills` is `{ paths?, urls? }`; a file that does not fit throws `InvalidError` when it is parsed | `packages/core/src/v1/config/config.ts`, `ConfigParse.schema` at tag v1.18.23. What the owner then sees was not tried |
+
+Both lines are started as `opencode` and read the same files; the migration guide says not to
+point version 1 at files in the form of version 2.
+
+**The version of the `opencode` on PATH cannot be told without starting it.** An install from
+npm has a `package.json` beside the launcher, but the install script and Orca's runtime put one
+program file there (the bundled 2.7.0 is a single binary of about 270 MB with no package file
+beside it), and starting opencode is what Mentat does not do (`--version` writes to its log and
+its database). So Mentat takes the route that fails closed:
+
+- **A start puts nothing into a configuration that has nothing of Mentat's.** The row is
+  `failed` and says so: "Mentat writes its entries in the form opencode 1.18.24 and later read …
+  Press Install if yours is 1.18.24 or later", with what to add by hand. No file is made.
+- **The owner's Install writes**, whatever the version: the owner was told which versions read it.
+- **A start keeps entries current that are there** (the server's arguments move with every
+  Mentat version): entries of Mentat's in the file are in this form already, by the owner's
+  press, so a refresh brings no form in that was not there.
+- The panel's row for opencode says the same before anything is pressed.
+
+A file with both forms. An owner's older servers `mcp.<name>` beside `mcp.servers` are still
+read: 2.7.0 merges the two (read in the bundled program: on one name `servers` wins, with a
+diagnostic), and the compatibility layer of 1.18.24 and later keeps both (there the old-form
+entry wins on one name). So a file with old-form servers of other names is edited like any
+other; only an old-form entry named `mentat` stops an Install (below). A mixed file was not run.
+
 Decisions that follow:
 
 - **No opencode command is run**, not even `mcp add`: there is none for the removal, none for the
@@ -694,7 +753,15 @@ again from what was parsed**:
 1. Both files are read once each: a regular file of the user's own, never through a link, at most
    1 MiB, UTF-8. The reader (`src/agent-plugin-jsonc.ts`) takes JSON with `//` and `/* */`
    comments and one trailing comma, white space of space, tab and line ends only, and at most 64
-   levels; it is one pass by position with no pattern that can be tried again.
+   levels; it is one pass by position with no pattern that can be tried again. A line ends at a
+   line feed, with or without a carriage return in front, and at nothing else. Other readers
+   (`jsonc-parser`, which opencode 1.x uses; JavaScript's own rules) also end a line, and a `//`
+   comment with it, at a carriage return by itself and at U+2028 and U+2029; U+0085 is a line end
+   in Unicode. Text behind one of those would be comment to Mentat and a key (`"mcp"`, a second
+   `"command"`) to opencode. So **the file is not read at all**, and so not edited, when it has a
+   carriage return that no line feed follows, anywhere, or one of U+2028, U+2029 and U+0085
+   inside a `//` comment. Inside a text and inside a `/* */` comment those three end nothing and
+   are read.
 2. The change is worked out as text edits (`src/agent-plugin-jsonc-edit.ts`,
    `src/agent-plugin-opencode-edit.ts`): a member is inserted behind the last one of its
    container, in the file's own indentation and line ends, or taken out with its comma and its
@@ -744,8 +811,9 @@ there, else `opencode.jsonc` when it is there, else a new `opencode.json`.
 | an entry `mcp.servers.mentat` with a key twice inside it, at any depth | another's, whatever it reads as: read as JSON the later key wins, so it could compare as Mentat's and go with the value the owner wrote before it. Never changed, never removed; the row says "a key is there twice inside it" |
 | an entry under the old key `mcp.mentat` beside Mentat's own `mcp.servers.mentat` | the two are judged each by itself: Remove takes Mentat's own entry and its skills folder out and leaves the old-key entry, and the row says so ("the old key, which Mentat never writes"). Install beside it is still refused |
 | Mentat's skills folder in `skills` | Remove takes that entry out, and no other |
-| a file that is no JSON with comments, not UTF-8, over 1 MiB, a link, a folder, another user's | nothing: the row says which file and why, with what to add by hand |
-| a layout the edits do not cover: `mcp`, `servers`, `mentat` or `skills` twice in its object (opencode's reader would take one of them, and Mentat does not guess which), `mcp`, `mcp.servers` that is no object, `skills` that is no list of text (the older object form included), an entry of Mentat's own with a comment inside, Mentat's skills folder more than eight times | nothing, with the reason |
+| a file that is no JSON with comments, not UTF-8, over 1 MiB, a link, a folder, another user's, or one with a line end Mentat does not read as one (a carriage return by itself; U+2028, U+2029 or U+0085 in a `//` comment) | nothing: the row says which file and why, with what to add by hand |
+| a layout the edits do not cover: any key twice in the object `mcp`, `servers`, `mentat` or `skills` is looked up in, the empty name `""` included (opencode's reader would take one of them, and Mentat does not guess which), `mcp`, `mcp.servers` that is no object, `skills` that is no list of text (the older object form included), an entry of Mentat's own with a comment inside, more than eight skills folders of Mentat's own in the list, the folder of today counted among them | nothing, with the reason, from Install and from Remove alike |
+| Mentat's skills folder in `skills` more than once, up to eight times, older folders of its own included | Install leaves one: the first that is the folder of today, else the first of its own, which becomes the folder of today in its place; the others are taken out. Remove takes all of them out |
 
 What is added by hand, in the nested form the file has (a key written `"mcp.servers.mentat"`
 would be one property of that name, which opencode does not read):
@@ -764,7 +832,8 @@ would be one property of that name, which opencode does not read):
 Merged into a file that has an `mcp`, a `servers` or a `skills` already, only the member that is
 missing is added inside it: the `mentat` member inside the `servers` that is there, the folder in
 the `skills` list that is there. Entries the owner added that way are equal to what Mentat
-writes today, so Mentat treats them as its own. A row whose install failed shows this snippet
+writes today, so Mentat treats them as its own. A row whose install failed (not one whose Remove
+failed: the owner asked for the entries to go) shows this snippet
 with the paths of the machine (`opencodeByHand`, the view's `byHand`; the arguments stay a
 placeholder with the path of `.mcp.json`, since a row writes the home folder as `~`), and the
 failure's own line only says that the row shows it: a line is cut at 400 characters.
@@ -1802,9 +1871,16 @@ that names a file never made the look-up fail; the test for it is kept.
   and one a stopped run moved and never verified (also when it is in fact Mentat's own), stays as
   `.mentat.tmp-<uuid>.old` in Cursor's local plugins until the owner deletes it; Cursor does not
   load it (the name starts with a dot). The row names it once; a later run does not find it again.
+  The same for a folder `.mentat.tmp-<uuid>` a run built and could not delete. With several such
+  folders left at once the row's line (400 characters) may not have room for all their paths.
 - **Cursor: a run that was stopped and a tree that changed since.** The folder such a run left is
   taken for Mentat's only when it is what the copy places now. After an update of Mentat in
   between it is not, and the owner deletes the folder and presses Install.
+- **opencode: the version is not known.** Mentat writes the form opencode 1.18.24 and later
+  read and cannot tell the version of the `opencode` on PATH without starting it. A start
+  therefore writes no first entries; the owner's Install does, also for an older opencode, which
+  then does not load its configuration until the entries are taken out again (Remove). What an
+  older opencode does was read in its source, not tried.
 - **opencode: one file is written.** When both configuration files hold entries of Mentat's (the
   owner copied them), Install brings only the first up to date; the entry in the other stays as it
   is and stays Mentat's by the record; Remove takes them out of both.
