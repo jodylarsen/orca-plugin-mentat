@@ -12,7 +12,7 @@ import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..')
-const WORKFLOW = readFileSync(join(REPO, '.github/workflows/version-bump.yml'), 'utf8')
+const WORKFLOW = readFileSync(join(REPO, '.github/workflows/ci.yml'), 'utf8')
 const COPIED = ['orca-plugin.json', 'agent-plugin/mentat/plugin.json', 'agent-plugin/mentat/.claude-plugin/plugin.json', 'agent-plugin/mentat/.codex-plugin/plugin.json', 'src/version-bump.ts', 'src/version-bump-cli.ts']
 
 /** The script of the step "Bump, check and publish", taken out of the workflow text. */
@@ -111,7 +111,8 @@ function makeSim(): Sim {
   // Its subject looks like a bump, but it is no bump: nothing may be tagged or counted from it.
   sh(work, 'commit', '-q', '--allow-empty', '-m', 'chore: bump version to 0.1.7')
   mkdirSync(join(work, '.github/workflows'), { recursive: true })
-  writeFileSync(join(work, '.github/workflows/version-bump.yml'), WORKFLOW)
+  // The marker the first bump counts from: the commit that added this file (it is gone from the real repo, its history stays).
+  writeFileSync(join(work, '.github/workflows/version-bump.yml'), '# marker\n')
   sh(work, 'add', '-A')
   sh(work, 'commit', '-q', '-m', 'Merge: add the workflow')
   sh(work, 'commit', '-q', '--allow-empty', '-m', 'merge after the workflow')
@@ -150,7 +151,7 @@ function makeSim(): Sim {
 function forgeBump(sim: Sim, subject: string, trailer?: string): string {
   sh(sim.work, 'fetch', '-q', 'origin')
   sh(sim.work, 'switch', '-q', '--detach', 'origin/main')
-  execFileSync('node', [join(REPO, 'src/version-bump-cli.ts'), '--part', 'minor', '--root', sim.work], { cwd: sim.work })
+  execFileSync(process.execPath, [join(REPO, 'src/version-bump-cli.ts'), '--part', 'minor', '--root', sim.work], { cwd: sim.work })
   sh(sim.work, '-c', 'user.name=github-actions[bot]', 'commit', '-q', '-a', '-m', subject, ...(trailer ? ['-m', trailer] : []))
   sh(sim.work, 'push', '-q', 'origin', 'HEAD:main')
   return sh(sim.work, 'rev-parse', 'HEAD')

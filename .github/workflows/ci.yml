@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-  # The version-bump workflow runs the required check on its bump commit this way.
+  # The bump job runs the required check on its bump pull request this way.
   workflow_dispatch:
   push:
     branches: [main]
@@ -12,7 +12,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A run on main is never cancelled: its bump job may be midway.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   # The tests import `orca` and `orca/testing`, which only an Orca install provides.
@@ -65,3 +66,191 @@ jobs:
           }
           JSON
           "$RUNNER_TEMP/tools/node_modules/.bin/tsc" -p tsconfig.ci.json
+
+  # After every push to main whose tests pass, the plugin's version goes up (see AGENTS.md, Releases).
+  bump:
+    name: Bump version
+    needs: plugin
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      actions: write
+      pull-requests: write
+    # One bump at a time; a push that lands meanwhile waits for its turn and never cancels one midway.
+    concurrency:
+      group: version-bump
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # The part that goes up: major, minor or patch. Jody asked for "minor" on 2026-12-30
+      # (0.1.7 -> 0.2.0 -> 0.3.0); change this one line to bump the last number instead.
+      BUMP_PART: minor
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Bump, check and publish
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          branch=''
+          drop_branch() {
+            if [ -n "$branch" ]; then git push -q origin --delete "$branch" || true; branch=''; fi
+          }
+          trap drop_branch EXIT
+          # The commit a tag of the remote names (an annotated tag peeled), empty when it has none.
+          remote_tag_commit() {
+            git ls-remote origin "refs/tags/$1" "refs/tags/$1^{}" | awk '{ if ($2 ~ /\^\{\}$/) peeled = $1; else plain = $1 } END { print (peeled != "" ? peeled : plain) }'
+          }
+          # The state of a pull request, only when GitHub gave one of the three known.
+          pr_state() {
+            local value
+            for _ in 1 2 3; do
+              value="$(gh pr view "$1" --json state --jq '.state // empty')" || value=''
+              case "$value" in MERGED|OPEN|CLOSED) echo "$value"; return 0;; esac
+              sleep 5
+            done
+            return 1
+          }
+          for attempt in 1 2 3; do
+            # Every attempt starts from the main of this moment, so an earlier bump or merge is part of it.
+            git fetch -q origin main --tags
+            git switch -q --detach origin/main
+            base="$(git rev-parse HEAD)"
+            # One step for every commit that landed on main since the last bump, so that merges which
+            # land together, or whose own run was replaced in the queue, still count one each. Before
+            # the first bump, the count starts at the commit just before the one that added this
+            # workflow, so that the merges made before it existed are not counted. None since the last
+            # bump (a rerun, or a run whose merge an earlier run covered): nothing to do. A bump
+            # commit is told by its exact author and the start of its subject, never by a search. The awk
+            # reads to the end on purpose: leaving early would kill git log with SIGPIPE, which pipefail fails.
+            # A candidate is a commit by the bot with that subject (a hand squash-merge adds " (#N)"); it is a
+            # bump only when it changed the manifest to the version its subject claims. The newest wins.
+            candidates="$(git log --first-parent --format='%H%x09%an%x09%s' "$base" | awk -F'\t' '$2 == "github-actions[bot]" && $3 ~ /^chore: bump version to [0-9]+\.[0-9]+\.[0-9]+( \(#[0-9]+\))?$/ { print $1 }')"
+            last_bump=''
+            for candidate in $candidates; do
+              claimed="$(git log -1 --format=%s "$candidate")"
+              claimed="${claimed#chore: bump version to }"
+              claimed="${claimed%% *}"
+              # A commit whose manifest cannot be read is no bump: skip it rather than stop on it.
+              held="$(git show "$candidate:orca-plugin.json" 2>/dev/null | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version" 2>/dev/null)" || continue
+              [ "$claimed" = "$held" ] || continue
+              # It must have changed the version, not only hold it: an empty commit with the right words is no bump.
+              before="$(git show "$candidate^:orca-plugin.json" 2>/dev/null | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version" 2>/dev/null)" || continue
+              if [ "$before" != "$held" ]; then last_bump="$candidate"; break; fi
+            done
+            found_bump=yes
+            if [ -z "$last_bump" ]; then
+              found_bump=no
+              introduced="$(git log --first-parent --diff-filter=A --format=%H "$base" -- .github/workflows/version-bump.yml | tail -n 1)"
+              [ -n "$introduced" ] || { echo "::error::cannot tell where counting starts: no commit added this workflow"; exit 1; }
+              last_bump="$(git rev-parse "$introduced^")"
+            fi
+            # A bump that reached main without its tag (the tag push failed) is tagged first, and a tag
+            # of that name that is somewhere else stops the run. Only a commit found as a bump counts.
+            if [ "$found_bump" = yes ]; then
+              caught_up="$(git log -1 --format=%s "$last_bump")"
+              caught_up="${caught_up#chore: bump version to }"
+              caught_up="${caught_up%% *}"
+              have="$(remote_tag_commit "v$caught_up")"
+              if [ -z "$have" ]; then
+                git tag -a -f "v$caught_up" -m "Mentat $caught_up" "$last_bump"
+                for _ in 1 2 3; do git push -q origin "refs/tags/v$caught_up" && break; sleep 5; done || true
+                have="$(remote_tag_commit "v$caught_up")"
+                [ "$have" = "$last_bump" ] || { echo "::error::the bump to $caught_up has no tag and the tag could not be pushed; nothing is bumped until it is"; exit 1; }
+              elif [ "$have" != "$last_bump" ]; then
+                echo "::error::tag v$caught_up is on $have, not on the bump commit $last_bump; fix it by hand"; exit 1
+              fi
+            fi
+            # A bump commit says which main it counted through (a commit may have landed between its
+            # check and its merge, and sits below it); the count starts there, and the bump itself is no step.
+            own=0
+            since="$last_bump"
+            counted=''
+            if [ "$found_bump" = yes ]; then counted="$(git log -1 --format='%(trailers:key=Counted-through,valueonly)' "$last_bump" | tr -d '[:space:]')"; fi
+            if [ -n "$counted" ]; then
+              ancestry=0
+              git merge-base --is-ancestor "$counted" "$last_bump" || ancestry=$?
+              [ "$ancestry" -eq 0 ] || { echo "::error::the bump commit $last_bump counted through $counted, which cannot be checked or is not behind it (status $ancestry); nothing is bumped until it is looked at"; exit 1; }
+              since="$counted"; own=1
+            fi
+            steps=$(( $(git rev-list --first-parent --count "$since..$base") - own ))
+            if [ "$steps" -eq 0 ]; then echo "main already carries the bump for every commit on it"; exit 0; fi
+            version="$(node src/version-bump-cli.ts --part "$BUMP_PART" --steps "$steps")"
+            taken="$(remote_tag_commit "v$version")"
+            if [ -n "$taken" ]; then echo "::error::tag v$version already exists"; exit 1; fi
+            git commit -q -am "chore: bump version to $version" -m "Counted-through: $base"
+            sha="$(git rev-parse HEAD)"
+            # A name this run alone uses, so that deleting it can never touch anyone else's branch.
+            candidate="version-bump/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${attempt}"
+            git push -q origin "$sha:refs/heads/$candidate"
+            branch="$candidate"
+            # The pull request comes first and the check is dispatched after it: GitHub counts a check on the
+            # pull request only when its run began after the pull request existed (seen on this repository).
+            pr="$(gh pr create --base main --head "$branch" --title "chore: bump version to $version" --body "$(printf 'Automatic version bump from %s commit(s) on main. Made and merged by the version-bump workflow.\n\nCounted-through: %s' "$steps" "$base")")"
+            gh workflow run ci.yml --ref "$branch"
+            run_id=''
+            for _ in $(seq 1 30); do
+              run_id="$(gh run list --workflow ci.yml --branch "$branch" --event workflow_dispatch --json databaseId,headSha --jq "map(select(.headSha == \"$sha\")) | .[0].databaseId // empty")" || run_id=''
+              [ -n "$run_id" ] && break
+              sleep 10
+            done
+            [ -n "$run_id" ] || { echo "::error::the CI run for $sha did not start"; exit 1; }
+            gh run watch "$run_id" --exit-status --interval 15
+            git fetch -q origin main
+            if [ "$(git rev-parse origin/main)" = "$base" ]; then
+              # GitHub refuses a direct push to main whatever CI said, so the bump goes in as a pull
+              # request, whose head has the required check (the run dispatched above). A rebase merge
+              # keeps the commit's author and subject, which is how the next run finds it.
+              # GitHub works out whether a new pull request can merge after it is made, so a refusal
+              # is asked about and tried again before the attempt is given up.
+              settled=''
+              for try in 1 2 3 4; do
+                if gh pr merge "$pr" --rebase --match-head-commit "$sha"; then settled=merged; break; fi
+                state="$(pr_state "$pr")" || { echo "::error::could not tell whether the bump pull request $pr merged; it and its branch are left as they are"; branch=''; exit 1; }
+                case "$state" in
+                  MERGED) settled=merged; break;;
+                  CLOSED) break;;
+                esac
+                sleep 10
+              done
+              if [ "$settled" != merged ]; then
+                echo "::warning::the bump pull request was not merged (attempt $attempt)"
+                drop_branch
+                continue
+              fi
+              # The commit this pull request made, not whatever main is by now: another merge may sit on top.
+              merged=''
+              for _ in $(seq 1 6); do
+                merged="$(gh pr view "$pr" --json mergeCommit --jq '.mergeCommit.oid // empty')" || merged=''
+                [ -n "$merged" ] && break
+                sleep 5
+              done
+              [ -n "$merged" ] || { echo "::error::the pull request merged, but GitHub names no merge commit; no tag was made"; exit 1; }
+              git fetch -q origin main
+              merged_subject="$(git log -1 --format=%s "$merged")"
+              if ! git merge-base --is-ancestor "$merged" origin/main || [ "${merged_subject%% (#*}" != "chore: bump version to $version" ]; then
+                echo "::error::the merged commit $merged is not the bump on main; no tag was made"; exit 1
+              fi
+              git tag -a "v$version" -m "Mentat $version" "$merged"
+              pushed=''
+              for _ in 1 2 3; do
+                git push -q origin "refs/tags/v$version" && { pushed=yes; break; }
+                sleep 5
+              done
+              [ -n "$pushed" ] || { echo "::error::main is at $version but the tag v$version could not be pushed; the next run tags it first"; exit 1; }
+              echo "main is at $version"
+              exit 0
+            fi
+            echo "::warning::main moved while CI ran (attempt $attempt); making the bump again on the new main"
+            drop_branch
+          done
+          echo "::error::no bump was made after 3 attempts (main kept moving, or the pull request was refused); main is unchanged"
+          exit 1
