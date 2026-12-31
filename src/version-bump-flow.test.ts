@@ -12,7 +12,7 @@ import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..')
-const WORKFLOW = readFileSync(join(REPO, '.github/workflows/version-bump.yml'), 'utf8')
+const WORKFLOW = readFileSync(join(REPO, '.github/workflows/ci.yml'), 'utf8')
 const COPIED = ['orca-plugin.json', 'agent-plugin/mentat/plugin.json', 'agent-plugin/mentat/.claude-plugin/plugin.json', 'agent-plugin/mentat/.codex-plugin/plugin.json', 'src/version-bump.ts', 'src/version-bump-cli.ts']
 
 /** The script of the step "Bump, check and publish", taken out of the workflow text. */
@@ -35,7 +35,12 @@ git_in() { git -c user.name=gh -c user.email=gh@example.com "$@"; }
 # A file named "count" holds how many more times the switch of that name fires.
 fires() { [ -e "$S/$1" ] || return 1; n=$(cat "$S/$1"); [ "$n" -gt 0 ] || return 1; echo $((n - 1)) > "$S/$1"; }
 case "$1 $2" in
-  "workflow run") exit 0;;
+  "workflow run")
+    # The check counts on a pull request only when it is dispatched after the pull request exists.
+    while [ $# -gt 0 ]; do [ "$1" = --ref ] && ref="$2"; shift; done
+    [ -e "$S/head" ] && [ "$(cat "$S/head")" = "$ref" ] || { echo "dispatched before its pull request existed" >&2; exit 1; }
+    exit 0;;
+  "pr close") exit 0;;
   "run list") echo 99;;
   "run watch") exit \${SIM_CI_EXIT:-0};;
   "pr create") while [ $# -gt 0 ]; do [ "$1" = --head ] && echo "$2" > "$S/head"; shift; done; echo OPEN > "$S/state"; rm -f "$S/merged"; echo "https://example.com/pull/5";;
@@ -111,7 +116,8 @@ function makeSim(): Sim {
   // Its subject looks like a bump, but it is no bump: nothing may be tagged or counted from it.
   sh(work, 'commit', '-q', '--allow-empty', '-m', 'chore: bump version to 0.1.7')
   mkdirSync(join(work, '.github/workflows'), { recursive: true })
-  writeFileSync(join(work, '.github/workflows/version-bump.yml'), WORKFLOW)
+  // The marker the first bump counts from: the commit that added this file (it is gone from the real repo, its history stays).
+  writeFileSync(join(work, '.github/workflows/version-bump.yml'), '# marker\n')
   sh(work, 'add', '-A')
   sh(work, 'commit', '-q', '-m', 'Merge: add the workflow')
   sh(work, 'commit', '-q', '--allow-empty', '-m', 'merge after the workflow')
@@ -150,7 +156,7 @@ function makeSim(): Sim {
 function forgeBump(sim: Sim, subject: string, trailer?: string): string {
   sh(sim.work, 'fetch', '-q', 'origin')
   sh(sim.work, 'switch', '-q', '--detach', 'origin/main')
-  execFileSync('node', [join(REPO, 'src/version-bump-cli.ts'), '--part', 'minor', '--root', sim.work])
+  execFileSync(process.execPath, [join(REPO, 'src/version-bump-cli.ts'), '--part', 'minor', '--root', sim.work], { cwd: sim.work })
   sh(sim.work, '-c', 'user.name=github-actions[bot]', 'commit', '-q', '-a', '-m', subject, ...(trailer ? ['-m', trailer] : []))
   sh(sim.work, 'push', '-q', 'origin', 'HEAD:main')
   return sh(sim.work, 'rev-parse', 'HEAD')
