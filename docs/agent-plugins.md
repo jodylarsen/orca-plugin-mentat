@@ -602,10 +602,13 @@ removal). Files are `0600`, folders `0700`.
 two steps, and a file saved into the folder between them would be deleted with it. So, for a
 Reinstall, a refresh and a Remove alike (`setAside` in `src/agent-plugin-cursor.ts`):
 
-1. the gate is asked for the folder at its place, and the folder's fingerprint is taken;
-2. the folder is moved, in one rename, to `.mentat.tmp-<uuid>.old` beside it;
-3. there it is fingerprinted again and the gate is asked again, for the folder under its new
-   name: it must be what it was before the move, and Mentat's own by the record;
+1. the gate is asked for the folder at its place;
+2. the name `.mentat.tmp-<uuid>.old` goes on Mentat's record as *moved, not verified*, and the
+   folder is moved to it in one rename;
+3. the gate is asked again, for the folder under its new name: it must be Mentat's own by the
+   install's fingerprint on record (or, after a run that was stopped, file for file what that run
+   places). Only then does the record say *moved and verified*, with that fingerprint. Nothing
+   the gate saw before the move, and no hash taken around the move, stands for what was moved;
 4. only then is it deleted (a Remove), or deleted after the new folder is in place (a put).
 
 | What happens | What Mentat does |
@@ -621,14 +624,27 @@ Mentat makes there are kept in `<state folder>/agent-plugin-cursor-staging.json`
 (`src/agent-plugin-cursor-staging.ts`: `{ "schema": 1, "entries": [{ "dir", "name", "kind":
 "staging" | "aside", "fingerprint"? }] }`, `0600`, written atomically). A name goes on that record
 before its folder is made or moved to, and comes off once the folder is gone. What an earlier run
-left is cleared at the next put only when the record names it and its content is verified: a
-folder set aside against the fingerprint it was moved with; a folder a copy was built in against
-its fingerprint once it was built, and before that only when every file in it is one Mentat
-places, with the same bytes. A folder on the record that does not pass stays where it is and
-comes off the record: it is the owner's from then on. A folder of such a name that is not on the
-record is never touched. A record that cannot be read, or that names anything but a folder of
-those two forms, is no record: nothing is placed or removed for Cursor until the owner deletes
-the file (the row says which).
+left is cleared at the next put only when the record names it and the state of its record allows
+it:
+
+| State on the record | How it comes about | What a later run does |
+| --- | --- | --- |
+| `staging`, no fingerprint, no folder | the name was recorded and the run stopped before it made the folder | takes the name off the record |
+| `staging`, no fingerprint, a folder (*building*) | the run stopped while it wrote the files | deletes it only when every file in it is one Mentat places, with the same bytes; else leaves it |
+| `staging` with a fingerprint (*built and verified*) | the folder was built and compared, and the run stopped before it moved it in, or could not | deletes it while it has that fingerprint; else leaves it |
+| `aside`, no fingerprint (*moved, not verified*) | the name was recorded, and the run stopped before the move (no folder), after the move and before the gate's second answer, or after an answer of "no" when the folder could not be moved back nor taken off the record | **never deletes it**, whatever it holds; with no folder the name comes off the record |
+| `aside` with a fingerprint (*moved and verified*) | the gate found the moved folder to be Mentat's by that fingerprint, and the run stopped before the delete, or could not delete | deletes it while it has that fingerprint; else leaves it |
+| not on the record | another's folder of such a name; or one Mentat left earlier | never touched |
+
+A folder that is left comes off the record, is the owner's from then on, and the row names its
+path and says to look into it and delete it by hand (also in the row of a plugin that is
+installed: `PlaceResult.note`, carried into the record's `detail`). A record that cannot be
+read, or that names anything but a folder of those two forms, is no record: nothing is placed or
+removed for Cursor until the owner deletes the file (the row says which).
+
+A stop after every single step (each write of the record, each rename, each delete) of a put and
+of a Remove is tried in `src/agent-plugin-cursor.test.ts`, with a file saved into the folder
+right after the gate's first look: no later run deletes that file.
 
 **opencode.** What was found, with opencode 2.7.0 on Linux (the runtime Orca bundles; no
 `opencode` is on PATH on this machine), in a throwaway `HOME` with throwaway XDG folders, with no
@@ -724,14 +740,34 @@ there, else `opencode.jsonc` when it is there, else a new `opencode.json`.
 | --- | --- |
 | no server `mentat` | Install adds its entries |
 | the server Mentat wrote (by its record) or writes today | Install replaces it when it changed; Remove takes it out |
-| a server `mentat` that is neither, under `mcp.servers` or the old key `mcp.mentat`, in either file | **never changed, never removed.** Install fails: "A server named mentat is in <file> that Mentat did not write", with what to add by hand. Remove still takes Mentat's skills folder out and the row says that the server was left |
+| a server `mentat` that is neither, under `mcp.servers` or the old key `mcp.mentat`, in either file | **never changed, never removed.** Install fails: "A server named mentat is in <file> that Mentat did not write". Remove still takes Mentat's skills folder out and the row says which entry was left, in which file, and why |
+| an entry `mcp.servers.mentat` with a key twice inside it, at any depth | another's, whatever it reads as: read as JSON the later key wins, so it could compare as Mentat's and go with the value the owner wrote before it. Never changed, never removed; the row says "a key is there twice inside it" |
+| an entry under the old key `mcp.mentat` beside Mentat's own `mcp.servers.mentat` | the two are judged each by itself: Remove takes Mentat's own entry and its skills folder out and leaves the old-key entry, and the row says so ("the old key, which Mentat never writes"). Install beside it is still refused |
 | Mentat's skills folder in `skills` | Remove takes that entry out, and no other |
 | a file that is no JSON with comments, not UTF-8, over 1 MiB, a link, a folder, another user's | nothing: the row says which file and why, with what to add by hand |
-| a layout the edits do not cover: a key that is there twice, `mcp`, `mcp.servers` that is no object, `skills` that is no list of text (the older object form included), an entry of Mentat's own with a comment inside, Mentat's skills folder more than eight times | nothing, with the reason |
+| a layout the edits do not cover: `mcp`, `servers`, `mentat` or `skills` twice in its object (opencode's reader would take one of them, and Mentat does not guess which), `mcp`, `mcp.servers` that is no object, `skills` that is no list of text (the older object form included), an entry of Mentat's own with a comment inside, Mentat's skills folder more than eight times | nothing, with the reason |
 
-What is added by hand: `"mcp.servers.mentat": { "type": "local", "command": ["node", <the args of
-"mentat" in <copy>/mentat/.mcp.json>] }` and `<copy>/mentat/skills` in the list `skills`. Entries
-the owner added that way are equal to what Mentat writes today, so Mentat treats them as its own.
+What is added by hand, in the nested form the file has (a key written `"mcp.servers.mentat"`
+would be one property of that name, which opencode does not read):
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "mentat": { "type": "local", "command": ["node", /* the args of "mentat" in <copy>/mentat/.mcp.json, each a text of its own */] }
+    }
+  },
+  "skills": ["<copy>/mentat/skills"]
+}
+```
+
+Merged into a file that has an `mcp`, a `servers` or a `skills` already, only the member that is
+missing is added inside it: the `mentat` member inside the `servers` that is there, the folder in
+the `skills` list that is there. Entries the owner added that way are equal to what Mentat
+writes today, so Mentat treats them as its own. A row whose install failed shows this snippet
+with the paths of the machine (`opencodeByHand`, the view's `byHand`; the arguments stay a
+placeholder with the path of `.mcp.json`, since a row writes the home folder as `~`), and the
+failure's own line only says that the row shows it: a line is cut at 400 characters.
 
 Whether the plugin is still there (see "Is the plugin still there?") is told by these entries:
 `present` with Mentat's server or its skills folder in either file, `absent` with neither (the
@@ -1762,9 +1798,10 @@ that names a file never made the look-up fail; the test for it is kept.
   was compared under its `.mentat.tmp-<uuid>.old` name and before the delete, by a program that
   holds the folder open or looks its new name up; and a folder (it can only be an empty one) put at
   the place between the look that found it free and the rename that moves the new folder in.
-- **Cursor: the folders Mentat leaves.** A folder set aside that could not be put back or deleted
-  stays as `.mentat.tmp-<uuid>.old` in Cursor's local plugins until the owner deletes it; Cursor
-  does not load it (the name starts with a dot).
+- **Cursor: the folders Mentat leaves.** A folder set aside that could not be put back or deleted,
+  and one a stopped run moved and never verified (also when it is in fact Mentat's own), stays as
+  `.mentat.tmp-<uuid>.old` in Cursor's local plugins until the owner deletes it; Cursor does not
+  load it (the name starts with a dot). The row names it once; a later run does not find it again.
 - **Cursor: a run that was stopped and a tree that changed since.** The folder such a run left is
   taken for Mentat's only when it is what the copy places now. After an update of Mentat in
   between it is not, and the owner deletes the folder and presses Install.
