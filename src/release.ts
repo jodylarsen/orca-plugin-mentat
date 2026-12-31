@@ -65,12 +65,16 @@ function parseJson(text: string, what: string): unknown {
 export async function release(io: ReleaseIo, root: string, part: BumpPart = BUMP_PART): Promise<ReleaseResult> {
   const git = (cwd: string, ...args: string[]) => io.run('git', args, cwd)
   // gh is told the repository that origin names, so that its own default can never point somewhere else.
-  const repo = repositoryOf(need(git(root, 'config', '--get', 'remote.origin.url'), 'reading the address of origin'))
+  const urls = need(git(root, 'config', '--get-all', 'remote.origin.url'), 'reading the address of origin').split('\n').filter(Boolean)
+  if (urls.length !== 1) throw new ReleaseError(`remote.origin.url has ${urls.length} values: make release needs exactly one, so that git and gh name one repository`)
+  const name = repositoryOf(urls[0])
+  // With the host, so that GH_HOST can never send gh to another server than git talks to.
+  const repo = `github.com/${name}`
   const gh = (cwd: string, ...args: string[]) => io.run('gh', [...args, '--repo', repo], cwd)
   // git pushes to remote.origin.pushurl when there is one: it must name the same repository, or a tag would go elsewhere.
   const pushUrls = io.run('git', ['config', '--get-all', 'remote.origin.pushurl'], root)
   for (const pushUrl of pushUrls.stdout.split('\n').filter(Boolean)) {
-    if (repositoryOf(pushUrl) !== repo) throw new ReleaseError(`remote.origin.pushurl names another repository than ${repo}: make release pushes and merges in one repository only`)
+    if (repositoryOf(pushUrl).toLowerCase() !== name.toLowerCase()) throw new ReleaseError(`remote.origin.pushurl names another repository than ${name}: make release pushes and merges in one repository only`)
   }
 
   need(git(root, 'fetch', '--quiet', 'origin', BASE), `git fetch origin ${BASE}`)
@@ -97,8 +101,9 @@ export async function release(io: ReleaseIo, root: string, part: BumpPart = BUMP
       need(git(work, 'add', '--', ...VERSION_FILES), 'staging the manifests')
       need(git(work, 'commit', '--quiet', '-m', `chore: release ${tag}`, '-m', `Raises the version from ${plan.from} to ${plan.to} in the four manifests that carry it.`), 'committing the bump')
       // The commit stays on the detached head: no local branch is left behind for the next run to trip on.
-      need(git(work, 'push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`), `pushing ${branch}`)
-      need(gh(root, 'pr', 'create', '--base', BASE, '--head', branch, '--title', `chore: release ${tag}`, '--body', bodyOf(plan.from, plan.to)), 'opening the pull request')
+      need(git(work, 'push', '--quiet', '--no-follow-tags', 'origin', `HEAD:refs/heads/${branch}`), `pushing ${branch}`)
+      const created = gh(root, 'pr', 'create', '--base', BASE, '--head', branch, '--title', `chore: release ${tag}`, '--body', bodyOf(plan.from, plan.to))
+      if (created.code !== 0) throw new ReleaseError(`opening the pull request failed: ${(created.stderr || created.stdout).trim().slice(0, 500)}\nThe branch ${branch} is on origin now: run make release again to open the pull request for it, or remove it with git push origin --delete ${branch}.`)
       pr = findPr(gh(root, 'pr', 'list', '--head', branch, '--base', BASE, '--state', 'open', '--json', PR_FIELDS))
       if (!pr) throw new ReleaseError('the pull request was opened but could not be found again')
     }
@@ -186,19 +191,25 @@ async function tagThePreviousRelease(io: ReleaseIo, root: string, current: strin
   const local = io.run('git', ['rev-list', '-n1', `refs/tags/${tag}`], root)
   if (local.code === 0 && local.stdout.trim() !== commit) throw new ReleaseError(`${tag} exists in this repository at ${local.stdout.trim()}, not at ${commit}: remove it with git tag -d ${tag} and run again`)
   if (local.code !== 0) need(io.run('git', ['tag', '-a', tag, '-m', `Release ${tag}`, commit], root), `tagging ${tag}`)
-  need(io.run('git', ['push', '--quiet', 'origin', `refs/tags/${tag}`], root), `pushing ${tag} (the tag stays in this repository; run make release again to push it)`)
+  need(io.run('git', ['push', '--quiet', '--no-follow-tags', 'origin', `refs/tags/${tag}`], root), `pushing ${tag} (the tag stays in this repository; run make release again to push it)`)
   io.say(`Tagged ${tag} at ${commit}.`)
 }
 
 /** Everything after the merge says that it was merged, and what to do by hand when a step fails. */
 async function tagMerged(io: ReleaseIo, root: string, repo: string, number: number, branch: string, head: string, tag: string, version: string): Promise<ReleaseResult> {
   let merged = ''
+  let wrongMerge = false
   try {
     merged = await mergeCommitOf(io, root, repo, number)
     need(io.run('git', ['fetch', '--quiet', 'origin', BASE], root), 'fetching the merged main')
-    need(io.run('git', ['merge-base', '--is-ancestor', merged, `refs/remotes/origin/${BASE}`], root), `checking that ${merged} is on origin/main`)
+    const onMain = io.run('git', ['merge-base', '--is-ancestor', merged, `refs/remotes/origin/${BASE}`], root)
+    const second = io.run('git', ['rev-parse', `${merged}^2`], root)
+    if (onMain.code !== 0 || second.code !== 0 || second.stdout.trim() !== head) {
+      wrongMerge = true
+      throw new ReleaseError(`#${number} is MERGED at ${merged}, but that is not the merge of the head shown on ${BASE} (it is not on origin/${BASE}, or its second parent is not ${head}). Do not tag it: look at ${merged} and the pull request.`)
+    }
     need(io.run('git', ['tag', '-a', tag, '-m', `Release ${tag}`, merged], root), `tagging ${tag}`)
-    const pushed = io.run('git', ['push', '--quiet', 'origin', `refs/tags/${tag}`], root)
+    const pushed = io.run('git', ['push', '--quiet', '--no-follow-tags', 'origin', `refs/tags/${tag}`], root)
     if (pushed.code !== 0) {
       // Not left behind: a local tag would make the recovery below, and the next run, think the tag was published.
       io.run('git', ['tag', '-d', tag], root)
@@ -206,6 +217,7 @@ async function tagMerged(io: ReleaseIo, root: string, repo: string, number: numb
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
+    if (wrongMerge) throw error
     throw new ReleaseError(`#${number} is MERGED${merged ? ` at ${merged}` : ''}, but the tag is not made: ${message}\nFinish by hand: git tag -a ${tag} -m "Release ${tag}" ${merged || '<the merge commit>'} && git push origin refs/tags/${tag} (running make release again offers to tag it).`)
   }
   const deleted = io.run('git', ['push', '--quiet', `--force-with-lease=refs/heads/${branch}:${head}`, 'origin', `:refs/heads/${branch}`], root)
@@ -255,7 +267,7 @@ async function waitForChecks(io: ReleaseIo, root: string, repo: string, number: 
     const r = io.run('gh', ['pr', 'checks', String(number), '--watch', '--interval', '10', '--repo', repo], root, CHECK_TIMEOUT_MS)
     if (r.code === 0) return
     const text = `${r.stdout}\n${r.stderr}`
-    if (/ETIMEDOUT|timed out/i.test(text)) throw new ReleaseError(`the check of #${number} was still not finished after ${CHECK_TIMEOUT_MS / 60_000} minutes: look at it on GitHub, then run make release again`)
+    if (/ETIMEDOUT/i.test(text)) throw new ReleaseError(`the check of #${number} was still not finished after ${CHECK_TIMEOUT_MS / 60_000} minutes: look at it on GitHub, then run make release again`)
     if (!/no checks reported/i.test(text)) throw new ReleaseError(`the check of #${number} did not pass:\n${text.trim().slice(-800)}`)
     await io.sleep(CHECK_WAIT_MS)
   }

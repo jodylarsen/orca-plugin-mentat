@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -20,7 +20,7 @@ interface Sim {
   gh: string[][]
   answer: boolean
   /** Failures to inject: `checks` (a failed check), `merge` (a refused merge), `nocheckyet` (n times "no checks reported"). */
-  fail: { checks?: boolean; merge?: boolean; mergeLost?: boolean; mergeLostAndUnreadable?: boolean; mergeLostClosed?: boolean; nocheckyet?: number; onAsk?: () => void }
+  fail: { checks?: boolean; merge?: boolean; mergeLost?: boolean; mergeLostAndUnreadable?: boolean; mergeLostClosed?: boolean; badJson?: boolean; createFails?: boolean; nocheckyet?: number; onAsk?: () => void }
   lostMerge?: boolean
   git: string[][]
   prs: { number: number; branch: string; state: string; merge?: string; fork?: boolean }[]
@@ -55,10 +55,12 @@ function sim(): Sim {
     const [a, b] = args
     const flag = (name: string) => args[args.indexOf(name) + 1]
     if (a === 'pr' && b === 'list') {
+      if (s.fail.badJson) return ok('nope')
       const open = prs.filter((p) => p.branch === flag('--head') && p.state === 'OPEN')
       return ok(JSON.stringify(open.map((p) => ({ number: p.number, url: `https://example.test/pull/${p.number}`, headRefOid: p.fork ? 'f'.repeat(40) : sh(bare, 'rev-parse', p.branch), isCrossRepository: p.fork === true, baseRefName: 'main' }))))
     }
     if (a === 'pr' && b === 'create') {
+      if (s.fail.createFails) return { code: 1, stdout: '', stderr: 'not logged in' }
       prs.push({ number: prs.length + 1, branch: flag('--head'), state: 'OPEN' })
       return ok('https://example.test/pull/' + prs.length)
     }
@@ -196,7 +198,7 @@ describe('make release (src/release.ts)', () => {
     const s = sim()
     try {
       await release(s.io, s.root)
-      assert.ok(s.gh.length > 0 && s.gh.every((a) => a.slice(-2).join(' ') === '--repo owner/name'), JSON.stringify(s.gh.map((a) => a.slice(-2))))
+      assert.ok(s.gh.length > 0 && s.gh.every((a) => a.slice(-2).join(' ') === '--repo github.com/owner/name'), JSON.stringify(s.gh.map((a) => a.slice(-2))))
     } finally { done(s) }
     const t = sim()
     try {
@@ -351,6 +353,40 @@ describe('make release (src/release.ts)', () => {
       }
       assert.ok(!s.gh.some((a) => a.includes('--admin')))
     } finally { done(s) }
+  })
+  it('stops on an answer that is not JSON, and when the pull request cannot be created tells how the pushed branch goes', async () => {
+    const j = sim()
+    try {
+      j.fail.badJson = true
+      await assert.rejects(release(j.io, j.root), /gave an answer that is not JSON/)
+      assert.ok(!j.gh.some((a) => a[1] === 'merge'))
+    } finally { done(j) }
+    const c = sim()
+    try {
+      c.fail.createFails = true
+      await assert.rejects(release(c.io, c.root), /opening the pull request failed: not logged in\nThe branch release\/v0\.2\.0 is on origin now/)
+    } finally { done(c) }
+  })
+  it('refuses an origin with two addresses, and compares repository names without case', async () => {
+    const s = sim()
+    try {
+      sh(s.root, 'config', '--add', 'remote.origin.url', 'https://github.com/owner/other.git')
+      await assert.rejects(release(s.io, s.root), /has 2 values/)
+      assert.equal(s.gh.length, 0)
+    } finally { done(s) }
+    const t = sim()
+    try {
+      sh(t.root, 'config', 'remote.origin.pushurl', 'git@github.com:Owner/NAME.git')
+      sh(t.root, 'config', '--add', `url.${t.bare}.insteadOf`, 'git@github.com:Owner/NAME.git')
+      assert.equal((await release(t.io, t.root)).tagged, true)
+    } finally { done(t) }
+  })
+  it('the command line takes exactly --part <value> or nothing', () => {
+    const cli = new URL('./release-cli.ts', import.meta.url).pathname
+    for (const args of [['--part=patch'], ['--part'], ['x'], ['--part', 'nope', 'extra']]) {
+      const r = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8' })
+      assert.equal(r.status, 2, args.join(' '))
+    }
   })
   it('never forces a push, bypasses protection, or merges without naming the head the owner was shown', () => {
     const text = readFileSync(new URL('./release.ts', import.meta.url), 'utf8')

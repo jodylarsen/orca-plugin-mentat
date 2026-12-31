@@ -8,8 +8,12 @@ import { fileURLToPath } from 'node:url'
 import { ReleaseError, release, type ReleaseIo } from './release.ts'
 import { BUMP_PART, BumpError, isBumpPart } from './version-bump.ts'
 
-const index = process.argv.indexOf('--part')
-const part = index < 0 ? BUMP_PART : process.argv[index + 1] ?? ''
+const args = process.argv.slice(2)
+if (!(args.length === 0 || (args.length === 2 && args[0] === '--part'))) {
+  console.error('usage: node src/release-cli.ts [--part major|minor|patch]')
+  process.exit(2)
+}
+const part = args.length === 0 ? BUMP_PART : args[1]
 if (!isBumpPart(part)) {
   console.error('--part must be major, minor or patch')
   process.exit(2)
