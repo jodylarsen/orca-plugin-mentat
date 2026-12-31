@@ -272,7 +272,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     if (settings.pairedHosts && world?.holds && !result.blocked && !result.look?.unsafeFolder) {
       const seen = await readPaired(deps.facts.cli, began)
       const holds = deps.facts.holds({ agents: [], terminals: [], paired: seen.sessions }, memory.repoNames ?? undefined)
-      if ('sources' in holds) {
+      if ('sources' in holds && !holds.sources.unread) {
         const views = pairedRows(seen, settings, holds.sources, world.roles, began, false)
         result.view.paired = views
         paired = { ...seen, sessions: [], candidates: seen.candidates.filter(({ view }) => views.includes(view)) }

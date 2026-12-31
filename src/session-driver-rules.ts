@@ -224,7 +224,14 @@ function worktreeMoved(ctx: Context): Verdict | null {
   const { worktreeOn: on } = facts
   if (on === undefined || !work) return null
   const where = `The session is gone, and the worktree is now on ${on === '' ? 'no branch' : `another branch (${quoteName(on)})`}`
-  if (finishedBefore(record, record?.lastTip)) return { state: 'done', rule: 'done', reason: `${where}${unacknowledged.length > 0 ? `, and ${mergesText(unacknowledged)}` : ''}.` }
+  const prior = finishedBefore(record, record?.lastTip)
+  if (on === '' && ctx.input.settings.verifyRetirement && (prior === 'merged' || work.retirementTip && work.retirementTip === record?.lastTip)) {
+    return pausedRule(ctx) ?? {
+      state: 'blocked', rule: 'exit-routine', reason: `${where}. Cleanup is unverified.`,
+      next: 'inspect the detached worktree before cleanup', escalate: true, newsKey: newsAbout('detached-retirement', work, facts.git)
+    }
+  }
+  if (prior) return { state: 'done', rule: 'done', reason: `${where}${unacknowledged.length > 0 ? `, and ${mergesText(unacknowledged)}` : ''}.` }
   if (isPaused(facts.holds)) return null
   const finished = facts.git && finishedRules({ ...ctx, git: facts.git, work })
   if (finished) return { ...finished, reason: `${where}. ${finished.reason}` }
@@ -271,7 +278,7 @@ function leaveAloneRules(ctx: Context): Verdict | null {
   if (carrier !== undefined) return leave('no-work', `Another session in this worktree carries the work: ${quoteName(carrier, 80)}.`)
   if (ctx.input.facts.retirementProblem) {
     return pausedRule(ctx) ?? {
-      state: 'blocked', rule: 'exit-routine', reason: ctx.input.facts.retirementProblem, next: 'verify cleanup in Orca',
+      state: 'blocked', rule: 'session-lost', reason: ctx.input.facts.retirementProblem, next: 'verify the branch and its registration in Orca',
       escalate: true, newsKey: newsAbout('retirement', ctx.work, git)
     }
   }
@@ -292,7 +299,7 @@ function finishedRules(ctx: WorkContext): Verdict | null {
     return unacknowledgedMerge(ctx)
   }
   const merged = MERGE_KINDS.some((kind) => wants(ctx, kind))
-  if (merged && ctx.input.settings.verifyRetirement && ctx.input.facts.worktreeOn === undefined && !ctx.input.facts.worktreeGone) {
+  if (merged && ctx.input.settings.verifyRetirement && !ctx.input.facts.worktreeOn && !ctx.input.facts.worktreeGone) {
     const gone = goneText(ctx.input.facts.session)
     if (gone) return {
       state: 'blocked', rule: 'exit-routine', reason: `${gone} and the merged worktree remains.`,

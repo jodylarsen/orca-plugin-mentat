@@ -12,7 +12,7 @@ import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-heal
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
 import { storedSender, storedStretch, trackSender, trackStandstill, type SenderHealth, type Stretch } from './driver-sender'
 import { shownClosing, trackFolder, type FolderHealth, type FolderState } from './driver-folder-health'
-import { bootTimeMs, orcaRuntimeId, readList } from './driver-facts'
+import { bootTimeMs, orcaRuntimeId, readList, listSessions } from './driver-facts'
 import { judge, type Bench, type LastLook } from './driver-judge'
 import { carryOut } from './driver-pass-actions'
 import {
@@ -236,15 +236,27 @@ async function goneTargets(run: PassRun, records: readonly DriverRecord[], drive
   const missing = records.filter((r) => r.host === LOCAL_HOST && !world.listed.has(r.sessionId))
   const absent = new Set(missing.filter((r) => !deps.worktreeExists(goneIdentity(r).worktreePath)))
   const verify = deps.settings.verifyRetirement
-  const listed = verify && [...absent].some(retirementPending) ? await registeredWorktrees(run) : null
+  // A merge and exit can both happen between passes. Verify registration even if no merge was
+  // observed, without treating that disappearance as evidence of a merge.
+  const check = new Set(verify ? [...absent].filter((r) => retirementPending(r) ||
+    r.work?.criteria.some((c) => c.kind === 'pr-merged' || c.kind === 'merged-to-base')) : [])
+  const listed = check.size ? await registeredWorktrees(run) : null
+  const fresh = check.size ? await listSessions(deps.cli) : null
+  if (fresh && !fresh.ok) run.errors.push(`Could not recheck session removal: ${fresh.reason}`)
+  const back = new Set(fresh?.ok ? fresh.agents.flatMap((a) => a && typeof a === 'object' && 'orcaSessionId' in a ? [a.orcaSessionId] : []) : [])
   const targets = missing.flatMap((record): Target[] => {
     const identity = goneIdentity(record)
     const pending = verify && retirementPending(record)
-    const worktreeGone = absent.has(record) && (!pending || !deps.worktreeExists(identity.worktreePath))
-    if (pending && worktreeGone && (!listed || listed.has(canonicalPath(identity.worktreePath)))) {
-      return [{ identity, entry: null, retirementProblem: listed
-        ? 'Orca still lists the merged worktree after its folder disappeared.'
-        : 'Mentat could not verify removal of the merged worktree in Orca.' }]
+    const checking = check.has(record)
+    if (checking && (!fresh?.ok || back.has(record.sessionId))) return []
+    const worktreeGone = absent.has(record) && (!checking || !deps.worktreeExists(identity.worktreePath))
+    const place = canonicalPath(identity.worktreePath)
+    const other = driven.get(place)
+    const target = { identity, entry: null, ...(other ? { shadowedBy: sessionLabel(other) } : {}) }
+    if (checking && worktreeGone && (!listed || listed.has(place)) && (pending || now - record.lastSeenAt < ARCHIVE_AFTER_MS)) {
+      return [{ ...target, retirementProblem: listed
+        ? 'Orca still lists the worktree after its folder disappeared.'
+        : 'Mentat could not verify removal of the worktree in Orca.' }]
     }
     const settled = worktreeGone && (pending || (FINISHED.has(record.state) && !isLost(record)))
     const waitsForOwner = openMerges(record).length > 0
@@ -256,8 +268,7 @@ async function goneTargets(run: PassRun, records: readonly DriverRecord[], drive
     }
     // Without a work item nothing is lost, and a session that is gone is given no new one. Finished work is only kept for the next session after a day.
     if (!waitsForOwner && !awaitingCleanup && (!record.work || (!isLost(record) && goneMs >= ARCHIVE_AFTER_MS))) return []
-    const other = driven.get(canonicalPath(identity.worktreePath))
-    return [{ identity, entry: null, ...(worktreeGone ? { worktreeGone } : {}), ...(other ? { shadowedBy: sessionLabel(other) } : {}) }]
+    return [{ ...target, ...(worktreeGone ? { worktreeGone } : {}) }]
   })
   return { targets, over }
 }

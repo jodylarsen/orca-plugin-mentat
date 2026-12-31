@@ -31,6 +31,15 @@ describe('lastSeenGit', () => {
 })
 
 describe('the work after its worktree moved', () => {
+  it('holds cleanup of a detached worktree after its session is gone', () => {
+    const record = first(merged)
+    const { decision } = decide({ record, now: NOW + MIN, settings: settings({ verifyRetirement: true }),
+      facts: facts({ session: gone, worktreeOn: '', git: lastSeenGit(record, record.work!, TIP, HERE), ...merged }) })
+    assert.equal(decision.state, 'blocked')
+    assert.equal(decision.rule, 'exit-routine')
+    assert.ok(!decision.actions.some((a) => a.kind === 'nudge'))
+  })
+
   it('never escalates cleanup of a reused worktree when the old work merges later', () => {
     const record = first()
     const { decision } = decide({

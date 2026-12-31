@@ -172,6 +172,18 @@ describe('roleFact', () => {
 
 describe('holdFact', () => {
   const none = { pausedProjects: new Set<string>(), pausedAgents: new Set<string>(), excluded: () => false, openQuestionHandles: new Set<string>() }
+  it('isolates paired session holds in both directions even with identical session IDs', () => {
+    const local = ident()
+    const remote = sessionIdentity(AGENT, TERMINAL, 'builder')!
+    for (const [held, free, key] of [[local, remote, local.sessionId], [remote, local, remote.key]] as const) {
+      const sources = { ...none, heldSessions: { paused: new Set([key]), asked: new Set([key]) } }
+      assert.equal(holdFact(held, sources).agentPaused, true)
+      assert.equal(holdFact(held, sources).ownerQuestionOpen, true)
+      assert.equal(holdFact(free, sources).agentPaused, false)
+      assert.equal(holdFact(free, sources).ownerQuestionOpen, false)
+    }
+  })
+
   it('reports each hold', () => {
     assert.deepEqual(holdFact(ident(), none), { projectPaused: false, agentPaused: false, projectExcluded: false, ownerQuestionOpen: false })
     assert.equal(holdFact(ident(), { ...none, pausedProjects: new Set(['repo']) }).projectPaused, true)

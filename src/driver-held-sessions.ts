@@ -16,7 +16,7 @@
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { FOLDER_AGENTS_LABEL, HIDDEN_FOLDER_AGENTS_LABEL, withProjects, type Coordinators } from './coordinator-links'
-import { folderSessionIdentity, questionHandle, questionProject, readTextIfPresent, sessionIdentity, terminalOf, type HoldSources, type SessionLists } from './driver-facts'
+import { folderSessionIdentity, holdName, questionHandle, questionProject, readTextIfPresent, sessionIdentity, terminalOf, type HoldSources, type SessionLists } from './driver-facts'
 import { cleanText } from './driver-scrub'
 import { driverPaths, writeJsonAtomic } from './driver-store'
 
@@ -122,9 +122,10 @@ function handlesIn(agent: Json, terminals: SessionLists['terminals']): string[] 
 
 /** The sessions of a listing. One that is listed twice is seen under every name one of its rows has: a hold may be stored under any. */
 function seenIn({ agents, terminals, doubles = [], paired = [] }: SessionLists): SeenSession[] {
-  const remote = paired.map(({ key, host, sessionId, handle, paneKey }): SeenSession => ({
-    id: key, handle, names: [...(handle ? [handle] : []), paneNode(host, paneKey ?? sessionId)]
-  }))
+  const remote = paired.map(({ key, host, sessionId, handle, paneKey }): SeenSession => {
+    const scoped = handle && holdName(host, handle)
+    return { id: key, handle: scoped, names: [...(scoped ? [scoped] : []), paneNode(host, paneKey ?? sessionId)] }
+  })
   const rowsOf = new Map(doubles.map(({ agent, rows }) => [agent, rows.filter(isObject)]))
   return remote.concat(agents.filter(isObject).flatMap((agent) => {
     const id = text(agent.orcaSessionId)
@@ -298,7 +299,10 @@ export function noteAgentPause(stateDir: string, name: string, paused: boolean, 
   const others = [...known].filter(([k]) => k !== key)
   // What is remembered of a pause that was lifted meanwhile is not carried into a new one.
   const before = click?.wasPaused ? known.get(key) : undefined
-  const entry = paused ? [[key, bind(click?.sessionId ? withClicked(before, click.sessionId, shown) : before, name, seenOnMap(shown))] as const] : []
+  const clicked = click?.sessionId
+  const node = clicked && shown.find((n) => n.sessionId === clicked && pauseNamesOf(n).includes(name))
+  const session = clicked && node ? holdName(node.host, clicked) : clicked
+  const entry = paused ? [[key, bind(session ? withClicked(before, session, shown) : before, name, seenOnMap(shown))] as const] : []
   if (known.has(key) || entry.length > 0) writeMemory(stateDir, { ...memory, holds: new Map([...others, ...entry]) })
 }
 
@@ -313,7 +317,7 @@ export interface PauseClick {
 function withClicked(entry: HeldEntry | undefined, clicked: string, shown: readonly PauseNode[]): HeldEntry {
   if (entry?.sessions.includes(clicked)) return entry
   if (entry && entry.sessions.length > 0) return { ...entry, sessions: [...entry.sessions, clicked] }
-  const label = shown.find((n) => n.sessionId === clicked)?.label
+  const label = shown.find((n) => n.sessionId && holdName(n.host, n.sessionId) === clicked)?.label
   return { sessions: [clicked], ...(label ? { label: cleanText(label).slice(0, MAX_LABEL_CHARS) } : {}) }
 }
 
@@ -347,11 +351,14 @@ export interface PauseNode {
  */
 function pauseNamesOf(node: PauseNode): string[] {
   const place = node.paneKey ?? node.sessionId
-  return [node.terminalHandle, place ? paneNode(node.host ?? LOCAL_HOST, place) : undefined, node.id].filter((name): name is string => Boolean(name))
+  return [node.terminalHandle && holdName(node.host, node.terminalHandle), place ? paneNode(node.host ?? LOCAL_HOST, place) : undefined, node.id].filter((name): name is string => Boolean(name))
 }
 
 function seenOnMap(nodes: readonly PauseNode[]): SeenSession[] {
-  return nodes.flatMap((n) => (n.sessionId && (n.host ?? LOCAL_HOST) === LOCAL_HOST ? [{ id: n.sessionId, handle: n.terminalHandle, names: pauseNamesOf(n), label: n.label }] : []))
+  return nodes.flatMap((n) => n.sessionId ? [{
+    id: holdName(n.host, n.sessionId), handle: n.terminalHandle && holdName(n.host, n.terminalHandle),
+    names: pauseNamesOf(n), label: n.label
+  }] : [])
 }
 
 /**
@@ -376,11 +383,15 @@ export function bindShownHolds(stateDir: string, sources: HoldSources, nodes: re
  */
 export function pausesOf(node: PauseNode, paused: ReadonlySet<string>, held: HeldSessions): { keys: string[]; button: string } {
   const names = pauseNamesOf(node)
-  const isItsOwn = (name: string): boolean => node.sessionId !== undefined && held.get(pauseHoldKey(name))?.sessions[0] === node.sessionId
+  // Respect a pause already stored under a bare terminal UUID, but store new ones per host.
+  if (node.terminalHandle && paused.has(node.terminalHandle)) names.push(node.terminalHandle)
+  const session = node.sessionId && holdName(node.host, node.sessionId)
+  const handle = node.terminalHandle && holdName(node.host, node.terminalHandle)
+  const isItsOwn = (name: string): boolean => session !== undefined && held.get(pauseHoldKey(name))?.sessions[0] === session
   const isBound = (name: string): boolean => {
     const entry = held.get(pauseHoldKey(name))
-    const isKnown = node.sessionId !== undefined && entry?.sessions.includes(node.sessionId) === true
-    return isKnown || (node.terminalHandle !== undefined && laterHandles(entry).includes(node.terminalHandle))
+    const isKnown = session !== undefined && entry?.sessions.includes(session) === true
+    return isKnown || (handle !== undefined && laterHandles(entry).includes(handle))
   }
   const holding = [...paused].filter((name) => isBound(name) || names.includes(name))
   const rank = (name: string): number => (isItsOwn(name) ? 0 : names.includes(name) ? 1 : 2)

@@ -4,7 +4,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { MAX_SESSIONS_PER_HOLD } from './driver-held-sessions'
+import { MAX_SESSIONS_PER_HOLD, pausesOf } from './driver-held-sessions'
 import { runDriverPass, type DriverPassResult } from './driver-runner'
 import { driverPaths, readJournalTail } from './driver-store'
 import type { JournalEntry } from './driver-types'
@@ -124,15 +124,27 @@ describe('a paused session', () => {
     assert.equal((await pass()).sent, 0)
   })
 
+  it('scopes a paired pause button to its own host while still offering to lift a legacy pause', () => {
+    const node = { id: 'agent:builder:pane', sessionId: 's1', host: 'builder', terminalHandle: 'term_1' }
+    assert.equal(pausesOf(node, new Set(), new Map()).button, 'builder:term_1')
+    assert.deepEqual(pausesOf(node, new Set(['term_1']), new Map()).keys, ['term_1'])
+    assert.deepEqual(pausesOf({ ...node, host: 'local' }, new Set(['builder:term_1']), new Map()).keys, [])
+  })
+
   it('binds a paired session to its pause while busy and after a handle change, only on its host', () => {
     const { wiring, pause } = setup()
     const row = (handle: string) => ({
       agents: [], terminals: [], paired: [{ key: 'builder:s1', sessionId: 's1', host: 'builder', paneKey: 'pane1', handle }]
     })
     pause('term_1')
+    const local = readHolds(wiring, row('term_1'))
+    assert.ok('sources' in local && !local.sources.heldSessions?.paused.has('builder:s1'))
+    pause('agent:builder:pane1')
     readHolds(wiring, row('term_1'))
+    readHolds(wiring, { agents: [], terminals: [] })
     const after = readHolds(wiring, row('term_2'))
-    assert.ok('sources' in after && after.sources.pausedAgents.has('term_2'))
+    assert.ok('sources' in after && after.sources.pausedAgents.has('builder:term_2'))
+    assert.ok(!after.sources.pausedAgents.has('term_2'))
     assert.ok(after.sources.heldSessions?.paused.has('builder:s1'))
     assert.ok(!after.sources.heldSessions?.paused.has('s1'))
   })

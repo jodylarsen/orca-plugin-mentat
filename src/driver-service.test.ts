@@ -1613,7 +1613,7 @@ describe('paired worktrees', () => {
     let truncated = false
     const repos = [{ id: 'r', displayName: 'example' }]
     s.deps.facts.cli = async (args, options) => {
-      if (args.join(' ') === 'environment list') return { environments: [{ name: 'builder' }] }
+      if (args.join(' ') === 'environment list') return { environments: [{ name: 'Mac mini', id: 'builder' }] }
       if (args[0] === 'repo' && args.includes('builder')) return { repos }
       if (args.includes('builder')) {
         assert.deepEqual(args, ['worktree', 'ps', '--environment', 'builder', '--agent-wait', '--limit', '2000'])
@@ -1651,8 +1651,12 @@ describe('paired worktrees', () => {
     repos.push({ id: 'r2', displayName: 'app-web' })
     await s.service.passNow()
     assert.doesNotMatch(s.service.note(), /fix-alert/)
+    repos.pop()
+    await s.service.passNow()
+    assert.match(s.service.note(), /fix-alert/)
     truncated = true
     await s.service.passNow()
+    assert.deepEqual(s.service.view()?.paired, [])
     assert.doesNotMatch(s.service.note(), /fix-alert/)
     assert.match(s.service.view()?.pairedProblems?.join() ?? '', /truncated/)
   })

@@ -585,7 +585,7 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
     ...(unverified.length > 0 ? { unverified } : {})
   }
   const kept = ctx.work && resolved.kept?.key === ctx.work.key ? ctx.work : resolved.kept
-  const retiring = kept && retirementDue && input.settings.verifyRetirement && facts.git && facts.worktreeOn === undefined
+  const retiring = kept && retirementDue && input.settings.verifyRetirement && facts.git && !facts.worktreeOn
   const record = nextRecord(input, base, {
     ctx,
     kept: kept && retiring ? { ...kept, retirementTip: tip } : kept,

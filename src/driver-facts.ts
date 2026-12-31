@@ -320,18 +320,26 @@ export function isPausedAsWorker(handle: string | undefined, sources: HoldSource
   return isPausedWithCoordinator(handle, sources.coordinators, (c) => sources.pausedAgents.has(c.handle) || c.projects.some(isPausedProject))
 }
 
+export function holdName(host: string | undefined, name: string): string {
+  return !host || host === 'local' ? name : `${host}:${name}`
+}
+
 /**
  * What holds a session back. A project is paused or excluded under any spelling of its name. The panel pauses a session by its terminal handle, or
  * by its node ID (`agent:<host>:<pane>`) when it has none. Either that name or the session's ID is
  * enough: a session is never let go because the hold is also known to be another's. A worker is paused with its coordinator.
  */
 export function holdFact(identity: SessionIdentity, sources: HoldSources): HoldFact {
-  const pauseKeys = [identity.handle, `agent:${identity.host}:${identity.paneKey ?? identity.sessionId}`]
+  const id = holdName(identity.host, identity.sessionId)
+  const handle = identity.handle && holdName(identity.host, identity.handle)
+  // Explicit pauses and owner questions may already be stored under the Orca terminal UUID.
+  // Only host-scoped bindings can follow a paired session across reconnects.
+  const pauseKeys = [identity.handle, handle, `agent:${identity.host}:${identity.paneKey ?? identity.sessionId}`]
   return {
     projectPaused: findProjectName(sources.pausedProjects, identity.project) !== undefined,
-    agentPaused: sources.heldSessions?.paused.has(identity.sessionId) === true || sources.heldSessions?.paused.has(identity.key) === true || pauseKeys.some((k) => k !== undefined && sources.pausedAgents.has(k)) || isPausedAsWorker(identity.handle, sources),
+    agentPaused: sources.heldSessions?.paused.has(id) === true || pauseKeys.some((k) => k !== undefined && sources.pausedAgents.has(k)) || isPausedAsWorker(identity.handle, sources),
     projectExcluded: isExcludedProject(identity.project, sources),
-    ownerQuestionOpen: sources.heldSessions?.asked.has(identity.sessionId) === true || sources.heldSessions?.asked.has(identity.key) === true || (identity.handle !== undefined && sources.openQuestionHandles.has(identity.handle))
+    ownerQuestionOpen: sources.heldSessions?.asked.has(id) === true || [identity.handle, handle].some((key) => key !== undefined && sources.openQuestionHandles.has(key))
   }
 }
 

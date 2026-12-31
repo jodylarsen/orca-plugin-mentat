@@ -156,6 +156,42 @@ describe('what a pass sends', () => {
     assert.equal(recordOf(dir, 's1').state, 'blocked')
   })
 
+  it('rechecks the session before retirement and keeps the work if the list fails or the session returns', async () => {
+    for (const back of [true, false]) {
+      const { world, pass, dir, deps } = setup([session('s1'), tree()])
+      world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+      const settings = actSettings({ driverVerifyRetirement: true })
+      await pass({ settings })
+      world.sessions = []
+      world.trees.clear()
+      let checked = false
+      await pass({ settings, cli: async (args, opts) => {
+        const command = args.slice(0, 2).join(' ')
+        if (command === 'worktree list') checked = true
+        if (checked && command === 'agent list') {
+          if (!back) throw new Error('agent list unavailable')
+          world.sessions.push(session('s1'))
+        }
+        return deps.cli(args, opts)
+      } })
+      assert.ok(checked)
+      assert.ok(recordOf(dir, 's1').work)
+    }
+  })
+
+  it('flags a leftover registration when a session and folder vanish between passes without presuming a merge', async () => {
+    const { world, pass } = setup([session('s1'), tree()])
+    const settings = actSettings({ driverVerifyRetirement: true })
+    world.pr = pullRequest({ ci: 'pending' })
+    await pass({ settings })
+    world.sessions = []
+    world.trees.clear()
+    world.worktrees = [{ hostId: 'local', path: '/work/s1' }]
+    const result = await pass({ settings })
+    assert.match(result.view.escalations[0]?.reason ?? '', /still lists/)
+    assert.doesNotMatch(result.view.escalations[0]?.reason ?? '', /merged/)
+  })
+
   it('does not infer retirement from a merged PR for an older tip', async () => {
     const { world, pass, dir } = setup([session('s1'), tree()])
     world.pr = pullRequest({ merged: true, closed: true, ci: 'success', head: BASE_SHA })

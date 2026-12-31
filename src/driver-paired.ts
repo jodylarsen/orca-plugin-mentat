@@ -39,7 +39,7 @@ function ownerOf(host: string, wt: Row, agent: Row): SessionIdentity | null {
 }
 
 function idleWorktree(host: string, wt: Row, owners: SessionIdentity[], repoNames: readonly string[], now: number): PairedCandidate | null {
-  if (wt.hostId !== 'local' || wt.workspaceKind !== 'git' || wt.isArchived !== false || wt.isMainWorktree !== false || wt.defaultBranch !== false) return null
+  if (wt.workspaceKind !== 'git' || wt.isArchived !== false || wt.isMainWorktree !== false || wt.defaultBranch !== false) return null
   if (!displayName(wt.repo) || !name(wt.repoId) || typeof wt.branch !== 'string' || !wt.branch.startsWith('refs/heads/') || !Array.isArray(wt.agents) || !wt.agents.length) return null
   const branch = wt.branch.slice('refs/heads/'.length)
   if (!branch || branch.length > 160 || oneLine(cleanText(branch), 160) !== branch || /^(main|master|develop)$/i.test(branch)) return null
@@ -62,10 +62,16 @@ function idleWorktree(host: string, wt: Row, owners: SessionIdentity[], repoName
 export async function readPaired(cli: CliRunner, now: number): Promise<PairedRead> {
   const env = await readList(cli, ['environment', 'list'], 'environments')
   if (!env.ok) return { sessions: [], candidates: [], problems: ['Could not read the paired host list.'] }
-  const hosts = new Set(env.items.map((v) => row(v).name || row(v).id).filter(name).filter((h) => h !== 'local'))
   const sessions: SessionIdentity[] = []
   const candidates: PairedCandidate[] = []
   const problems: string[] = []
+  const hosts = new Set<string>()
+  for (const value of env.items) {
+    const env = row(value)
+    const host = [env.name, env.id].find(name)
+    if (!host) problems.push('Could not check a paired host with no usable name or ID.')
+    else if (host !== 'local') hosts.add(host)
+  }
   for (const host of hosts) {
     const result = await readList(cli, ['worktree', 'ps', '--environment', host, '--agent-wait', '--limit', '2000'], 'worktrees')
     if (!result.ok || result.items.length >= 2000) {
@@ -76,7 +82,7 @@ export async function readPaired(cli: CliRunner, now: number): Promise<PairedRea
     const repos = await readRepoNames(cli, trees.flatMap(({ repo }) => displayName(repo) ? [repo] : []), host)
     if (!repos.ok) problems.push(`${host} could not be checked. Its repository list is unavailable.`)
     for (const wt of trees) {
-      if (wt.hostId !== 'local' || !Array.isArray(wt.agents)) continue
+      if ((wt.hostId !== 'local' && wt.hostId !== host) || !Array.isArray(wt.agents)) continue
       const owners = wt.agents.flatMap((agent) => ownerOf(host, wt, row(agent)) ?? [])
       sessions.push(...owners)
       const work = repos.ok && idleWorktree(host, wt, owners, repos.names, now)
@@ -90,12 +96,12 @@ export function pairedRows(read: PairedRead, settings: DriverRuntimeSettings, ho
   if (!settings.pairedHosts || settings.mode === 'off' || holds.unread) return []
   return read.candidates.flatMap(({ view, owners, repoNames }) => {
     const scope = { ...settings, repoNames }
-    if (isRepoExcluded(view.project, scope)) return []
+    const scoped = { ...holds, excluded: (project: string) => isRepoExcluded(project, scope) }
     if (now - view.idleSince < settings.idleMinutes * 60_000) return []
     if (forCheck && (isObserved(scope, view.project) || (!settings.driveChats && owners.some((o) => o.kind === 'chat')))) return []
     for (const owner of owners) {
       const role = roleFact(owner, roles)
-      if (role.supervisor || role.question || role.briefing || role.unknown || holdReason(holdFact(owner, holds))) return []
+      if (role.supervisor || role.question || role.briefing || role.unknown || holdReason(holdFact(owner, scoped))) return []
     }
     return [view]
   })
