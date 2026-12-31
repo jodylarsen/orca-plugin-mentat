@@ -229,12 +229,12 @@ interface InstallRun {
 }
 
 /** What a plan runs through. `prev`: the record the gate judged by, for the step of a tool Mentat runs no command of, which asks the gate once more right before it removes or replaces anything. */
-function hostOf(setup: AgentPluginSetup, id: AgentPluginAgentId, executable: string, prev: AgentPluginRecord | undefined): PlanHost {
+function hostOf(setup: AgentPluginSetup, id: AgentPluginAgentId, executable: string, prev: AgentPluginRecord | undefined, atStart = false): PlanHost {
   const placed = isPlaced(id) ? id : null
   return {
     run: (program, args, options) => setup.io.run(program, args, options),
     links: setup.io.links,
-    ...(placed ? { place: (what: 'put' | 'remove') => placeAct(setup, placed, what, executable, prev) } : {}),
+    ...(placed ? { place: (what: 'put' | 'remove') => placeAct(setup, placed, what, executable, prev, atStart) } : {}),
     stateDir: setup.stateDir,
     stableDir: stableCopyDir(setup.stateDir),
     stopped: () => halted(setup),
@@ -262,7 +262,8 @@ async function runInstall(setup: AgentPluginSetup, agent: AgentDef, executable: 
   // Installing switches it on again: only the owner's press does that.
   if (atStart && before.state === 'disabled') return refused(say(setup, `the plugin is switched off in ${agent.label}, and installing it would switch it on again. Press Install to do both`))
   // The first entries in opencode's configuration are the owner's press too: an older opencode does not load a configuration that has them.
-  if (atStart && agent.id === 'opencode' && before.state === 'absent') return refused(say(setup, OPENCODE_FIRST_INSTALL))
+  // So a start goes on only where entries of Mentat's were read, and its step decides once more on the read it edits (`OpencodePutHow.atStart`): a file that cannot be read now may be another's a moment later.
+  if (atStart && agent.id === 'opencode' && before.state !== 'present') return refused(say(setup, before.state === 'absent' ? OPENCODE_FIRST_INSTALL : `${before.reason || "opencode's configuration cannot be read"}, so Mentat left opencode's configuration as it is`))
   // The server's entry is written by more than one command, and the tool has no lock: before every one after the first, and after the last, the entry must be what this attempt wrote. What another saved in between is not written over.
   // The whole entry is compared, every key of it: one that another added (`enabled`) makes it another's.
   const mcp = ownershipFacts(setup).mcp
@@ -282,7 +283,7 @@ async function runInstall(setup: AgentPluginSetup, agent: AgentDef, executable: 
     if (unstored) return refused(unstored)
   }
   const CHANGED = `the server mentat in ${agent.label}'s configuration was changed by another while Mentat was installing, so Mentat wrote nothing more`
-  const host: PlanHost = { ...hostOf(setup, agent.id, executable, prev), guard: (step, soFar) => (writesServer(step) && soFar.serverTouched && !written(false) ? sentence(CHANGED) : '') }
+  const host: PlanHost = { ...hostOf(setup, agent.id, executable, prev, atStart), guard: (step, soFar) => (writesServer(step) && soFar.serverTouched && !written(false) ? sentence(CHANGED) : '') }
   const ran = await runPlan(host, agent, executable, plan)
   // A difference after the last command is one more read-back that refused.
   const done = !ran.problem && ran.serverTouched && !written(true) ? { ...ran, refused: true, problem: say(setup, CHANGED) } : ran

@@ -35,13 +35,13 @@ function cursorStep(setup: AgentPluginSetup, what: 'put' | 'remove', prev: Agent
   return cursorPut(dir, wanted, setup.io.fs, how)
 }
 
-function opencodeStep(setup: AgentPluginSetup, what: 'put' | 'remove', executable: string): PlaceResult {
+function opencodeStep(setup: AgentPluginSetup, what: 'put' | 'remove', executable: string, atStart: { hadTools: boolean } | undefined): PlaceResult {
   const io = opencodeIoOf(setup)
   if (typeof io === 'string') return { problem: io, acted: false }
   const want = opencodeWantOf(setup)
   const own = opencodeOwn(load(setup).state.opencode?.identity, want)
   if (what === 'remove') return opencodeRemove(io, own)
-  return opencodePut(io, want, own, { intent: (identity) => noteIdentity(setup, 'opencode', executable, identity), byHand: BY_HAND })
+  return opencodePut(io, want, own, { intent: (identity) => noteIdentity(setup, 'opencode', executable, identity), byHand: BY_HAND, ...(atStart ? { atStart } : {}) })
 }
 
 /** The name every folder begins with that Mentat makes beside Cursor's plugin. */
@@ -82,11 +82,12 @@ export function withCursorLeft(setup: AgentPluginSetup, record: AgentPluginRecor
 /**
  * One place step. `prev`: the record the gate judges by, once more right before anything of the
  * tool is removed or replaced, and for Cursor's folder again once it is moved out of its place.
- * What the step did before it threw is not known, so that counts as tried.
+ * What the step did before it threw is not known, so that counts as tried. `atStart`: the run is
+ * a start of Mentat's and no press of the owner's, which opencode's step goes by (`OpencodePutHow`).
  */
-export function placeAct(setup: AgentPluginSetup, id: PlacedAgentId, what: 'put' | 'remove', executable: string, prev: AgentPluginRecord | undefined): PlaceResult {
+export function placeAct(setup: AgentPluginSetup, id: PlacedAgentId, what: 'put' | 'remove', executable: string, prev: AgentPluginRecord | undefined, atStart = false): PlaceResult {
   try {
-    return id === 'cursor' ? cursorStep(setup, what, prev) : opencodeStep(setup, what, executable)
+    return id === 'cursor' ? cursorStep(setup, what, prev) : opencodeStep(setup, what, executable, atStart ? { hadTools: prev?.hasTools === true } : undefined)
   } catch (err: unknown) {
     return { problem: `${agentDef(id).label}: ${errorText(err)}`, acted: true }
   }

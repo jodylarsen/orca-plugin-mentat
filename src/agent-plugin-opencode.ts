@@ -241,13 +241,27 @@ function writeOne(files: SettingsFiles, target: Seen, text: string): string {
   }
 }
 
+/** How a put goes about it. */
+export interface OpencodePutHow {
+  /** Puts on record what may be Mentat's from now on, right before the write: '' or why it could not, and then nothing is written. */
+  intent(identity: string[]): string
+  /** What the owner is told to add where Mentat does not edit. */
+  byHand: string
+  /**
+   * Set when Mentat starts and nobody pressed Install: such a run only keeps current what is
+   * there. `hadTools`: whether the plugin on record had the review tools.
+   */
+  atStart?: { hadTools: boolean }
+}
+
 /**
  * Puts Mentat's entries into the configuration: into the file that holds them already, else the
- * first that is there, else a new `opencode.json`. `how.intent`: puts on record what may be
- * Mentat's from now on, right before the write ('' or why it could not: then nothing is written).
- * `how.byHand`: what the owner is told to add where Mentat does not edit. Never throws.
+ * first that is there, else a new `opencode.json`. At a start (`how.atStart`) only where a file
+ * holds something of Mentat's, in the very read the edit is made from: what was there a moment
+ * ago, when the run was decided, does not count, so that a file another saved since gets no
+ * first entries and none is made. Never throws.
  */
-export function opencodePut(io: OpencodeIo, want: OpencodeWant, own: OpencodeOwnAll, how: { intent(identity: string[]): string; byHand: string }): PlaceResult {
+export function opencodePut(io: OpencodeIo, want: OpencodeWant, own: OpencodeOwnAll, how: OpencodePutHow): PlaceResult {
   const refused = (why: string): PlaceResult => ({ problem: `${why}. ${how.byHand}`, acted: false })
   try {
     const { dir, seen, problem } = readAll(io)
@@ -255,7 +269,9 @@ export function opencodePut(io: OpencodeIo, want: OpencodeWant, own: OpencodeOwn
     if (problem) return refused(`${problem}, so Mentat left opencode's configuration as it is`)
     const foreign = seen.find((one) => holdsForeign(one.entries, own))
     if (foreign) return refused(`a server named mentat is in ${foreign.file} that Mentat did not write, so Mentat changed nothing. Rename or remove it and press Install`)
-    const target = seen.find((one) => one.data !== null && holdsOwn(one.entries, own)) ?? seen.find((one) => one.data !== null) ?? seen[0]
+    const mine = seen.find((one) => one.data !== null && holdsOwn(one.entries, own))
+    if (how.atStart && !mine) return { problem: OPENCODE_FIRST_INSTALL, acted: false }
+    const target = mine ?? seen.find((one) => one.data !== null) ?? seen[0]
     const edit = withMentat(target.data === null ? NEW_FILE : target.text, want, ownIn(own, target.file))
     if (edit.problem !== undefined) return refused(`${target.file}: ${edit.problem}`)
     const identity = unique([...identityOf(want, target.file, edit.made), ...seen.filter((one) => one !== target).flatMap((one) => keptFor(one, own))])

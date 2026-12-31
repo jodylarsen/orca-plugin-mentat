@@ -327,6 +327,39 @@ describe('opencode: putting the entries in', () => {
   })
 })
 
+describe('opencode: what a start may write', () => {
+  const OWN = [`s:${canonicalJson(SERVER)}`, `k:${SKILLS}`]
+  const atStart = (w: World, want = WANT, identity: readonly string[] | undefined = OWN, hadTools = true) => opencodePut(w.io, want, opencodeOwn(identity, want), { ...w.how, atStart: { hadTools } })
+  const WITH_BOTH = `{ "mcp": { "servers": { "mentat": ${JSON.stringify(SERVER)} } }, "skills": [${JSON.stringify(SKILLS)}] }`
+  const MOVED = opencodeWant('/state/agent-plugin', { args: ['/new/cli.ts'] })
+
+  it('writes nothing, and makes no file, when the files it reads for the edit hold nothing of Mentat\'s, whatever was there a moment ago', () => {
+    // What another saved since Mentat last looked: an empty object, the owner's settings, no file at all.
+    for (const text of ['{}', '{ "theme": "x" }', null]) {
+      const w = world()
+      if (text !== null) write(w.json, text)
+      const done = atStart(w)
+      assert.match(done.problem, /opencode 1\.18\.24 and later/, String(text))
+      assert.match(done.problem, /Press Install/, String(text))
+      assert.deepEqual([done.acted, done.identity, w.intents], [false, undefined, []], String(text))
+      assert.deepEqual([fs.existsSync(w.json) ? fs.readFileSync(w.json, 'utf8') : null, fs.existsSync(w.jsonc)], [text, false], String(text))
+    }
+    // The owner's press writes into the same files.
+    const pressed = world()
+    write(pressed.json, '{}')
+    assert.equal(put(pressed).problem, '')
+    assert.deepEqual(valueOf(pressed.json).skills, [SKILLS])
+  })
+
+  it('brings entries up to date that are there', () => {
+    const w = world()
+    write(w.json, WITH_BOTH)
+    const done = atStart(w, MOVED)
+    assert.deepEqual([done.problem, done.note], ['', undefined])
+    assert.deepEqual(valueOf(w.json), { mcp: { servers: { mentat: MOVED.server } }, skills: [SKILLS] })
+  })
+})
+
 describe('opencode: whether the plugin is there', () => {
   it('is absent without a file and without entries of its own, also beside another\'s server', () => {
     const w = world()

@@ -559,6 +559,71 @@ describe('agent plugins: opencode', () => {
     assert.deepEqual(valueOf(w.json).mcp.servers.mentat, server(later))
   })
 
+  /** The world with opencode's configuration read and written through `files`. */
+  const withFiles = (w: World, files: Partial<typeof nodeSettingsFiles>, more: Partial<AgentPluginSetup> = {}): World => ({
+    ...w,
+    setup: { ...w.setup, ...more, io: { ...w.setup.io, allowRule: { ...w.setup.io.allowRule!, files: { ...nodeSettingsFiles, ...files } } } }
+  })
+  /** A newer Mentat: the review tool's entry file moved, so the server Mentat wrote is out of date. */
+  const movedCli = (w: World): Partial<AgentPluginSetup> => {
+    const moved = path.join(w.home, 'plugin', 'src', 'moved-cli.ts')
+    fs.writeFileSync(moved, '// server\n')
+    return { mcpCliPath: moved }
+  }
+
+  it('writes no first entries at a start when another saved the file between its look and its edit', async () => {
+    /** At which look at opencode.json the edit of a refreshing start reads the file it then replaces. */
+    const editLook = async (): Promise<number> => {
+      const w = world({ found: ['opencode'] })
+      await begin(w)
+      let looks = 0
+      let at = 0
+      await start(withFiles(w, {
+        look: (file) => ((looks += file === w.json ? 1 : 0), nodeSettingsFiles.look(file)),
+        replace: (file, data, how) => ((at = at || looks), nodeSettingsFiles.replace(file, data, how))
+      }, movedCli(w)))
+      assert.deepEqual(valueOf(w.json).mcp.servers.mentat.command.includes(path.join(w.home, 'plugin', 'src', 'moved-cli.ts')), true)
+      return at
+    }
+    const at = await editLook()
+    assert.ok(at >= 2, `the edit reads at look ${at}: an earlier look decides that it is a refresh`)
+    for (const save of ['an empty object', 'the owner\'s settings', 'no file'] as const) {
+      const w = world({ found: ['opencode'] })
+      await begin(w)
+      const saved = save === 'an empty object' ? '{}\n' : save === 'no file' ? null : '{ "theme": "x" }\n'
+      let looks = 0
+      // Right before the edit reads the file, it is another's again: the looks before saw Mentat's entries in it.
+      const out = await start(withFiles(w, {
+        look: (file) => {
+          if (file === w.json && (looks += 1) === at) saved === null ? fs.rmSync(w.json) : fs.writeFileSync(w.json, saved)
+          return nodeSettingsFiles.look(file)
+        }
+      }, movedCli(w)))
+      assert.ok(looks >= at, save)
+      assert.deepEqual([out.ran, fs.existsSync(w.json) ? fs.readFileSync(w.json, 'utf8') : null, fs.existsSync(path.join(w.opencodeDir, 'opencode.jsonc'))], [[], saved, false], save)
+      const record = stored(w).opencode!
+      assert.equal(record.status, 'failed', save)
+      assert.match(record.detail, /Press Install if yours is 1\.18\.24 or later/, save)
+    }
+  })
+
+  it('writes no first entries at a start whose first look could not read the file', async () => {
+    const w = world({ found: ['opencode'] })
+    const before = '{ "theme": "x" }\n'
+    fs.mkdirSync(w.opencodeDir, { recursive: true })
+    fs.writeFileSync(w.json, before)
+    let reads = 0
+    // An editor is saving the file in place: the first read finds it cut off, every later one whole.
+    const out = await start(withFiles(w, { read: (file) => (file === w.json && (reads += 1) === 1 ? Buffer.from('{ "theme": ') : nodeSettingsFiles.read(file)) }))
+    assert.ok(reads >= 1)
+    assert.deepEqual([out.ran, fs.readFileSync(w.json, 'utf8')], [[], before])
+    const record = stored(w).opencode!
+    assert.equal(record.status, 'failed')
+    // Why it could not be read is the reason, not the rule about first entries.
+    assert.match(record.detail, /cannot be read as JSON with comments/)
+    assert.equal(record.detail.includes('opencode.json'), true)
+  })
+
   it('says that it cannot tell whether headless sessions may start a review, and writes no permission', async () => {
     const w = world({ found: ['opencode'] })
     await begin(w)
