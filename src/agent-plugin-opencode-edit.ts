@@ -117,13 +117,29 @@ const isObject = (value: unknown): value is Settings => Boolean(value) && typeof
 const settingsOf = (at: Layout): Settings => valueAt(at.doc, at.doc.root) as Settings
 const without = (from: Settings, key: string): Settings => Object.fromEntries(Object.entries(from).filter(([name]) => name !== key))
 
-/** The skills list as it should be: Mentat's folder once, in the place of an older one of its own, else at the end. */
+/**
+ * An install leaves Mentat's skills folder in the list once. Each further one is taken out by an
+ * edit of its own, on a fresh reading of the file: past this many of its own, the folder of today
+ * among them, the file is refused, by Install and by Remove alike, so that the readings stay few.
+ */
+const MAX_OWN_SKILLS = 8
+const TOO_MANY_SKILLS = `the skills folder of Mentat is in "skills" more than ${MAX_OWN_SKILLS} times; take them out by hand`
+
+/** Whether a skills folder is Mentat's: the one it wants now, or one it put there before. */
+const ownSkill = (want: string, own: readonly string[]) => (one: string): boolean => one === want || own.includes(one)
+
+/** Which of the list's folders stays as Mentat's one: the first that is the wanted folder, else the first of its own; -1 when it has none. */
+function keptSkill(list: readonly string[], want: string, own: readonly string[]): number {
+  const wanted = list.indexOf(want)
+  return wanted !== -1 ? wanted : list.findIndex(ownSkill(want, own))
+}
+
+/** The skills list as it should be: Mentat's folder once, in the place of the one that stays (`keptSkill`), else at the end. */
 function skillsWith(list: readonly string[], want: string, own: readonly string[]): string[] {
-  const old = (one: string): boolean => one !== want && own.includes(one)
-  if (list.includes(want)) return list.filter((one) => !old(one))
-  const first = list.findIndex(old)
-  if (first === -1) return [...list, want]
-  return list.flatMap((one, index) => (index === first ? [want] : old(one) ? [] : [one]))
+  const keep = keptSkill(list, want, own)
+  if (keep === -1) return [...list, want]
+  const mine = ownSkill(want, own)
+  return list.flatMap((one, index) => (index === keep ? [want] : mine(one) ? [] : [one]))
 }
 
 /** The settings without exactly the containers the text edit took out (`dropMade`): the proof then compares with what was done, and fails if a container that was taken out held anything. */
@@ -198,34 +214,34 @@ function dropServer(draft: Draft): void {
   if (at.mentat && at.servers) draft.dropProp(at.servers.value, at.mentat, 'the server mentat')
 }
 
-/** An install leaves Mentat's skills folder in the list once. Each one is taken out by an edit of its own, on a fresh reading of the file: past this many the file is refused, so that the readings stay few. */
-const MAX_OWN_SKILLS = 8
-
-/** Takes out every skills folder `gone` names, one at a time. */
-function dropSkills(draft: Draft, gone: (one: string) => boolean): void {
-  if (skillsOf(draft.at()).filter(gone).length > MAX_OWN_SKILLS) throw new Refused(`the skills folder of Mentat is in "skills" more than ${MAX_OWN_SKILLS} times; take them out by hand`)
+/** Takes out every skills folder `gone` names, one at a time; `keep`: the index of one that stays all the same. */
+function dropSkills(draft: Draft, gone: (one: string) => boolean, keep = -1): void {
+  const others = (list: readonly string[]): number => list.findIndex((one, index) => index !== keep && gone(one))
+  if (skillsOf(draft.at()).filter(gone).length > MAX_OWN_SKILLS) throw new Refused(TOO_MANY_SKILLS)
   for (;;) {
     const at = draft.at()
-    const index = skillsOf(at).findIndex(gone)
+    const index = others(skillsOf(at))
     if (index === -1 || !at.skills) return
+    // The one that stays is counted from the front: one taken out before it moves it up by one.
+    if (index < keep) keep -= 1
     draft.set(removeMember(at.doc, at.skills.value, index), 'the skills folder of Mentat')
   }
 }
 
 function putSkills(draft: Draft, want: string, own: readonly string[]): string[] {
   const at = draft.at()
-  const old = (one: string): boolean => one !== want && own.includes(one)
   if (!at.skills) {
     draft.text = insertMember(at.doc, at.doc.root, (how) => `"skills": ${renderValue([want], { ...how, inline: true })}`)
     return [MADE_SKILLS]
   }
   const list = skillsOf(at)
-  if (!list.includes(want)) {
-    const first = list.findIndex(old)
-    if (first === -1) draft.text = insertMember(at.doc, at.skills.value, (how) => renderValue(want, how))
-    else draft.set(replaceValue(at.doc, at.skills.value.items[first].value, want), 'the skills folder of Mentat')
-  }
-  dropSkills(draft, old)
+  const mine = ownSkill(want, own)
+  if (list.filter(mine).length > MAX_OWN_SKILLS) throw new Refused(TOO_MANY_SKILLS)
+  const keep = keptSkill(list, want, own)
+  if (keep === -1) draft.text = insertMember(at.doc, at.skills.value, (how) => renderValue(want, how))
+  else if (list[keep] !== want) draft.set(replaceValue(at.doc, at.skills.value.items[keep].value, want), 'the skills folder of Mentat')
+  // With none of its own before, the one just put in is at the end and the only one.
+  dropSkills(draft, mine, keep === -1 ? list.length : keep)
   return []
 }
 

@@ -143,6 +143,26 @@ describe('opencode: putting Mentat\'s entries in', () => {
     assert.deepEqual(valueOf(good(withoutMentat(few, ownAfter([]))).text), { skills: ['/mine'] })
   })
 
+  it('counts the folder it wants among its own, with one limit for Install and Remove, and leaves it in the list once', () => {
+    const copies = (count: number): string => `{ "skills": [${Array.from({ length: count }, () => JSON.stringify(SKILLS)).join(', ')}] }`
+    // Nine of the folder of today: what Remove refuses, Install refuses too, and says the same.
+    assert.match(withoutMentat(copies(9), ownAfter([])).problem ?? '', /more than 8 times/)
+    assert.match(withMentat(copies(9), WANT, NONE).problem ?? '', /more than 8 times/)
+    assert.match(withMentat(`{ "skills": ["/old", ${copies(8).slice(13, -3)}] }`, WANT, { servers: [], skills: ['/old'], made: [] }).problem ?? '', /more than 8 times/)
+    // Eight: Install leaves one, and Remove takes that one out.
+    const settled = good(withMentat(copies(8), { server: null, skills: SKILLS }, NONE))
+    assert.deepEqual(valueOf(settled.text), { skills: [SKILLS] })
+    assert.deepEqual(valueOf(good(withoutMentat(settled.text, ownAfter([]))).text), { skills: [] })
+    // The one that stays is the first of the wanted folder, else the first of its own, in its place.
+    const own: OpencodeOwn = { servers: [], skills: ['/old'], made: [] }
+    const want: OpencodeWant = { server: null, skills: SKILLS }
+    const mixed = `{ "skills": ["/a", "/old", ${JSON.stringify(SKILLS)}, "/b", "/old", ${JSON.stringify(SKILLS)}] }`
+    assert.deepEqual(valueOf(good(withMentat(mixed, want, own)).text), { skills: ['/a', SKILLS, '/b'] })
+    assert.deepEqual(valueOf(good(withMentat('{ "skills": ["/a", "/old", "/b", "/old"] }', want, own)).text), { skills: ['/a', SKILLS, '/b'] })
+    const once = `{ "skills": ["/a", ${JSON.stringify(SKILLS)}] }`
+    assert.equal(good(withMentat(once, want, own)).changed, false)
+  })
+
   it('refuses to replace or take out an entry of its own that holds a comment', () => {
     const before = `{ "mcp": { "servers": { "mentat": { "type": "local", /* keep */ "command": ["node", "/old/cli.ts"] } } } }`
     const own: OpencodeOwn = { servers: [canonicalJson({ type: 'local', command: ['node', '/old/cli.ts'] })], skills: [], made: [] }
