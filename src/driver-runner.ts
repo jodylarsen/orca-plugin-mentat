@@ -240,12 +240,25 @@ async function goneTargets(run: PassRun, records: readonly DriverRecord[], drive
   // observed, without treating that disappearance as evidence of a merge.
   const check = new Set(verify ? [...absent].filter((r) => retirementPending(r) ||
     r.work?.criteria.some((c) => c.kind === 'pr-merged' || c.kind === 'merged-to-base')) : [])
-  const listed = check.size ? await registeredWorktrees(run) : null
-  const fresh = check.size ? await listSessions(deps.cli) : null
-  if (fresh && !fresh.ok) run.errors.push(`Could not recheck session removal: ${fresh.reason}`)
-  const back = new Set(fresh?.ok ? fresh.agents.flatMap((a) => a && typeof a === 'object' && 'orcaSessionId' in a ? [a.orcaSessionId] : []) : [])
-  const confirmed = listed && fresh?.ok && [...check].some((r) => !back.has(r.sessionId) && !listed.has(canonicalPath(goneIdentity(r).worktreePath)))
-    ? await registeredWorktrees(run) : null
+  // Two complete scans, shared by all candidates. Any returned session, registration, or
+  // failed read vetoes retirement. Orca does not expose an atomic snapshot of both lists.
+  const back = new Set<string>()
+  const registered = new Set<string>()
+  let confirmed = false
+  for (let scan = 0; check.size && scan < 2; scan++) {
+    const listed = await registeredWorktrees(run)
+    if (!listed) break
+    for (const place of listed) registered.add(place)
+    const fresh = await listSessions(deps.cli)
+    if (!fresh.ok) {
+      run.errors.push(`Could not recheck session removal: ${fresh.reason}`)
+      break
+    }
+    for (const row of fresh.agents) {
+      if (row && typeof row === 'object' && 'orcaSessionId' in row && typeof row.orcaSessionId === 'string') back.add(row.orcaSessionId)
+    }
+    confirmed = scan === 1
+  }
   const targets = missing.flatMap((record): Target[] => {
     const identity = goneIdentity(record)
     const pending = verify && retirementPending(record)
@@ -256,7 +269,7 @@ async function goneTargets(run: PassRun, records: readonly DriverRecord[], drive
     const other = driven.get(place)
     const target = { identity, entry: null, ...(other ? { shadowedBy: sessionLabel(other) } : {}) }
     if (checking && worktreeGone && (pending || now - record.lastSeenAt < ARCHIVE_AFTER_MS)) {
-      if (listed?.has(place) || confirmed?.has(place)) {
+      if (registered.has(place)) {
         return [{ ...target, retirementProblem: 'Orca still lists the worktree after its folder disappeared.' }]
       }
       if (!confirmed) return [{ ...target, retirementProblem: 'Mentat could not verify removal of the worktree in Orca.' }]

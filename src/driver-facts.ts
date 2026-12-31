@@ -14,6 +14,7 @@
  *
  * What was not read is `null` or `unknown`, never "none".
  */
+import { holdName, terminalPaused } from './agent-pause'
 import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -318,13 +319,7 @@ export function isPausedAsWorker(handle: string | undefined, sources: HoldSource
   // An excluded project is not supervised, so a pause of it says nothing.
   const isPausedProject = (project: string): boolean => findProjectName(sources.pausedProjects, project) !== undefined && !isExcludedProject(project, sources)
   // Orchestration gives only the terminal UUID, including when the coordinator is on a paired host.
-  const paused = (id: string): boolean => sources.pausedAgents.has(id) ||
-    [...sources.pausedAgents].some((key) => key.slice(key.indexOf(':') + 1) === id)
-  return isPausedWithCoordinator(handle, sources.coordinators, (c) => paused(c.handle) || c.projects.some(isPausedProject))
-}
-
-export function holdName(host: string | undefined, name: string): string {
-  return !host || host === 'local' ? name : `${host}:${name}`
+  return isPausedWithCoordinator(handle, sources.coordinators, (c) => terminalPaused(sources.pausedAgents, c.handle) || c.projects.some(isPausedProject))
 }
 
 /**

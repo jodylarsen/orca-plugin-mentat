@@ -267,7 +267,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     const late = lastMs > LONG_PASS_MS ? [`the pass before took ${Math.round(lastMs / 60_000)} minutes`] : []
     const settings = deps.settings()
     const result = await runDriverPass(passDeps(settings, late))
-    paired = undefined
+    let nextPaired: PairedRead | undefined
     const world = result.look?.world
     if (settings.pairedHosts && world?.holds && !result.blocked && !result.look?.unsafeFolder) {
       const seen = await readPaired(deps.facts.cli, began)
@@ -275,10 +275,11 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       if ('sources' in holds && !holds.sources.unread) {
         const views = pairedRows(seen, settings, holds.sources, world.roles, began, false)
         result.view.paired = views
-        paired = { ...seen, sessions: [], candidates: seen.candidates.filter(({ view }) => views.includes(view)) }
+        nextPaired = { ...seen, sessions: [] }
       } else seen.problems.push('Could not verify holds for paired worktrees.')
       result.view.pairedProblems = seen.problems
     }
+    paired = nextPaired
     lastEndedAt = deps.now()
     lastMs = lastEndedAt - began
     last = { ...result.view, gates: gatesNow() }
@@ -473,9 +474,10 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       const remote = paired && look && holds && 'sources' in holds
         ? pairedRows(paired, settings, holds.sources, look.world.roles, now, true) : []
       const drives = ready ? drivesLine(settings, list !== '') : ''
+      const problems = ready && settings.pairedHosts && drives ? last.pairedProblems ?? [] : []
       if (!drives && !list && !remote.length) return ''
       const local = [NOTE_HEADING, NOTE_RULE, drives, list].filter(Boolean).join('\n')
-      const more = pairedNote(remote, MAX_CHECK_NOTE_CHARS - local.length - 1)
+      const more = pairedNote(remote, problems, look?.world.at ?? now, MAX_CHECK_NOTE_CHARS - local.length - 1)
       return more ? local + '\n' + more : local
     },
     onAgentStatusEvent(payload: unknown): void {

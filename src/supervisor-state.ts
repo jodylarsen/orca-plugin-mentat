@@ -1,3 +1,4 @@
+import { terminalPauseName } from './agent-pause'
 import { slugProject } from './blocker-document'
 import { followSession } from './supervisor-handle'
 import { identityFileStore, supervisorIdentityFile } from './supervisor-identity-file'
@@ -2274,7 +2275,7 @@ async function performWake(
         notes.push(`Paused projects (do not dispatch or disturb): ${pausedState.projects.join(', ')}.`)
       }
       if (pausedState.agents.length > 0) {
-        notes.push(`Paused agents (skip supervision): ${pausedState.agents.join(', ')}.`)
+        notes.push(`Paused agents (skip supervision): ${pausedState.agents.map(terminalPauseName).join(', ')}.`)
       }
       body = `${body}\n\n${notes.join(' ')}`
     }

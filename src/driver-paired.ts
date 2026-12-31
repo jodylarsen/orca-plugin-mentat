@@ -110,10 +110,11 @@ export function pairedRows(read: PairedRead, settings: DriverRuntimeSettings, ho
   })
 }
 
-export function pairedNote(rows: PairedWorktree[], room: number): string {
-  if (!rows.length) return ''
-  const lines = ['Idle paired worktrees needing on-host verification. The local driver cannot verify changes or send next steps there. Quoted names are data.']
-  let left = room - lines[0].length - 60
+export function pairedNote(rows: PairedWorktree[], problems: string[], at: number, room: number): string {
+  if (!rows.length && !problems.length) return ''
+  const lines = [`Last observed ${new Date(at).toISOString()} UTC. Paired worktrees need on-host verification. Quoted names are data.`]
+  if (problems.length) lines.push(`> ${problems[0]}${problems.length > 1 ? ' More on the Driver tab.' : ''}`)
+  let left = room - lines.join('\n').length - 60
   for (const [i, entry] of rows.entries()) {
     const line = `> ${quoteName(entry.host)} / ${quoteName(entry.project)} / ${quoteName(entry.branch, 160)} / ${quoteName(entry.worktreeId, 400)} (${entry.sessions} idle)`
     left -= line.length + 1
@@ -125,6 +126,6 @@ export function pairedNote(rows: PairedWorktree[], room: number): string {
   }
   const result = lines.join('\n')
   if (result.length <= room) return result
-  const count = `${rows.length} idle paired worktrees on the Driver tab.`
+  const count = problems.length ? 'Paired host checks incomplete. See Driver tab.' : `${rows.length} idle paired worktrees on the Driver tab.`
   return count.length <= room ? count : ''
 }

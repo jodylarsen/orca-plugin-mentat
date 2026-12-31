@@ -1642,7 +1642,9 @@ describe('paired worktrees', () => {
     s.world.questions.clear()
     s.world.pausedAgents.add('agent:builder:pane1')
     assert.doesNotMatch(s.service.note(), /fix-alert/)
+    await s.service.passNow()
     s.world.pausedAgents.clear()
+    assert.match(s.service.note(), /Last observed .*UTC[\s\S]*fix-alert/)
     s.state.plugin.driverMode = 'observe'
     assert.equal(s.service.note(), '')
     s.state.plugin.driverMode = 'act'
@@ -1670,5 +1672,6 @@ describe('paired worktrees', () => {
     assert.deepEqual(s.service.view()?.paired, [])
     assert.doesNotMatch(s.service.note(), /fix-alert/)
     assert.match(s.service.view()?.pairedProblems?.join() ?? '', /truncated/)
+    assert.match(s.service.note(), /builder.*truncated/)
   })
 })

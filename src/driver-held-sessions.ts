@@ -16,7 +16,8 @@
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { FOLDER_AGENTS_LABEL, HIDDEN_FOLDER_AGENTS_LABEL, withProjects, type Coordinators } from './coordinator-links'
-import { folderSessionIdentity, holdName, questionHandle, questionProject, readTextIfPresent, sessionIdentity, terminalOf, type HoldSources, type SessionLists } from './driver-facts'
+import { holdName } from './agent-pause'
+import { folderSessionIdentity, questionHandle, questionProject, readTextIfPresent, sessionIdentity, terminalOf, type HoldSources, type SessionLists } from './driver-facts'
 import { cleanText } from './driver-scrub'
 import { driverPaths, writeJsonAtomic } from './driver-store'
 

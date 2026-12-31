@@ -11,6 +11,7 @@
  * Pure: the plan and the texts are built here, `performWake` makes the CLI calls
  * and writes the ledger.
  */
+import { terminalPaused } from './agent-pause'
 import { briefProblems, normalizeOptions } from './blocker-brief'
 import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
 
@@ -89,7 +90,7 @@ export function planAskHandoff(input: HandoffPlanInput): HandoffPlan {
       const prior = input.priorAnswer?.(st.project, id)
       if (!SAFE_ID_RE.test(id)) hold('its ID has characters Mentat does not pass on (use letters, digits, ".", "_" and "-"); rename it')
       else if (input.pausedProjects?.has(st.project)) hold('the project is paused')
-      else if (handle && input.pausedAgents?.has(handle)) hold('the agent that raised it is paused')
+      else if (handle && terminalPaused(input.pausedAgents, handle)) hold('the agent that raised it is paused')
       else if (input.onHold?.(st.project, id)) hold('the owner put it on hold')
       else if (!st.hasPlan) hold('the project has no plan file')
       else if (input.respectCooldown && !st.eligible) hold('the project is inside its one-hour cooldown after the last hand-out')

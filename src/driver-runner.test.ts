@@ -156,6 +156,21 @@ describe('what a pass sends', () => {
     assert.equal(recordOf(dir, 's1').state, 'blocked')
   })
 
+  it('retains retirement if a session comes back during the final registration read', async () => {
+    const { world, pass, dir, deps } = setup([session('s1'), tree()])
+    const settings = actSettings({ driverVerifyRetirement: true })
+    world.pr = pullRequest({ merged: true, closed: true, ci: 'success' })
+    await pass({ settings })
+    world.sessions = []
+    world.trees.clear()
+    let lists = 0
+    await pass({ settings, cli: async (args, opts) => {
+      if (args.slice(0, 2).join(' ') === 'worktree list' && ++lists === 2) world.sessions.push(session('s1'))
+      return deps.cli(args, opts)
+    } })
+    assert.ok(recordOf(dir, 's1').work)
+  })
+
   it('rechecks registration when a worktree returns during the retirement session read', async () => {
     const { world, pass, deps } = setup([session('s1'), tree()])
     const settings = actSettings({ driverVerifyRetirement: true })
