@@ -86,7 +86,9 @@ A good answer is exit 0 and, where the tool answers in JSON, `outcome: "ok"` (Cl
 `pluginId: "mentat@mentat"` (Codex `plugin add`). Anything else is a failure, recorded with the
 command and the start of its output, with secrets and the home folder taken out. A removal that
 only says there was nothing to remove counts as done, and only by the whole answer of that tool
-for that operation (`gone` of the step in `src/agent-plugin-commands.ts`): what it printed on
+for that operation (`gone` of the step in `src/agent-plugin-commands.ts`): the exit code must be
+the recorded one (a run ended by the time limit or a signal, or another code, is a failure
+whatever it printed), and what it printed on
 each stream must be the recorded answer and nothing else. Blanks and line ends around a line are
 taken off (a Windows line end too); no prefix, suffix or further line is allowed, because none
 was seen. So the sentence inside a larger failure
@@ -288,17 +290,27 @@ untouched, or none of them. `afterRun` stores the four together for a failed run
 | The same, and nothing is there | `none` | none | yes when this run's uninstall took the old one out, or an earlier mark stood | `failed` | nothing there: the next start installs again (the mark keeps it from being read as the owner's removal) |
 | The uninstall failed and the old folder is exactly as it was | the old fingerprint | the old one | no: the folder is there | `failed` | equal: commands run |
 | The uninstall failed and the folder is no longer the one on record (half removed), or the record had no fingerprint | `none` | none | no: something is there. (An uninstall that counted as failed and took everything out is the row "nothing is there": the mark) | `failed` | cannot tell, no command |
-| The run was refused before its first command (not Mentat's, changed, cannot tell, switched off at a start, the launcher) | what was stored, also nothing for a record from before fingerprints | what was stored | what was stored | `failed`; `inFlight` as stored | as before the run |
+| The run was refused before its first command (not Mentat's, changed, cannot tell, switched off at a start, the launcher) | what was stored, also nothing for a record from before fingerprints | what was stored | what was stored when nothing is there; no when the tool's record shows something there (the mark says that nothing is) | `failed`; `inFlight` as stored | as before the run |
 | **In flight**: the intent was stored and the worker stopped before the final store | the fingerprint as it was before the run, or `none` (a first install, a record without one) | as it was before the run | yes for a refresh or Reinstall of an extension that was seen; no for a first install and for Remove | as stored, with `inFlight`; a first install: `failed`, "An install of the plugin was started and has not finished." | Never taken as up to date. Nothing there: the install runs. The folder on record (stopped before the uninstall): commands run. Another folder that is file for file an install of the copy: verified, the retry (uninstall, install) runs at once and its read-back stores the record; Remove uninstalls. Anything else (an owner's file added, changed or removed, a changed manifest, a copy that moved on): cannot tell, no command, and the record stays as it is |
 | Remove took the extension out, or found nothing | `none` | none | no | `removed` | nothing there: Install installs. Something put there since: cannot tell, no command |
 | Remove was refused (not Mentat's, changed) and left the extension | what was stored | what was stored | what was stored | `removed`, and why it was left | an Install pressed later is judged by the same record: no command |
 | Remove could not tell (unreadable, `none`, an unfinished run) | what was stored | what was stored | what was stored, and `inFlight` | `failed`, "Not removed: ..." | as before |
-| Remove's uninstall failed | the old fingerprint when the folder is exactly as it was, else `none` | the old one with the old fingerprint, none with `none` | no: the owner's Remove settles Mentat's own removal | `failed`, "Not removed: ..." | equal: commands run; else cannot tell |
+| Remove's uninstall failed, or reported success and the extension is still there ("Not removed: qwen reported success, but the extension is still there") | the old fingerprint when the folder is exactly as it was, else `none` | the old one with the old fingerprint, none with `none` | no: the owner's Remove settles Mentat's own removal | `failed`, "Not removed: ..." | equal: commands run; else cannot tell |
 | Remove pressed while a start was refreshing (only the wish is stored yet) | what the run settled, as above | what the run settled, with `toolRecord` | what the run settled | what the run left, with `removedByOwner` and "You pressed Remove, and it has not finished" | the Remove that follows finds the folder the run verified and uninstalls it |
 | The extension was found removed in Qwen Code at a start | `none` | none | no | `removed`, `removedByOwner` | as after Remove |
 | The stored value is there and is no fingerprint (damaged: any other text, a number, `null`, a list) | read as `none`; the record is kept, since refusing the whole state would stop every other tool | as stored | as stored | as stored | cannot tell, no command |
 | A fingerprint of the first version (bare `<hash>`) | stays until the next install that goes well stores `2:<hash>` | as stored | as stored | as stored | compared without the permission bits: equal runs, different is "was changed" |
 | A record from before fingerprints (the property is missing) | nothing, until the first command of Mentat's is due; then `none` with `inFlight`, and one of the rows above | as stored | as stored | as stored | the origin and the server `mentat` as before, and the manifest's `mcpServers` must hold no other key. What else was changed in such a folder is not seen |
+
+The place (`toolRecord`) goes with these rows: a folder that is there and not verified after a
+first install, and one an unfinished first install left that a start then refuses, is stored by
+the path it was seen at, so that the owner's uninstall is asked about by `heldBack` and recorded
+as removed by the owner, with no command.
+
+A row that only said the tool was not found or installation was off becomes a `failed` record
+when the intent of an install is stored, and no start and no press replaces a record that has
+`inFlight` or a fingerprint (also `none`) by a blank one, whatever its status says and whether
+the tool is on PATH or automatic installation is on (`knownRecord`).
 
 Not in the table because no record of Mentat's says anything: an extension with Mentat's origin
 and server on a machine where Mentat has no record of Qwen Code at all, a record that only says
@@ -402,7 +414,9 @@ ran it would be Hermes' first command, which sets up its runtime (about 880 MB) 
 the time limit. The link step runs only when something is under the link's name. So Remove on a
 Hermes that never ran (no configuration, no `skills` folder, the row failed with the advice to
 start Hermes once) runs nothing and stores `removed`. A record that cannot be read is not
-"absent": the server step runs as before.
+"absent", and Mentat cannot tell whose server is there: the server step is left out then too,
+only the link step runs, and the row is `failed` with "Not removed: ..." and why the
+configuration cannot be read.
 
 **Nothing at a start over what the owner switched off.** An extension that is switched off in
 Qwen Code is not installed over by any start, with or without a record of Mentat's, since the
