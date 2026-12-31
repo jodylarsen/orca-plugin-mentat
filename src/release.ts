@@ -67,6 +67,11 @@ export async function release(io: ReleaseIo, root: string, part: BumpPart = BUMP
   // gh is told the repository that origin names, so that its own default can never point somewhere else.
   const repo = repositoryOf(need(git(root, 'config', '--get', 'remote.origin.url'), 'reading the address of origin'))
   const gh = (cwd: string, ...args: string[]) => io.run('gh', [...args, '--repo', repo], cwd)
+  // git pushes to remote.origin.pushurl when there is one: it must name the same repository, or a tag would go elsewhere.
+  const pushUrls = io.run('git', ['config', '--get-all', 'remote.origin.pushurl'], root)
+  for (const pushUrl of pushUrls.stdout.split('\n').filter(Boolean)) {
+    if (repositoryOf(pushUrl) !== repo) throw new ReleaseError(`remote.origin.pushurl names another repository than ${repo}: make release pushes and merges in one repository only`)
+  }
 
   need(git(root, 'fetch', '--quiet', 'origin', BASE), `git fetch origin ${BASE}`)
   const base = need(git(root, 'rev-parse', `refs/remotes/origin/${BASE}^{commit}`), 'reading origin/main')
@@ -114,7 +119,13 @@ export async function release(io: ReleaseIo, root: string, part: BumpPart = BUMP
     if (merge.code !== 0) {
       // A merge can land and its answer be lost: ask the forge what is true before calling it a failure.
       const after = gh(root, 'pr', 'view', String(pr.number), '--json', 'state')
-      const state = after.code === 0 ? (parseJson(after.stdout, 'gh pr view') as { state?: string }).state : undefined
+      let state: string | undefined
+      try {
+        state = after.code === 0 ? (JSON.parse(after.stdout) as { state?: string }).state : undefined
+      } catch {
+        state = undefined
+      }
+      if (state === 'CLOSED') throw new ReleaseError(`#${pr.number} was closed before it could be merged: nothing was merged or tagged. ${(merge.stderr || merge.stdout).trim().slice(0, 300)}`)
       if (state === 'MERGED') io.say(`gh reported an error, but #${pr.number} is merged: ${(merge.stderr || merge.stdout).trim().slice(0, 200)}`)
       else if (state === 'OPEN') throw new ReleaseError(`merging #${pr.number} failed: ${(merge.stderr || merge.stdout).trim().slice(0, 600)}`)
       else throw new ReleaseError(`merging #${pr.number} gave an error and its state could not be read, so it is not known whether it was merged: look at ${pr.url}. ${(merge.stderr || merge.stdout).trim().slice(0, 300)}`)
@@ -131,7 +142,7 @@ export async function release(io: ReleaseIo, root: string, part: BumpPart = BUMP
 /** `owner/name` of a github.com address, in the https, ssh or scp forms. Anything else is refused: gh must not guess. */
 export function repositoryOf(url: string): string {
   const match = /^(?:https:\/\/(?:[^@/]+@)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+?)(?:\.git)?\/?$/.exec(url.trim())
-  if (!match) throw new ReleaseError(`origin is not a github.com address (${url.trim().slice(0, 120)}): make release works with GitHub only`)
+  if (!match) throw new ReleaseError(`origin is not a github.com address (its host is not shown here, because an address can carry a token): make release works with GitHub only`)
   return `${match[1]}/${match[2]}`
 }
 
@@ -156,6 +167,19 @@ async function tagThePreviousRelease(io: ReleaseIo, root: string, current: strin
   const [commit, ...subject] = found.stdout.trim().split(' ')
   if (found.code !== 0 || !/^[0-9a-f]{40}$/.test(commit ?? '')) {
     io.say(`${tag} has no tag on origin, and the commit that brought it could not be found: tag it by hand if it was released.`)
+    return
+  }
+  const versionAt = (rev: string): string | undefined => {
+    const r = io.run('git', ['show', `${rev}:orca-plugin.json`], root)
+    try {
+      return r.code === 0 ? (JSON.parse(r.stdout) as { version?: string }).version : undefined
+    } catch {
+      return undefined
+    }
+  }
+  // The commit that brought the version: it carries it and its first parent does not (a reformatting is no release).
+  if (versionAt(commit) !== current || versionAt(`${commit}^1`) === current) {
+    io.say(`${tag} has no tag on origin, and the commit that brought it could not be told: tag it by hand if it was released.`)
     return
   }
   if (!(await io.ask(`${tag} (the version of main) has no tag on origin. Tag ${commit.slice(0, 12)} "${subject.join(' ')}" as ${tag} first?`))) return
@@ -185,7 +209,8 @@ async function tagMerged(io: ReleaseIo, root: string, repo: string, number: numb
     throw new ReleaseError(`#${number} is MERGED${merged ? ` at ${merged}` : ''}, but the tag is not made: ${message}\nFinish by hand: git tag -a ${tag} -m "Release ${tag}" ${merged || '<the merge commit>'} && git push origin refs/tags/${tag} (running make release again offers to tag it).`)
   }
   const deleted = io.run('git', ['push', '--quiet', `--force-with-lease=refs/heads/${branch}:${head}`, 'origin', `:refs/heads/${branch}`], root)
-  if (deleted.code !== 0) io.say(`Could not remove the branch ${branch} from origin (it may have moved since the merge): look at it, then git push origin --delete ${branch}`)
+  const stillThere = deleted.code !== 0 && io.run('git', ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], root).stdout.trim() !== ''
+  if (stillThere) io.say(`Could not remove the branch ${branch} from origin (it may have moved since the merge): look at it, then git push origin --delete ${branch}`)
   io.say(`Merged #${number} and tagged ${tag} at ${merged}. Update your checkout of ${BASE} with git pull --ff-only.`)
   return { version, pr: number, merged: true, tagged: true }
 }

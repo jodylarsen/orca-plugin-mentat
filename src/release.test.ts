@@ -20,7 +20,9 @@ interface Sim {
   gh: string[][]
   answer: boolean
   /** Failures to inject: `checks` (a failed check), `merge` (a refused merge), `nocheckyet` (n times "no checks reported"). */
-  fail: { checks?: boolean; merge?: boolean; mergeLost?: boolean; nocheckyet?: number; onAsk?: () => void }
+  fail: { checks?: boolean; merge?: boolean; mergeLost?: boolean; mergeLostAndUnreadable?: boolean; mergeLostClosed?: boolean; nocheckyet?: number; onAsk?: () => void }
+  lostMerge?: boolean
+  git: string[][]
   prs: { number: number; branch: string; state: string; merge?: string; fork?: boolean }[]
   io: ReleaseIo
 }
@@ -46,7 +48,7 @@ function sim(): Sim {
   sh(root, 'push', '-q', 'origin', 'refs/tags/v0.1.7')
 
   const prs: { number: number; branch: string; state: string; merge?: string; fork?: boolean }[] = []
-  const s: Sim = { dir, bare, root, said: [], asked: [], gh: [], answer: true, fail: {}, prs, io: null as unknown as ReleaseIo }
+  const s: Sim = { dir, bare, root, said: [], asked: [], gh: [], answer: true, fail: {}, prs, git: [], io: null as unknown as ReleaseIo }
   const ok = (stdout = ''): RunResult => ({ code: 0, stdout, stderr: '' })
   const gh = (args: readonly string[]): RunResult => {
     s.gh.push([...args])
@@ -76,10 +78,12 @@ function sim(): Sim {
       sh(helper, 'push', '-q', 'origin', 'main')
       pr.state = 'MERGED'
       pr.merge = sh(helper, 'rev-parse', 'HEAD')
+      if (s.fail.mergeLostAndUnreadable || s.fail.mergeLostClosed) { pr.state = s.fail.mergeLostClosed ? 'CLOSED' : 'OPEN'; s.lostMerge = true; return { code: 1, stdout: '', stderr: 'timed out' } }
       return s.fail.mergeLost ? { code: 1, stdout: '', stderr: 'timed out' } : ok()
     }
     if (a === 'pr' && b === 'view') {
       const pr = prs[Number(args[2]) - 1]
+      if (s.lostMerge && args.includes('state') && !args.includes('state,baseRefName,headRefOid') && s.fail.mergeLostAndUnreadable) return { code: 1, stdout: '', stderr: 'network' }
       return ok(JSON.stringify({ state: pr.state, baseRefName: 'main', headRefOid: sh(bare, 'rev-parse', pr.branch), mergeCommit: pr.merge ? { oid: pr.merge } : null }))
     }
     return { code: 1, stdout: '', stderr: `unexpected gh ${args.join(' ')}` }
@@ -87,6 +91,7 @@ function sim(): Sim {
   s.io = {
     run: (command, args, cwd) => {
       if (command === 'gh') return gh(args)
+      s.git.push([...args])
       try {
         return ok(raw(cwd, ...args))
       } catch (error) {
@@ -307,6 +312,44 @@ describe('make release (src/release.ts)', () => {
     try {
       writeFileSync(join(s.bare, 'hooks', 'pre-receive'), '#!/bin/sh\nwhile read old new ref; do case "$ref" in refs/tags/*) echo no tags >&2; exit 1;; esac; done\n', { mode: 0o755 })
       await assert.rejects(release(s.io, s.root), /#1 is MERGED at [0-9a-f]{40}, but the tag is not made.*git tag -a v0\.2\.0/s)
+    } finally { done(s) }
+  })
+  it('says the outcome is unknown, or that the pull request was closed, and tags nothing', async () => {
+    const u = sim()
+    try {
+      u.fail.mergeLostAndUnreadable = true
+      await assert.rejects(release(u.io, u.root), /not known whether it was merged/)
+      assert.equal(sh(u.bare, 'tag', '-l', 'v0.2.*'), '')
+    } finally { done(u) }
+    const c = sim()
+    try {
+      c.fail.mergeLostClosed = true
+      await assert.rejects(release(c.io, c.root), /was closed before it could be merged/)
+      assert.equal(sh(c.bare, 'tag', '-l', 'v0.2.*'), '')
+    } finally { done(c) }
+  })
+  it('refuses a push url of another repository, and never lets a pushurl send a tag elsewhere', async () => {
+    const s = sim()
+    try {
+      sh(s.root, 'config', 'remote.origin.pushurl', 'https://github.com/someone/else.git')
+      await assert.rejects(release(s.io, s.root), /pushurl names another repository/)
+      assert.equal(s.gh.length, 0)
+    } finally { done(s) }
+  })
+  it('hides an address that may carry a token', () => {
+    assert.throws(() => repositoryOf('https://user:hunter2@example.com/a/b.git'), (e) => e instanceof ReleaseError && !/hunter2|example\.com/.test(e.message))
+  })
+  it('passes git only argument lists without a forced push, but the one lease on the branch it made', async () => {
+    const s = sim()
+    try {
+      await release(s.io, s.root)
+      const pushes = s.git.filter((a) => a.includes('push'))
+      assert.ok(pushes.length >= 3)
+      for (const args of pushes) {
+        const flags = args.filter((x) => x === '-f' || x === '--force' || x.startsWith('--force') || x.startsWith('+') || x.includes(':+'))
+        assert.ok(flags.every((x) => x.startsWith('--force-with-lease=refs/heads/release/v0.2.0:')), `unexpected force in ${args.join(' ')}`)
+      }
+      assert.ok(!s.gh.some((a) => a.includes('--admin')))
     } finally { done(s) }
   })
   it('never forces a push, bypasses protection, or merges without naming the head the owner was shown', () => {

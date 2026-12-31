@@ -9,8 +9,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  # A run on main is not cancelled by the next push: the commit that was tagged keeps its result.
+  # A push to main has a group of its own per commit, so that no later push cancels the run of a commit that was tagged.
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
