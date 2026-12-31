@@ -16,7 +16,10 @@ repository or a real Forgejo forge**; see the last section.
 | `pr_body` | Builds the body of a pull request for the checked-out commit from the agent's prose and facts read by code, and keeps it in the state folder. | Nothing |
 | `pr_open` | Opens a pull request on github.com or on the owner's Forgejo forge, with the body `pr_body` built last for this commit. | `gh`, or the forge's API |
 
-None of them commits, pushes, merges, closes or edits anything that exists; the one exception is the blocked-by edges
+After verifying an open PR, `pr_open` also files queued phase 1 Medium findings and links the
+issues in a PR comment. It returns their numbers as `medium_issues` when present.
+
+None of them commits, pushes, merges, closes or edits existing bodies; the one exception is the blocked-by edges
 `tickets_publish` sets between issues it made. All work in the session's own
 work tree as the server finds it (`sessionDir`, [tasks.md](tasks.md)): an agent that works in another work tree than
 its session's cannot use them there. `tickets_publish` to a tracker and `pr_open` refuse when the session works in one

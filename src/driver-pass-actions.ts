@@ -11,7 +11,7 @@ import { sessionLabel, type RemoteFacts, type Target } from './driver-pass-facts
 import { canonicalPath } from './driver-place'
 import { changedReason, draftProblem, planFor, rememberSimulated, secondLook, type Plan, type SecondLook } from './driver-pass-look'
 import { entryFor, errorText, journal, updateOutcome, type GateRunRequest, type NudgeSendResult, type Outcome, type PassRun } from './driver-pass-run'
-import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, NoWorkCode, NudgeRecord } from './driver-types'
+import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, GuardId, NoWorkCode, NudgeRecord } from './driver-types'
 import { dueAdvisoryGates, gateCommandHash, isDiffGuardsGate } from './quality-gates'
 import { currentStop, hasOpenWork, noWorkCode, noWorkNote, stopNote, stopText, withStop } from './driver-stops'
 import { recordNudge, withAdvisoryRun, withIntent } from './session-driver'
@@ -43,28 +43,29 @@ function subjectOf(decision: DriverDecision, event: Doing): string {
   return run?.advisory ? `advisory ${run.tip} ${run.gates.join()}` : decision.factsKey
 }
 
-const onceKey = ({ o, decision }: Plan, event: Doing, held: boolean): string => JSON.stringify([o.target.identity.key, subjectOf(decision, event), `${held ? 'held ' : ''}${event}`])
+const onceKey = ({ o, decision }: Plan, event: Doing, held: boolean, guard?: GuardId): string => JSON.stringify([o.target.identity.key, guard, subjectOf(decision, event), `${held ? 'held ' : ''}${event}`])
 
 const wasRemembered = (run: PassRun, plan: Plan, event: Doing, held = false): boolean => run.deps.memory.wouldSeen.has(onceKey(plan, event, held))
 
 /** False when it was remembered already. */
-function rememberOnce(run: PassRun, plan: Plan, event: Doing, held = false): boolean {
+function rememberOnce(run: PassRun, plan: Plan, event: Doing, held = false, guard?: GuardId): boolean {
   const { wouldSeen } = run.deps.memory
-  if (wasRemembered(run, plan, event, held)) return false
+  const key = onceKey(plan, event, held, guard)
+  if (wouldSeen.has(key)) return false
   if (wouldSeen.size >= MAX_WOULD_SEEN) wouldSeen.clear()
-  wouldSeen.add(onceKey(plan, event, held))
+  wouldSeen.add(key)
   return true
 }
 
-function noteNotDone(run: PassRun, { o, decision }: Plan, event: Doing, why: string, held: boolean): void {
+function noteNotDone(run: PassRun, { o, decision }: Plan, event: Doing, why: string, held: boolean, guard?: GuardId): void {
   const gates = event === 'run-gates' ? gateRunOf(decision) : undefined
   const next = gates?.advisory ? `; ${namesOf(gates.gates, true)}` : decision.next ? `; next: ${decision.next}` : ''
-  journal(run, [entryFor(run, { target: o.target, decision }, { event, result: 'would', ...(gates ? { rule: gates.rule } : {}), detail: `${why}${next}`, ...(held ? { held } : {}) })])
+  journal(run, [entryFor(run, { target: o.target, decision }, { event, result: 'would', ...(gates ? { rule: gates.rule } : {}), detail: `${why}${next}`, ...(held ? { held } : {}), ...(guard ? { guard } : {}) })])
 }
 
 /** What is due and was held back, and why: one line per session and facts key. */
-function noteHold(run: PassRun, plan: Plan, event: Doing, why: string): void {
-  if (rememberOnce(run, plan, event, true)) noteNotDone(run, plan, event, why, true)
+function noteHold(run: PassRun, plan: Plan, event: Doing, why: string, guard?: GuardId): void {
+  if (rememberOnce(run, plan, event, true, guard)) noteNotDone(run, plan, event, why, true, guard)
 }
 
 /** It would have been done now, were the driver allowed to act here; the decision made with the real settings says why it is not. */
@@ -178,7 +179,7 @@ function waitForSender(run: PassRun, plan: Plan, why: string): void {
 /** Everything but the message: observe mode, or a project the driver may not act in. */
 async function simulateSend(run: PassRun, plan: Plan): Promise<void> {
   const confirmed = await confirmNudge(run, plan)
-  if (typeof confirmed === 'string') return noteHold(run, plan, 'nudge', `called off: ${confirmed}`)
+  if (typeof confirmed === 'string') return noteHold(run, plan, 'nudge', `called off: ${confirmed}`, plan.o.retirementHold ? 'retirement' : undefined)
   const nobody = run.deps.senderProblem()
   if (nobody) return waitForSender(run, plan, nobody)
   rememberSimulated(run, plan.record, nudgeRecord(plan, confirmed.nudge.rule, run.deps.now(), 'sent'))
@@ -192,6 +193,10 @@ async function sendOne(run: PassRun, plan: Plan): Promise<void> {
   const requestKey = writeIntent(run, o, planned)
   if (!requestKey) return
   const confirmed = await confirmNudge(run, plan)
+  if (o.retirementHold) {
+    updateOutcome(run, o, (r) => withIntent(r, null))
+    return noteHold(run, plan, 'nudge', o.retirementHold, 'retirement')
+  }
   if (typeof confirmed === 'string') return cancel(run, o, planned, confirmed)
   const { look, nudge } = confirmed
   // Asked again, with nothing awaited from here to the sending: without a sender Orca is not asked, so it is no refusal.

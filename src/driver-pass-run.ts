@@ -99,6 +99,8 @@ export interface Outcome {
   record: DriverRecord
   /** An earlier message to this session may or may not have left: none is sent in this pass. */
   recovered: boolean
+  /** A runner check that may hold the exit routine after the decision. */
+  retirementHold?: string
   /** Merges other sessions made in this worktree that wait for the owner. */
   worktreeMerges: WorktreeMerge[]
 }

@@ -195,3 +195,15 @@ test('the delta review cap: shown beside the whole-PR rounds, with its limits, a
   for (const bad of [0, 21, 2.5, Number('')]) assert.deepEqual(draftProblems(process({ deltaReviewCap: bad }), LIMITS), ['Delta reviews must be a whole number from 1 to 20.'], String(bad))
   assert.match(reviewProcessHtml(view(), { draft: process({ deltaReviewCap: 0 }) }), /data-review-action="save" disabled/)
 })
+
+test('edits the phase 1 cap and models independently of phase 2 and escapes the draft', () => {
+  const before = process({ fastModels: { codex: 'sol', claude: 'sonnet', google: 'helium' }, fastRounds: 10, phaseTwoClaude: 'opus' })
+  const draft = applyField(before, { field: 'fast-model', key: 'claude', value: XSS })
+  assert.equal(before.fastModels.claude, 'sonnet')
+  assert.equal(draftProblems(applyField(before, { field: 'phase-two-claude', value: 'a b' }), LIMITS).length, 1)
+  const html = reviewProcessHtml(view(), { draft })
+  assert.ok(!html.includes(XSS))
+  assert.match(html, /phase-two-claude" value="opus"/)
+  assert.match(html, /fast-model" data-key="claude" value="&lt;img/)
+  assert.equal(draftProblems(applyField(before, { field: 'fast-rounds', value: 11 }), LIMITS).length, 1)
+})

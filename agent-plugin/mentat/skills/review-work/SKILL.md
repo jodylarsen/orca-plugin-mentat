@@ -13,6 +13,10 @@ Several reviewer models, none of them you, read your change and try to break it.
 - Before opening a pull request, and before merging one.
 - Again after every fix: a verdict is for one commit and does not carry over to the next.
 
+Phase 1 can return blockers or continue straight to phase 2. Mentat files Medium findings
+and links the issues during PR review, or when Mentat opens the PR for local work. Only phase 2 can
+return a clean verdict.
+
 ## 1. Commit first
 
 Only committed work is reviewed. Commit everything that belongs to the change, check that `git status` shows nothing left out, and note the head commit (`git rev-parse HEAD`): the verdict will be for that commit only.
@@ -28,6 +32,8 @@ Call `review_work` of the `mentat` MCP server:
 - `delta_after_cap` (optional): `true` only after the owner allowed one more review, when `next` or `detail` named this argument. Never set it by yourself.
 
 It returns at once with `{ "run_id": "...", "status": "started" }`.
+
+**Do not create a worktree for a review.** The reviewers get no checkout and run nothing: they read the diff the tool builds from git. The review runs no tests: CI does, and a commit that CI has not run on is not shown to pass by a review. Point `repo_dir` at the checkout that already holds the commit. To review a pull request head you do not have locally, use `pr`, which takes the head from the forge. A worktree made only for a review (`review-*`, `recheck-*`) is left behind for cleanup. If you create one anyway, write the review's output outside it, and remove it yourself when the review ends (the `cleanup-merged-worktree` skill, or `orca worktree rm` for one with nothing to keep).
 
 ## 3. Wait for the result
 

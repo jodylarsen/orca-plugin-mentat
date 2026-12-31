@@ -30,7 +30,7 @@ process.stdin.on('end', () => {
     ? ''
     : marked
       ? '[High] src/a.ts: the line with BUG_MARKER is a defect. Reproducer: read it. Fix: remove it.'
-      : 'No findings.\\nReviewed head as asked.'
+      : prompt.includes('Phase 1 format') ? 'No findings.' : 'No findings.\\nReviewed head as asked.'
   process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result }))
 })
 `

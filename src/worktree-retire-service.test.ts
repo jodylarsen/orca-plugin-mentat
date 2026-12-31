@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { defaultPaths } from './supervisor-state'
+import { defaultPaths, OrcaCliError, readPausedState } from './supervisor-state'
 import { appendBacklogLine, createRetireService, readStoredHolds, RETIRE_HOLDS_FILE } from './worktree-retire-service'
 
 const dirs: string[] = []
@@ -19,7 +19,7 @@ const CLI_CONTEXT = { panel: { id: 'orca-cli', surface: 'panel' } }
 const TIP = 'a'.repeat(40)
 const MAIN = 'b'.repeat(40)
 
-function service(opts: { holds?: unknown; paused?: unknown; fail?: boolean } = {}) {
+function service(opts: { holds?: unknown; paused?: unknown; fail?: boolean; chat?: boolean; sendError?: Error } = {}) {
   const home = temp()
   const paths = defaultPaths(home)
   fs.mkdirSync(paths.stateDir, { recursive: true })
@@ -27,11 +27,19 @@ function service(opts: { holds?: unknown; paused?: unknown; fail?: boolean } = {
   if (opts.paused !== undefined) fs.writeFileSync(paths.pausedPath, JSON.stringify(opts.paused))
   const calls: string[][] = []
   const errors: unknown[] = []
+  const agents = opts.chat ? [{ state: 'done', address: 'orca_session_id:session1', orcaSessionId: 'session1', paneKey: 'p1' }] : []
   const handler = createRetireService({
+    supervisorHandle: () => 'term_supervisor',
+    sessionHolds: () => ({ sources: {
+      pausedProjects: new Set(), pausedAgents: new Set(readPausedState(paths).agents),
+      excluded: () => false, openQuestionHandles: new Set()
+    } }),
     cli: async (args) => {
       calls.push(args)
       if (opts.fail) throw new Error('Orca is not running')
-      if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [{ worktreeId: 'r::/w/p/a', path: '/w/p/a', repo: 'p', displayName: 'a', branch: 'refs/heads/a', workspaceKind: 'git', isArchived: false, isMainWorktree: false, agents: [] }, { worktreeId: 'r::/w/me', path: '/w/me', repo: 'p', displayName: 'me', branch: 'refs/heads/me', workspaceKind: 'git', isArchived: false, isMainWorktree: false, agents: [] }] }
+      if (args[1] === 'send' && opts.sendError) throw opts.sendError
+      if (args[1] === 'send') return { messageId: 'msg_chat' }
+      if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [{ worktreeId: 'r::/w/p/a', path: '/w/p/a', repo: 'p', displayName: 'a', branch: 'refs/heads/a', workspaceKind: 'git', isArchived: false, isMainWorktree: false, agents }, { worktreeId: 'r::/w/me', path: '/w/me', repo: 'p', displayName: 'me', branch: 'refs/heads/me', workspaceKind: 'git', isArchived: false, isMainWorktree: false, agents: [] }] }
       if (args[0] === 'terminal') return { terminals: [] }
       return { messages: [] }
     },
@@ -53,6 +61,37 @@ async function hashOf(handler: ReturnType<typeof service>['handler']): Promise<s
 }
 
 describe('mentat.retireWorktrees', () => {
+  it('can reach a chat without a terminal, unless that session is paused', async () => {
+    for (const paused of [false, true]) {
+      const { handler, calls } = service({ chat: true, paused: { agents: paused ? ['agent:local:p1'] : [] } })
+      const who = { key: 'local:session1', sessionId: 'session1', host: 'local', kind: 'chat' as const, project: 'p', paneKey: 'p1', worktreePath: '/w/p/a' }
+      assert.equal(await handler.retirementProblem(who, 'a', TIP), paused ? 'retirement held: hold' : null)
+      assert.ok(!calls.some((c) => c[1] === 'send'))
+      const planHash = await hashOf(handler)
+      const r = await handler({ callerPath: '/w/me', apply: true, planHash }, CLI_CONTEXT)
+      assert.ok(r.ok, JSON.stringify(r))
+      assert.match(r.report, paused ? /KEEP.*paused/ : /SENT.*orca_session_id:session1/)
+      assert.equal(calls.filter((c) => c[1] === 'send').length, paused ? 0 : 1)
+      assert.ok(!calls.some((c) => c[1] === 'rm'))
+      if (!paused) {
+        assert.match(await handler.retirementProblem(who, 'a', TIP) ?? '', /cleanup-requested/)
+        const next = await handler({ callerPath: '/w/me' }, CLI_CONTEXT)
+        assert.ok(next.ok && /KEEP.*already requested/.test(next.report))
+      }
+    }
+  })
+
+  it('releases the receipt only for a definite refusal', async () => {
+    for (const error of [new OrcaCliError('refused', 'denied'), new OrcaCliError('timed out', 'timeout'), new OrcaCliError('socket hang up', 'ECONNRESET'), new OrcaCliError('malformed reply', ''), new Error('no reply')]) {
+      const { handler } = service({ chat: true, sendError: error })
+      const result = await handler({ callerPath: '/w/me', apply: true, planHash: await hashOf(handler) }, CLI_CONTEXT)
+      assert.equal(result.ok, false)
+      const plan = await handler({ callerPath: '/w/me' }, CLI_CONTEXT)
+      assert.ok(plan.ok)
+      assert.match(plan.report, error.message === 'refused' ? /SEND.*session1/ : /KEEP.*cleanup-requested/)
+    }
+  })
+
   it('refuses any caller but the command line and reads nothing', async () => {
     const { handler, calls } = service()
     for (const ctx of [undefined, { panel: { id: 'panel-1', surface: 'panel' } }, { panel: 'orca-cli' }]) {
@@ -91,7 +130,7 @@ describe('mentat.retireWorktrees', () => {
     const planHash = await hashOf(handler)
     const r = await handler({ callerPath: '/w/me', apply: true, planHash }, CLI_CONTEXT)
     assert.ok(r.ok && r.applied[0].ok, JSON.stringify(r))
-    assert.ok(calls.some((c) => c.join(' ') === 'worktree rm --worktree id:r::/w/p/a --delete-branch'))
+    assert.ok(calls.some((c) => c.join(' ') === 'worktree rm --worktree id:r::/w/p/a --delete-branch --environment local'))
     assert.match(fs.readFileSync(path.join(home, 'reports', 'orca-backlog.md'), 'utf8'), /^- 2026-12-30T02:00Z worktree-retire: RETIRED p\/a/)
   })
 

@@ -33,6 +33,7 @@ import { DeltaError, buildDelta, buildDeltaPrompt, drawFence, type DeltaBuild } 
 import { NOT_RECORDED_STEP, notRecorded, pendingMaxAgeMs, takePlace, workCapKey, type FoundReview, type ReviewPlace } from './pr-review-delta-cap.ts'
 import { holdVerdict } from './pr-review-held-verdict.ts'
 import { runGit, toplevel } from './pr-review-git.ts'
+import { fastWorkKey, phaseTwo, screenChange } from './pr-review-fast.ts'
 import { buildWorkPrompt } from './pr-review-prompt.ts'
 import {
   WORK_RUNS_FOLDER,
@@ -43,7 +44,7 @@ import {
   workRunDirName,
   workRuns
 } from './pr-review-process.ts'
-import { WorkError, isAncestor, mergeBaseOf, readTreeState, readWorkHead, repositoryKey, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
+import { WorkError, continuesReview, isAncestor, mergeBaseOf, readTreeState, readWorkHead, originRepository, repositoryKey, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
 
 export { WorkError }
 /** A review refused for the cap on delta reviews. It reviewed nothing, so the verdict a folder holds is left as it is. */
@@ -76,7 +77,7 @@ export interface WorkRunDeps {
   /** Told the commit under review right before the reviewers start. */
   onReview?: (head: string) => void
   /** Runs the reviewers on the prompt and writes their answers into `outDir`. */
-  review: (prompt: string, runsDir: string, outDir: string) => Promise<ReviewerResult[]>
+  review: (prompt: string, runsDir: string, outDir: string, config: PrReviewConfig, fast?: boolean) => Promise<ReviewerResult[]>
 }
 
 export interface WorkRunResult {
@@ -235,7 +236,20 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
   if (reasons.length) return stop(scanErrorKind(reasons), built.diffHash, `not sending this work to reviewers: ${reasons.join('; ')}.`)
 
   deps.onReview?.(head)
-  const results = await deps.review(prompt, runsDir, outDir)
+  if (config.process?.fastRounds && !fromHead && history.lastHead === null && !runs.some(r => r.head === head && r.base === base && r.reviewed)) {
+    const repository = await originRepository(run, root, () => config.forgeApiUrl) ?? root
+    const stop = await screenChange({
+      config, runsDir, key: fastWorkKey(repository, branch), head, base, secrets, print,
+      ancestor: (earlier, later) => isAncestor(run, root, earlier, later),
+      outDir: args.outDir, continues: earlier => continuesReview(run, root, earlier, head),
+      review: (fast, dir, recheck) => deps.review(buildWorkPrompt({
+        repo, branch, base, baseRef: baseRef.ref, head, context: context + recheck, diff: built.diff,
+        fence: recheck ? drawFence([input, context + recheck, branch, repo]) : fence, fast: true
+      }), runsDir, dir, fast, true)
+    })
+    if (stop) return { ...stop, head, base, baseRef: baseRef.ref, fromHead }
+  }
+  const results = await deps.review(prompt, runsDir, outDir, phaseTwo(config))
   const verdict = overallVerdict(results)
   const round = history.round
   // The review goes on record before a verdict is stored: one that cannot be counted must not be there to merge on.

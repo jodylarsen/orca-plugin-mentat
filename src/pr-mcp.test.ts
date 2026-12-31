@@ -6,6 +6,7 @@ import * as path from 'node:path'
 import { afterEach, describe, it, type TestContext } from 'node:test'
 import type { GhOutcome } from './github-cli'
 import { createPrTools } from './pr-mcp'
+import { fastFolder, fastWorkKey } from './pr-review-fast'
 import { runGit } from './pr-review-git'
 import { runsRoot } from './pr-review-mcp'
 import { VERDICT_FILE, VERDICT_SCHEMA, writeVerdictFile } from './pr-review'
@@ -436,6 +437,24 @@ describe('pr_body', () => {
 })
 
 describe('pr_open', () => {
+  it('files queued Medium findings only on the verified PR and links them once across retries', async () => {
+    const s = setup({ intercept: args => {
+      if (args[0] === 'issue' && args[1] === 'create') return ok('https://github.com/Acme/app/issues/25\n')
+      if (args[3] === 'repos/Acme/app/issues/7/comments') return ok({ id: 66 })
+      return null
+    } })
+    const dir = fastFolder(path.join(s.stateDir, 'pr-review'), fastWorkKey('github.com/acme/app', 'feat/x'))
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'screen.json'), JSON.stringify({ head: s.head, blocked: false, rounds: 2, medium: ['a.ts edge case'] }))
+    s.reviewed('clean')
+    await s.build()
+    assert.equal(s.calls.length, 0)
+    assert.deepEqual((await s.open()).medium_issues, [25])
+    assert.deepEqual((await s.open()).medium_issues, [25])
+    assert.equal(s.calls.filter(c => c[0] === 'issue').length, 1)
+    assert.equal(s.calls.filter(c => c.at(-1)?.includes('#25')).length, 1)
+  })
+
   it('opens the pull request with the body that was built, and never pushes or merges', async () => {
     const s = setup()
     s.reviewed('clean')

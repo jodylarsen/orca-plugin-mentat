@@ -31,15 +31,20 @@ describe('settings tab groups', () => {
     }
   })
 
+  it('gives the quiet hours of the review worktrees a number and the schedule a toggle', () => {
+    assert.deepEqual(controlFor('retireReviewQuietHours'), { kind: 'number' })
+    assert.deepEqual(controlFor('retireReviewEnabled'), { kind: 'toggle' })
+  })
+
   it('offers the three driver modes as a choice', () => {
     assert.deepEqual(controlFor('driverMode'), { kind: 'select', options: ['off', 'observe', 'act'] })
   })
 
   it('asks for confirmation before a command, path, host or widening change, and for nothing else', () => {
-    for (const key of ['prReviewCodexCommand', 'prReviewClaudeCommand', 'prReviewGoogleCommand', 'prReviewTokenFile', 'prReviewForgeApiUrl', 'supervisorPromptDir', 'driverPolicyFile', 'allowedLinkHosts', 'driverMode', 'driverActProjects', 'driverNudgeMerge', 'driverRunGates', 'driverDriveChats', 'driverAnswerNextStep', 'driverDisabledRules', 'driverDefaultCriteria', 'prOpenForgeUser', 'prOpenMaxOpenPrs']) {
+    for (const key of ['prReviewCodexCommand', 'prReviewClaudeCommand', 'prReviewGoogleCommand', 'prReviewTokenFile', 'prReviewForgeApiUrl', 'supervisorPromptDir', 'driverPolicyFile', 'allowedLinkHosts', 'driverMode', 'driverActProjects', 'driverNudgeMerge', 'driverRunGates', 'driverDriveChats', 'driverAnswerNextStep', 'driverDisabledRules', 'driverDefaultCriteria', 'retireReviewEnabled', 'prOpenForgeUser', 'prOpenMaxOpenPrs']) {
       assert.ok(guardFor(key), key)
     }
-    const guarded = new Set(['prReviewCodexCommand', 'prReviewClaudeCommand', 'prReviewGoogleCommand', 'prReviewTokenFile', 'prReviewForgeApiUrl', 'supervisorPromptDir', 'driverPolicyFile', 'allowedLinkHosts', 'driverMode', 'driverActProjects', 'driverNudgeMerge', 'driverRunGates', 'driverDriveChats', 'driverAnswerNextStep', 'driverDisabledRules', 'driverDefaultCriteria', 'prOpenForgeUser', 'prOpenMaxOpenPrs'])
+    const guarded = new Set(['prReviewCodexCommand', 'prReviewClaudeCommand', 'prReviewGoogleCommand', 'prReviewTokenFile', 'prReviewForgeApiUrl', 'supervisorPromptDir', 'driverPolicyFile', 'allowedLinkHosts', 'driverMode', 'driverActProjects', 'driverNudgeMerge', 'driverRunGates', 'driverDriveChats', 'driverAnswerNextStep', 'driverDisabledRules', 'driverDefaultCriteria', 'retireReviewEnabled', 'prOpenForgeUser', 'prOpenMaxOpenPrs'])
     for (const key of declared.filter((k) => !guarded.has(k))) assert.equal(guardFor(key), null, key)
   })
 

@@ -14,6 +14,7 @@ const clone = (process) => ({
   ...process,
   lenses: process.lenses.map((l) => ({ ...l })),
   reviewers: { ...process.reviewers },
+  ...(process.fastModels ? { fastModels: { ...process.fastModels } } : {}),
   blocking: { beforeCap: [...process.blocking.beforeCap], atCap: [...process.blocking.atCap], delta: [...process.blocking.delta] }
 })
 
@@ -38,6 +39,9 @@ export function applyField(process, change) {
   else if (field === 'lens-add') next.lenses.push({ id: newLensId(next.lenses), title: '', instructions: '', enabled: true })
   else if (field === 'reviewer' && Object.hasOwn(next.reviewers, change.key ?? '')) next.reviewers[change.key] = Boolean(value)
   else if (field === 'min-reviewers') next.minReviewers = Number(value)
+  else if (field === 'fast-rounds') next.fastRounds = Number(value)
+  else if (field === 'fast-model' && next.fastModels && Object.hasOwn(next.fastModels, change.key ?? '')) next.fastModels[change.key] = String(value)
+  else if (field === 'phase-two-claude') next.phaseTwoClaude = String(value)
   else if (field === 'round-cap') next.wholeRoundCap = Number(value)
   else if (field === 'delta-cap') next.deltaReviewCap = Number(value)
   else if (field === 'extra') next.extraInstructions = String(value)
@@ -53,6 +57,10 @@ export function applyField(process, change) {
 /** What the form cannot save as it stands, in the owner's words. The worker checks again. */
 export function draftProblems(process, limits) {
   const problems = []
+  if (process.fastModels) {
+    if (!Number.isInteger(process.fastRounds) || process.fastRounds < 0 || process.fastRounds > 10) problems.push('Phase 1 rounds must be a whole number from 0 to 10.')
+    if ([...Object.values(process.fastModels), process.phaseTwoClaude].some(m => typeof m !== 'string' || m.startsWith('-') || !/^[A-Za-z0-9_.:@+\-/]{1,100}$/.test(m))) problems.push('Enter a model for each phase.')
+  }
   process.lenses.forEach((l, i) => {
     const n = `Stance ${i + 1}`
     if (!l.title.trim()) problems.push(`${n} needs a name.`)
@@ -164,12 +172,20 @@ export function reviewProcessHtml(view, ui = {}) {
         </label>
       </div>
       <div class="review-section">
-        <div class="review-h">Rounds</div>
+        <div class="review-h">Phase 1 · Fast whole reviews</div>
+        <label class="review-row">Maximum rounds <input type="number" class="theme-input num-input" data-review-field="fast-rounds" min="0" max="10" step="1" value="${esc(String(process.fastRounds ?? 0))}"${disabled}> <span class="ins-k">0 turns off phase 1</span></label>
+        ${view.reviewers.map(r => `<label class="review-row">${esc(r.label)} <input class="theme-input" type="text" maxlength="100" data-review-field="fast-model" data-key="${esc(r.name)}" value="${esc(process.fastModels?.[r.name] ?? '')}"${disabled}></label>`).join('')}
+        <div class="ins-k">A model sits out the rest of phase 1 after two consecutive rounds without a new Critical or High. Phase 2 restores all enabled reviewers.</div>
+        <div class="ins-k">Fix Critical and High findings. Medium findings go to repository issues linked from the PR. After the last fix or a round without blockers, phase 2 starts with a fresh count.</div>
+      </div>
+      <div class="review-section">
+        <div class="review-h">Phase 2 · Whole and delta reviews</div>
+        <label class="review-row">Claude <input class="theme-input" type="text" maxlength="100" data-review-field="phase-two-claude" value="${esc(process.phaseTwoClaude ?? '')}"${disabled}> <span class="ins-k">With phase 1 enabled. Other models come from plugin settings.</span></label>
         <label class="review-row">Whole-PR rounds <input type="number" class="theme-input num-input" data-review-field="round-cap" min="1" max="${limits.wholeRoundCap}" step="1" value="${esc(String(process.wholeRoundCap))}"${disabled}> <span class="ins-k">then every new head gets a delta review of only the changes</span></label>
         <label class="review-row">Delta reviews <input type="number" class="theme-input num-input" data-review-field="delta-cap" min="1" max="${limits.deltaReviewCap}" step="1" value="${esc(String(process.deltaReviewCap))}"${disabled}> <span class="ins-k">when the last one still has findings the owner decides: merge, fix and review once more, or hold; no later head is reviewed before that</span></label>
       </div>
       <div class="review-section">
-        <div class="review-h">What blocks</div>
+        <div class="review-h">What blocks in phase 2</div>
         ${blockingRows(process, disabled)}
       </div>
       <div data-review-part="problems">${parts.problems}</div>

@@ -63,7 +63,8 @@ const server = createMcpServer({
   now: Date.now,
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   newRunId: randomRunId,
-  startReview: (args, logFile) => startDetachedReview(cliPath, args, logFile),
+  mayPublish: async root => inOrca(process.env) && (await scope()).worktreePath === root && !(await shared.outwardProblem()),
+  startReview: (args, logFile, mayPublish) => startDetachedReview(cliPath, args, logFile, mayPublish),
   isProcessAlive,
   inspectRepo: (dir) => inspectRepo(dir, forgeApiUrl),
   log

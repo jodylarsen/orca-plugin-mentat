@@ -174,11 +174,17 @@ export function mergeStep(pr: PrFact | null, base: string, reviewed: boolean): N
   }
 }
 
-export function exitRoutineStep(): NudgeStep {
+/** Both retirement entry points give the same authorization to the owning session. */
+export const CLEANUP_REQUEST = [
+  'Run the entire Mentat cleanup-merged-worktree skill as your exit routine, including final removal of this worktree and its merged local branch.',
+  'Before cleanup, update memories, backlog, and tickets as the skill directs. This request does not authorize ticket closure.',
+  'Verify the worktree, branch and HEAD. If the target differs, a check fails or the skill is missing, leave the worktree intact and report the blocker.'
+].join(' ')
+
+export function exitRoutineStep(tip: string): NudgeStep {
   return {
     short: 'run the exit routine',
-    instruction:
-      'your work is merged; run your exit routine: record what your rules require, confirm nothing is left only in this worktree, and close out'
+    instruction: `${CLEANUP_REQUEST} Expected HEAD is ${quoteName(tip, 64)}`
   }
 }
 

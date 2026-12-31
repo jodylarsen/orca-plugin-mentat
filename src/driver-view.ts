@@ -52,9 +52,9 @@ const zeroCounts = (): Record<string, number> => Object.fromEntries(WORK_STATES.
 
 const byUrgency = (a: DriverSessionView, b: DriverSessionView): number => workStateUrgency(a.state) - workStateUrgency(b.state) || a.since - b.since
 
-function rowOf({ record, facts }: Outcome): DriverSessionView {
+function rowOf({ record, facts, retirementHold }: Outcome): DriverSessionView {
   const { pr } = facts
-  return sessionView(record, pr && pr !== 'none' ? pr.url : undefined)
+  return sessionView(retirementHold && !record.held ? { ...record, held: retirementHold } : record, pr && pr !== 'none' ? pr.url : undefined)
 }
 
 /** The row as the tab shows it. */

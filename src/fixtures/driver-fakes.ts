@@ -356,6 +356,7 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
     reviewLookup: () => ({ review: null, source: 'unconfigured' }),
     roles: async (lists) => ({ ...world.roles, ...(lists.ambiguous ? { ambiguousSessions: lists.ambiguous } : {}) }),
     holds: (_lists, repoNames) => holdSources(world, (project) => isExcluded(project, repoNames)),
+    retirementProblem: async () => null,
     excluded: isExcluded,
     memory: createDriverMemory(),
     folderState: () => ({ problem: null, unsafe: false }),

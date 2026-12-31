@@ -191,7 +191,7 @@ export function resolveOrcaCli(): string {
 
 export type CliRunner = (args: string[], options?: { timeoutMs?: number; stdin?: string }) => Promise<any>
 
-/** Orca answered the command with an error, so it refused it. Every other failure leaves open what happened. */
+/** An error reported by Orca. A transport failure may still follow successful delivery. */
 export class OrcaCliError extends Error {
   readonly code: string
 
@@ -200,6 +200,14 @@ export class OrcaCliError extends Error {
     this.name = 'OrcaCliError'
     this.code = code
   }
+}
+
+/** An answer from Orca that still leaves open whether the message was delivered. */
+const OPEN_ANSWER_RE = /time[d_ -]*out|unknown|pending|in[_ -]progress|unreachable|unavailable|disconnected|connection|interrupted/i
+
+export function sendRefused(err: unknown): boolean {
+  return err instanceof OrcaCliError && ['not_found', 'terminal_not_found', 'denied'].includes(err.code) &&
+    !OPEN_ANSWER_RE.test(err.message)
 }
 
 export const defaultCliRunner: CliRunner = async (args, options = {}) => {
