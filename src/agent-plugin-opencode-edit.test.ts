@@ -1,0 +1,198 @@
+/**
+ * The edits of opencode's configuration file: Mentat's own two entries put in and taken out with
+ * every other byte kept, each result proved before it is given, and everything else refused.
+ */
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { jsoncValue, parseJsonc } from './agent-plugin-jsonc'
+import { canonicalJson } from './agent-plugin-records'
+import { opencodeEntries, withMentat, withoutMentat, type OpencodeEdit, type OpencodeOwn, type OpencodeWant } from './agent-plugin-opencode-edit'
+
+const SKILLS = '/state/agent-plugin/mentat/skills'
+const SERVER = { type: 'local', command: ['node', '--use-system-ca', '/p/cli.ts', '--config', '/state/pr-review.json'] }
+const WANT: OpencodeWant = { server: SERVER, skills: SKILLS }
+const NONE: OpencodeOwn = { servers: [], skills: [], made: [] }
+const valueOf = (text: string): any => {
+  const doc = parseJsonc(text)
+  return jsoncValue(doc, doc.root)
+}
+const comments = (text: string): string[] => parseJsonc(text).comments.map((c) => text.slice(c.start, c.end))
+const good = (edit: OpencodeEdit): { text: string; changed: boolean; made: string[]; leftServer?: true } => {
+  assert.equal(edit.problem, undefined)
+  return edit as { text: string; changed: boolean; made: string[]; leftServer?: true }
+}
+const ownAfter = (made: string[]): OpencodeOwn => ({ servers: [canonicalJson(SERVER)], skills: [SKILLS], made })
+/** Every line of a file of several lines is still there, in order: its text without blanks and commas, and without the brackets it ends with. A file on one line is changed inside that line. */
+const keepsLines = (before: string, after: string): void => {
+  if (!before.trimEnd().includes('\n')) return
+  const bare = (text: string): string => text.replace(/[ \t\r\n,]/g, '')
+  const whole = bare(after)
+  let at = 0
+  for (const line of before.split('\n').map((one) => bare(one).replace(/[{}[\],]*$/, '')).filter(Boolean)) {
+    const found = whole.indexOf(line, at)
+    assert.notEqual(found, -1, `lost: ${line}`)
+    at = found + line.length
+  }
+}
+
+const FILES: Array<[string, string]> = [
+  ['an empty object', '{}'],
+  ['an empty object over lines', '{\n}\n'],
+  ['one line', '{"theme":"x","autoupdate":true}'],
+  ['comments and a trailing comma', '{\n  // my comment\n  "$schema": "https://opencode.ai/config.json",\n  "theme": "x", /* trailing */\n}\n'],
+  ['a comment behind the last value', '{\n  "theme": "x" // why\n}\n'],
+  ['tabs and Windows line ends', '{\r\n\t"theme": "x",\r\n\t"model": "a/b"\r\n}\r\n'],
+  ['other servers', '{\n  "mcp": {\n    "timeout": { "startup": 5 },\n    "servers": {\n      // the owner\'s\n      "github": { "type": "local", "command": ["gh-mcp"] }\n    }\n  }\n}\n'],
+  ['an empty servers object and skills of the owner', '{\n  "skills": ["/mine/skills", "https://example.com/.well-known/skills/"],\n  "mcp": { "servers": {} }\n}\n'],
+  ['a byte order mark', '\uFEFF{\n  "theme": "x"\n}\n'],
+  ['mcp without servers', '{ "mcp": { "timeout": { "startup": 5 } }, "skills": [] }']
+]
+
+describe('opencode: putting Mentat\'s entries in', () => {
+  it('adds the server and the skills folder to any file it can read, keeps every other byte, and is proved', () => {
+    for (const [what, before] of FILES) {
+      const edit = good(withMentat(before, WANT, NONE))
+      const was = valueOf(before)
+      const now = valueOf(edit.text)
+      assert.equal(edit.changed, true, what)
+      assert.deepEqual(now.mcp.servers.mentat, SERVER, what)
+      assert.deepEqual(now.skills, [...(was.skills ?? []), SKILLS], what)
+      // Nothing else of the settings changed.
+      const rest = structuredClone(now)
+      delete rest.mcp.servers.mentat
+      rest.skills = rest.skills.filter((one: string) => one !== SKILLS)
+      const expected = structuredClone(was)
+      expected.mcp = { ...(expected.mcp ?? {}), servers: { ...(expected.mcp?.servers ?? {}) } }
+      expected.skills = expected.skills ?? []
+      assert.equal(canonicalJson(rest), canonicalJson(expected), what)
+      assert.deepEqual(comments(edit.text), comments(before), what)
+      keepsLines(before, edit.text)
+      assert.equal(edit.text.includes('\r\n'), before.includes('\r\n'), what)
+      assert.equal(edit.text.startsWith('\uFEFF'), before.startsWith('\uFEFF'), what)
+      // What it made is told, so that Remove takes exactly that out again.
+      assert.deepEqual(edit.made, [...(was.mcp ? [] : ['mcp']), ...(was.mcp?.servers ? [] : ['mcp.servers']), ...(was.skills ? [] : ['skills'])], what)
+      // The same again changes nothing.
+      const again = good(withMentat(edit.text, WANT, ownAfter(edit.made)))
+      assert.deepEqual([again.changed, again.text === edit.text], [false, true], what)
+    }
+  })
+
+  it('leaves strict JSON strict', () => {
+    for (const before of ['{}', '{"theme":"x"}', '{\n  "theme": "x",\n  "mcp": { "servers": { "a": { "type": "local", "command": ["a"] } } }\n}\n']) {
+      const edit = good(withMentat(before, WANT, NONE))
+      assert.doesNotThrow(() => JSON.parse(edit.text), before)
+      assert.doesNotThrow(() => JSON.parse(good(withoutMentat(edit.text, ownAfter(edit.made))).text), before)
+    }
+  })
+
+  it('replaces its own server in place, and a skills folder of its own that moved', () => {
+    const old = { type: 'local', command: ['node', '/old/cli.ts'] }
+    const before = `{\n  "skills": ["/mine", "/old/agent-plugin/mentat/skills"],\n  "mcp": { "servers": { "mentat": ${JSON.stringify(old)}, "github": { "type": "local", "command": ["gh"] } } } // end\n}\n`
+    const own: OpencodeOwn = { servers: [canonicalJson(old)], skills: ['/old/agent-plugin/mentat/skills'], made: [] }
+    const edit = good(withMentat(before, WANT, own))
+    const now = valueOf(edit.text)
+    assert.deepEqual([now.mcp.servers.mentat, now.mcp.servers.github, now.skills], [SERVER, { type: 'local', command: ['gh'] }, ['/mine', SKILLS]])
+    assert.deepEqual(comments(edit.text), ['// end'])
+    assert.deepEqual(edit.made, [])
+    // Without the review tools its own server goes, and the skills stay.
+    const bare = good(withMentat(edit.text, { server: null, skills: SKILLS }, ownAfter([])))
+    assert.deepEqual([valueOf(bare.text).mcp.servers, valueOf(bare.text).skills], [{ github: { type: 'local', command: ['gh'] } }, ['/mine', SKILLS]])
+  })
+
+  it('never changes a server named mentat that is not what Mentat wrote, under either key', () => {
+    const theirs = '{ "mcp": { "servers": { "mentat": { "type": "local", "command": ["python3", "mine.py"] } } } }'
+    const edited = `{ "mcp": { "servers": { "mentat": ${JSON.stringify({ ...SERVER, disabled: true })} } } }`
+    const oldKey = '{ "mcp": { "mentat": { "type": "local", "command": ["node"] } } }'
+    for (const before of [theirs, edited, oldKey]) {
+      for (const own of [NONE, ownAfter([])]) {
+        const edit = withMentat(before, WANT, own)
+        assert.match(edit.problem ?? '', /a server named mentat is there that Mentat did not write/, before)
+      }
+    }
+    // Also without the review tools: what is another's is not taken out.
+    assert.match(withMentat(theirs, { server: null, skills: SKILLS }, NONE).problem ?? '', /did not write/)
+  })
+
+  it('refuses a layout it cannot edit safely, and says which', () => {
+    const cases: Array<[string, RegExp]> = [
+      ['[]', /is not an object/],
+      ['{ "mcp": [] }', /"mcp" is not an object/],
+      ['{ "mcp": { "servers": [] } }', /"mcp\.servers" is not an object/],
+      ['{ "skills": { "paths": ["/mine"] } }', /"skills" is not a list/],
+      ['{ "skills": "/mine" }', /"skills" is not a list/],
+      ['{ "skills": ["/mine", 5] }', /"skills" holds something that is no text/],
+      ['{ "mcp": {}, "mcp": {} }', /"mcp" is there twice/],
+      ['{ "skills": [], "theme": 1, "skills": [] }', /"skills" is there twice/],
+      ['{ "mcp": { "servers": {}, "servers": {} } }', /"servers" is there twice/],
+      ['{ "theme": ', /cannot be read as JSON with comments/],
+      ['{\u00A0"theme": 1 }', /cannot be read as JSON with comments/]
+    ]
+    for (const [before, why] of cases) {
+      assert.match(withMentat(before, WANT, NONE).problem ?? '', why, before)
+      assert.match(withoutMentat(before, ownAfter([])).problem ?? '', why, before)
+    }
+  })
+
+  it('refuses a list that holds its own skills folder more often than any install leaves it, and reads the file no more often for it', () => {
+    const many = `{ "skills": [${Array.from({ length: 40 }, () => JSON.stringify(SKILLS)).join(', ')}] }`
+    assert.match(withoutMentat(many, ownAfter([])).problem ?? '', /more than 8 times/)
+    // An older folder of its own that often is refused the same way when the new one takes its place.
+    assert.match(withMentat(many, { server: null, skills: '/new/skills' }, { servers: [], skills: [SKILLS], made: [] }).problem ?? '', /more than 8 times/)
+    const few = `{ "skills": [${Array.from({ length: 3 }, () => JSON.stringify(SKILLS)).join(', ')}, "/mine"] }`
+    assert.deepEqual(valueOf(good(withoutMentat(few, ownAfter([]))).text), { skills: ['/mine'] })
+  })
+
+  it('refuses to replace or take out an entry of its own that holds a comment', () => {
+    const before = `{ "mcp": { "servers": { "mentat": { "type": "local", /* keep */ "command": ["node", "/old/cli.ts"] } } } }`
+    const own: OpencodeOwn = { servers: [canonicalJson({ type: 'local', command: ['node', '/old/cli.ts'] })], skills: [], made: [] }
+    assert.match(withMentat(before, WANT, own).problem ?? '', /holds a comment/)
+    assert.match(withoutMentat(before, own).problem ?? '', /holds a comment/)
+  })
+})
+
+describe('opencode: taking Mentat\'s entries out', () => {
+  it('leaves the settings as they were before, with the comments, and takes out only the containers it made', () => {
+    for (const [what, before] of FILES) {
+      const put = good(withMentat(before, WANT, NONE))
+      const out = good(withoutMentat(put.text, ownAfter(put.made)))
+      assert.equal(out.changed, true, what)
+      assert.equal(canonicalJson(valueOf(out.text)), canonicalJson(valueOf(before)), what)
+      assert.deepEqual(comments(out.text), comments(before), what)
+      keepsLines(before, out.text)
+      assert.equal(out.leftServer, undefined, what)
+      assert.deepEqual([good(withoutMentat(out.text, ownAfter(put.made))).changed], [false], what)
+    }
+    // Byte for byte where the file was one of the plain forms.
+    for (const before of ['{\n  "theme": "x"\n}\n', '{\n  "theme": "x",\n  "mcp": {\n    "servers": {\n      "a": { "type": "local", "command": ["a"] }\n    }\n  }\n}\n']) {
+      const put = good(withMentat(before, WANT, NONE))
+      assert.equal(good(withoutMentat(put.text, ownAfter(put.made))).text, before)
+    }
+  })
+
+  it('keeps a container it made once the owner put something in it', () => {
+    const put = good(withMentat('{}', WANT, NONE))
+    const doc = valueOf(put.text)
+    doc.mcp.servers.github = { type: 'local', command: ['gh'] }
+    doc.skills.push('/mine')
+    const out = good(withoutMentat(JSON.stringify(doc, null, 2), ownAfter(put.made)))
+    assert.deepEqual(valueOf(out.text), { mcp: { servers: { github: { type: 'local', command: ['gh'] } } }, skills: ['/mine'] })
+  })
+
+  it('leaves a server named mentat that is another\'s, says so, and still takes its own skills folder out', () => {
+    const before = `{ "skills": ["/mine", ${JSON.stringify(SKILLS)}], "mcp": { "servers": { "mentat": { "type": "local", "command": ["python3"] } } } }`
+    const out = good(withoutMentat(before, ownAfter([])))
+    assert.deepEqual([out.leftServer, valueOf(out.text).skills, valueOf(out.text).mcp.servers.mentat.command], [true, ['/mine'], ['python3']])
+    const oldKey = good(withoutMentat('{ "mcp": { "mentat": { "type": "local", "command": ["node"] } } }', ownAfter([])))
+    assert.deepEqual([oldKey.leftServer, oldKey.changed], [true, false])
+  })
+})
+
+describe('opencode: what a file holds', () => {
+  it('tells the server named mentat, under the present key and the old one, and the skills folders', () => {
+    assert.deepEqual(opencodeEntries('{}'), { skills: [] })
+    assert.deepEqual(opencodeEntries(good(withMentat('{}', WANT, NONE)).text), { server: canonicalJson(SERVER), skills: [SKILLS] })
+    assert.deepEqual(opencodeEntries('{ "mcp": { "mentat": { "enabled": false } }, "skills": ["/a"] }'), { oldKeyServer: true, skills: ['/a'] })
+    assert.throws(() => opencodeEntries('{ "mcp": 5 }'), /"mcp" is not an object/)
+    assert.throws(() => opencodeEntries('{'), /cannot be read as JSON with comments/)
+  })
+})
