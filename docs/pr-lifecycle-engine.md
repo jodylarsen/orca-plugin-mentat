@@ -1219,14 +1219,15 @@ How a dispatch runs:
 3. The engine records the returned request ID and dispatch ID when Orca reports them. If the response is lost (crash
    or timeout), the next pass **reads and never repeats**: it reads the Task and its latest dispatch (`dispatch-show --task`),
    finding the Task by the step key in its spec, and calls `request-show` only when it holds an ID Orca reported.
-   - The Task shows a dispatch, or `request-show` says `completed`: the engine adopts it.
-   - `pending`, or the Task shows no dispatch yet: the original call may still take effect, so the engine **starts
-     nothing** and keeps the reservation. After the ambiguity window (`docs/orchestration.md` §5 step 4) it
-     follows the hold and the owner's "release" of `docs/orchestration.md` §5; only after the release may the next
-     series start, on a new Task.
-   - `absent` for an ID Orca reported (Orca says the request never existed): that is the only case in which the
-     engine may start a new attempt, once and with the attempt counters of §8.1 applying. A lost response with no
-     reported ID never counts as `absent`.
+   Check these cases **in this order**; the first that matches decides:
+   1. The Task shows a dispatch, or `request-show` says `completed`: the engine adopts it.
+   2. `request-show` says `absent` for an ID Orca reported (Orca says the request never existed): the engine may
+      start a new attempt, once, with the attempt counters of §8.1 applying, and only if the head still equals the
+      dispatch's head (if it moved, the record is re-evaluated from `ci_pending` instead).
+   3. Anything else (`pending`, a lost response with no reported ID, a failed read, a Task with no dispatch yet):
+      the original call may still take effect, so the engine **starts nothing** and keeps the reservation. After
+      the ambiguity window (`docs/orchestration.md` §5 step 4) it follows the hold and the owner's "release" of
+      `docs/orchestration.md` §5; only after the release may the next series start, on a new Task.
 4. The engine does not wait on the agent. It watches the forge. A new `head` that is a
    descendant of the old one ends the dispatch and returns the record to `ci_pending`. A head
    that is **not** a descendant means a rewritten history: hold `history-rewritten` and
