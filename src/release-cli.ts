@@ -17,8 +17,8 @@ if (!isBumpPart(part)) {
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 const io: ReleaseIo = {
-  run: (command, args, cwd) => {
-    const r = spawnSync(command, [...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024 })
+  run: (command, args, cwd, timeoutMs = 120_000) => {
+    const r = spawnSync(command, [...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs })
     return { code: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.error ? String(r.error.message) : (r.stderr ?? '') }
   },
   ask: async (question) => {
@@ -32,7 +32,7 @@ const io: ReleaseIo = {
   },
   say: (line) => console.log(line),
   sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
-  tempPath: () => join(mkdtempSync(join(tmpdir(), 'mentat-release-')), 'work')
+  tempPath: () => mkdtempSync(join(tmpdir(), 'mentat-release-'))
 }
 
 try {

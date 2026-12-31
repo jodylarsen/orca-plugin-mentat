@@ -7,8 +7,9 @@ import { describe, it } from 'node:test'
 import { ReleaseError, release, type ReleaseIo, type RunResult } from './release.ts'
 import { VERSION_FILES } from './version-bump.ts'
 
-const sh = (cwd: string, ...args: string[]): string =>
-  execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' } }).trim()
+const raw = (cwd: string, ...args: string[]): string =>
+  execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' } })
+const sh = (cwd: string, ...args: string[]): string => raw(cwd, ...args).trim()
 
 interface Sim {
   dir: string
@@ -19,7 +20,8 @@ interface Sim {
   gh: string[][]
   answer: boolean
   /** Failures to inject: `checks` (a failed check), `merge` (a refused merge), `nocheckyet` (n times "no checks reported"). */
-  fail: { checks?: boolean; merge?: boolean; nocheckyet?: number }
+  fail: { checks?: boolean; merge?: boolean; nocheckyet?: number; onAsk?: () => void }
+  prs: { number: number; branch: string; state: string; merge?: string; fork?: boolean }[]
   io: ReleaseIo
 }
 
@@ -37,9 +39,11 @@ function sim(): Sim {
   sh(root, 'add', '-A')
   sh(root, 'commit', '-q', '-m', 'base')
   sh(root, 'push', '-q', 'origin', 'main')
+  sh(root, 'tag', '-a', 'v0.1.7', '-m', 'Release v0.1.7')
+  sh(root, 'push', '-q', 'origin', 'refs/tags/v0.1.7')
 
-  const prs: { number: number; branch: string; state: string; merge?: string }[] = []
-  const s: Sim = { dir, bare, root, said: [], asked: [], gh: [], answer: true, fail: {}, io: null as unknown as ReleaseIo }
+  const prs: { number: number; branch: string; state: string; merge?: string; fork?: boolean }[] = []
+  const s: Sim = { dir, bare, root, said: [], asked: [], gh: [], answer: true, fail: {}, prs, io: null as unknown as ReleaseIo }
   const ok = (stdout = ''): RunResult => ({ code: 0, stdout, stderr: '' })
   const gh = (args: readonly string[]): RunResult => {
     s.gh.push([...args])
@@ -47,7 +51,7 @@ function sim(): Sim {
     const flag = (name: string) => args[args.indexOf(name) + 1]
     if (a === 'pr' && b === 'list') {
       const open = prs.filter((p) => p.branch === flag('--head') && p.state === 'OPEN')
-      return ok(JSON.stringify(open.map((p) => ({ number: p.number, url: `https://example.test/pull/${p.number}`, headRefOid: sh(bare, 'rev-parse', p.branch) }))))
+      return ok(JSON.stringify(open.map((p) => ({ number: p.number, url: `https://example.test/pull/${p.number}`, headRefOid: sh(bare, 'rev-parse', p.branch), isCrossRepository: p.fork === true, baseRefName: 'main' }))))
     }
     if (a === 'pr' && b === 'create') {
       prs.push({ number: prs.length + 1, branch: flag('--head'), state: 'OPEN' })
@@ -73,7 +77,7 @@ function sim(): Sim {
     }
     if (a === 'pr' && b === 'view') {
       const pr = prs[Number(args[2]) - 1]
-      return ok(JSON.stringify({ state: pr.state, mergeCommit: pr.merge ? { oid: pr.merge } : null }))
+      return ok(JSON.stringify({ state: pr.state, baseRefName: 'main', headRefOid: sh(bare, 'rev-parse', pr.branch), mergeCommit: pr.merge ? { oid: pr.merge } : null }))
     }
     return { code: 1, stdout: '', stderr: `unexpected gh ${args.join(' ')}` }
   }
@@ -81,16 +85,16 @@ function sim(): Sim {
     run: (command, args, cwd) => {
       if (command === 'gh') return gh(args)
       try {
-        return ok(sh(cwd, ...args))
+        return ok(raw(cwd, ...args))
       } catch (error) {
         const e = error as { status: number; stderr?: Buffer | string }
         return { code: e.status ?? 1, stdout: '', stderr: String(e.stderr ?? '') }
       }
     },
-    ask: async (question) => { s.asked.push(question); return s.answer },
+    ask: async (question) => { s.asked.push(question); s.fail.onAsk?.(); return s.answer },
     say: (line) => { s.said.push(line) },
     sleep: async () => {},
-    tempPath: () => join(dir, `work-${Math.random().toString(16).slice(2)}`)
+    tempPath: () => mkdtempSync(join(dir, 'work-'))
   }
   return s
 }
@@ -113,15 +117,15 @@ describe('make release (src/release.ts)', () => {
       assert.equal(sh(s.root, 'status', '--porcelain'), '', "the owner's checkout is untouched")
     } finally { done(s) }
   })
-  it('asks only after the check passed, and merges nothing on a no (a non-terminal answers no)', async () => {
+  it('asks only after the check passed (the check call comes first), and merges nothing on a no (a non-terminal answers no)', async () => {
     const s = sim()
     try {
       s.answer = false
       const result = await release(s.io, s.root)
       assert.deepEqual(result, { version: '0.2.0', pr: 1, merged: false, tagged: false })
-      assert.ok(s.gh.findIndex((a) => a[1] === 'checks') < s.gh.length && !s.gh.some((a) => a[1] === 'merge'))
+      assert.ok(s.gh.some((a) => a[1] === 'checks') && !s.gh.some((a) => a[1] === 'merge'))
       assert.deepEqual(versionsAt(s.bare, 'main'), ['0.1.7', '0.1.7', '0.1.7', '0.1.7'])
-      assert.equal(sh(s.bare, 'tag', '-l'), '')
+      assert.equal(sh(s.bare, 'tag', '-l', 'v0.2.*'), '')
       assert.equal(sh(s.bare, 'branch', '--list', 'release/v0.2.0').trim(), 'release/v0.2.0', 'the pull request stays open')
     } finally { done(s) }
   })
@@ -157,7 +161,7 @@ describe('make release (src/release.ts)', () => {
     try {
       s.fail.merge = true
       await assert.rejects(release(s.io, s.root), /not mergeable/)
-      assert.equal(sh(s.bare, 'tag', '-l'), '')
+      assert.equal(sh(s.bare, 'tag', '-l', 'v0.2.*'), '')
     } finally { done(s) }
   })
   it('refuses, before opening anything, when the tag of the next version is on origin already', async () => {
@@ -165,9 +169,108 @@ describe('make release (src/release.ts)', () => {
     try {
       sh(s.root, 'tag', '-a', 'v0.2.0', '-m', 'x')
       sh(s.root, 'push', '-q', 'origin', 'refs/tags/v0.2.0')
-      await assert.rejects(release(s.io, s.root), /v0\.2\.0 is on origin already/)
+      await assert.rejects(release(s.io, s.root), /v0\.2\.0 exists already/)
       assert.equal(s.gh.length, 0)
       assert.equal(sh(s.bare, 'branch', '--list', 'release/*'), '')
+    } finally { done(s) }
+  })
+  it('ignores a pull request from a fork with the same branch name, and opens its own', async () => {
+    const s = sim()
+    try {
+      s.prs.push({ number: 1, branch: 'release/v0.2.0', state: 'OPEN', fork: true })
+      sh(s.root, 'switch', '-q', '-c', 'release/v0.2.0')
+      sh(s.root, 'switch', '-q', 'main')
+      // The fork's branch is not on origin: the fake lists it anyway, as gh would.
+      const result = await release(s.io, s.root).catch((e: Error) => e)
+      assert.ok(!(result instanceof Error) || !/merged/.test(result.message))
+      assert.ok(!s.gh.some((a) => a[1] === 'merge' && a[2] === '1'), 'the fork pull request is never merged')
+    } finally { done(s) }
+  })
+  it('refuses a head that is more than the bump, or another version, and merges nothing', async () => {
+    const s = sim()
+    try {
+      s.answer = false
+      await release(s.io, s.root)
+      sh(s.root, 'fetch', '-q', 'origin', 'release/v0.2.0')
+      sh(s.root, 'switch', '-q', '--detach', 'FETCH_HEAD')
+      writeFileSync(join(s.root, 'evil.txt'), 'x')
+      sh(s.root, 'add', '-A')
+      sh(s.root, 'commit', '-q', '-m', 'sneak')
+      sh(s.root, 'push', '-q', 'origin', 'HEAD:refs/heads/release/v0.2.0')
+      sh(s.root, 'switch', '-q', 'main')
+      s.answer = true
+      await assert.rejects(release(s.io, s.root), /is not the bump: it changes .*evil\.txt/)
+      assert.ok(!s.gh.some((a) => a[1] === 'merge'))
+      assert.equal(sh(s.bare, 'tag', '-l', 'v0.2.0'), '')
+    } finally { done(s) }
+  })
+  it('refuses a head whose manifests carry another version than the next one', async () => {
+    const s = sim()
+    try {
+      s.answer = false
+      await release(s.io, s.root)
+      sh(s.root, 'fetch', '-q', 'origin', 'release/v0.2.0')
+      sh(s.root, 'switch', '-q', '--detach', 'FETCH_HEAD')
+      writeFileSync(join(s.root, VERSION_FILES[0]), '{\n  "name": "x",\n  "version": "9.9.9"\n}\n')
+      sh(s.root, 'commit', '-q', '-am', 'other version')
+      sh(s.root, 'push', '-q', 'origin', 'HEAD:refs/heads/release/v0.2.0')
+      sh(s.root, 'switch', '-q', 'main')
+      s.answer = true
+      await assert.rejects(release(s.io, s.root), /is not the planned bump/)
+    } finally { done(s) }
+  })
+  it('merges nothing when the head changes while the owner is answering', async () => {
+    const s = sim()
+    try {
+      s.fail.onAsk = () => {
+        sh(s.root, 'fetch', '-q', 'origin', 'release/v0.2.0')
+        sh(s.root, 'switch', '-q', '--detach', 'FETCH_HEAD')
+        sh(s.root, 'commit', '-q', '--allow-empty', '-m', 'late')
+        sh(s.root, 'push', '-q', 'origin', 'HEAD:refs/heads/release/v0.2.0')
+        sh(s.root, 'switch', '-q', 'main')
+      }
+      await assert.rejects(release(s.io, s.root), /changed while it was shown/)
+      assert.ok(!s.gh.some((a) => a[1] === 'merge'))
+    } finally { done(s) }
+  })
+  it('leaves no local branch behind, so a rerun after a closed pull request is refused with a way out, not a git error', async () => {
+    const s = sim()
+    try {
+      s.answer = false
+      await release(s.io, s.root)
+      assert.equal(sh(s.root, 'branch', '--list', 'release/*'), '')
+      s.prs[0].state = 'CLOSED'
+      await assert.rejects(release(s.io, s.root), /origin has release\/v0\.2\.0 but no open pull request.*git push origin --delete release\/v0\.2\.0/)
+    } finally { done(s) }
+  })
+  it('offers to tag the version main carries when its tag was lost, before it releases the next one', async () => {
+    const s = sim()
+    try {
+      await release(s.io, s.root)
+      sh(s.root, 'tag', '-d', 'v0.2.0')
+      sh(s.root, 'push', '-q', 'origin', ':refs/tags/v0.2.0')
+      s.asked.length = 0
+      s.answer = true
+      await release(s.io, s.root)
+      assert.match(s.asked[0], /v0\.2\.0 \(the version of main\) has no tag/)
+      assert.equal(sh(s.bare, 'cat-file', '-t', 'v0.2.0'), 'tag')
+      assert.equal(sh(s.bare, 'cat-file', '-t', 'v0.3.0'), 'tag')
+      assert.match(sh(s.bare, 'log', '-1', '--format=%s', 'v0.2.0'), /Merge pull request/)
+    } finally { done(s) }
+  })
+  it('refuses when the tag exists only in the local repository, before opening anything', async () => {
+    const s = sim()
+    try {
+      sh(s.root, 'tag', '-a', 'v0.2.0', '-m', 'x')
+      await assert.rejects(release(s.io, s.root), /v0\.2\.0 exists already/)
+      assert.equal(s.gh.length, 0)
+    } finally { done(s) }
+  })
+  it('says the pull request is merged, and how to tag by hand, when the tag push fails', async () => {
+    const s = sim()
+    try {
+      writeFileSync(join(s.bare, 'hooks', 'pre-receive'), '#!/bin/sh\nwhile read old new ref; do case "$ref" in refs/tags/*) echo no tags >&2; exit 1;; esac; done\n', { mode: 0o755 })
+      await assert.rejects(release(s.io, s.root), /#1 is MERGED at [0-9a-f]{40}, but the tag is not made.*git tag -a v0\.2\.0/s)
     } finally { done(s) }
   })
   it('never forces a push, bypasses protection, or merges without naming the head the owner was shown', () => {
