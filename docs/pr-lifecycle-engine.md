@@ -1215,12 +1215,17 @@ How a dispatch runs:
    `orca orchestration worker-start --spec-file <brief> --worktree <record worktree selector> --task-title "PRL <kind> <repo>#<n> @<head8>" <launch args>`.
    The launch args come from the existing launch selection (`launch.ts`). The brief contains
    the exact head, `failingCiReport` output or the reviewer answer files, the rules above,
-   the forge identity rules for that forge and a `worker_done` instruction.
+   the forge identity rules for that forge and a `worker_done` instruction. The task spec carries Mentat's step key
+   (`requestKey`), written before `worker-start` (`docs/orchestration.md` §4).
 3. The engine records the request ID and dispatch ID when Orca reports them. If the response is lost (crash or
    timeout), the next pass **reads and never repeats**: how a dispatch is found again, adopted, held or released,
    and when a new attempt or series may start, is defined once, in `docs/orchestration.md` §4 and §5 (step keys in
    the task spec, the attempt and series counters, the hold and the owner's "release"). This document does not
-   repeat those rules; `request-show` and `--retry-request` serve only an ID that Orca itself reported.
+   repeat those rules. `request-show` reads an ID that Orca itself reported; `--retry-request` is never used to
+   replay a call of uncertain outcome. **Scope of this correction:** the dispatch record below (`requestId` and
+   `dispatchId` are null until Orca reports them) and the rest of this section still describe one `worker-start`
+   per dispatch. Reconciling them with the Run, Task, series and attempt records of `docs/orchestration.md` is part
+   of building the dispatcher and is not done here.
 4. The engine does not wait on the agent. It watches the forge. A new `head` that is a
    descendant of the old one ends the dispatch and returns the record to `ci_pending`. A head
    that is **not** a descendant means a rewritten history: hold `history-rewritten` and
