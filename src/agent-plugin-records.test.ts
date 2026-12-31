@@ -95,6 +95,22 @@ describe('agent tool records: Codex', () => {
     assert.deepEqual(readToolRecord('codex', { env: {}, home }), { state: 'unreadable', path: path.join(home, '.codex', 'config.toml'), reason: 'it names mentat@mentat in a form Mentat does not know' })
   })
 
+  it('reads past the trust Codex records for the plugin\'s hook, which says nothing of the plugin', () => {
+    const trust = '[hooks.state."mentat@mentat:hooks/hooks.json:pre_tool_use:0:0"]\ntrusted_hash = "sha256:81ab"\ntrusted_content_hash = "sha256:85f9"\n'
+    assert.equal(codexRecordState(`${trust}\n[plugins."mentat@mentat"]\nenabled = true\n`), 'present')
+    assert.equal(codexRecordState(`[plugins."mentat@mentat"]\nenabled = false\n\n${trust}`), 'disabled')
+    // Codex may keep the trust after the plugin is removed: it does not stand for the plugin.
+    assert.equal(codexRecordState(trust), 'absent')
+    // A hook switched off is not the plugin switched off.
+    assert.equal(codexRecordState(`[plugins."mentat@mentat"]\nenabled = true\n\n[hooks.state."mentat@mentat:hooks/hooks.json:pre_tool_use:0:0"]\nenabled = false\n`), 'present')
+    assert.equal(codexRecordState("[ hooks . state . 'mentat@mentat:hooks/hooks.json:pre_tool_use:0:0' ] # trusted\n"), 'absent')
+    for (const odd of [
+      '[hooks."mentat@mentat:hooks/hooks.json:pre_tool_use:0:0"]\n',
+      '[[hooks.state."mentat@mentat:hooks/hooks.json:pre_tool_use:0:0"]]\n',
+      '[hooks.state]\n"mentat@mentat:hooks/hooks.json:pre_tool_use:0:0" = { trusted_hash = "x" }\n'
+    ]) assert.equal(codexRecordState(odd), 'unreadable', odd)
+  })
+
   it('reads enabled only from the plugin\'s own table', () => {
     assert.equal(codexRecordState('[plugins."other@x"]\nenabled = false\n\n[plugins."mentat@mentat"]\nenabled = true\n\n[features]\nenabled = false\n'), 'present')
   })

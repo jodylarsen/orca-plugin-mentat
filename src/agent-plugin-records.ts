@@ -103,6 +103,11 @@ const TABLE = new RegExp(`^\\[${T}*${PLUGINS}${T}*\\.${T}*${KEY}${T}*\\]$`)
  * not load a plugin for it, and `codex plugin remove` takes it out with the plugin's table.
  */
 const UNDER_TABLE = new RegExp(`^\\[${T}*${PLUGINS}${T}*\\.${T}*${KEY}${T}*\\.[^\\]]+\\]$`)
+/**
+ * The trust Codex records for a hook of the plugin, `[hooks.state."mentat@mentat:<file>:<event>:<n>:<n>"]`.
+ * A known form that says nothing of the plugin itself: the plugin's own table does, and only it.
+ */
+const HOOK_TRUST_TABLE = new RegExp(`^\\[${T}*${word('hooks')}${T}*\\.${T}*${word('state')}${T}*\\.${T}*(?:"${PLUGIN_ID}:[^"\\\\]*"|'${PLUGIN_ID}:[^']*')${T}*\\]$`)
 const PLUGINS_TABLE = new RegExp(`^\\[${T}*${PLUGINS}${T}*\\]$`)
 const IN_PLUGINS = new RegExp(`^${KEY}${T}*[.=]`)
 const AT_ROOT = new RegExp(`^${PLUGINS}${T}*\\.${T}*${KEY}${T}*[.=]`)
@@ -132,7 +137,7 @@ export function codexRecordState(text: string): 'present' | 'absent' | 'disabled
       // The header ends at its bracket; a comment may follow at once.
       table = blankEnds(line.replace(/\][ \t]*#.*$/, ']'))
       if (TABLE.test(table)) present = true
-      else if (!UNDER_TABLE.test(table) && NAMED.test(line)) unknownForm = true
+      else if (!UNDER_TABLE.test(table) && !HOOK_TRUST_TABLE.test(table) && NAMED.test(line)) unknownForm = true
       continue
     }
     const mine = TABLE.test(table)
