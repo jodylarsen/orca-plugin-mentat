@@ -203,7 +203,7 @@ describe('the real manifests and the workflow', () => {
     assert.match(workflow, /^ {2}BUMP_PART: minor$/m)
   })
   it('never forces a push or bypasses protection: main only moves by a rebase-merged pull request after CI passed on its head', () => {
-    assert.doesNotMatch(workflow, /--force|--no-verify|--admin|git push [^\n]*(\s-f\b|:main|refs\/heads\/main)/)
+    assert.doesNotMatch(workflow, /--force|--no-verify|--admin|git push\b[^\n]*(\s-[a-zA-Z]*f\b|:main|refs\/heads\/main)/)
     assert.match(workflow, /gh run watch "\$run_id" --exit-status/)
     assert.ok(workflow.indexOf('gh run watch') < workflow.indexOf('gh pr merge'))
     assert.match(workflow, /git rev-parse origin\/main\)" = "\$base"/)
@@ -212,13 +212,16 @@ describe('the real manifests and the workflow', () => {
     assert.match(workflow, /^ {2}pull-requests: write$/m)
     assert.match(workflow, /candidate="version-bump\/run-\$\{GITHUB_RUN_ID\}/)
   })
+  it('reads the remote tags in plain assignments, where a failed read stops the run, never inside a test', () => {
+    assert.doesNotMatch(workflow, /\[ -[nz] "\$\(remote_tag_commit/)
+  })
   it('tags the head of main only after checking it is the bump commit', () => {
     assert.match(workflow, /git log -1 --format=%s "\$merged"\)" != "chore: bump version to \$version"/)
     assert.ok(workflow.indexOf('--format=%s "$merged"') < workflow.indexOf('git tag -a "v$version" -m "Mentat $version" "$merged"'))
     assert.ok(workflow.indexOf('git tag -a "v$version" -m "Mentat $version" "$merged"') < workflow.indexOf('git push -q origin "refs/tags/v$version"'))
   })
   it('finds the last bump in a long history without dying of SIGPIPE under pipefail', { skip: process.platform === 'win32' }, () => {
-    const line = workflow.split('\n').find((text) => text.trim().startsWith('last_bump="$(git log'))
+    const line = workflow.split('\n').find((text) => text.trim().startsWith('candidates="$(git log'))
     assert.ok(line, 'the lookup line is in the workflow')
     const dir = mkdtempSync(join(tmpdir(), 'bump-log-'))
     try {
@@ -231,7 +234,7 @@ describe('the real manifests and the workflow', () => {
       execFileSync('git', ['init', '-q', '-b', 'main', dir])
       execFileSync('git', ['-C', dir, 'fast-import', '--quiet'], { input: lines.join('') })
       const head = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD~1'], { encoding: 'utf8' }).trim()
-      const result = spawnSync('bash', ['-c', `set -euo pipefail\nbase=HEAD\n${line}\necho "$last_bump"`], { cwd: dir, encoding: 'utf8' })
+      const result = spawnSync('bash', ['-c', `set -euo pipefail\nbase=HEAD\n${line}\necho "$candidates"`], { cwd: dir, encoding: 'utf8' })
       assert.equal(result.status, 0, result.stderr)
       assert.equal(result.stdout.trim(), head)
     } finally { rmSync(dir, { recursive: true, force: true }) }

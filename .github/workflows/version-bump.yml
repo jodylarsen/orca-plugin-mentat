@@ -84,7 +84,15 @@ jobs:
             # bump (a rerun, or a run whose merge an earlier run covered): nothing to do. A bump
             # commit is told by its exact author and the start of its subject, never by a search. The awk
             # reads to the end on purpose: leaving early would kill git log with SIGPIPE, which pipefail fails.
-            last_bump="$(git log --first-parent --format='%H%x09%an%x09%s' "$base" | awk -F'\t' '!found && $2 == "github-actions[bot]" && index($3, "chore: bump version to ") == 1 { print $1; found = 1 }')"
+            # A candidate is a commit by the bot with exactly that subject; it is a bump only when the
+            # manifest it holds says the version its subject claims. The newest one that is wins.
+            candidates="$(git log --first-parent --format='%H%x09%an%x09%s' "$base" | awk -F'\t' '$2 == "github-actions[bot]" && $3 ~ /^chore: bump version to [0-9]+\.[0-9]+\.[0-9]+$/ { print $1 }')"
+            last_bump=''
+            for candidate in $candidates; do
+              claimed="$(git log -1 --format=%s "$candidate")"
+              held="$(git show "$candidate:orca-plugin.json" | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")"
+              if [ "${claimed#chore: bump version to }" = "$held" ]; then last_bump="$candidate"; break; fi
+            done
             found_bump=yes
             if [ -z "$last_bump" ]; then
               found_bump=no
@@ -113,11 +121,17 @@ jobs:
             since="$last_bump"
             counted=''
             if [ "$found_bump" = yes ]; then counted="$(git log -1 --format='%(trailers:key=Counted-through,valueonly)' "$last_bump" | tr -d '[:space:]')"; fi
-            if [ -n "$counted" ] && git merge-base --is-ancestor "$counted" "$last_bump"; then since="$counted"; own=1; fi
+            if [ -n "$counted" ]; then
+              ancestry=0
+              git merge-base --is-ancestor "$counted" "$last_bump" || ancestry=$?
+              [ "$ancestry" -eq 0 ] || { echo "::error::the bump commit $last_bump counted through $counted, which cannot be checked or is not behind it (status $ancestry); nothing is bumped until it is looked at"; exit 1; }
+              since="$counted"; own=1
+            fi
             steps=$(( $(git rev-list --first-parent --count "$since..$base") - own ))
             if [ "$steps" -eq 0 ]; then echo "main already carries the bump for every commit on it"; exit 0; fi
             version="$(node src/version-bump-cli.ts --part "$BUMP_PART" --steps "$steps")"
-            if [ -n "$(remote_tag_commit "v$version")" ]; then echo "::error::tag v$version already exists"; exit 1; fi
+            taken="$(remote_tag_commit "v$version")"
+            if [ -n "$taken" ]; then echo "::error::tag v$version already exists"; exit 1; fi
             git commit -q -am "chore: bump version to $version" -m "Counted-through: $base"
             sha="$(git rev-parse HEAD)"
             # A name this run alone uses, so that deleting it can never touch anyone else's branch.

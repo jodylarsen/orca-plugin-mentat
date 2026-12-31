@@ -283,4 +283,25 @@ describe('the version-bump step, run against a local remote', { skip: process.pl
     sim.run()
     assert.ok(!sim.tags().includes('v0.1.7'))
   }))
+
+  it('does not take a commit for a bump because of its author and subject alone', inSim((sim) => {
+    sim.land('a merge')
+    sh(sim.work, '-c', 'user.name=github-actions[bot]', 'commit', '-q', '--allow-empty', '-m', 'chore: bump version to 9.9.9')
+    sh(sim.work, 'push', '-q', 'origin', 'HEAD:main')
+    const result = sim.run()
+    assert.equal(result.status, 0, result.out)
+    assert.deepEqual(sim.tags(), ['v0.5.0'], 'counted from the start of the workflow: its merge, the one after, a merge and the decoy')
+    assert.equal(sim.version(), '0.5.0')
+  }))
+
+  it('stops when the next version already has a tag on the remote', inSim((sim) => {
+    sh(sim.work, 'tag', '-a', 'v0.3.0', '-m', 'taken', 'HEAD~1')
+    sh(sim.work, 'push', '-q', 'origin', 'refs/tags/v0.3.0')
+    sim.freshCheckout()
+    const before = sim.subjects()
+    const result = sim.run()
+    assert.notEqual(result.status, 0)
+    assert.match(result.out, /tag v0\.3\.0 already exists/)
+    assert.deepEqual(sim.subjects(), before)
+  }))
 })
