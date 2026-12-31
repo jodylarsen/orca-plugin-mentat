@@ -127,8 +127,9 @@ The reasons, for the record:
    repeat or is guarded by the exact head SHA:
    - a merge passes the head SHA to the forge, which refuses the merge if the head moved;
    - an approval names its commit;
-   - a dispatch carries an Orca request ID that `request-show` and `--retry-request` can
-     replay.
+   - a dispatch carries Mentat's own step key, written into the Orca task's spec; Orca assigns
+     its request IDs itself, and a response that was lost is settled by reading the Task,
+     never by repeating the call (`docs/orchestration.md` §4 and §5).
 3. **Judgment is done by Orca agents, not graph nodes.** LangGraph models agent reasoning as
    a graph inside one runtime. Here the reasoning happens in separate Orca workers with their
    own worktrees, tools and identities. The engine only needs to start them and see what they
@@ -184,7 +185,7 @@ What makes the whole thing deterministic, in order of importance:
    after it, a dispatch timeout with one retry then an owner gate, a dispatch cap, a test
    failure alarm (§3.2.8) and a stall alarm per state.
 6. **Mechanical actions are idempotent and head-guarded.** Intents are written before acting.
-   Dispatches carry a deterministic request key (§6.4).
+   Dispatches carry a deterministic step key that Mentat writes into the Orca task (§6.4); it is not an Orca request ID, because the CLI offers no way to choose one.
 7. **Rollout is counted in events.** Observe mode journals what it would do before any
    forge write (§14).
 
@@ -1215,10 +1216,10 @@ How a dispatch runs:
    The launch args come from the existing launch selection (`launch.ts`). The brief contains
    the exact head, `failingCiReport` output or the reviewer answer files, the rules above,
    the forge identity rules for that forge and a `worker_done` instruction.
-3. The engine records the returned request ID and dispatch ID. If the response is lost (crash
-   or timeout), the next pass calls `request-show`:
+3. The engine records the returned request ID and dispatch ID when Orca reports them. If the response is lost (crash
+   or timeout), the next pass reads the Task and calls `request-show` when it holds an ID Orca reported:
    - `completed`: the engine adopts the receipt.
-   - `pending` with no live original: the engine replays with `--retry-request`.
+   - `pending` with no live original: the engine does not replay it (an uncertain mutation is never repeated); it waits, and then follows `docs/orchestration.md` §5 (hold, then the owner's "release").
    - `absent`: the engine waits one pass, and if the head did not move it starts a new
      attempt.
 4. The engine does not wait on the agent. It watches the forge. A new `head` that is a
@@ -1356,7 +1357,7 @@ the ledger. Losing a record therefore loses only history.
                                              // "red-receipt" | "red-ci" | "n/a" | "skipped" | "missing"
   "resolutions": [ { "finding": "codex-3@<head12>", "kind": "filed", "ref": "owner/repo#45", "by": "supervisor", "at": "…" } ],
   "intent": null,                            // { action, head, requestKey, startedAt }: §6.4
-  "dispatch": null,                          // { kind, head, requestKey, requestId, dispatchId, startedAt, attempts }
+  "dispatch": null,                          // { kind, head, requestKey (Mentat's step key), requestId (Orca's, null until reported), dispatchId, startedAt, attempts }
   "gates": [ { "id": "PRL-NOCI-3f9a2c", "kind": "no-ci", "boundTo": "<head>", "raisedAt": "…" } ],
   "alarms": [ { "kind": "stall", "state": "ci_pending", "head": "<sha>", "raisedAt": "…" } ],
   "lastProgressAt": "…",
@@ -1504,7 +1505,7 @@ After a crash at any point, the next pass sees `intent` and re-reads the forge:
 | Merge | Did it land? | If the forge says `merged`, record it. If not, re-check §3.3 and merge again (still head-guarded). A double merge is impossible: the second call fails on a merged PR |
 | Approve | Posted? | If an official approval on `head` by that identity exists, done. Otherwise post |
 | Leave draft | Done? | `draft` false means done. Otherwise do it again (idempotent) |
-| Dispatch | Started? | `request-show <requestId>` or a task title search (§4.2 step 3) |
+| Dispatch | Started? | Read the Task and dispatch by the step key in the task spec (`docs/orchestration.md` §4); an uncertain `worker-start` is never repeated (§4.2 step 3) |
 | Gate | Raised? | The ledger has that ID (§8), so it is never appended twice |
 | Pull the target | Partly applied? | A fast-forward is atomic in git. Re-run it. A saved patch is reapplied only if it is still listed in the intent |
 | Cleanup | Partly done? | Each sub-step checks its target exists first |
