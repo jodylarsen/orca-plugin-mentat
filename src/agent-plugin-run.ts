@@ -5,6 +5,7 @@
  * and take back what a failed first install left behind. Never throws.
  */
 import { AGENT_PLUGIN_TIMEOUT_MS, hermesServerRemoval, stepLine, stepProblem, tookOut, type AgentDef, type CommandStep, type RunResult } from './agent-plugin-commands'
+import { launcherProblem } from './agent-plugin-launcher'
 import { makeSkillLink, removeSkillLink, type SkillLinkIo } from './agent-plugin-skill-link'
 
 export interface PlanHost {
@@ -61,8 +62,32 @@ async function command(host: PlanHost, executable: string, step: CommandStep): P
   }
 }
 
+/** A step that writes the tool's server entry. */
+export const writesServer = (step: CommandStep): boolean => step.answer === 'hermes-set'
+
+/** Whether a tool's record shows the server entry this attempt writes: its arguments alone, or `whole`. */
+export type Shows<Seen> = (seen: Seen, whole: boolean) => boolean
+
+/**
+ * Whether the entry is what this attempt's writes may have left: after those that went well (the
+ * arguments after one, the whole entry after two), or after the one that was tried and failed,
+ * which may have written all the same.
+ */
+export const leftByWrites = <Seen>(done: Pick<PlanResult, 'serverTried' | 'serverDone'>, shows: Shows<Seen>, seen: Seen): boolean =>
+  [done.serverDone, done.serverTried].some((count) => (count === 1 && shows(seen, false)) || (count === 2 && shows(seen, true)))
+
+/** The commands of a plan that the tool's launcher would refuse (`launcherProblem`): a plan with one is not started. */
+export const launcherBlocked = (executable: string, steps: readonly CommandStep[]): CommandStep[] => steps.filter((step) => !step.link && launcherProblem(executable, step.args) !== '')
+
+/** What the owner is told of a plan that is not started for its launcher. */
+export const launcherRefusal = (agent: AgentDef, executable: string, blocked: CommandStep): string =>
+  `${agent.label} is started through a .cmd launcher here, and ${launcherProblem(executable, blocked.args)}. Mentat ran no command and left what is in ${agent.label} as it is`
+
 export async function runPlan(host: PlanHost, agent: AgentDef, executable: string, steps: readonly CommandStep[]): Promise<PlanResult> {
   let result: PlanResult = { problem: '', ran: [], removed: false, removalFailed: false, serverTouched: false, serverTried: 0, serverDone: 0, refused: false, linkMade: false }
+  // A plan is run whole or not at all: a command the launcher would refuse behind one that ran leaves the tool half changed.
+  const blocked = launcherBlocked(executable, steps)
+  if (blocked.length) return { ...result, problem: host.scrub(launcherRefusal(agent, executable, blocked[0])) }
   for (const step of steps) {
     if (host.stopped()) return { ...result, problem: STOPPING }
     const line = stepLine(agent.command, step)
@@ -75,7 +100,7 @@ export async function runPlan(host: PlanHost, agent: AgentDef, executable: strin
     }
     const halt = host.guard?.(step, result) ?? ''
     if (halt) return { ...result, ran: result.ran.slice(0, -1), refused: true, problem: host.scrub(halt) }
-    const writes = step.answer === 'hermes-set'
+    const writes = writesServer(step)
     if (writes) result = { ...result, serverTouched: true, serverTried: result.serverTried + 1 }
     const res = await command(host, executable, step)
     const problem = stepProblem(step, res)

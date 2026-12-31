@@ -16,6 +16,12 @@
  * or the server in a form the reader does not decode, is `unreadable`, never
  * `absent`: what it does not understand must not read as "the owner removed it", and must not read
  * as "nothing of that name is there" either, since Mentat installs only where nothing is.
+ *
+ * A line ends where YAML ends it: at LF, at CRLF and at a CR alone. PyYAML, which Hermes reads the
+ * file with, also ends a line at NEL, LS and PS, and refuses control characters; a file with any of
+ * those anywhere is `unreadable`, as is one with a second `mcp_servers`, a document mark after the
+ * first line, or a document's end mark. `absent` is said only of a file that was read to its end
+ * in forms the reader follows.
  */
 
 /** What the server's entry holds. `plain`: nothing but `command`, `args` and `enabled`, each decoded. */
@@ -39,7 +45,16 @@ interface Line {
   text: string
   /** A tab in the indentation: YAML does not allow it, and this reader does not guess. */
   tab: boolean
+  /** A character that may end the line for Hermes, or that Hermes does not read: where the line ends is not this reader's to say. */
+  foreign: boolean
 }
+
+/** YAML's line breaks. */
+const BREAK = /\r\n|\n|\r/g
+/** NEL, LS and PS (line breaks for PyYAML), a byte order mark past the start (dropped by a trim here, a character of a key there), control characters and what an invalid byte decodes to. */
+const FOREIGN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u0085\u2028\u2029\uFEFF\uFFFD-\uFFFF]/
+/** YAML's white space is the space and the tab, and nothing else is trimmed. */
+const blankEnds = (raw: string): string => raw.replace(/^[ \t]+|[ \t]+$/g, '')
 
 const NAME = 'mentat'
 /** The most arguments an entry may have and still be read: Mentat writes four, and whose a longer entry is is not worth a longer read. */
@@ -65,16 +80,19 @@ const withoutComment = (value: string): string => value.replace(/(^|\s)#.*$/, ''
  */
 function* linesOf(text: string, visit: () => void): Generator<Line, void, undefined> {
   let at = text.startsWith('\uFEFF') ? 1 : 0
+  const ends = new RegExp(BREAK)
   while (at < text.length) {
-    const nl = text.indexOf('\n', at)
-    const stop = nl < 0 ? text.length : nl
-    const raw = text.slice(at, stop > at && text[stop - 1] === '\r' ? stop - 1 : stop)
-    at = stop + 1
+    ends.lastIndex = at
+    const end = ends.exec(text)
+    const raw = text.slice(at, end ? end.index : text.length)
+    at = end ? end.index + end[0].length : text.length
     visit()
-    const trimmed = raw.trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
-    const lead = raw.slice(0, raw.length - raw.trimStart().length)
-    yield { indent: lead.length, text: trimmed, tab: lead.includes('\t') }
+    const trimmed = blankEnds(raw)
+    const foreign = FOREIGN.test(raw)
+    // A line that says nothing is passed over, but not what it holds that this reader cannot place.
+    if (!foreign && (!trimmed || trimmed.startsWith('#'))) continue
+    const lead = raw.slice(0, raw.length - raw.replace(/^[ \t]+/, '').length)
+    yield { indent: lead.length, text: trimmed, tab: lead.includes('\t'), foreign }
   }
 }
 
@@ -137,25 +155,27 @@ function marginLine(text: string): 'block' | 'none' | 'open' | 'other' | 'unknow
     const value = withoutComment(servers[1] ?? '')
     return value === '' ? 'block' : ['{}', 'null', '~'].includes(value) ? 'none' : 'unknown'
   }
-  if (text.startsWith('{') || ODD.test(text) || ESCAPED_KEY.test(text) || /^["']?mcp_servers\b/.test(text)) return 'unknown'
+  if (text.startsWith('{') || text === '...' || ODD.test(text) || ESCAPED_KEY.test(text) || /^["']?mcp_servers\b/.test(text)) return 'unknown'
   return OPEN_KEY.test(text) ? 'open' : 'other'
 }
 
 /** One pass from the first line on, which ends at the second server of the name. `visit` is called once for every line taken from the text: a test counts the work with it. */
 export function hermesRecord(text: string, visit: () => void = () => undefined): HermesReading {
   const lines = linesOf(text, visit)
+  let unknownForm = false
   // One line may be taken and handed back: the one that ends an entry.
   let held: Line | null = null
   const next = (): Line | null => {
     const line = held ?? lines.next().value ?? null
     held = null
+    if (line?.foreign) unknownForm = true
     return line
   }
   let before: 'mark' | 'root' | '' = 'mark'
   let inServers = false
+  let sawServers = false
   let underOpenKey = false
   let childIndent = -1
-  let unknownForm = false
   let found: HermesEntry | null = null
   for (let line = next(); line; line = next()) {
     if (before) {
@@ -177,7 +197,10 @@ export function hermesRecord(text: string, visit: () => void = () => undefined):
       inServers = says === 'block'
       underOpenKey = says === 'open'
       childIndent = -1
-      if (says === 'unknown') unknownForm = true
+      // The key twice: which of the two Hermes takes is not Mentat's to guess.
+      const servers = says === 'block' || says === 'none'
+      if (says === 'unknown' || (servers && sawServers)) unknownForm = true
+      sawServers = sawServers || servers
       continue
     }
     if (!inServers) continue

@@ -51,10 +51,10 @@ const yamlOf = (server: Server | null, enabled = ''): string => {
   return `mcp_servers:\n  mentat:\n${args}${server.command ? `    command: ${server.command}\n` : ''}${enabled}_config_version: 52\n`
 }
 
-function world(options: { found?: string[]; mcp?: boolean } = {}): World {
+function world(options: { found?: string[]; mcp?: boolean; state?: string } = {}): World {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-ownership-'))
   tempDirs.push(home)
-  const stateDir = path.join(home, 'state')
+  const stateDir = path.join(home, options.state ?? 'state')
   const sourceDir = path.join(home, 'plugin', 'agent-plugin')
   const qwenHome = path.join(home, 'qwen-home')
   const hermesHome = path.join(home, 'hermes-home')
@@ -1314,5 +1314,112 @@ describe('review of the whole diff, round 3: the Hermes plan against what anothe
     const headless = stored(w)['qwen-code']?.headless
     assert.deepEqual([headless?.allowed, headless?.wrote?.length], ['unknown', 1])
     assert.match(headless.detail, /^The allow rule Mentat wrote for headless Qwen Code reviews is still active in /)
+  })
+})
+
+describe('review of the whole diff, round 4', () => {
+  const args = (w: World): string[] => ['--use-system-ca', w.mcpCliPath, '--config', path.join(w.stateDir, 'pr-review.json')]
+  const OWNERS = 'model: x\nmcp_servers:\n  mentat:\n    command: python\n    args:\n      - my-server.py\n_config_version: 52\n'
+  /** The owner's server in a file whose lines end as YAML allows and as Mentat's reader must follow or refuse. */
+  const ENDINGS: Record<string, string> = {
+    'CR alone': OWNERS.replaceAll('\n', '\r'),
+    'CR after the first line, LF after the others': OWNERS.replace('\n', '\r'),
+    'CRLF, with CR alone before the server': OWNERS.replaceAll('\n', '\r\n').replace('mcp_servers:\r\n', 'mcp_servers:\r'),
+    'NEL': OWNERS.replaceAll('\n', '\u0085'),
+    'LS after the first line': OWNERS.replace('\n', '\u2028'),
+    'PS after the first line': OWNERS.replace('\n', '\u2029')
+  }
+
+  for (const [name, text] of Object.entries(ENDINGS)) {
+    it(`Hermes: the owner's server in a config.yaml with ${name} as line end gets no command from a start, Install or Remove`, async () => {
+      const w = world({ found: ['hermes'] })
+      fs.writeFileSync(w.hermesConfig, text)
+      await start(w)
+      await installAgentPlugin(w.setup, 'hermes')
+      await removeAgentPlugin(w.setup, 'hermes')
+      assert.deepEqual([w.calls, config(w)], [[], text])
+    })
+  }
+
+  it('Hermes: Mentat\'s own server in a config.yaml with CR alone as line end is known for Mentat\'s', async () => {
+    const w = world({ found: ['hermes'] })
+    // The stand-in tool writes the entry, so that it knows it; the file is then given CR line ends, as an editor would.
+    await installAgentPlugin(w.setup, 'hermes')
+    assert.deepEqual(config(w), yamlOf({ args: args(w), command: 'node' }))
+    fs.writeFileSync(w.hermesConfig, config(w).replaceAll('\n', '\r'))
+    fs.rmSync(path.join(w.stateDir, 'agent-plugins.json'))
+    w.calls.length = 0
+    assert.equal(readToolRecord('hermes', { env: { HERMES_HOME: path.dirname(w.hermesConfig) }, home: w.home }).entry?.command, 'node')
+    await installAgentPlugin(w.setup, 'hermes')
+    assert.deepEqual([w.calls.length, stored(w).hermes?.status, stored(w).hermes?.headless?.allowed], [2, 'installed', true])
+  })
+
+  it('Qwen Code: a rule the owner\'s Remove left behind is taken out at a later start, with no command, and the row stays removed', async () => {
+    const w = world({ found: ['qwen'] })
+    const settings = path.join(path.dirname(path.dirname(path.dirname(w.qwenRecord))), 'settings.json')
+    fs.writeFileSync(settings, '{\n  "$version": 3\n}')
+    await start(w)
+    const files = w.setup.io.allowRule!.files
+    w.setup.io.allowRule = { ...w.setup.io.allowRule!, files: { ...files, replace: () => { throw new Error('EROFS: read-only file system') } } }
+    await removeAgentPlugin(w.setup, 'qwen-code')
+    assert.equal(stored(w)['qwen-code']?.headless?.wrote?.length, 1)
+    w.calls.length = 0
+    // Still read-only: tried again, still on record.
+    await start(w)
+    assert.deepEqual([stored(w)['qwen-code']?.headless?.wrote?.length, stored(w)['qwen-code']?.headless?.allowed], [1, 'unknown'])
+    w.setup.io.allowRule = { ...w.setup.io.allowRule!, files }
+    for (const autoInstall of [false, true]) {
+      await syncAgentPlugins(w.setup, { autoInstall })
+      const row = stored(w)['qwen-code']
+      assert.deepEqual([w.calls, JSON.parse(fs.readFileSync(settings, 'utf8')).permissions?.allow, row?.headless?.wrote, row?.removedByOwner, row?.status, fs.existsSync(w.qwenRecord)], [[], undefined, undefined, true, 'removed', false])
+      assert.doesNotMatch(row?.headless?.detail ?? '', /still active/)
+    }
+  })
+
+  /** The stand-in tools behind a Windows .cmd launcher: what the real runner refuses is refused here, by the same function. */
+  const behindLauncher = (w: World, command: string, real: string): string => {
+    const cmd = `C:\\Users\\u\\AppData\\Roaming\\npm\\${command}.cmd`
+    w.setup.io.which = (name) => (name === command ? cmd : null)
+    w.answer.fn = (exe, a) => {
+      const plan = spawnPlan(exe, a, 'win32', undefined)
+      return 'problem' in plan ? { code: null, stdout: '', stderr: '', timedOut: false, error: plan.problem } : w.tool(real, a)
+    }
+    return cmd
+  }
+
+  it('Qwen Code through a .cmd launcher with % in the state folder: a refresh runs no uninstall, and the extension stays at every retry', async () => {
+    const w = world({ found: ['qwen'], state: 'st%ate' })
+    await start(w)
+    assert.equal(stored(w)['qwen-code']?.status, 'installed')
+    behindLauncher(w, 'qwen', BIN.qwen)
+    w.calls.length = 0
+    changeTree(w)
+    for (const again of [start, start, (x: World) => installAgentPlugin(x.setup, 'qwen-code')]) {
+      await again(w)
+      assert.deepEqual([w.calls, fs.existsSync(w.qwenRecord), stored(w)['qwen-code']?.status, stored(w)['qwen-code']?.selfRemoved], [[], true, 'failed', undefined])
+      assert.match(stored(w)['qwen-code']!.detail, /Qwen Code is started through a \.cmd launcher here.*cannot be passed to a \.cmd launcher safely.*no command/i)
+    }
+  })
+
+  it('Qwen Code through a .cmd launcher with nothing the launcher refuses: installed and refreshed as elsewhere', async () => {
+    const w = world({ found: ['qwen'] })
+    behindLauncher(w, 'qwen', BIN.qwen)
+    await start(w)
+    changeTree(w)
+    await start(w)
+    assert.deepEqual([w.calls.length, fs.existsSync(w.qwenRecord), stored(w)['qwen-code']?.status], [4, true, 'installed'])
+  })
+
+  it('Hermes through a .cmd launcher: the refusal of the server\'s arguments is the launcher guard\'s, before any step', async () => {
+    const w = world({ found: ['hermes'] })
+    behindLauncher(w, 'hermes', BIN.hermes)
+    await start(w)
+    assert.deepEqual([w.calls, linked(w), stored(w).hermes?.status], [[], false, 'failed'])
+    assert.match(stored(w).hermes!.detail, /Hermes is started through a \.cmd launcher here, which cannot be given the server's arguments\. Add the server by hand/)
+    // Without the review tools the plan has no argument the launcher refuses: it runs.
+    const bare = world({ found: ['hermes'], mcp: false })
+    behindLauncher(bare, 'hermes', BIN.hermes)
+    await start(bare)
+    assert.deepEqual([bare.calls.map((call) => call.split('\\').pop()), linked(bare), stored(bare).hermes?.status], [['hermes.cmd mcp remove mentat'], true, 'installed'])
   })
 })

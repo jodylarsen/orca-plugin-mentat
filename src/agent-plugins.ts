@@ -19,7 +19,7 @@ import { headlessAfterInstall, headlessAfterRemove, headlessSettled, keepHeadles
 import { canonicalJson, type ToolRecord } from './agent-plugin-records'
 import { AGENT_PLUGIN_AGENTS, HEADLESS_BY_DEFAULT, NAMED_MENTAT_ONLY, RECORD_ONLY_WITH_TOOLS, agentDef, installSteps, refreshSteps, removeSteps, type AgentDef, type AgentPluginAgentId, type CommandStep, type McpArgs, type RunResult } from './agent-plugin-commands'
 import { expectedEntry, headlessWithoutRule, identityWritten, notMentatsProblem, qwenServerProblem, showsEntry, type OwnershipFacts } from './agent-plugin-ownership'
-import { runPlan, takeBack, type PlanHost } from './agent-plugin-run'
+import { launcherBlocked, launcherRefusal, leftByWrites, runPlan, takeBack, writesServer, type PlanHost, type Shows } from './agent-plugin-run'
 import type { SkillLinkIo } from './agent-plugin-skill-link'
 import { MAX_DETAIL_CHARS, STATE_FILE_MODE, loadAgentPluginState, readAgentPluginState, scrubDetail, stableCopyDir, stateFile, type AgentPluginRecord, type AgentPluginState, type StoredAgentPluginState } from './agent-plugin-state'
 
@@ -263,19 +263,6 @@ function noteSelfRemoval(setup: AgentPluginSetup, id: AgentPluginAgentId): strin
   }
 }
 
-type Shows = (seen: ToolRecord, whole: boolean) => boolean
-const writesServer = (step: CommandStep): boolean => step.answer === 'hermes-set'
-/** A launcher Windows starts through cmd.exe, which cannot be given an argument with a double quote (`spawnPlan`). */
-const CMD_LAUNCHER = /\.(cmd|bat)$/i
-
-/**
- * Whether the entry is what this attempt's writes may have left: after those that went well (the
- * arguments after one, the whole entry after two), or after the one that was tried and failed,
- * which may have written all the same.
- */
-const leftByWrites = (done: { serverTried: number; serverDone: number }, shows: Shows, seen: ToolRecord): boolean =>
-  [done.serverDone, done.serverTried].some((count) => (count === 1 && shows(seen, false)) || (count === 2 && shows(seen, true)))
-
 /** What the owner is told when the tool's launcher cannot carry the server's arguments: where the entry is, and where it goes. */
 function byHandServer(setup: AgentPluginSetup, agent: AgentDef, seen: ToolRecord): string {
   const entry = path.join(stableCopyDir(setup.stateDir), ...MCP_FILES[0].split('/'))
@@ -295,22 +282,25 @@ async function runInstall(setup: AgentPluginSetup, agent: AgentDef, executable: 
   if (foreign) return refused(say(setup, foreign))
   // Installing switches it on again: only the owner's press does that.
   if (atStart && before.state === 'disabled') return refused(say(setup, `the plugin is switched off in ${agent.label}, and installing it would switch it on again. Press Install to do both`))
-  if (!halted(setup) && steps.some((step) => step.removal)) {
-    const unstored = noteSelfRemoval(setup, agent.id)
-    if (unstored) return refused(unstored)
-  }
   // The server's entry is written by more than one command, and the tool has no lock: before every one after the first, and after the last, the entry must be what this attempt wrote. What another saved in between is not written over.
   // The whole entry is compared, every key of it: one that another added (`enabled`) makes it another's.
   const mcp = ownershipFacts(setup).mcp
   const was = before.state === 'present' ? before.entry : undefined
-  const shows: Shows = (seen, whole) => mcp !== null && showsEntry(seen, expectedEntry(was, mcp.args, whole))
+  const shows: Shows<ToolRecord> = (seen, whole) => mcp !== null && showsEntry(seen, expectedEntry(was, mcp.args, whole))
   const written = (whole: boolean): boolean => shows(toolRecordOf(setup, agent.id), whole)
-  // A .cmd launcher cannot carry the arguments (a JSON list, with double quotes): they are not sent, and the rest is installed once the entry is there.
-  const viaLauncher = CMD_LAUNCHER.test(executable) && steps.some(writesServer)
-  if (viaLauncher && !shows(before, true)) return refused(say(setup, byHandServer(setup, agent, before)))
+  // A plan with a command the tool's launcher would refuse is not started, before anything is stored or run: half of it would take out what the other half cannot put back.
+  const blocked = launcherBlocked(executable, steps)
+  // The one plan that goes on without them: the server's arguments (a JSON list, with double quotes) are not sent once the entry is there as Mentat would write it.
+  const byHand = blocked.length > 0 && blocked.every(writesServer)
+  if (blocked.length && !(byHand && shows(before, true))) return refused(say(setup, byHand ? byHandServer(setup, agent, before) : launcherRefusal(agent, executable, blocked[0])))
+  const plan = byHand ? steps.filter((step) => !writesServer(step)) : steps
+  if (!halted(setup) && plan.some((step) => step.removal)) {
+    const unstored = noteSelfRemoval(setup, agent.id)
+    if (unstored) return refused(unstored)
+  }
   const CHANGED = `the server mentat in ${agent.label}'s configuration was changed by another while Mentat was installing, so Mentat wrote nothing more`
   const host: PlanHost = { ...hostOf(setup), guard: (step, soFar) => (writesServer(step) && soFar.serverTouched && !written(false) ? sentence(CHANGED) : '') }
-  const ran = await runPlan(host, agent, executable, viaLauncher ? steps.filter((step) => !writesServer(step)) : steps)
+  const ran = await runPlan(host, agent, executable, plan)
   // A difference after the last command is one more read-back that refused.
   const done = !ran.problem && ran.serverTouched && !written(true) ? { ...ran, refused: true, problem: say(setup, CHANGED) } : ran
   if (!done.problem) return { problem: '', ran: done.ran, removed: false }
@@ -439,6 +429,16 @@ function withoutHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record
 }
 
 /**
+ * At a start, a row the owner removed whose rule could not be taken out then (still on record as
+ * written): tried again, through the allow-rule code alone and with no command, until it is out.
+ */
+function ruleRetried(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentPluginRecord): AgentPluginRecord {
+  if (!record.headless?.wrote?.length || halted(setup) || load(setup).problem) return record
+  const { headless: _before, ...bare } = record
+  return withoutHeadless(setup, id, bare)
+}
+
+/**
  * The stored state at a start, with every unconfirmed intent to write a rule (the worker stopped in
  * between) settled against the settings file: the rule is there, so it is Mentat's; else it goes.
  */
@@ -539,6 +539,7 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
       // Whose the thing in the tool is, and the rule Mentat wrote for it, need no tree (`withHeadless`).
       const records = AGENT_PLUGIN_AGENTS.map((agent): [AgentPluginAgentId, AgentPluginRecord] => {
         const decision = decideAtStart(before[agent.id], found.get(agent.id) ?? null, { treeHash: '', version: '', hasTools: false }, options.autoInstall, stableDir, at, agent.id)
+        if (decision.record.removedByOwner) return [agent.id, ruleRetried(setup, agent.id, decision.record)]
         if (!decision.steps) return [agent.id, offPath(decision.record, options.autoInstall) ? withHeadless(setup, agent.id, decision.record) : decision.record]
         return [agent.id, withHeadless(setup, agent.id, failedWith(before[agent.id], { ...decision.record, detail: read.problem }))]
       })
@@ -563,7 +564,8 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
       if (!decision.steps || !decision.executable) {
         // No command is due. A tool that is kept current gets the rule back when it was deleted, as it gets the copy back.
         const kept = options.autoInstall && decision.record.found && decision.record.treeHash === tree.treeHash
-        results.set(agent.id, kept || offPath(decision.record, options.autoInstall) ? withHeadless(setup, agent.id, decision.record) : decision.record)
+        const quiet = kept || offPath(decision.record, options.autoInstall) ? withHeadless(setup, agent.id, decision.record) : decision.record
+        results.set(agent.id, decision.record.removedByOwner ? ruleRetried(setup, agent.id, decision.record) : quiet)
         continue
       }
       if (halted(setup)) break

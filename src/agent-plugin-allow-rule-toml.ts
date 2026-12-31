@@ -166,6 +166,8 @@ const rawLines = (text: string): string[] => text.match(/[^\n]*\n|[^\n]+$/g) ?? 
 
 /** What each line of a `config.toml` is. Throws `Unreadable` for a file this does not follow. */
 function scan(text: string): TomlLine[] {
+  // TOML ends a line at LF and CRLF only: with a CR alone, what looks like one line here may be several to another reader.
+  if (/\r(?!\n)/.test(text)) throw new Unreadable('a line ends with a CR alone, which TOML does not allow')
   const open: Open = { quote: '', depth: 0 }
   const lines = rawLines(text).map((raw, index): TomlLine => {
     const content = (index === 0 ? raw.replace(/^\uFEFF/, '') : raw).replace(/\r?\n$/, '')

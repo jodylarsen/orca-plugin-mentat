@@ -7,6 +7,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
+import { scanToml } from './agent-plugin-allow-rule-toml'
 import { MAX_ENTRY_ARGS, hermesRecord } from './agent-plugin-hermes-record'
 import { MAX_RECORD_BYTES, claudeRecordState, codexRecordState, hermesRecordState, qwenRecordState, readToolRecord, toolRecordPath } from './agent-plugin-records'
 
@@ -440,5 +441,69 @@ describe('agent tool records, review of the whole diff, round 2', () => {
     const long = count(`mcp_servers:\n  mentat:\n    command: node\n${'    env_x: 1\n'.repeat(LINES)}${'  other:\n    command: x\n'.repeat(LINES)}`)
     assert.equal(long.state, 'present')
     assert.ok(long.visits > LINES && long.visits <= 3 * LINES * 3, `visited ${long.visits} lines`)
+  })
+})
+
+describe('agent tool records, review of the whole diff, round 4', () => {
+  const OWN = 'model: x\nmcp_servers:\n  mentat:\n    command: python\n'
+  const state = (text: string): string => hermesRecord(text).state
+
+  it('Hermes: LF, CRLF and a lone CR all end a line', () => {
+    for (const end of ['\n', '\r\n', '\r']) {
+      const reading = hermesRecord(OWN.replaceAll('\n', end))
+      assert.deepEqual([reading.state, reading.entry?.command], ['present', 'python'], JSON.stringify(end))
+      assert.equal(state(`model: x${end}toolsets:${end}- web${end}`), 'absent', JSON.stringify(end))
+    }
+    assert.equal(state('model: x\rmcp_servers:\r\n  mentat:\n    command: python\r'), 'present', 'mixed')
+    assert.equal(state('# a comment\rmcp_servers:\r  mentat:\r    command: node\r'), 'present', 'a comment ends at a lone CR')
+  })
+
+  it('Hermes: a file with what PyYAML also takes as a line break, or does not read at all, is unreadable, with or without a server', () => {
+    for (const odd of ['\u0085', '\u2028', '\u2029', '\u0000', '\u0007', '\uFFFD']) {
+      assert.equal(state(OWN.replaceAll('\n', odd)), 'unreadable', JSON.stringify(odd))
+      assert.equal(state(`model: x\n# note${odd}mcp_servers:\n  mentat:\n    command: python\n`), 'unreadable', `${JSON.stringify(odd)} in a comment`)
+      assert.equal(state(`model: a${odd}b\n`), 'unreadable', `${JSON.stringify(odd)} with no server`)
+    }
+    assert.equal(state('model: x\n\uFEFFmcp_servers:\n  mentat:\n    command: python\n'), 'unreadable', 'a byte order mark past the start')
+  })
+
+  it('Hermes: every form of the file the reader does not follow is unreadable, never absent', () => {
+    const cases: Array<[string, string, string]> = [
+      ['a byte order mark at the start', '\uFEFF' + OWN, 'present'],
+      ['a byte order mark and no server', '\uFEFFmodel: x\n', 'absent'],
+      ['a tab indenting the server', 'mcp_servers:\n\tmentat:\n\t\tcommand: python\n', 'unreadable'],
+      ['a tab indenting the first line', '\tmcp_servers:\n\t  mentat:\n', 'unreadable'],
+      ['a tab after the indentation of the server', 'mcp_servers:\n  \tmentat:\n    command: python\n', 'unreadable'],
+      ['a flow mapping', 'mcp_servers: {mentat: {command: python}}\n', 'unreadable'],
+      ['a flow mapping on the next line', 'mcp_servers:\n  {mentat: {command: python}}\n', 'unreadable'],
+      ['a flow mapping as the root', '{mcp_servers: {mentat: {command: python}}}\n', 'unreadable'],
+      ['an alias at mcp_servers', 'base: &s\n  mentat:\n    command: python\nmcp_servers: *s\n', 'unreadable'],
+      ['an anchor at mcp_servers', 'mcp_servers: &s\n  mentat:\n    command: python\n', 'unreadable'],
+      ['a merge key under mcp_servers', 'base: &s\n  mentat:\n    command: python\nmcp_servers:\n  <<: *s\n', 'unreadable'],
+      ['a merge key at the root', 'base: &s\n  mcp_servers:\n    mentat:\n      command: python\n<<: *s\n', 'unreadable'],
+      ['a second document', 'model: x\n---\nmcp_servers:\n  mentat:\n    command: python\n', 'unreadable'],
+      ['the end mark of a document', 'model: x\n...\nmcp_servers:\n  mentat:\n    command: python\n', 'unreadable'],
+      ['a directive', '%YAML 1.1\n---\nmcp_servers:\n  mentat:\n    command: python\n', 'unreadable'],
+      ['a double-quoted key', 'mcp_servers:\n  "mentat":\n    command: python\n', 'present'],
+      ['a single-quoted key', "mcp_servers:\n  'mentat':\n    command: python\n", 'present'],
+      ['a quoted key with an escape', 'mcp_servers:\n  "ment\\u0061t":\n    command: python\n', 'unreadable'],
+      ['a quoted mcp_servers with an escape', '"mcp\\u005fservers":\n  mentat:\n    command: python\n', 'unreadable'],
+      ['a complex key', 'mcp_servers:\n  ? mentat\n  : command: python\n', 'unreadable'],
+      ['a complex key at the root', '? mcp_servers\n: mentat:\n    command: python\n', 'unreadable'],
+      ['spaces before the colon', 'mcp_servers  :\n  mentat   :\n    command: python\n', 'present'],
+      ['a tagged key', 'mcp_servers:\n  !!str mentat:\n    command: python\n', 'unreadable'],
+      ['mcp_servers twice', 'mcp_servers:\n  github:\n    command: npx\nmodel: x\nmcp_servers:\n  mentat:\n    command: python\n', 'unreadable'],
+      ['mcp_servers twice, the server in the first', 'mcp_servers:\n  mentat:\n    command: python\nmcp_servers:\n  github:\n    command: npx\n', 'unreadable'],
+      ['a no-break space before the key', 'mcp_servers:\n  github:\n    command: npx\n  \u00A0mentat:\n    command: python\n', 'absent']
+    ]
+    for (const [name, text, reads] of cases) assert.equal(state(text), reads, name)
+  })
+
+  it('Codex: a config.toml with a lone CR, which TOML does not take as a line end, is unreadable', () => {
+    assert.equal(codexRecordState('# note\r[plugins."mentat@mentat"]\renabled = true\r'), 'unreadable')
+    assert.equal(codexRecordState('model = "x"\r'), 'unreadable')
+    assert.equal(codexRecordState('[plugins."mentat@mentat"]\r\nenabled = true\r\n'), 'present')
+    assert.match((scanToml('# note\r[mcp_servers.x]\rcommand = "y"\r') as { problem: string }).problem, /CR alone/)
+    assert.ok('lines' in scanToml('model = "x"\r\n'))
   })
 })

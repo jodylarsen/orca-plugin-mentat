@@ -96,6 +96,8 @@ export function codexRecordState(text: string): 'present' | 'absent' | 'disabled
   let present = false
   let off = false
   let unknownForm = false
+  // TOML ends a line at LF and CRLF only: a CR alone is no line end and no character of a line, so where Codex's lines are is not told.
+  if (/\r(?!\n)/.test(text)) return 'unreadable'
   for (const raw of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
     const line = raw.trim()
     if (!line || line.startsWith('#')) continue

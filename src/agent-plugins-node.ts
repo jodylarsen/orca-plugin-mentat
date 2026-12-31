@@ -8,6 +8,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { nodeTreeFs } from './agent-plugin-copy'
+import { isCmdLauncher, launcherProblem } from './agent-plugin-launcher'
 import { nodeSettingsFiles } from './agent-plugin-allow-rule'
 import { nodeLinkFs } from './agent-plugin-skill-link'
 import { readToolRecord } from './agent-plugin-records'
@@ -63,13 +64,14 @@ export type SpawnPlan = { file: string; args: string[]; verbatim: boolean } | { 
  * What to start for an executable and its arguments. Windows cannot start a `.cmd` or `.bat`
  * launcher directly: it goes through `cmd.exe /d /s /c` with every part in double quotes and the
  * line passed on as written. Inside double quotes cmd.exe still expands `%NAME%` and ends the quote
- * at `"`, so an argument with either is refused instead of being run as something else.
+ * at `"`, so an argument with either is refused instead of being run as something else
+ * (`launcherProblem`, which the installer also asks before it runs a plan).
  */
 export function spawnPlan(executable: string, args: readonly string[], platform: NodeJS.Platform, comSpec: string | undefined): SpawnPlan {
-  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(executable)) return { file: executable, args: [...args], verbatim: false }
+  if (platform !== 'win32' || !isCmdLauncher(executable)) return { file: executable, args: [...args], verbatim: false }
+  const problem = launcherProblem(executable, args)
+  if (problem) return { problem }
   const parts = [executable, ...args]
-  const bad = parts.find((part) => /["%\r\n]/.test(part))
-  if (bad !== undefined) return { problem: `"${bad}" cannot be passed to a .cmd launcher safely` }
   // /d: no AutoRun commands; /v:off: no `!NAME!` expansion, whatever the machine's default is.
   return { file: comSpec || 'cmd.exe', args: ['/d', '/v:off', '/s', '/c', `"${parts.map((part) => `"${part}"`).join(' ')}"`], verbatim: true }
 }
