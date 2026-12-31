@@ -40,6 +40,8 @@ interface Line {
 }
 
 const NAME = 'mentat'
+/** The most arguments an entry may have and still be read: Mentat writes four, and whose a longer entry is is not worth a longer read. */
+export const MAX_ENTRY_ARGS = 64
 const key = (name: string): string => `(?:${name}|"${name}"|'${name}')`
 /** `mcp_servers:` at the left margin, with what follows the colon. */
 const SERVERS = new RegExp(`^${key('mcp_servers')}\\s*:(?:\\s+(.*))?$`)
@@ -79,31 +81,38 @@ function scalar(raw: string): string | null {
   return plain
 }
 
-/** The entry's lines, which lie deeper than `mentat:`. Anything that is not `command`, `args` or `enabled` in the plain form makes it not `plain`. */
-function entryOf(inline: string, lines: readonly Line[]): HermesEntry {
+/**
+ * The entry's lines, which lie deeper than `mentat:`. Anything that is not `command`, `args` or
+ * `enabled` in the plain form makes it not `plain`. Null when it has more arguments than are read
+ * (`MAX_ENTRY_ARGS`): whose such an entry is, is not told.
+ */
+function entryOf(inline: string, lines: readonly Line[]): HermesEntry | null {
   const base: HermesEntry = { off: false, plain: withoutComment(inline) === '' }
   if (!lines.length) return base
   const depth = lines[0].indent
   let entry = base
+  // Collected here and put into the entry once: a copy for every item would cost the square of their number.
+  let args: string[] | null = null
   let inArgs = false
   for (const line of lines) {
     const item = /^-(?:\s+(.*))?$/.exec(line.text)
-    if (inArgs && item && line.indent >= depth) {
+    if (inArgs && args && item && line.indent >= depth) {
       const value = scalar(item[1] ?? '')
-      entry = value === null ? { ...entry, plain: false } : { ...entry, args: [...(entry.args ?? []), value] }
+      if (value === null) entry = { ...entry, plain: false }
+      else if (args.push(value) > MAX_ENTRY_ARGS) return null
       continue
     }
     inArgs = false
     const pair = line.indent === depth && !line.tab ? ENTRY_KEY.exec(line.text) : null
     const value = pair ? withoutComment(pair[2] ?? '') : ''
-    if (pair?.[1] === 'args' && value === '' && entry.args === undefined) {
+    if (pair?.[1] === 'args' && value === '' && args === null) {
       inArgs = true
-      entry = { ...entry, args: [] }
+      args = []
     } else if (pair?.[1] === 'command' && entry.command === undefined && scalar(pair[2] ?? '') !== null) entry = { ...entry, command: scalar(pair[2] ?? '')! }
     else if (pair?.[1] === 'enabled' && (value === 'false' || value === 'true')) entry = { ...entry, off: value === 'false' }
     else entry = { ...entry, plain: false }
   }
-  return entry
+  return args ? { ...entry, args } : entry
 }
 
 /** Another key at the left margin with nothing after its colon: what follows is its value, which may be a list at the margin. */
@@ -156,7 +165,9 @@ export function hermesRecord(text: string): HermesReading {
     if (line.indent < childIndent || ODD.test(line.text) || ESCAPED_KEY.test(line.text) || (!server && SERVER_LIKE.test(line.text))) unknownForm = true
     if (!server) continue
     const end = lines.findIndex((next, index) => index > at && next.indent <= childIndent)
-    found.push(entryOf(server[1] ?? '', lines.slice(at + 1, end < 0 ? lines.length : end)))
+    const entry = entryOf(server[1] ?? '', lines.slice(at + 1, end < 0 ? lines.length : end))
+    if (entry) found.push(entry)
+    else unknownForm = true
   }
   // The same name twice: which one Hermes takes is not Mentat's to guess.
   if (unknownForm || found.length > 1) return { state: 'unreadable' }

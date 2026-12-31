@@ -7,6 +7,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
+import { MAX_ENTRY_ARGS } from './agent-plugin-hermes-record'
 import { MAX_RECORD_BYTES, claudeRecordState, codexRecordState, hermesRecordState, qwenRecordState, readToolRecord, toolRecordPath } from './agent-plugin-records'
 
 const tempDirs: string[] = []
@@ -391,5 +392,30 @@ describe('agent tool records, review round 3', () => {
     assert.equal(readToolRecord('qwen-code', place).state, 'unreadable')
     fs.rmSync(folder)
     assert.equal(readToolRecord('qwen-code', place).state, 'absent')
+  })
+})
+
+describe('agent tool records, review of the whole diff', () => {
+  it('Hermes: more arguments than an ownership check reads make the entry unreadable', () => {
+    const entry = (count: number): string => `mcp_servers:\n  mentat:\n    args:\n${Array.from({ length: count }, (_, n) => `      - a${n}\n`).join('')}    command: node\n`
+    assert.equal(hermesRecordState(entry(MAX_ENTRY_ARGS)), 'present')
+    assert.equal(hermesRecordState(entry(MAX_ENTRY_ARGS + 1)), 'unreadable')
+  })
+
+  it('Qwen Code: the record carries the server entry of the installed extension, as qwen-extension.json has it', () => {
+    const home = tempDir()
+    const folder = path.join(home, '.qwen', 'extensions', 'mentat')
+    const record = path.join(folder, '.qwen-extension-install.json')
+    const place = { env: {}, home }
+    put(record, '{"source":"/s/mentat","type":"local"}')
+    const read = () => readToolRecord('qwen-code', place)
+    assert.deepEqual([read().state, read().server, read().serverProblem], ['present', undefined, undefined])
+    put(path.join(folder, 'qwen-extension.json'), '{"name":"mentat","mcpServers":{"mentat":{"command":"node","env_vars":["X"],"args":["a","b"]}}}')
+    assert.deepEqual([read().server, read().serverProblem], ['{"args":["a","b"],"command":"node","env_vars":["X"]}', undefined])
+    put(path.join(folder, 'qwen-extension.json'), '{"name":"mentat"}')
+    assert.deepEqual([read().server, read().serverProblem], [undefined, undefined])
+    put(path.join(folder, 'qwen-extension.json'), 'not json')
+    assert.equal(read().state, 'present')
+    assert.match(read().serverProblem ?? '', /qwen-extension\.json cannot be read/)
   })
 })

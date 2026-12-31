@@ -16,6 +16,8 @@ export interface PlanHost {
   stopped(): boolean
   /** A problem text fit to store and show (`scrubDetail`). */
   scrub(text: string): string
+  /** Asked right before a command step, with what was tried so far: '' to go on, or why the plan stops here with nothing more written. */
+  guard?(step: CommandStep, soFar: PlanResult): string
 }
 
 export interface PlanResult {
@@ -66,6 +68,8 @@ export async function runPlan(host: PlanHost, agent: AgentDef, executable: strin
       result = { ...result, linkMade: result.linkMade || done.made }
       continue
     }
+    const halt = host.guard?.(step, result) ?? ''
+    if (halt) return { ...result, ran: result.ran.slice(0, -1), problem: host.scrub(halt) }
     if (step.answer === 'hermes-set') result = { ...result, serverTouched: true }
     const res = await command(host, executable, step)
     const problem = stepProblem(step, res)

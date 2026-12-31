@@ -79,6 +79,9 @@ function world(options: { found?: string[]; mcp?: boolean } = {}): World {
     if (there) return fail('Extension "mentat" is already installed. Please uninstall it first.')
     fs.mkdirSync(path.dirname(qwenRecord), { recursive: true })
     fs.writeFileSync(qwenRecord, JSON.stringify({ source: args[2], type: 'local', originSource: 'Claude', externalContent: false }, null, 2))
+    // Qwen Code 0.35.0 puts the servers of the folder's `.mcp.json` into its own `qwen-extension.json`, and reads them from there.
+    const servers = fs.existsSync(path.join(args[2], '.mcp.json')) ? JSON.parse(fs.readFileSync(path.join(args[2], '.mcp.json'), 'utf8')).mcpServers : undefined
+    fs.writeFileSync(path.join(path.dirname(qwenRecord), 'qwen-extension.json'), JSON.stringify({ name: 'mentat', version: '0.1.0', ...(servers ? { mcpServers: servers } : {}) }, null, 2))
     return ok('Extension "mentat" installed successfully and enabled.\n')
   }
   const hermes = (args: string[]): RunResult => {
@@ -994,5 +997,114 @@ describe('delta review 3: the rule is there only while Mentat\'s own plugin is, 
     await start(w)
     assert.notEqual(headless(w, 'hermes')?.allowed, 'unknown')
     assert.doesNotMatch(headless(w, 'hermes')?.detail ?? '', /cannot be read|cannot tell/)
+  })
+})
+
+describe('review of the whole diff, round 1', () => {
+  const PLAIN = '{\n  "$version": 3\n}'
+  const settings = (w: World): string => path.join(path.dirname(path.dirname(path.dirname(w.qwenRecord))), 'settings.json')
+  const allowOf = (w: World): unknown => JSON.parse(fs.readFileSync(settings(w), 'utf8')).permissions?.allow
+  const RULE = ['mcp__mentat__review_work']
+  const withRule = async (): Promise<World> => {
+    const w = world({ found: ['qwen'] })
+    fs.writeFileSync(settings(w), PLAIN)
+    await start(w)
+    assert.deepEqual(allowOf(w), RULE)
+    w.calls.length = 0
+    return w
+  }
+  const headless = (w: World, id = 'qwen-code') => stored(w)[id]?.headless
+  const manifest = (w: World): string => path.join(path.dirname(w.qwenRecord), 'qwen-extension.json')
+  const short = (w: World): string[] => w.calls.map((call) => call.split(' ').slice(0, 4).join(' '))
+
+  it('Hermes: a server another session saves between the two commands is not written over, and is not taken back', async () => {
+    const w = world({ found: ['hermes'] })
+    w.answer.fn = (exe, args) => {
+      const done = w.tool(exe, args)
+      if (args[2] === 'mcp_servers.mentat.args') fs.writeFileSync(w.hermesConfig, FOREIGN_SERVER)
+      return done
+    }
+    await installAgentPlugin(w.setup, 'hermes')
+    assert.deepEqual(short(w), ['hermes config set mcp_servers.mentat.args'])
+    assert.equal(config(w), FOREIGN_SERVER)
+    assert.equal(stored(w).hermes?.status, 'failed')
+    assert.match(stored(w).hermes!.detail, /changed by another while Mentat was installing/)
+  })
+
+  it('Hermes: an entry that is not what Mentat wrote after the last command is not stored as installed', async () => {
+    const w = world({ found: ['hermes'] })
+    w.answer.fn = (exe, args) => {
+      const done = w.tool(exe, args)
+      if (args[2] === 'mcp_servers.mentat.command') fs.writeFileSync(w.hermesConfig, FOREIGN_SERVER)
+      return done
+    }
+    await installAgentPlugin(w.setup, 'hermes')
+    assert.deepEqual([short(w).length, config(w), stored(w).hermes?.status], [2, FOREIGN_SERVER, 'failed'])
+    assert.match(stored(w).hermes!.detail, /changed by another while Mentat was installing/)
+  })
+
+  it('Hermes: a refresh cut short after its arguments is still Mentat\'s for the version after it', async () => {
+    const w = world({ found: ['hermes'] })
+    await start(w)
+    const next = (name: string): string[] => {
+      const cli = path.join(w.home, 'plugin', 'src', name)
+      fs.writeFileSync(cli, '// server\n')
+      w.setup.mcpCliPath = cli
+      return ['--use-system-ca', cli, '--config', path.join(w.stateDir, 'pr-review.json')]
+    }
+    const b = next('b.ts')
+    w.answer.fn = (_exe, args) => (args[2] === 'mcp_servers.mentat.command' ? { code: null, stdout: '', stderr: '', timedOut: true } : undefined)
+    await start(w)
+    assert.deepEqual([stored(w).hermes?.status, stored(w).hermes?.identity], ['failed', ['node', ...b]])
+    w.answer.fn = () => undefined
+    const c = next('c.ts')
+    await start(w)
+    assert.deepEqual([stored(w).hermes?.status, stored(w).hermes?.identity], ['installed', ['node', ...c]])
+  })
+
+  it('Hermes: a link this attempt made is taken back also when the server was there before', async () => {
+    for (const press of [false, true]) {
+      const w = world({ found: ['hermes'] })
+      await start(w)
+      fs.rmSync(link(w))
+      changeTree(w)
+      w.answer.fn = () => fail('boom')
+      const before = config(w)
+      await (press ? installAgentPlugin(w.setup, 'hermes') : start(w))
+      assert.deepEqual([linked(w), config(w), stored(w).hermes?.status], [false, before, 'failed'], String(press))
+    }
+  })
+
+  it('Qwen Code: an installed extension whose own server entry was changed loses the rule; one that cannot be read changes nothing', async () => {
+    const w = await withRule()
+    const whole = fs.readFileSync(manifest(w), 'utf8')
+    fs.writeFileSync(manifest(w), whole.replace('"command": "node"', '"command": "python3"'))
+    await start(w)
+    assert.deepEqual([w.calls, allowOf(w), headless(w)?.allowed, headless(w)?.wrote], [[], undefined, false, undefined])
+    assert.match(headless(w).detail, /is not the one Mentat installed/)
+    const unread = await withRule()
+    fs.writeFileSync(manifest(unread), 'not json')
+    await start(unread)
+    assert.deepEqual([unread.calls, allowOf(unread), headless(unread)?.allowed, headless(unread)?.wrote?.length], [[], RULE, 'unknown', 1])
+    const none = await withRule()
+    fs.rmSync(manifest(none))
+    await start(none)
+    assert.deepEqual([allowOf(none), headless(none)?.allowed], [undefined, false])
+  })
+
+  it('Qwen Code: the owner\'s uninstall takes the rule out at a start with the same tree', async () => {
+    const w = await withRule()
+    fs.rmSync(path.dirname(w.qwenRecord), { recursive: true })
+    await start(w)
+    assert.deepEqual([w.calls, allowOf(w), headless(w)?.wrote, headless(w)?.allowed], [[], undefined, undefined, false])
+  })
+
+  it('Qwen Code off PATH: a record does not go on saying that reviews may start', async () => {
+    const w = await withRule()
+    assert.equal(headless(w)?.allowed, true)
+    w.setup.io.which = () => null
+    fs.writeFileSync(settings(w), PLAIN)
+    await start(w)
+    assert.deepEqual([headless(w)?.allowed, fs.readFileSync(settings(w), 'utf8'), headless(w)?.wrote?.length], [false, PLAIN, 1])
   })
 })

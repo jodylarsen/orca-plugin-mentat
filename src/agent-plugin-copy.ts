@@ -131,6 +131,9 @@ export function mcpServerEntry(cliPath: string, stateDir: string, pathApi: Pick<
   return { command: 'node', args: ['--use-system-ca', cliPath, '--config', pathApi.join(stateDir, REVIEW_CONFIG_FILE)] }
 }
 
+/** The server's entry as the copy's MCP files have it, and as an agent tool that copies it at its install has it afterwards. */
+export const mcpFileEntry = (mcp: McpEntry): Record<string, unknown> => ({ command: mcp.command, args: mcp.args, env_vars: [...MCP_ENV_VARS] })
+
 /** sha256 over the sorted relative paths and their contents; a length before each part keeps two trees from colliding. */
 export function hashTree(files: ReadonlyMap<string, Buffer>): string {
   const hash = createHash('sha256')
@@ -186,7 +189,7 @@ export function wantedTree(sourceDir: string, mcp: McpEntry | null, tfs: TreeFs)
   if (!files.has(VERSION_MANIFEST)) throw new Error(`the plugin tree ${sourceDir} has no ${VERSION_MANIFEST}: no plugin to install`)
   for (const rel of MCP_FILES) files.delete(rel)
   if (mcp) {
-    const text = Buffer.from(`${JSON.stringify({ mcpServers: { [MCP_SERVER_NAME]: { command: mcp.command, args: mcp.args, env_vars: [...MCP_ENV_VARS] } } }, null, 2)}\n`)
+    const text = Buffer.from(`${JSON.stringify({ mcpServers: { [MCP_SERVER_NAME]: mcpFileEntry(mcp) } }, null, 2)}\n`)
     for (const rel of MCP_FILES) files.set(rel, text)
   }
   stampVersions(files)

@@ -38,6 +38,10 @@ export interface ToolRecord {
   path: string
   /** Why it is unreadable. */
   reason?: string
+  /** Qwen Code: the MCP server `mentat` of the installed extension as its `qwen-extension.json` has it (`canonicalJson`); none when it has no such server. */
+  server?: string
+  /** Qwen Code: why that server could not be read. */
+  serverProblem?: string
   /** Qwen Code, `unreadable`: something has the extension's name and no install record. Not a record that could not be read: it is known not to be an install Mentat made. */
   noRecord?: true
   /** Qwen Code: where the extension was installed from, and the kind of install (`local` for a folder), as its install record says. */
@@ -197,6 +201,32 @@ function boundedText(file: string): string | null {
   return fs.readFileSync(file, 'utf8')
 }
 
+/** JSON with every object's keys in order, so that two values are equal exactly when their texts are. */
+export function canonicalJson(value: unknown): string {
+  const ordered = (item: unknown): unknown =>
+    Array.isArray(item) ? item.map(ordered) : isObject(item) ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, ordered(item[key])])) : item
+  return JSON.stringify(ordered(value))
+}
+
+/**
+ * The MCP server `mentat` of the installed extension, from `qwen-extension.json` in its folder, as
+ * `canonicalJson`: Qwen Code 0.35.0 puts the servers of the installed folder's `.mcp.json` there at
+ * the install, every key as it is, and reads them from there, not from the copied `.mcp.json` (seen
+ * by hand). No file or no such server: none. A file that cannot be read is a problem, never "no server".
+ */
+function qwenServer(folder: string): Pick<ToolRecord, 'server' | 'serverProblem'> {
+  try {
+    const text = boundedText(path.join(folder, 'qwen-extension.json'))
+    if (text === null) return {}
+    const parsed: unknown = JSON.parse(text)
+    if (!isObject(parsed) || (parsed.mcpServers !== undefined && !isObject(parsed.mcpServers))) throw new Error('it is not the object Qwen Code writes')
+    const server = isObject(parsed.mcpServers) ? parsed.mcpServers[NAME] : undefined
+    return server === undefined ? {} : { server: canonicalJson(server) }
+  } catch (err: unknown) {
+    return { serverProblem: `qwen-extension.json cannot be read (${reasonOf(err)})` }
+  }
+}
+
 function stateOf(id: Exclude<ToolRecordAgent, 'antigravity'>, file: string, text: string): ToolRecord {
   if (id === 'qwen-code') {
     const enablement = path.join(path.dirname(path.dirname(file)), 'extension-enablement.json')
@@ -206,7 +236,7 @@ function stateOf(id: Exclude<ToolRecordAgent, 'antigravity'>, file: string, text
     } catch (err: unknown) {
       return { state: 'unreadable', path: file, reason: `${enablement}: ${reasonOf(err)}` }
     }
-    return { state: qwenRecordState(text, switches), path: file, ...qwenRecordOrigin(text) }
+    return { state: qwenRecordState(text, switches), path: file, ...qwenRecordOrigin(text), ...qwenServer(path.dirname(file)) }
   }
   if (id === 'hermes') {
     const read = hermesRecord(text)

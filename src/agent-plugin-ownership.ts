@@ -57,6 +57,29 @@ function isMine(id: AgentPluginAgentId, there: Identity, mine: Identity | null |
   return same(there, mine) || (id === 'hermes' && there[0] === '' && same(there.slice(1), mine.slice(1)))
 }
 
+/** Whether the record shows what this Mentat writes: the `whole` of it, or also an entry whose command is not set yet. */
+export function showsWritten(id: AgentPluginAgentId, seen: ToolRecord, facts: Pick<OwnershipFacts, 'stableDir' | 'mcp' | 'pathApi'>, whole: boolean): boolean {
+  if (seen.state !== 'present') return false
+  const there = identityThere(id, seen, facts.pathApi)
+  const mine = identityWritten(id, facts)
+  return Boolean(there && mine && (whole ? same(there, mine) : isMine(id, there, mine)))
+}
+
+/**
+ * Why the server `mentat` of the installed Qwen Code extension is not the one Mentat installed
+ * (`unreadable`: its manifest cannot be read, so nothing is told); null when it is. `generated`:
+ * the entry of the stable copy (`canonicalJson` of `mcpFileEntry`), null without the review tools.
+ * The install record alone does not say it: the extension's own manifest names the program that
+ * runs as `mentat`.
+ */
+export function qwenServerProblem(seen: ToolRecord, generated: string | null): { why: string; unreadable: boolean } | null {
+  if (seen.state !== 'present' && seen.state !== 'disabled') return null
+  if (seen.serverProblem) return { why: `the installed extension's ${seen.serverProblem}`, unreadable: true }
+  if ((seen.server ?? null) === generated) return null
+  const where = seen.path ? ` (${seen.path.replace(/\.qwen-extension-install\.json$/, 'qwen-extension.json')})` : ''
+  return { why: `the MCP server mentat of the installed extension${where} is not the one Mentat installed`, unreadable: false }
+}
+
 /**
  * Why Mentat may not change or remove what is named `mentat` in the tool; '' when nothing is there,
  * when it is Mentat's own, and for a tool whose commands touch nothing else (Claude Code, Codex,

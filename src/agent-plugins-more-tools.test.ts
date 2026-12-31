@@ -9,10 +9,10 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { nodeTreeFs } from './agent-plugin-copy'
+import { mcpFileEntry, mcpServerEntry, nodeTreeFs } from './agent-plugin-copy'
 import { installAgentPlugin, readAgentPluginState, removeAgentPlugin, stableCopyDir, syncAgentPlugins, type AgentPluginAgentId, type AgentPluginSetup, type RunResult } from './agent-plugins'
 import { QWEN_RULE, nodeSettingsFiles } from './agent-plugin-allow-rule'
-import { readToolRecord, type ToolRecord } from './agent-plugin-records'
+import { canonicalJson, readToolRecord, type ToolRecord } from './agent-plugin-records'
 import { nodeLinkFs } from './agent-plugin-skill-link'
 import { agentPluginsView } from './agent-plugins-view'
 
@@ -72,7 +72,8 @@ function world(options: { found?: string[]; mcp?: boolean; links?: boolean; real
   // Without real records every tool shows what Mentat itself would have put there.
   const seenAsMentats = (id: AgentPluginAgentId): ToolRecord => {
     const at = path.join(home, 'tool-config', id)
-    if (id === 'qwen-code') return { state: 'present', path: at, source: path.join(stableCopyDir(stateDir), 'mentat'), kind: 'local' }
+    const server = options.mcp === false ? {} : { server: canonicalJson(mcpFileEntry(mcpServerEntry(mcpCliPath, stateDir))) }
+    if (id === 'qwen-code') return { state: 'present', path: at, source: path.join(stableCopyDir(stateDir), 'mentat'), kind: 'local', ...server }
     if (id !== 'hermes') return { state: 'present', path: at }
     if (options.mcp === false) return { state: 'absent', path: at }
     return { state: 'present', path: at, entry: { command: 'node', args: ['--use-system-ca', mcpCliPath, '--config', path.join(stateDir, 'pr-review.json')], off: false, plain: true } }

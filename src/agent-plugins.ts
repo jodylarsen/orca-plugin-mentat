@@ -14,11 +14,11 @@
  * folder; `docs/agent-plugins.md` has the record.
  */
 import * as path from 'node:path'
-import { mcpServerEntry, prepareStableCopy, wantedTree, type StableCopy, type TreeFs, type WantedTree } from './agent-plugin-copy'
+import { mcpFileEntry, mcpServerEntry, prepareStableCopy, wantedTree, type StableCopy, type TreeFs, type WantedTree } from './agent-plugin-copy'
 import { headlessAfterInstall, headlessAfterRemove, headlessSettled, keepHeadless, toldWrote, type AllowRuleIo, type HeadlessReview, type RuleLedger } from './agent-plugin-allow-rule'
-import type { ToolRecord } from './agent-plugin-records'
+import { canonicalJson, type ToolRecord } from './agent-plugin-records'
 import { AGENT_PLUGIN_AGENTS, HEADLESS_BY_DEFAULT, NAMED_MENTAT_ONLY, RECORD_ONLY_WITH_TOOLS, agentDef, installSteps, refreshSteps, removeSteps, type AgentDef, type AgentPluginAgentId, type CommandStep, type McpArgs, type RunResult } from './agent-plugin-commands'
-import { headlessWithoutRule, identityWritten, notMentatsProblem, type OwnershipFacts } from './agent-plugin-ownership'
+import { headlessWithoutRule, identityWritten, notMentatsProblem, qwenServerProblem, showsWritten, type OwnershipFacts } from './agent-plugin-ownership'
 import { runPlan, takeBack, type PlanHost } from './agent-plugin-run'
 import type { SkillLinkIo } from './agent-plugin-skill-link'
 import { MAX_DETAIL_CHARS, STATE_FILE_MODE, loadAgentPluginState, readAgentPluginState, scrubDetail, stableCopyDir, stateFile, type AgentPluginRecord, type AgentPluginState, type StoredAgentPluginState } from './agent-plugin-state'
@@ -228,6 +228,16 @@ function ownershipFacts(setup: AgentPluginSetup): Pick<OwnershipFacts, 'stableDi
   return { stableDir: stableCopyDir(setup.stateDir), mcp }
 }
 
+/** The server's entry as the stable copy has it for an agent tool to copy (`canonicalJson`); null without the review tools, or when it cannot be worked out. */
+function generatedServer(setup: AgentPluginSetup): string | null {
+  try {
+    const mcp = mcpFor(setup)
+    return mcp ? canonicalJson(mcpFileEntry(mcp)) : null
+  } catch {
+    return null
+  }
+}
+
 /** Why Mentat may not change what is named `mentat` in the tool (`notMentatsProblem`); '' when it may. `stored`: the `identity` of Mentat's record for the tool. */
 function foreignProblem(setup: AgentPluginSetup, id: AgentPluginAgentId, seen: ToolRecord, stored: readonly string[] | undefined): string {
   if (!NAMED_MENTAT_ONLY.includes(id)) return ''
@@ -259,7 +269,7 @@ function noteSelfRemoval(setup: AgentPluginSetup, id: AgentPluginAgentId): strin
  * install into a tool that had nothing of Mentat's what this attempt made is taken back.
  * `removed`: this run took the plugin out of the tool and did not put it back.
  */
-async function runInstall(setup: AgentPluginSetup, agent: AgentDef, executable: string, steps: readonly CommandStep[], prev: AgentPluginRecord | undefined, atStart: boolean): Promise<{ problem: string; ran: string[]; removed: boolean }> {
+async function runInstall(setup: AgentPluginSetup, agent: AgentDef, executable: string, steps: readonly CommandStep[], prev: AgentPluginRecord | undefined, atStart: boolean): Promise<{ problem: string; ran: string[]; removed: boolean; identity?: readonly string[] }> {
   const before = ownedRecord(setup, agent.id)
   const refused = (problem: string) => ({ problem, ran: [], removed: false })
   const foreign = foreignProblem(setup, agent.id, before, prev?.identity)
@@ -270,20 +280,26 @@ async function runInstall(setup: AgentPluginSetup, agent: AgentDef, executable: 
     const unstored = noteSelfRemoval(setup, agent.id)
     if (unstored) return refused(unstored)
   }
-  const host = hostOf(setup)
-  const done = await runPlan(host, agent, executable, steps)
+  // The server's entry is written by more than one command, and the tool has no lock: before every one after the first, and after the last, the entry must be what this attempt wrote. What another saved in between is not written over.
+  const written = (whole: boolean): boolean => showsWritten(agent.id, toolRecordOf(setup, agent.id), ownershipFacts(setup), whole)
+  const CHANGED = `the server mentat in ${agent.label}'s configuration was changed by another while Mentat was installing, so Mentat wrote nothing more`
+  const host: PlanHost = { ...hostOf(setup), guard: (step, soFar) => (step.answer === 'hermes-set' && soFar.serverTouched && !written(false) ? sentence(CHANGED) : '') }
+  const ran = await runPlan(host, agent, executable, steps)
+  const done = !ran.problem && ran.serverTouched && !written(true) ? { ...ran, problem: say(setup, CHANGED) } : ran
   if (!done.problem) return { problem: '', ran: done.ran, removed: false }
   // A removal that was started and failed may have taken effect: there before, gone now, is this run's doing.
   const wasThere = before.state === 'present' || before.state === 'disabled'
   const removed = done.removed || (done.removalFailed && wasThere && toolRecordOf(setup, agent.id).state === 'absent')
-  if (before.state !== 'absent') return { problem: done.problem, ran: done.ran, removed }
-  // Another session of the tool may have put its own server there meanwhile: only an entry that is what this attempt wrote is taken back.
-  const now = done.serverTouched ? toolRecordOf(setup, agent.id) : null
+  // An entry there before stays, half written as it may be: it is on record as what this attempt wrote, so that a later version still knows it for Mentat's.
+  const identity = done.serverTouched && before.state !== 'absent' && written(false) ? (identityWritten(agent.id, ownershipFacts(setup)) ?? undefined) : undefined
+  // Another session of the tool may have put its own server there meanwhile: only an entry that is what this attempt wrote is taken back, and only where none was before.
+  const now = done.serverTouched && before.state === 'absent' ? toolRecordOf(setup, agent.id) : null
   const foreignNow = now ? foreignProblem(setup, agent.id, now, undefined) : ''
+  // The link this attempt put where nothing was goes in either case.
   const undone = await takeBack(host, agent, executable, { ...done, serverTouched: now !== null && now.state !== 'absent' && !foreignNow })
   const left = [foreignNow, undone.problem].filter(Boolean).join('; ')
   const problem = left ? scrubDetail(`What this attempt made could not be taken back (${left.slice(0, 200)}). ${done.problem}`, setup.io.home) : done.problem
-  return { problem, ran: [...done.ran, ...undone.ran], removed }
+  return { problem, ran: [...done.ran, ...undone.ran], removed, ...(identity ? { identity } : {}) }
 }
 
 /**
@@ -291,13 +307,15 @@ async function runInstall(setup: AgentPluginSetup, agent: AgentDef, executable: 
  * well or the owner presses Remove: where the plugin was seen, what Mentat installed there, and a
  * removal of Mentat's own that was not made good (`selfRemoved`: this run's, or one still on `prev`).
  */
-function failedWith(prev: AgentPluginRecord | undefined, record: AgentPluginRecord, selfRemoved = false): AgentPluginRecord {
+function failedWith(prev: AgentPluginRecord | undefined, record: AgentPluginRecord, selfRemoved = false, written?: readonly string[]): AgentPluginRecord {
+  // `written`: what a run that failed half way left in the tool's entry, which is then what Mentat installed there.
+  const identity = written ?? prev?.identity
   return {
     ...record,
     status: 'failed',
     treeHash: '',
     ...(prev?.toolRecord ? { toolRecord: prev.toolRecord } : {}),
-    ...(prev?.identity ? { identity: prev.identity } : {}),
+    ...(identity ? { identity: [...identity] } : {}),
     ...(selfRemoved || prev?.selfRemoved ? { selfRemoved: true } : {})
   }
 }
@@ -359,15 +377,17 @@ function withHeadless(setup: AgentPluginSetup, id: AgentPluginAgentId, record: A
   const seen = ownedRecord(setup, id)
   const foreign = foreignProblem(setup, id, seen, record.identity)
   if (foreign) return notOurs(setup, id, record, seen, foreign)
+  // The install record says where the extension came from, not what runs as `mentat` in it now: its own manifest does.
+  const altered = id === 'qwen-code' ? qwenServerProblem(seen, generatedServer(setup)) : null
+  if (altered) return notOurs(setup, id, record, altered.unreadable ? { state: 'unreadable', path: seen.path } : seen, altered.why)
   const withTools = record.status === 'installed' && record.hasTools
   // What the record said before came along from an older one: it is said again below, or not at all.
   const { headless: _earlier, ...bare } = record
   // The rule is in the settings only while the tool's record shows Mentat's plugin there with its review tools: gone from the tool, or there without them, the rule goes.
   const out = NAMED_MENTAT_ONLY.includes(id) && (seen.state === 'absent' || (record.status === 'installed' && !record.hasTools))
-  if (out && !(withTools && record.found)) return withoutHeadless(setup, id, bare)
-  if (!withTools) return bare
-  // A tool that is off PATH keeps what is known of it: nothing is written for it.
-  if (!record.found) return record
+  if (out) return withoutHeadless(setup, id, bare)
+  // No rule is written for a tool that is off PATH, and nothing an older record said of one is said again.
+  if (!withTools || !record.found) return bare
   if (HEADLESS_BY_DEFAULT.includes(id)) {
     // No rule to write: what the tool's own record says of the server is all there is to tell.
     const said = headlessWithoutRule(agentDef(id).label, seen)
@@ -525,7 +545,7 @@ export async function syncAgentPlugins(setup: AgentPluginSetup, options: { autoI
       else {
         const done = await runInstall(setup, agent, decision.executable, decision.steps, prev, true)
         ran.push(...done.ran)
-        results.set(agent.id, done.problem ? withHeadless(setup, agent.id, failedWith(prev, { ...decision.record, detail: done.problem }, done.removed)) : withHeadless(setup, agent.id, withSeen(setup, agent.id, decision.record)))
+        results.set(agent.id, done.problem ? withHeadless(setup, agent.id, failedWith(prev, { ...decision.record, detail: done.problem }, done.removed, done.identity)) : withHeadless(setup, agent.id, withSeen(setup, agent.id, decision.record)))
       }
     }
     // The commands took time: write only the agent tools this run looked at, over whatever is stored
@@ -592,7 +612,7 @@ export async function installAgentPlugin(setup: AgentPluginSetup, id: AgentPlugi
       const done = await runInstall(setup, agent, executable, steps, live, false)
       ran.push(...done.ran)
       record = done.problem
-        ? withHeadless(setup, id, failedWith(live, failure(done.problem), done.removed))
+        ? withHeadless(setup, id, failedWith(live, failure(done.problem), done.removed, done.identity))
         : withHeadless(setup, id, withSeen(setup, id, { found: true, executable, status: 'installed', treeHash: copy.treeHash, pluginVersion: copy.version, hasTools: copy.hasTools, detail: '', at, ...seen }))
     }
     // The earlier Remove was taken back above. One stored now was pressed while the commands ran, and stays.
