@@ -1,6 +1,6 @@
 {
   "name": "mentat",
   "displayName": "Mentat",
-  "version": "0.1.7",
+  "version": "0.12.0",
   "description": "Engineering skills for agents that work unattended under Mentat: completion criteria first, test-driven changes, self-review, and an independent review of committed work before a pull request."
 }
