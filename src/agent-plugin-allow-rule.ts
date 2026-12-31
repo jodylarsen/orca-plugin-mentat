@@ -503,11 +503,28 @@ export function headlessFrom(raw: unknown): { headless?: HeadlessReview } {
  * failed install, a tool gone from PATH, a Remove wish) must not forget it, or the owner's Remove
  * would leave the rule behind. Only that is carried; whether a review may start is not.
  */
+/**
+ * A result of the allow-rule code, made to say what Mentat wrote also when that is nothing: only
+ * such a result makes `keepHeadless` forget a rule. A record of headless reviews built anywhere
+ * else has no list, and cannot drop what is stored.
+ */
+export function toldWrote(out: { headless?: HeadlessReview }): { headless?: HeadlessReview } {
+  return out.headless ? { headless: { ...out.headless, wrote: out.headless.wrote ?? [] } } : {}
+}
+
 export function keepHeadless<R extends { headless?: HeadlessReview }, S extends Partial<Record<string, R>>>(before: S, next: S): S {
   const kept: Partial<Record<string, R>> = { ...next }
   for (const [id, record] of Object.entries(next)) {
+    if (!record) continue
     const wrote = before[id]?.headless?.wrote
-    if (record && !record.headless && wrote?.length) kept[id] = { ...record, headless: { allowed: false, detail: '', wrote } }
+    const told = record.headless?.wrote
+    // Not told what Mentat wrote: what is stored stands, whatever else the record says of headless reviews.
+    if (told === undefined && wrote?.length) kept[id] = { ...record, headless: { allowed: false, detail: '', ...record.headless, wrote } }
+    else if (told && !told.length) {
+      // Told that nothing is written any more (`toldWrote`): forgotten, and the empty list is not stored.
+      const { wrote: _none, ...rest } = record.headless!
+      kept[id] = { ...record, headless: rest }
+    }
   }
   return kept as S
 }
