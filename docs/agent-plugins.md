@@ -596,7 +596,8 @@ How it is placed: the new folder is built whole beside the place as
 `.mentat.tmp-<uuid>` (Cursor skips names that start with a dot), compared with what was wanted,
 and moved in by a rename. Cursor therefore never reads half a plugin, and a run that stops leaves
 the old folder, the new one, or nothing (which the record's `selfRemoved` tells from the owner's
-removal). Files are `0600`, folders `0700`.
+removal). Files are `0600`, folders `0700`. Every folder of the copy is made, one that holds no
+file too: the folder is read back against the whole copy, folders included.
 
 **Nothing is deleted under the name the owner's programs know.** A fingerprint and a delete are
 two steps, and a file saved into the folder between them would be deleted with it. So, for a
@@ -621,9 +622,13 @@ Reinstall, a refresh and a Remove alike (`setAside` in `src/agent-plugin-cursor.
 
 A folder that is not Mentat's goes back to its place **first**, and its name comes off the record
 after that. A run that stops between the two leaves a name on the record with no folder, which
-the next put takes off; a run that stops before the move back leaves the folder on the record as
-*moved, not verified*, and the next put names it to the owner. The other order would leave a
+the next run takes off; a run that stops before the move back leaves the folder on the record as
+*moved, not verified*, and the next run names it to the owner. The other order would leave a
 folder with the owner's files that no record and no row names.
+
+A Remove looks at the record of those folders first, as a put does, also when the plugin folder
+itself is gone: it may be the first run after one that stopped. It clears what is Mentat's own
+by the record, names what it leaves, and with a record it cannot use it removes nothing.
 
 **Where a folder is comes first in the row's line.** A row's line is cut at 400 characters
 (`scrubDetail`), and the reason a folder was left can be long by itself. So a problem about the
@@ -638,7 +643,7 @@ one of earlier runs), the line can still be cut before the last of them.
 program, or the owner, can make a folder named `.mentat.tmp-<uuid>`. The names of the folders
 Mentat makes there are kept in `<state folder>/agent-plugin-cursor-staging.json`
 (`src/agent-plugin-cursor-staging.ts`: `{ "schema": 1, "entries": [{ "dir", "name", "kind":
-"staging" | "aside", "fingerprint"? }] }`, `0600`, written atomically). A name goes on that record
+"staging" | "aside" | "left", "fingerprint"? }] }`, `0600`, written atomically). A name goes on that record
 before its folder is made or moved to, and comes off once the folder is gone. What an earlier run
 left is cleared at the next put only when the record names it and the state of its record allows
 it:
@@ -650,13 +655,20 @@ it:
 | `staging` with a fingerprint (*built and verified*) | the folder was built and compared, and the run stopped before it moved it in, or could not | deletes it while it has that fingerprint; else leaves it |
 | `aside`, no fingerprint (*moved, not verified*) | the name was recorded, and the run stopped before the move (no folder), after the move and before the gate's second answer, after an answer of "no" and before the folder was moved back, after it was moved back and before the name came off (no folder), or the folder could neither be moved back nor taken off the record | **never deletes it**, whatever it holds, and names it to the owner; with no folder the name comes off the record |
 | `aside` with a fingerprint (*moved and verified*) | the gate found the moved folder to be Mentat's by that fingerprint, and the run stopped before the delete, or could not delete | deletes it while it has that fingerprint; else leaves it |
-| not on the record | another's folder of such a name; or one Mentat left earlier | never touched |
+| `left` | a folder of either name that a run could not clear or must not: one that could not be moved back, one that could not be deleted, one of the rows above that a later run left | **never deletes it**; every run names it in the row, until the row that names it is stored; then it comes off the record. With no folder (the owner deleted it) the name comes off without a word |
+| not on the record | another's folder of such a name; or one Mentat left and the owner's row named | never touched |
 
-A folder that is left comes off the record, is the owner's from then on, and the row names its
-path and says to look into it and delete it by hand (also in the row of a plugin that is
-installed: `PlaceResult.note`, carried into the record's `detail`). That holds for the folder a
-run built itself and could not clear, too: the run that leaves it says where it is, since no
-later run will. A record that cannot be
+A folder that is left is the owner's from then on, and the row names its path and says to look
+into it and delete it by hand (also in the row of a plugin that is installed:
+`PlaceResult.note`, carried into the record's `detail`). That holds for the folder a run built
+itself and could not clear, too. **What a run says may never be stored**: the worker can stop
+between the step and the write of the row. So a folder that is left stays on the record as
+`left`, which no run deletes, and comes off only once Cursor's row is stored with its name in
+it (`cursorRowStored`, called where the state file is written; a name the 400 characters of the
+line cut off stays on the record). Until then every run names it again: a put and a Remove by
+their own look at the record, and every other run (one the gate refused, a start with nothing
+due) by `withCursorLeft`, which puts the folders the row does not name yet in front of its
+line. A record that cannot be
 read, or that names anything but a folder of those two forms, is no record: nothing is placed or
 removed for Cursor until the owner deletes the file (the row says which). The record is read
 only up to 64 folders and 64 KiB, and **never written past either**: a write that would make it
@@ -719,6 +731,18 @@ its database). So Mentat takes the route that fails closed:
 - **A start puts nothing into a configuration that has nothing of Mentat's.** The row is
   `failed` and says so: "Mentat writes its entries in the form opencode 1.18.24 and later read …
   Press Install if yours is 1.18.24 or later", with what to add by hand. No file is made.
+  This is decided twice, and the second time **on the very read the edit is made from**
+  (`OpencodePutHow.atStart`): a start goes on only when its first look found entries of Mentat's
+  (a file that cannot be read then stops it, with why), and its step writes only when a file in
+  the read it edits holds something of Mentat's. A file another saved, emptied or deleted
+  between the two looks gets no first entries, and none is made.
+- **A start does not put back one entry the owner took out by hand.** With the skills folder
+  there and the server gone (or the reverse), the entry that is there is kept current and the
+  other is left out; the row says "… was taken out of opencode's configuration by hand, so
+  Mentat did not put it back. Press Install to have it again", and what was Mentat's stays on
+  record, so that the next start leaves it out again. A server goes in at a start only when
+  the plugin on record had no review tools and no server of Mentat's is on record: then it is
+  new, not removed.
 - **The owner's Install writes**, whatever the version: the owner was told which versions read it.
 - **A start keeps entries current that are there** (the server's arguments move with every
   Mentat version): entries of Mentat's in the file are in this form already, by the owner's
@@ -799,6 +823,17 @@ and the first file was refreshed, the older entry in the second file is still Me
 not stop a Reinstall, and Remove takes it out. (Refreshing both files in one run was the other
 choice; a run stopped or refused between the two writes would need the same kept record, so the
 record alone is used.)
+
+One exception: **a plugin without the review tools has no server in any file.** When the wanted
+tree has none, Mentat's server is taken out of the other file too (its skills folder there is
+left as it is). One that cannot be taken out (a comment inside it, a write that fails) makes
+the run fail with that file's name, and stays Mentat's on record.
+
+**Marks of containers do not outlive the entries.** A file that holds nothing of Mentat's when
+an Install writes into it has no container of Mentat's, whatever the record says it once made
+there (the owner wrote the file again): only what that Install makes is on record. And after a
+Remove that failed in one file, the record keeps the containers only of the files that may
+still hold something of Mentat's; a file that was cleared has none.
 
 Mentat writes into the file that holds its entries already, else `opencode.json` when it is
 there, else `opencode.jsonc` when it is there, else a new `opencode.json`.
@@ -1870,9 +1905,11 @@ that names a file never made the look-up fail; the test for it is kept.
 - **Cursor: the folders Mentat leaves.** A folder set aside that could not be put back or deleted,
   and one a stopped run moved and never verified (also when it is in fact Mentat's own), stays as
   `.mentat.tmp-<uuid>.old` in Cursor's local plugins until the owner deletes it; Cursor does not
-  load it (the name starts with a dot). The row names it once; a later run does not find it again.
+  load it (the name starts with a dot). The row names it until a row with its name is stored,
+  and not after that: the next run's line replaces it, and Mentat does not find the folder again.
   The same for a folder `.mentat.tmp-<uuid>` a run built and could not delete. With several such
-  folders left at once the row's line (400 characters) may not have room for all their paths.
+  folders left at once the row's line (400 characters) may not have room for all their paths;
+  those it cuts off stay on the record and are named by the next run.
 - **Cursor: a run that was stopped and a tree that changed since.** The folder such a run left is
   taken for Mentat's only when it is what the copy places now. After an update of Mentat in
   between it is not, and the owner deletes the folder and presses Install.
