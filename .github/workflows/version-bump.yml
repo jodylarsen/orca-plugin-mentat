@@ -58,6 +58,20 @@ jobs:
             if [ -n "$branch" ]; then git push -q origin --delete "$branch" || true; branch=''; fi
           }
           trap drop_branch EXIT
+          # The commit a tag of the remote names (an annotated tag peeled), empty when it has none.
+          remote_tag_commit() {
+            git ls-remote origin "refs/tags/$1" "refs/tags/$1^{}" | awk '{ if ($2 ~ /\^\{\}$/) peeled = $1; else plain = $1 } END { print (peeled != "" ? peeled : plain) }'
+          }
+          # The state of a pull request, only when GitHub gave one of the three known.
+          pr_state() {
+            local value
+            for _ in 1 2 3; do
+              value="$(gh pr view "$1" --json state --jq '.state // empty')" || value=''
+              case "$value" in MERGED|OPEN|CLOSED) echo "$value"; return 0;; esac
+              sleep 5
+            done
+            return 1
+          }
           for attempt in 1 2 3; do
             # Every attempt starts from the main of this moment, so an earlier bump or merge is part of it.
             git fetch -q origin main --tags
@@ -71,38 +85,39 @@ jobs:
             # commit is told by its exact author and the start of its subject, never by a search. The awk
             # reads to the end on purpose: leaving early would kill git log with SIGPIPE, which pipefail fails.
             last_bump="$(git log --first-parent --format='%H%x09%an%x09%s' "$base" | awk -F'\t' '!found && $2 == "github-actions[bot]" && index($3, "chore: bump version to ") == 1 { print $1; found = 1 }')"
+            found_bump=yes
             if [ -z "$last_bump" ]; then
+              found_bump=no
               introduced="$(git log --first-parent --diff-filter=A --format=%H "$base" -- .github/workflows/version-bump.yml | tail -n 1)"
               [ -n "$introduced" ] || { echo "::error::cannot tell where counting starts: no commit added this workflow"; exit 1; }
               last_bump="$(git rev-parse "$introduced^")"
             fi
-            # A bump that reached main without its tag (the tag push failed) is tagged first.
-            behind="$(git log -1 --format=%s "$last_bump")"
-            case "$behind" in
-              "chore: bump version to "*)
-                caught_up="${behind#chore: bump version to }"
-                if [ -n "$(git tag -l "v$caught_up")" ]; then
-                  if [ "$(git rev-parse "v$caught_up^{commit}")" != "$last_bump" ]; then
-                    echo "::error::tag v$caught_up exists but is not on the bump commit $last_bump; fix it by hand"; exit 1
-                  fi
-                else
-                  git tag -a "v$caught_up" -m "Mentat $caught_up" "$last_bump"
-                  if ! git push -q origin "refs/tags/v$caught_up" && [ -z "$(git ls-remote --tags origin "refs/tags/v$caught_up")" ]; then
-                    echo "::error::the bump to $caught_up has no tag and the tag could not be pushed; nothing is bumped until it is"; exit 1
-                  fi
-                fi
-                ;;
-            esac
+            # A bump that reached main without its tag (the tag push failed) is tagged first, and a tag
+            # of that name that is somewhere else stops the run. Only a commit found as a bump counts.
+            if [ "$found_bump" = yes ]; then
+              caught_up="$(git log -1 --format=%s "$last_bump")"
+              caught_up="${caught_up#chore: bump version to }"
+              have="$(remote_tag_commit "v$caught_up")"
+              if [ -z "$have" ]; then
+                git tag -a -f "v$caught_up" -m "Mentat $caught_up" "$last_bump"
+                for _ in 1 2 3; do git push -q origin "refs/tags/v$caught_up" && break; sleep 5; done || true
+                have="$(remote_tag_commit "v$caught_up")"
+                [ "$have" = "$last_bump" ] || { echo "::error::the bump to $caught_up has no tag and the tag could not be pushed; nothing is bumped until it is"; exit 1; }
+              elif [ "$have" != "$last_bump" ]; then
+                echo "::error::tag v$caught_up is on $have, not on the bump commit $last_bump; fix it by hand"; exit 1
+              fi
+            fi
             # A bump commit says which main it counted through (a commit may have landed between its
             # check and its merge, and sits below it); the count starts there, and the bump itself is no step.
-            counted="$(git log -1 --format='%(trailers:key=Counted-through,valueonly)' "$last_bump" | tr -d '[:space:]')"
             own=0
             since="$last_bump"
+            counted=''
+            if [ "$found_bump" = yes ]; then counted="$(git log -1 --format='%(trailers:key=Counted-through,valueonly)' "$last_bump" | tr -d '[:space:]')"; fi
             if [ -n "$counted" ] && git merge-base --is-ancestor "$counted" "$last_bump"; then since="$counted"; own=1; fi
             steps=$(( $(git rev-list --first-parent --count "$since..$base") - own ))
             if [ "$steps" -eq 0 ]; then echo "main already carries the bump for every commit on it"; exit 0; fi
             version="$(node src/version-bump-cli.ts --part "$BUMP_PART" --steps "$steps")"
-            if [ -n "$(git tag -l "v$version")" ]; then echo "::error::tag v$version already exists"; exit 1; fi
+            if [ -n "$(remote_tag_commit "v$version")" ]; then echo "::error::tag v$version already exists"; exit 1; fi
             git commit -q -am "chore: bump version to $version" -m "Counted-through: $base"
             sha="$(git rev-parse HEAD)"
             # A name this run alone uses, so that deleting it can never touch anyone else's branch.
@@ -124,22 +139,22 @@ jobs:
               # request. Its head already has the required check (the dispatched run above). A rebase
               # merge keeps the commit's author and subject, which is how the next run finds it.
               pr="$(gh pr create --base main --head "$branch" --title "chore: bump version to $version" --body "Automatic version bump from $steps commit(s) on main. Made and merged by the version-bump workflow.")"
-              if ! gh pr merge "$pr" --rebase --match-head-commit "$sha"; then
-                # A refused merge is not always a failed one: ask what became of the pull request.
-                state=''
-                for _ in 1 2 3; do
-                  state="$(gh pr view "$pr" --json state --jq .state)" && break
-                  state=''
-                  sleep 5
-                done
-                if [ -z "$state" ]; then
-                  echo "::error::could not tell whether the bump pull request $pr merged; it and its branch are left as they are"; branch=''; exit 1
-                fi
-                if [ "$state" != MERGED ]; then
-                  echo "::warning::the bump pull request was not merged (attempt $attempt)"
-                  drop_branch
-                  continue
-                fi
+              # GitHub works out whether a new pull request can merge after it is made, so a refusal
+              # is asked about and tried again before the attempt is given up.
+              settled=''
+              for try in 1 2 3 4; do
+                if gh pr merge "$pr" --rebase --match-head-commit "$sha"; then settled=merged; break; fi
+                state="$(pr_state "$pr")" || { echo "::error::could not tell whether the bump pull request $pr merged; it and its branch are left as they are"; branch=''; exit 1; }
+                case "$state" in
+                  MERGED) settled=merged; break;;
+                  CLOSED) break;;
+                esac
+                sleep 10
+              done
+              if [ "$settled" != merged ]; then
+                echo "::warning::the bump pull request was not merged (attempt $attempt)"
+                drop_branch
+                continue
               fi
               # The commit this pull request made, not whatever main is by now: another merge may sit on top.
               merged=''

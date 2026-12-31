@@ -32,24 +32,38 @@ function publishScript(): string {
 const STUB_GH = `#!/bin/bash
 S="$SIM"; O="$SIM/origin.git"; A="$*"
 git_in() { git -c user.name=gh -c user.email=gh@example.com "$@"; }
+# A file named "count" holds how many more times the switch of that name fires.
+fires() { [ -e "$S/$1" ] || return 1; n=$(cat "$S/$1"); [ "$n" -gt 0 ] || return 1; echo $((n - 1)) > "$S/$1"; }
 case "$1 $2" in
   "workflow run") exit 0;;
   "run list") echo 99;;
   "run watch") exit \${SIM_CI_EXIT:-0};;
-  "pr create") while [ $# -gt 0 ]; do [ "$1" = --head ] && echo "$2" > "$S/head"; shift; done; echo "https://example.com/pull/5";;
+  "pr create") while [ $# -gt 0 ]; do [ "$1" = --head ] && echo "$2" > "$S/head"; shift; done; echo OPEN > "$S/state"; rm -f "$S/merged"; echo "https://example.com/pull/5";;
   "pr merge")
-    [ -e "$S/refuse" ] && exit 1
+    fires refuse && exit 1
     rm -rf "$S/gh-clone"; git clone -q "$O" "$S/gh-clone"; cd "$S/gh-clone"
     if [ -e "$S/slip" ]; then git_in commit -q --allow-empty -m slipped-in; rm "$S/slip"; fi
     git fetch -q origin "$(cat "$S/head")"; git_in cherry-pick FETCH_HEAD >/dev/null
-    git rev-parse HEAD > "$S/merged"; git push -q origin HEAD:main; echo MERGED > "$S/state";;
+    git rev-parse HEAD > "$S/merged"; git push -q origin HEAD:main; echo MERGED > "$S/state"
+    fires lose_response && exit 1
+    exit 0;;
   "pr view")
-    case "$A" in *mergeCommit*) cat "$S/merged";; *) cat "$S/state" 2>/dev/null || echo OPEN;; esac;;
+    case "$A" in
+      *mergeCommit*) cat "$S/merged";;
+      *) if [ -e "$S/state_unreadable" ]; then exit 1; fi; cat "$S/state" 2>/dev/null || echo OPEN;;
+    esac;;
 esac
 `
 const REJECT_TAGS = `#!/bin/bash
-[ -e "$SIM/notags" ] || exit 0
-while read -r old new ref; do case "$ref" in refs/tags/*) echo "tag refused" >&2; exit 1;; esac; done
+# "notags" refuses every push of a tag; "tagfails" holds how many such pushes are refused before one is let through.
+tags=''
+while read -r old new ref; do case "$ref" in refs/tags/*) tags=yes;; esac; done
+[ -n "$tags" ] || exit 0
+if [ -e "$SIM/tagfails" ] && [ "$(cat "$SIM/tagfails")" -gt 0 ]; then
+  echo $(( $(cat "$SIM/tagfails") - 1 )) > "$SIM/tagfails"; echo "tag refused" >&2; exit 1
+fi
+[ -e "$SIM/notags" ] && { echo "tag refused" >&2; exit 1; }
+exit 0
 `
 
 const sh = (cwd: string, ...args: string[]): string => execFileSync('git', ['-c', 'user.name=o', '-c', 'user.email=o@example.com', ...args], { cwd, encoding: 'utf8' }).trim()
@@ -94,7 +108,8 @@ function makeSim(): Sim {
   }
   sh(work, 'add', '-A')
   sh(work, 'commit', '-q', '-m', 'init')
-  sh(work, 'commit', '-q', '--allow-empty', '-m', 'merge before the workflow existed')
+  // Its subject looks like a bump, but it is no bump: nothing may be tagged or counted from it.
+  sh(work, 'commit', '-q', '--allow-empty', '-m', 'chore: bump version to 0.1.7')
   mkdirSync(join(work, '.github/workflows'), { recursive: true })
   writeFileSync(join(work, '.github/workflows/version-bump.yml'), WORKFLOW)
   sh(work, 'add', '-A')
@@ -189,7 +204,7 @@ describe('the version-bump step, run against a local remote', { skip: process.pl
   }))
 
   it('changes nothing and fails when the pull request is refused every time', inSim((sim) => {
-    writeFileSync(join(sim.dir, 'refuse'), '')
+    writeFileSync(join(sim.dir, 'refuse'), '99')
     const before = sim.subjects()
     const result = sim.run()
     assert.notEqual(result.status, 0)
@@ -204,5 +219,68 @@ describe('the version-bump step, run against a local remote', { skip: process.pl
     assert.notEqual(sim.run({ SIM_CI_EXIT: '1' }).status, 0)
     assert.deepEqual(sim.subjects(), before)
     assert.deepEqual(sim.branches(), [])
+  }))
+
+  it('tries a merge again while GitHub is not ready, and bumps once', inSim((sim) => {
+    writeFileSync(join(sim.dir, 'refuse'), '3') // the merge is refused three times: only the tries inside one attempt can get past that
+    const result = sim.run()
+    assert.equal(result.status, 0, result.out)
+    assert.equal(sim.version(), '0.3.0')
+    assert.deepEqual(sim.tags(), ['v0.3.0'])
+    assert.equal(sim.subjects().filter((line) => line === 'chore: bump version to 0.3.0').length, 1)
+  }))
+
+  it('goes on when the merge landed although the command reported a failure', inSim((sim) => {
+    writeFileSync(join(sim.dir, 'lose_response'), '1')
+    assert.equal(sim.run().status, 0)
+    assert.equal(sim.version(), '0.3.0')
+    assert.deepEqual(sim.tags(), ['v0.3.0'])
+    assert.equal(sim.subjects().filter((line) => line === 'chore: bump version to 0.3.0').length, 1)
+  }))
+
+  it('leaves the pull request and its branch alone when it cannot tell whether the merge landed', inSim((sim) => {
+    writeFileSync(join(sim.dir, 'refuse'), '9')
+    writeFileSync(join(sim.dir, 'state_unreadable'), '')
+    const before = sim.subjects()
+    const result = sim.run()
+    assert.notEqual(result.status, 0)
+    assert.match(result.out, /could not tell whether the bump pull request/)
+    assert.deepEqual(sim.subjects(), before)
+    assert.equal(sim.branches().length, 1, 'the branch is kept')
+  }))
+
+  it('pushes a tag again after a refusal and fails clearly when it stays refused', inSim((sim) => {
+    writeFileSync(join(sim.dir, 'tagfails'), '2')
+    assert.equal(sim.run().status, 0)
+    assert.deepEqual(sim.tags(), ['v0.3.0'])
+    const dir = mkdtempSync(join(tmpdir(), 'bump-flow-second-'))
+    try {
+      writeFileSync(join(sim.dir, 'tagfails'), '99')
+      sim.land('one more merge')
+      const result = sim.run()
+      assert.notEqual(result.status, 0)
+      assert.match(result.out, /could not be pushed/)
+      assert.equal(sim.version(), '0.4.0', 'main advanced, and the next run tags it first')
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  }))
+
+  it('stops when the tag of the latest bump is on another commit', inSim((sim) => {
+    writeFileSync(join(sim.dir, 'notags'), '')
+    sim.run()
+    rmSync(join(sim.dir, 'notags'))
+    sim.freshCheckout()
+    sh(sim.work, 'tag', '-a', 'v0.3.0', '-m', 'wrong', 'HEAD~1')
+    sh(sim.work, 'push', '-q', 'origin', 'refs/tags/v0.3.0')
+    sim.freshCheckout()
+    sim.land('a merge')
+    const result = sim.run()
+    assert.notEqual(result.status, 0)
+    assert.match(result.out, /tag v0\.3\.0 is on .*not on the bump commit/)
+    assert.equal(sim.version(), '0.3.0')
+  }))
+
+  it('never tags a commit that only looks like a bump: the one before the workflow, before the first bump', inSim((sim) => {
+    sim.run()
+    assert.ok(!sim.tags().includes('v0.1.7'))
   }))
 })
