@@ -6,6 +6,8 @@ export type AgentState = 'working' | 'waiting' | 'blocked' | 'done' | 'idle' | '
 export type MindMapNodeKind = 'root' | 'supervisor' | 'project' | 'run' | 'agent'
 
 export interface MindMapNode {
+  /** Stable ID of a paired host for pauses, independent of its display name. */
+  holdHost?: string
   id: string
   parentId: string | null
   kind: MindMapNodeKind

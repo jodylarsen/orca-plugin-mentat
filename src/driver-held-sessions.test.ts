@@ -133,6 +133,9 @@ describe('a paused session', () => {
   it('scopes a paired pause button to its own host while still offering to lift a legacy pause', () => {
     const node = { id: 'agent:builder:pane', sessionId: 's1', host: 'builder', terminalHandle: 'term_1' }
     assert.equal(pausesOf(node, new Set(), new Map()).button, 'builder:term_1')
+    const renamed = { ...node, host: 'renamed', holdHost: 'builder' }
+    assert.equal(pausesOf(renamed, new Set(), new Map()).button, 'builder:term_1')
+    assert.deepEqual(pausesOf(renamed, new Set(['builder:term_1']), new Map()).keys, ['builder:term_1'])
     assert.deepEqual(pausesOf(node, new Set(['term_1']), new Map()).keys, ['term_1'])
     assert.deepEqual(pausesOf({ ...node, host: 'local' }, new Set(['builder:term_1']), new Map()).keys, [])
   })

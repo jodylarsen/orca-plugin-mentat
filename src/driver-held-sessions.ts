@@ -302,7 +302,7 @@ export function noteAgentPause(stateDir: string, name: string, paused: boolean, 
   const before = click?.wasPaused ? known.get(key) : undefined
   const clicked = click?.sessionId
   const node = clicked && shown.find((n) => n.sessionId === clicked && pauseNamesOf(n).includes(name))
-  const host = node ? node.host : /^(?:agent:)?([^:]+):/.exec(name)?.[1]
+  const host = node ? node.holdHost ?? node.host : /^(?:agent:)?([^:]+):/.exec(name)?.[1]
   const session = clicked && holdName(host, clicked)
   const entry = paused ? [[key, bind(session ? withClicked(before, session, shown) : before, name, seenOnMap(shown))] as const] : []
   if (known.has(key) || entry.length > 0) writeMemory(stateDir, { ...memory, holds: new Map([...others, ...entry]) })
@@ -319,7 +319,7 @@ export interface PauseClick {
 function withClicked(entry: HeldEntry | undefined, clicked: string, shown: readonly PauseNode[]): HeldEntry {
   if (entry?.sessions.includes(clicked)) return entry
   if (entry && entry.sessions.length > 0) return { ...entry, sessions: [...entry.sessions, clicked] }
-  const label = shown.find((n) => n.sessionId && holdName(n.host, n.sessionId) === clicked)?.label
+  const label = shown.find((n) => n.sessionId && holdName(n.holdHost ?? n.host, n.sessionId) === clicked)?.label
   return { sessions: [clicked], ...(label ? { label: cleanText(label).slice(0, MAX_LABEL_CHARS) } : {}) }
 }
 
@@ -339,6 +339,7 @@ export function noteProjectPause(stateDir: string, name: string, paused: boolean
 
 /** A session as the mind map has it. */
 export interface PauseNode {
+  holdHost?: string
   id: string
   host?: string
   terminalHandle?: string
@@ -353,12 +354,12 @@ export interface PauseNode {
  */
 function pauseNamesOf(node: PauseNode): string[] {
   const place = node.paneKey ?? node.sessionId
-  return [node.terminalHandle && holdName(node.host, node.terminalHandle), place ? paneNode(node.host ?? LOCAL_HOST, place) : undefined, node.id].filter((name): name is string => Boolean(name))
+  return [node.terminalHandle && holdName(node.holdHost ?? node.host, node.terminalHandle), place ? paneNode(node.holdHost ?? node.host ?? LOCAL_HOST, place) : undefined, node.id].filter((name): name is string => Boolean(name))
 }
 
 function seenOnMap(nodes: readonly PauseNode[]): SeenSession[] {
   return nodes.flatMap((n) => n.sessionId ? [{
-    id: holdName(n.host, n.sessionId), handle: n.terminalHandle && holdName(n.host, n.terminalHandle),
+    id: holdName(n.holdHost ?? n.host, n.sessionId), handle: n.terminalHandle && holdName(n.holdHost ?? n.host, n.terminalHandle),
     names: pauseNamesOf(n), label: n.label
   }] : [])
 }
@@ -387,8 +388,8 @@ export function pausesOf(node: PauseNode, paused: ReadonlySet<string>, held: Hel
   const names = pauseNamesOf(node)
   // Respect a pause already stored under a bare terminal UUID, but store new ones per host.
   if (node.terminalHandle && paused.has(node.terminalHandle)) names.push(node.terminalHandle)
-  const session = node.sessionId && holdName(node.host, node.sessionId)
-  const handle = node.terminalHandle && holdName(node.host, node.terminalHandle)
+  const session = node.sessionId && holdName(node.holdHost ?? node.host, node.sessionId)
+  const handle = node.terminalHandle && holdName(node.holdHost ?? node.host, node.terminalHandle)
   const isItsOwn = (name: string): boolean => session !== undefined && held.get(pauseHoldKey(name))?.sessions[0] === session
   const isBound = (name: string): boolean => {
     const entry = held.get(pauseHoldKey(name))

@@ -1,3 +1,11 @@
+const usableHost = (id: unknown): id is string => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(id)
+
+/** Use the stable environment ID for holds, even when the mind map labels the host by name. */
+export function pairedHost(env: { id?: unknown; name?: unknown; isLocal?: unknown }): string | undefined {
+  if (env.isLocal === true || env.id === 'local' || env.name === 'local') return 'local'
+  return [env.id, env.name].find(usableHost)
+}
+
 /** A paired session or terminal in the hold memory. The local keys predate paired hosts. */
 export function holdName(host: string | undefined, name: string): string {
   return !host || host === 'local' ? name : `${host}:${name}`

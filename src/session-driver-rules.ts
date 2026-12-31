@@ -225,7 +225,10 @@ function worktreeMoved(ctx: Context): Verdict | null {
   if (on === undefined || !work) return null
   const where = `The session is gone, and the worktree is now on ${on === '' ? 'no branch' : `another branch (${quoteName(on)})`}`
   const prior = finishedBefore(record, record?.lastTip)
-  if (on === '' && ctx.input.settings.verifyRetirement && (prior === 'merged' || work.retirementTip && work.retirementTip === record?.lastTip)) {
+  const detachedMerge = on === '' && ctx.input.settings.verifyRetirement &&
+    (prior === 'merged' || (work.retirementTip && work.retirementTip === record?.lastTip) ||
+      (isFinished(ctx) && MERGE_KINDS.some((kind) => wants(ctx, kind))))
+  if (detachedMerge) {
     return pausedRule(ctx) ?? {
       state: 'blocked', rule: 'exit-routine', reason: `${where}. Cleanup is unverified.`,
       next: 'inspect the detached worktree before cleanup', escalate: true, newsKey: newsAbout('detached-retirement', work, facts.git)
@@ -299,7 +302,7 @@ function finishedRules(ctx: WorkContext): Verdict | null {
     return unacknowledgedMerge(ctx)
   }
   const merged = MERGE_KINDS.some((kind) => wants(ctx, kind))
-  if (merged && ctx.input.settings.verifyRetirement && !ctx.input.facts.worktreeOn && !ctx.input.facts.worktreeGone) {
+  if (merged && ctx.input.settings.verifyRetirement && ctx.input.facts.worktreeOn === undefined && !ctx.input.facts.worktreeGone) {
     const gone = goneText(ctx.input.facts.session)
     if (gone) return {
       state: 'blocked', rule: 'exit-routine', reason: `${gone} and the merged worktree remains.`,
@@ -679,7 +682,7 @@ export interface Judged {
 export function applyRules(ctx: Context): Judged {
   const alone = leaveAloneRules(ctx)
   const keep = ctx.roundCap ? { roundCap: ctx.roundCap } : {}
-  if (alone) return { verdict: alone, ...keep }
+  if (alone) return { verdict: alone, retirementDue: alone.rule === 'exit-routine', ...keep }
   const { git } = ctx.input.facts
   if (!git || !ctx.work) return { verdict: gitUnknown(ctx.input.facts), ...keep }
   const withWork: WorkContext = { ...ctx, git, work: ctx.work }

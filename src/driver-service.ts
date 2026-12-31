@@ -472,9 +472,11 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       const ready = !blocked && !watchdog.problem()
       const holds = ready && paired && look && settings.pairedHosts ? deps.facts.holds(undefined, settings.repoNames ?? undefined) : undefined
       const remote = paired && look && holds && 'sources' in holds
-        ? pairedRows(paired, settings, holds.sources, look.world.roles, now, true) : []
+        ? pairedRows(paired, settings, holds.sources, look.world.roles, look.world.at, true) : []
       const drives = ready ? drivesLine(settings, list !== '') : ''
-      const problems = ready && settings.pairedHosts && drives ? last.pairedProblems ?? [] : []
+      const unread = paired && (!holds || !('sources' in holds) || holds.sources.unread)
+      const problems = ready && settings.pairedHosts && drives
+        ? [...(unread ? ['Could not verify holds for paired worktrees.'] : []), ...(last.pairedProblems ?? [])] : []
       if (!drives && !list && !remote.length) return ''
       const local = [NOTE_HEADING, NOTE_RULE, drives, list].filter(Boolean).join('\n')
       const more = pairedNote(remote, problems, look?.world.at ?? now, MAX_CHECK_NOTE_CHARS - local.length - 1)

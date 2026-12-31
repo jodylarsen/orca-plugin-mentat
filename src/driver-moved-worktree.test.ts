@@ -40,6 +40,15 @@ describe('the work after its worktree moved', () => {
     assert.ok(!decision.actions.some((a) => a.kind === 'nudge'))
   })
 
+  it('records retirement when the merge is first read after HEAD detached', () => {
+    const record = first()
+    const result = decide({ record, now: NOW + MIN, settings: settings({ verifyRetirement: true }),
+      facts: facts({ session: gone, worktreeOn: '', git: lastSeenGit(record, record.work!, TIP, HERE), ...merged }) })
+    assert.equal(result.decision.state, 'blocked')
+    assert.match(result.decision.reason, /no branch/)
+    assert.equal(result.record.work?.retirementTip, TIP)
+  })
+
   it('never escalates cleanup of a reused worktree when the old work merges later', () => {
     const record = first()
     const { decision } = decide({

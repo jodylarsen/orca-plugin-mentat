@@ -1,5 +1,6 @@
 /** A paired host supplies a list of sessions and branches, not a local checkout.
  * Only the supervisor can follow up there. Never turn these paths into local git reads. */
+import { pairedHost } from './agent-pause'
 import { holdFact, holdReason, readList, roleFact, sessionIdentity, type HoldSources, type RoleSources } from './driver-facts'
 import { isRepoExcluded, readRepoNames } from './driver-project-names'
 import { cleanText } from './driver-scrub'
@@ -35,7 +36,7 @@ function ownerOf(host: string, wt: Row, agent: Row): SessionIdentity | null {
   if (!name(orcaSessionId) || typeof paneKey !== 'string' || !paneKey || typeof address !== 'string') return null
   const chat = address === `orca_session_id:${orcaSessionId}`
   if (!chat && (!address.startsWith('term_') || !name(address))) return null
-  return sessionIdentity({ orcaSessionId, paneKey, repo: wt.repo, worktreeId: wt.worktreeId, kind: chat ? 'chat' : 'terminal', terminalHandle: address }, undefined, host)
+  return sessionIdentity({ orcaSessionId, paneKey, repo: wt.repo, worktreeId: wt.worktreeId, kind: chat ? 'chat' : 'terminal', ...(chat ? {} : { terminalHandle: address }) }, undefined, host)
 }
 
 function idleWorktree(host: string, wt: Row, owners: SessionIdentity[], repoNames: readonly string[], now: number): PairedCandidate | null {
@@ -68,27 +69,35 @@ export async function readPaired(cli: CliRunner, now: number): Promise<PairedRea
   const sessions: SessionIdentity[] = []
   const candidates: PairedCandidate[] = []
   const problems: string[] = []
-  const hosts = new Set<string>()
+  const hosts = new Map<string, string>()
   for (const value of env.items) {
     const env = row(value)
-    const host = [env.name, env.id].find(name)
+    const host = pairedHost(env)
     if (!host) problems.push('Could not check a paired host with no usable name or ID.')
-    else if (host !== 'local') hosts.add(host)
+    else if (host !== 'local') hosts.set(host, name(env.name) ? env.name : host)
   }
-  for (const host of hosts) {
+  for (const [host, label] of hosts) {
     const result = await readList(cli, ['worktree', 'ps', '--environment', host, '--agent-wait', '--limit', '2000'], 'worktrees')
     if (!result.ok || result.items.length >= 2000) {
       problems.push(`${host} could not be checked. Its worktree list was missing or truncated.`)
       continue
     }
     const trees = result.items.map(row)
+    const ids = new Set<string>()
+    const duplicates = new Set<string>()
+    for (const { worktreeId } of trees) {
+      if (typeof worktreeId !== 'string') continue
+      if (ids.has(worktreeId)) duplicates.add(worktreeId)
+      ids.add(worktreeId)
+    }
+    if (duplicates.size) problems.push(`${label} listed a worktree twice. Its activity could not be verified.`)
     const repos = await readRepoNames(cli, trees.flatMap(({ repo }) => displayName(repo) ? [repo] : []), host)
     if (!repos.ok) problems.push(`${host} could not be checked. Its repository list is unavailable.`)
     for (const wt of trees) {
       if ((wt.hostId !== 'local' && wt.hostId !== host) || !Array.isArray(wt.agents)) continue
       const owners = wt.agents.flatMap((agent) => ownerOf(host, wt, row(agent)) ?? [])
       sessions.push(...owners)
-      const work = repos.ok && idleWorktree(host, wt, owners, repos.names, now)
+      const work = repos.ok && typeof wt.worktreeId === 'string' && !duplicates.has(wt.worktreeId) && idleWorktree(label, wt, owners, repos.names, now)
       if (work) candidates.push(work)
     }
   }
