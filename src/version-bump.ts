@@ -1,8 +1,7 @@
 /**
- * The automatic version bump: which number goes up, and the four manifests that carry it.
+ * The version bump of `make release` (`release.ts`): which number goes up, and the four manifests that carry it.
  * Pure planning (`planBump`) plus an all-or-nothing writer (`applyBump`). Node builtins only
- * and `.ts` suffixes, because the version-bump workflow runs `version-bump-cli.ts` with Node
- * directly, without Orca's loader.
+ * and `.ts` suffixes, because Node runs it directly, without Orca's loader.
  */
 import { randomBytes } from 'node:crypto'
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -17,6 +16,9 @@ export const VERSION_FILES: readonly string[] = [
   'agent-plugin/mentat/.claude-plugin/plugin.json',
   'agent-plugin/mentat/.codex-plugin/plugin.json'
 ]
+
+/** The part that goes up in a release (Jody, 2026-12-30: minor, so 0.1.7 -> 0.2.0 -> 0.3.0). The one place that names it. */
+export const BUMP_PART: BumpPart = 'minor'
 
 export class BumpError extends Error {}
 
