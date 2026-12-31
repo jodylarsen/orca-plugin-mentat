@@ -35,6 +35,8 @@ export interface PlaceResult {
   identity?: readonly string[]
   /** What the owner should know of a step that went well: what was left because it is not Mentat's. */
   note?: string
+  /** Set by a step that held something of Mentat's back: what of Mentat's the tool has after it. The record says that, not what the plugin would bring. */
+  holds?: { server: boolean; skills: boolean }
 }
 
 export interface PlanResult {
@@ -59,6 +61,8 @@ export interface PlanResult {
   identity?: readonly string[]
   /** What a place step that went well left for the owner to know (`PlaceResult.note`). */
   note?: string
+  /** What a place step that held something back says the tool has now (`PlaceResult.holds`). */
+  holds?: { server: boolean; skills: boolean }
 }
 
 const STOPPING = 'Mentat is stopping, so the command was not run'
@@ -133,7 +137,7 @@ export async function runPlan(host: PlanHost, agent: AgentDef, executable: strin
       const done = placeStep(host, step.place)
       // A step that changed and tried nothing did not run.
       const ran = done.acted ? result.ran : result.ran.slice(0, -1)
-      result = { ...result, ran, removed: result.removed || done.removed === true, ...(done.identity ? { identity: done.identity } : {}), ...(done.note ? { note: host.scrub(done.note) } : {}) }
+      result = { ...result, ran, removed: result.removed || done.removed === true, ...(done.identity ? { identity: done.identity } : {}), ...(done.note ? { note: host.scrub(done.note) } : {}), ...(done.holds ? { holds: done.holds } : {}) }
       if (done.problem) return { ...result, problem: host.scrub(done.problem.charAt(0).toUpperCase() + done.problem.slice(1)) }
       continue
     }

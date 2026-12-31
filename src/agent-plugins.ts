@@ -186,7 +186,12 @@ function afterRun(setup: AgentPluginSetup, id: AgentPluginAgentId, prev: AgentPl
   const failed = (detail: string): AgentPluginRecord => failedWith(prev, bad(detail), done.removed, done.identity)
   // What a place step that went well left for the owner (a folder it could not delete) is said in the row, installed or not.
   const told: AgentPluginRecord = done.note ? { ...good, detail: done.note } : good
-  if (!FOLDER_PRINT.includes(id)) return withHeadless(setup, id, done.problem ? failed(done.problem) : withSeen(setup, id, told, undefined, done.identity))
+  // A step that held back what the owner took out by hand (opencode, at a start): the record says what the tool has, not what the plugin brings.
+  // Nothing of Mentat's is left: that is the owner's removal, as where the plugin is gone from the tool's record (`heldBack`), and no start writes again.
+  const gone = !done.problem && done.holds && !done.holds.server && !done.holds.skills
+  if (gone) return withoutHeadless(setup, id, { found: good.found, executable: good.executable, status: 'removed', treeHash: '', pluginVersion: '', hasTools: false, detail: done.note ?? '', at: good.at, removedByOwner: true })
+  const has: AgentPluginRecord = done.holds && !done.holds.server ? { ...told, hasTools: false } : told
+  if (!FOLDER_PRINT.includes(id)) return withHeadless(setup, id, done.problem ? failed(done.problem) : withSeen(setup, id, has, undefined, done.identity))
   const look = (): ToolRecord => toolRecordOf(setup, id)
   const installs = installedIdentity(setup, id, good.hasTools)
   // Cursor's folder is Mentat's own placing: it must be, file for file, what was placed.
@@ -226,6 +231,8 @@ interface InstallRun {
   identity?: readonly string[]
   /** What a place step that went well left for the owner to know (`PlaceResult.note`), scrubbed: it goes into the row of the installed plugin. */
   note?: string
+  /** What a place step that held something back says the tool has now (`PlaceResult.holds`). */
+  holds?: { server: boolean; skills: boolean }
 }
 
 /** What a plan runs through. `prev`: the record the gate judged by, for the step of a tool Mentat runs no command of, which asks the gate once more right before it removes or replaces anything. */
@@ -288,7 +295,7 @@ async function runInstall(setup: AgentPluginSetup, agent: AgentDef, executable: 
   // A difference after the last command is one more read-back that refused.
   const done = !ran.problem && ran.serverTouched && !written(true) ? { ...ran, refused: true, problem: say(setup, CHANGED) } : ran
   // What a removal of this run took out stays known when the commands went well: the read-back may still find nothing there.
-  if (!done.problem) return { problem: '', ran: done.ran, removed: done.removed, fresh: true, ...(done.identity ? { identity: done.identity } : {}), ...(done.note ? { note: done.note } : {}) }
+  if (!done.problem) return { problem: '', ran: done.ran, removed: done.removed, fresh: true, ...(done.identity ? { identity: done.identity } : {}), ...(done.note ? { note: done.note } : {}), ...(done.holds ? { holds: done.holds } : {}) }
   // A removal that was started and failed may have taken effect: there before, gone now, is this run's doing.
   const wasThere = before.state === 'present' || before.state === 'disabled'
   const removed = done.removed || (done.removalFailed && wasThere && toolRecordOf(setup, agent.id).state === 'absent')

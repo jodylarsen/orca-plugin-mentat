@@ -730,8 +730,11 @@ describe('agent plugins: opencode', () => {
       await start(later)
       assert.equal(fs.readFileSync(w.json, 'utf8'), kept)
       const record = stored(w).opencode!
-      assert.deepEqual([record.status, record.hasTools], ['installed', true])
+      // The record says what is in the file: the skills, and no review tools.
+      assert.deepEqual([record.status, record.hasTools, record.headless], ['installed', false, undefined])
       assert.match(record.detail, /server mentat .* by hand.* Press Install/)
+      // The next start has another plugin to bring: the server is still held back.
+      newTree(later)
     }
     await installAgentPlugin(later.setup, 'opencode')
     assert.deepEqual([valueOf(w.json).mcp.servers.mentat, stored(w).opencode!.detail], [server(later), ''])
@@ -779,6 +782,23 @@ describe('agent plugins: opencode', () => {
     assert.match(detail, /^Not removed: .*holds a comment/)
     assert.match(detail, /not Mentat's was left where it is: mcp\.mentat/)
     assert.equal(fs.readFileSync(w.json, 'utf8'), held)
+  })
+
+  it('records a removal when a start leaves nothing of Mentat\'s in the configuration, and writes nothing after it', async () => {
+    // The skills folder was taken out by hand, and the plugin of this start has no review tools: its server goes.
+    const w = world({ found: ['opencode'] })
+    await begin(w)
+    fs.writeFileSync(w.json, JSON.stringify({ mcp: { servers: { mentat: server(w) } }, skills: ['/mine'] }, null, 2))
+    fs.rmSync(w.setup.mcpCliPath!)
+    await start(w)
+    assert.deepEqual([valueOf(w.json).mcp?.servers?.mentat, valueOf(w.json).skills], [undefined, ['/mine']])
+    const record = stored(w).opencode!
+    assert.deepEqual([record.status, record.removedByOwner, record.hasTools, record.identity, record.headless], ['removed', true, false, undefined, undefined])
+    assert.match(record.detail, /skills folder .* by hand.* Press Install/)
+    const left = fs.readFileSync(w.json, 'utf8')
+    newTree(w)
+    await start(w)
+    assert.deepEqual([fs.readFileSync(w.json, 'utf8'), stored(w).opencode!.status, stored(w).opencode!.removedByOwner], [left, 'removed', true])
   })
 
   it('takes entries deleted by hand for the owner\'s removal, and leaves them out until Install', async () => {

@@ -743,6 +743,12 @@ its database). So Mentat takes the route that fails closed:
   record, so that the next start leaves it out again. A server goes in at a start only when
   the plugin on record had no review tools and no server of Mentat's is on record: then it is
   new, not removed.
+  The record then says what the files have, not what the plugin brings (`PlaceResult.holds`):
+  with the skills folder there and the server held back the row is one without the review
+  tools (`hasTools: false`, no line about headless reviews). When such a start leaves nothing
+  of Mentat's in any file (the skills folder was taken out, and the plugin has no review tools
+  any more, so its server goes), the row is `removed` as the owner's removal, with nothing on
+  record as Mentat's, and no start writes again until Install.
 - **The owner's Install writes**, whatever the version: the owner was told which versions read it.
 - **A start keeps entries current that are there** (the server's arguments move with every
   Mentat version): entries of Mentat's in the file are in this form already, by the owner's

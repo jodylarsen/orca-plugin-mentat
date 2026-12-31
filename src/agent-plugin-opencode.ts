@@ -354,7 +354,8 @@ export function opencodePut(io: OpencodeIo, wanted: OpencodeWant, own: OpencodeO
     const target = mine ?? seen.find((one) => one.data !== null) ?? seen[0]
     const held = heldAtStart(seen, wanted, own, how.atStart)
     const want: OpencodeWant = { ...wanted, skip: held.skip }
-    const said = held.note ? { note: held.note } : {}
+    // With an entry held back the file does not have what the plugin brings: the step says what it has.
+    const said = held.note ? { note: held.note, holds: { server: wanted.server !== null && !held.skip.server, skills: !held.skip.skills } } : {}
     // A container in a file that holds nothing of Mentat's is the owner's, whatever the record says Mentat once made there: such a mark is from before the file was written again.
     const ownHere = mine ? ownIn(own, target.file) : { ...ownIn(own, target.file), made: [] }
     const edit = withMentat(target.data === null ? NEW_FILE : target.text, want, ownHere)
