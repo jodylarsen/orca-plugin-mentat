@@ -611,8 +611,12 @@ describe('Cursor: a worker that stops in the middle', () => {
         assert.equal(found(w.local).length, there, `${act} stopped after ${allowed} steps`)
         // Later runs, with the worker back: what the stopped one left is never deleted with the owner's file in it.
         for (const pass of [1, 2]) {
-          cursorPut(w.dir, wantedOf(w), nodeTreeFs, gateOf(w, stored))
+          const later = cursorPut(w.dir, wantedOf(w), nodeTreeFs, gateOf(w, stored))
           assert.equal(found(w.local).length, there, `${act} stopped after ${allowed} steps, later run ${pass}`)
+          if (pass > 1) continue
+          // And the first of them says where every folder is that stays beside the plugin's place: no folder is left that nothing names.
+          const said = `${later.problem} ${later.note ?? ''}`
+          for (const name of fs.readdirSync(w.local).filter((one) => one !== 'mentat')) assert.equal(said.includes(path.join(w.local, name)), true, `${act} stopped after ${allowed} steps: nothing names ${name}`)
         }
         if (!run.dead()) break
         stops += there
@@ -642,6 +646,28 @@ describe('Cursor: a worker that stops in the middle', () => {
       }
     })
   }
+
+  it('moves a folder that is not its own back before it takes it off its record', () => {
+    const w = world()
+    placed(w)
+    const stored = printOf(w)
+    const gate = gateOf(w, stored)
+    const order: string[] = []
+    const how: CursorHow = {
+      // The owner's program saves a file right after the gate looked at the folder in its place.
+      owns: (at) => {
+        const out = gate.owns(at)
+        if (at === w.dir && !fs.existsSync(path.join(w.dir, OWNERS))) fs.writeFileSync(path.join(w.dir, OWNERS), 'the owner\'s')
+        return out
+      },
+      ledger: { read: gate.ledger.read, write: (entries) => (order.push(`record ${entries.length}`), gate.ledger.write(entries)) }
+    }
+    const tfs: TreeFs = { ...nodeTreeFs, rename: (from, to) => (order.push(to === w.dir ? 'back' : 'out'), nodeTreeFs.rename(from, to)) }
+    const done = cursorRemove(w.dir, tfs, how)
+    assert.match(done.problem, /changed since Mentat placed it/)
+    assert.deepEqual(order, ['record 1', 'out', 'back', 'record 0'])
+    assert.deepEqual([fs.readdirSync(w.local), found(w.local).length, staged(w)], [['mentat'], 1, []])
+  })
 
   it('never deletes a folder it moved and could not verify, also when it could neither take it off its record nor move it back', () => {
     const w = world()

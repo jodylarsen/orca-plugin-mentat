@@ -264,8 +264,9 @@ interface Aside {
  * and not verified: nothing the gate saw before the move stands for the folder that was moved,
  * so a run that stops here leaves a folder no later run deletes. Only the gate's answer for the
  * moved folder, with the fingerprint by which it is Mentat's, makes it one that may be deleted.
- * When the answer is no, it goes back to its place; when the place is taken by then, it stays
- * under the name it has, and the result says where. Returns the folder set aside, or why there is none.
+ * When the answer is no, it goes back to its place and its name comes off the record, in that
+ * order; when the place is taken by then, it stays under the name it has, and the result says
+ * where. Returns the folder set aside, or why there is none.
  */
 function setAside(local: Local, dir: string, name: string, how: CursorHow): Aside | PlaceResult {
   const first = ask(how, dir)
@@ -293,13 +294,16 @@ function setAside(local: Local, dir: string, name: string, how: CursorHow): Asid
     return { name, at, fingerprint: moved.fingerprint }
   }
   // Not known to be Mentat's as it was moved: it is never deleted, by this run or a later one.
-  const left = forget(local, name)
+  // It goes back first and comes off the record after that: a run that stops in between leaves a
+  // name on the record, which a later run tells the owner or finds gone, and never a folder that nothing names.
   try {
     local.tfs.rename(at, dir)
-    return { problem: why, acted: false }
   } catch (err: unknown) {
+    const left = forget(local, name)
     return { problem: `${why}; it could not be put back at ${dir} (${errorText(err)}) and is now ${at}, where Mentat leaves it${left}`, acted: true, removed: true }
   }
+  forget(local, name)
+  return { problem: why, acted: false }
 }
 
 /** The new folder takes the place: what is there is set aside first, put back when the new one cannot be moved in, and deleted only as the folder that was set aside. */
