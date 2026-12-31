@@ -20,6 +20,7 @@ import * as path from 'node:path'
 import { AGENT_PLUGIN_NAME } from './agent-plugin-copy'
 import type { HeadlessReview } from './agent-plugin-allow-rule'
 import { NAMED_MENTAT_ONLY, type AgentPluginAgentId, type McpArgs } from './agent-plugin-commands'
+import type { HermesEntry } from './agent-plugin-hermes-record'
 import type { ToolRecord } from './agent-plugin-records'
 
 /** What a thing named `mentat` is: Qwen Code `[kind, source]`, Hermes `[command, ...args]`. */
@@ -57,13 +58,22 @@ function isMine(id: AgentPluginAgentId, there: Identity, mine: Identity | null |
   return same(there, mine) || (id === 'hermes' && there[0] === '' && same(there.slice(1), mine.slice(1)))
 }
 
-/** Whether the record shows what this Mentat writes: the `whole` of it, or also an entry whose command is not set yet. */
-export function showsWritten(id: AgentPluginAgentId, seen: ToolRecord, facts: Pick<OwnershipFacts, 'stableDir' | 'mcp' | 'pathApi'>, whole: boolean): boolean {
-  if (seen.state !== 'present') return false
-  const there = identityThere(id, seen, facts.pathApi)
-  const mine = identityWritten(id, facts)
-  return Boolean(there && mine && (whole ? same(there, mine) : isMine(id, there, mine)))
+/** The whole of a server entry as read, in one text: every key it has. Null for an entry with anything the reader does not decode, which is then nobody's that Mentat can tell. */
+export function entryText(entry: HermesEntry | undefined): string | null {
+  return entry?.plain ? JSON.stringify([entry.command ?? null, entry.args ?? null, entry.enabled ?? null]) : null
 }
+
+/**
+ * The whole entry a plan expects after its server-writing steps so far: what was there before the
+ * plan (`before`: Mentat's own entry, or none) with this Mentat's arguments and, once the command
+ * was set (`whole`), `node`. Any other key or value there is another's change.
+ */
+export function expectedEntry(before: HermesEntry | undefined, args: readonly string[], whole: boolean): string {
+  return JSON.stringify([whole ? 'node' : (before?.command ?? null), [...args], before?.enabled ?? null])
+}
+
+/** Whether the record shows exactly that entry. */
+export const showsEntry = (seen: ToolRecord, expected: string): boolean => seen.state === 'present' && entryText(seen.entry) === expected
 
 /**
  * Why the server `mentat` of the installed Qwen Code extension is not the one Mentat installed

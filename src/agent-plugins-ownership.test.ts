@@ -44,10 +44,10 @@ interface World {
 }
 
 type Server = { command?: string; args?: string[] }
-const yamlOf = (server: Server | null): string => {
+const yamlOf = (server: Server | null, enabled = ''): string => {
   if (!server) return '_config_version: 52\n'
   const args = server.args ? `    args:\n${server.args.map((arg) => `      - ${arg}\n`).join('')}` : ''
-  return `mcp_servers:\n  mentat:\n${args}${server.command ? `    command: ${server.command}\n` : ''}_config_version: 52\n`
+  return `mcp_servers:\n  mentat:\n${args}${server.command ? `    command: ${server.command}\n` : ''}${enabled}_config_version: 52\n`
 }
 
 function world(options: { found?: string[]; mcp?: boolean } = {}): World {
@@ -88,7 +88,9 @@ function world(options: { found?: string[]; mcp?: boolean } = {}): World {
     if (args[0] === 'config') {
       const key = args[2].split('.')[2] as 'command' | 'args'
       server = { ...(server ?? {}), [key]: key === 'args' ? JSON.parse(args[3]) : args[3] }
-      fs.writeFileSync(hermesConfig, yamlOf(server))
+      // Hermes keeps the other keys of the entry: here the one a test may have put there.
+      const enabled = fs.existsSync(hermesConfig) ? (/^    enabled: (?:true|false)\n/m.exec(fs.readFileSync(hermesConfig, 'utf8'))?.[0] ?? '') : ''
+      fs.writeFileSync(hermesConfig, yamlOf(server, enabled))
       return ok(`✓ Set ${args[2]} = ${args[3]} in ${hermesConfig}\n`)
     }
     // The stand-in forgets what a test wrote into the file by hand: it removes whatever is there.
@@ -1106,5 +1108,97 @@ describe('review of the whole diff, round 1', () => {
     fs.writeFileSync(settings(w), PLAIN)
     await start(w)
     assert.deepEqual([headless(w)?.allowed, fs.readFileSync(settings(w), 'utf8'), headless(w)?.wrote?.length], [false, PLAIN, 1])
+  })
+})
+
+describe('review of the whole diff, round 2', () => {
+  const PLAIN = '{\n  "$version": 3\n}'
+  const settings = (w: World): string => path.join(path.dirname(path.dirname(path.dirname(w.qwenRecord))), 'settings.json')
+  const allowOf = (w: World): unknown => JSON.parse(fs.readFileSync(settings(w), 'utf8')).permissions?.allow
+  const withRule = async (): Promise<World> => {
+    const w = world({ found: ['qwen'] })
+    fs.writeFileSync(settings(w), PLAIN)
+    await start(w)
+    assert.deepEqual(allowOf(w), ['mcp__mentat__review_work'])
+    w.calls.length = 0
+    return w
+  }
+  const headless = (w: World, id = 'qwen-code') => stored(w)[id]?.headless
+  const manifest = (w: World): string => path.join(path.dirname(w.qwenRecord), 'qwen-extension.json')
+  const replaceServer = (w: World): void => fs.writeFileSync(manifest(w), fs.readFileSync(manifest(w), 'utf8').replace('"command": "node"', '"command": "python3"'))
+  const short = (w: World): string[] => w.calls.map((call) => call.split(' ').slice(0, 4).join(' '))
+  const withKey = (w: World, line: string): void => fs.writeFileSync(w.hermesConfig, config(w).replace('_config_version', `    ${line}\n_config_version`))
+
+  it('Qwen Code: the rule goes out of a settings file that was rewritten as compact JSON', async () => {
+    const w = await withRule()
+    fs.writeFileSync(settings(w), JSON.stringify(JSON.parse(fs.readFileSync(settings(w), 'utf8'))))
+    replaceServer(w)
+    await start(w)
+    assert.deepEqual([w.calls, fs.readFileSync(settings(w), 'utf8'), headless(w)?.allowed, headless(w)?.wrote], [[], '{"$version":3,"permissions":{"allow":[]}}', false, undefined])
+  })
+
+  it('Qwen Code: a rule that could not be taken out is said to be still active, stays on record, and goes at a later start', async () => {
+    const w = await withRule()
+    replaceServer(w)
+    const files = w.setup.io.allowRule!.files
+    w.setup.io.allowRule = { ...w.setup.io.allowRule!, files: { ...files, replace: () => { throw new Error('EROFS: read-only file system') } } }
+    await start(w)
+    assert.deepEqual([allowOf(w), headless(w)?.wrote?.length], [['mcp__mentat__review_work'], 1])
+    assert.match(headless(w).detail, /^The allow rule Mentat wrote for headless Qwen Code reviews is still active in .*settings\.json/)
+    assert.match(headless(w).detail, /Remove this line by hand: "mcp__mentat__review_work" in permissions\.allow/)
+    assert.match(headless(w).detail, /It allows what is named mentat in Qwen Code now, which is not Mentat's/)
+    assert.doesNotMatch(headless(w).detail, /cannot start a review/)
+    assert.notEqual(headless(w)?.allowed, false)
+    w.setup.io.allowRule = { ...w.setup.io.allowRule!, files }
+    await start(w)
+    assert.deepEqual([allowOf(w), headless(w)?.allowed, headless(w)?.wrote], [undefined, false, undefined])
+  })
+
+  it('Hermes: a key another session adds between the two commands stops the plan, and nothing is taken back', async () => {
+    const w = world({ found: ['hermes'] })
+    w.answer.fn = (exe, args) => {
+      const done = w.tool(exe, args)
+      if (args[2] === 'mcp_servers.mentat.args') withKey(w, 'enabled: false')
+      return done
+    }
+    await installAgentPlugin(w.setup, 'hermes')
+    assert.deepEqual(short(w), ['hermes config set mcp_servers.mentat.args'])
+    assert.match(config(w), /enabled: false/)
+    assert.match(stored(w).hermes!.detail, /changed by another while Mentat was installing/)
+  })
+
+  it('Hermes: an entry another session changed is not taken back after a failed second command', async () => {
+    const w = world({ found: ['hermes'] })
+    w.answer.fn = (exe, args) => {
+      if (args[2] !== 'mcp_servers.mentat.command') return w.tool(exe, args)
+      withKey(w, 'enabled: true')
+      return fail('boom')
+    }
+    await installAgentPlugin(w.setup, 'hermes')
+    assert.equal(w.calls.includes('hermes mcp remove mentat'), false)
+    assert.match(config(w), /mentat:[\s\S]*enabled: true/)
+    assert.match(stored(w).hermes!.detail, /could not be taken back/)
+  })
+
+  it('Hermes: a key added after the last command keeps the record from saying installed', async () => {
+    const w = world({ found: ['hermes'] })
+    w.answer.fn = (exe, args) => {
+      const done = w.tool(exe, args)
+      if (args[2] === 'mcp_servers.mentat.command') withKey(w, 'enabled: false')
+      return done
+    }
+    await installAgentPlugin(w.setup, 'hermes')
+    assert.equal(stored(w).hermes?.status, 'failed')
+    assert.match(stored(w).hermes!.detail, /changed by another while Mentat was installing/)
+  })
+
+  it('Hermes: the owner\'s own switch on Mentat\'s server is there before the plan, and the refresh keeps it', async () => {
+    const w = world({ found: ['hermes'] })
+    await start(w)
+    withKey(w, 'enabled: false')
+    changeTree(w)
+    await start(w)
+    assert.equal(stored(w).hermes?.status, 'installed')
+    assert.match(config(w), /enabled: false/)
   })
 })

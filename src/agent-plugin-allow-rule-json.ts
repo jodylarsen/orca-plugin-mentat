@@ -3,8 +3,9 @@
  * and Qwen Code's. Pure: the text of a settings file in, a reading or the changed text out. The
  * rule itself is the caller's constant (`agent-plugin-allow-rule.ts`); nothing here names a tool.
  *
- * A file is changed only when it can be written back byte for byte as it is, with the one entry
- * added or taken out (`writerOf`).
+ * The rule is added only to a file that can be written back byte for byte as it is (`writerOf`).
+ * It is taken out of every valid file, whatever its layout: where the file cannot be written back
+ * whole, the entry's own bytes are cut out and every other byte stays (`cutRule`).
  */
 import type { RuleReading } from './agent-plugin-allow-rule-toml'
 
@@ -98,18 +99,123 @@ export function addJsonRule(text: string, rule: string): string {
   return write({ ...root, permissions: { ...((root.permissions ?? {}) as Json), allow: [...allow, rule] } })
 }
 
+// ---------------------------------------------------------------------------
+// Taking the rule out of a file in any layout: the entry's own bytes go, every other byte stays
+// ---------------------------------------------------------------------------
+
+interface Span {
+  start: number
+  end: number
+}
+const WS = /[ \t\r\n]/
+const skipWs = (text: string, at: number): number => {
+  let i = at
+  while (i < text.length && WS.test(text[i])) i += 1
+  return i
+}
+/** The index after the string that opens at `at`. The text is valid JSON (it was parsed), so every string closes. */
+function stringEnd(text: string, at: number): number {
+  let i = at + 1
+  while (i < text.length && text[i] !== '"') i += text[i] === '\\' ? 2 : 1
+  return i + 1
+}
+/** The index after the value that starts at `at`: a string, a collection with all it holds, or a bare word. */
+function valueEnd(text: string, at: number): number {
+  if (text[at] === '"') return stringEnd(text, at)
+  if (text[at] !== '{' && text[at] !== '[') {
+    let i = at
+    while (i < text.length && !/[,\]}\s]/.test(text[i])) i += 1
+    return i
+  }
+  let depth = 0
+  for (let i = at; i < text.length; i += 1) {
+    if (text[i] === '"') i = stringEnd(text, i) - 1
+    else if (text[i] === '{' || text[i] === '[') depth += 1
+    else if ((text[i] === '}' || text[i] === ']') && (depth -= 1) === 0) return i + 1
+  }
+  return text.length
+}
+/** The values of the collection that opens at `open`, in order; for an object each with its key. */
+function partsOf(text: string, open: number): Array<Span & { key?: string }> {
+  const object = text[open] === '{'
+  const parts: Array<Span & { key?: string }> = []
+  let i = skipWs(text, open + 1)
+  // The end of the text ends the walk too: what comes of a text this does not follow is refused by the proof in `dropJsonRule`.
+  while (i < text.length && text[i] !== (object ? '}' : ']')) {
+    let key: string | undefined
+    if (object) {
+      const keyEnd = stringEnd(text, i)
+      key = JSON.parse(text.slice(i, keyEnd)) as string
+      i = skipWs(text, skipWs(text, keyEnd) + 1)
+    }
+    const end = valueEnd(text, i)
+    parts.push({ start: i, end, ...(key === undefined ? {} : { key }) })
+    i = skipWs(text, end)
+    if (text[i] === ',') i = skipWs(text, i + 1)
+  }
+  return parts
+}
+/** The value JSON reads for `key` in the object at `open`: of a key written twice, the last. */
+const memberOf = (text: string, open: number, key: string): Span | undefined => partsOf(text, open).filter((part) => part.key === key).at(-1)
+
 /**
- * The settings without the allow entry: one entry, the first. A list or a `permissions` that this leaves empty goes too
- * only when Mentat made it (`made`): an empty one the owner had stays.
+ * The text without the first entry of `permissions.allow` that is `rule`, every other byte as it
+ * is: the entry goes with the comma and the space up to the next entry, the last entry with the
+ * comma before it, the only entry with all between the brackets. Null when the entry is not found
+ * where JSON reads it.
+ */
+function cutRule(text: string, rule: string): string | null {
+  const permissions = memberOf(text, skipWs(text, 0), 'permissions')
+  const allow = permissions && text[permissions.start] === '{' ? memberOf(text, permissions.start, 'allow') : undefined
+  if (!allow || text[allow.start] !== '[') return null
+  const entries = partsOf(text, allow.start)
+  const at = entries.findIndex((entry) => text[entry.start] === '"' && JSON.parse(text.slice(entry.start, entry.end)) === rule)
+  if (at < 0) return null
+  const [from, to] = entries.length === 1 ? [allow.start + 1, allow.end - 1] : at < entries.length - 1 ? [entries[at].start, entries[at + 1].start] : [entries[at - 1].end, entries[at].end]
+  return text.slice(0, from) + text.slice(to)
+}
+
+/**
+ * The settings without the allow entry: one entry, the first. A file Mentat can write back whole
+ * (`writerOf`) is written that way, and there a list or a `permissions` that this leaves empty
+ * goes too when Mentat made it (`made`): an empty one the owner had stays. Any other layout of a
+ * valid file (compact, a list on one line, a number or an escape written another way, a key twice)
+ * loses the entry's own bytes and nothing else, and keeps its containers. Either way the result is
+ * proved before it is returned: it reads as the settings that were there, less that one entry.
+ * Throws when the file is not JSON or the proof fails; then nothing may be written.
  */
 export function dropJsonRule(text: string, rule: string, made: readonly MadeContainer[] = []): string {
-  const { root, allow, write } = settingsOf(text)
+  const parsed = parseSettings(text)
+  if ('reason' in parsed) throw new Error(parsed.reason)
+  const { root } = parsed
+  const allow = parsed.allow ?? []
   const at = allow.indexOf(rule)
   if (at < 0) return text
   // Mentat wrote one entry: an identical one beside it is the owner's.
   const left = allow.filter((_entry, index) => index !== at)
-  const { allow: _allow, ...others } = (root.permissions ?? {}) as Json
-  const permissions = left.length || !made.includes('allow') ? { ...(root.permissions as Json), allow: left } : others
-  const { permissions: _permissions, ...rest } = root
-  return write(Object.keys(permissions).length || !made.includes('permissions') ? { ...root, permissions } : rest)
+  let write: ((value: Json) => string) | null = null
+  try {
+    write = writerOf(text, root)
+  } catch {
+    // Not a layout Mentat writes: the entry is cut out of the text below.
+  }
+  if (write) {
+    const { allow: _allow, ...others } = (root.permissions ?? {}) as Json
+    const permissions = left.length || !made.includes('allow') ? { ...(root.permissions as Json), allow: left } : others
+    const { permissions: _permissions, ...rest } = root
+    return write(Object.keys(permissions).length || !made.includes('permissions') ? { ...root, permissions } : rest)
+  }
+  const cut = cutRule(text, rule)
+  const wanted = JSON.stringify({ ...root, permissions: { ...(root.permissions as Json), allow: left } })
+  if (cut === null || !reads(cut, wanted)) throw new Error('has the rule where Mentat cannot take it out without changing the rest of the file')
+  return cut
+}
+
+/** Whether `text` is JSON that reads as `wanted` (the text of the value, keys in their order). */
+function reads(text: string, wanted: string): boolean {
+  try {
+    return JSON.stringify(JSON.parse(text)) === wanted
+  } catch {
+    return false
+  }
 }

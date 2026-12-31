@@ -24,6 +24,8 @@ export interface HermesEntry {
   args?: string[]
   /** `enabled: false`: Hermes does not start the server. */
   off: boolean
+  /** The value of `enabled`, when the entry has the key. */
+  enabled?: boolean
   plain: boolean
 }
 
@@ -86,7 +88,7 @@ function scalar(raw: string): string | null {
  * `enabled` in the plain form makes it not `plain`. Null when it has more arguments than are read
  * (`MAX_ENTRY_ARGS`): whose such an entry is, is not told.
  */
-function entryOf(inline: string, lines: readonly Line[]): HermesEntry | null {
+function entryOf(inline: string, lines: readonly Line[], visit: () => void): HermesEntry | null {
   const base: HermesEntry = { off: false, plain: withoutComment(inline) === '' }
   if (!lines.length) return base
   const depth = lines[0].indent
@@ -95,6 +97,7 @@ function entryOf(inline: string, lines: readonly Line[]): HermesEntry | null {
   let args: string[] | null = null
   let inArgs = false
   for (const line of lines) {
+    visit()
     const item = /^-(?:\s+(.*))?$/.exec(line.text)
     if (inArgs && args && item && line.indent >= depth) {
       const value = scalar(item[1] ?? '')
@@ -109,7 +112,7 @@ function entryOf(inline: string, lines: readonly Line[]): HermesEntry | null {
       inArgs = true
       args = []
     } else if (pair?.[1] === 'command' && entry.command === undefined && scalar(pair[2] ?? '') !== null) entry = { ...entry, command: scalar(pair[2] ?? '')! }
-    else if (pair?.[1] === 'enabled' && (value === 'false' || value === 'true')) entry = { ...entry, off: value === 'false' }
+    else if (pair?.[1] === 'enabled' && entry.enabled === undefined && (value === 'false' || value === 'true')) entry = { ...entry, off: value === 'false', enabled: value === 'true' }
     else entry = { ...entry, plain: false }
   }
   return args ? { ...entry, args } : entry
@@ -131,7 +134,8 @@ function marginLine(text: string): 'block' | 'none' | 'open' | 'other' | 'unknow
   return OPEN_KEY.test(text) ? 'open' : 'other'
 }
 
-export function hermesRecord(text: string): HermesReading {
+/** `visit` is called once for every look at a line: a test counts the work with it. */
+export function hermesRecord(text: string, visit: () => void = () => undefined): HermesReading {
   const all = linesOf(text)
   // The mark that opens the one document; a later one starts a document this reader does not follow.
   const lines = all[0]?.indent === 0 && all[0].text === '---' ? all.slice(1) : all
@@ -144,6 +148,7 @@ export function hermesRecord(text: string): HermesReading {
   const found: HermesEntry[] = []
   for (let at = 0; at < lines.length; at += 1) {
     const line = lines[at]
+    visit()
     if (line.tab) {
       if (inServers) unknownForm = true
       continue
@@ -164,12 +169,18 @@ export function hermesRecord(text: string): HermesReading {
     const server = SERVER.exec(line.text)
     if (line.indent < childIndent || ODD.test(line.text) || ESCAPED_KEY.test(line.text) || (!server && SERVER_LIKE.test(line.text))) unknownForm = true
     if (!server) continue
-    const end = lines.findIndex((next, index) => index > at && next.indent <= childIndent)
-    const entry = entryOf(server[1] ?? '', lines.slice(at + 1, end < 0 ? lines.length : end))
+    // The same name twice: which one Hermes takes is not Mentat's to guess, and nothing more is read.
+    if (found.length) return { state: 'unreadable' }
+    // The entry ends at the next line that is no deeper: looked for from here on, never from the start.
+    let end = at + 1
+    while (end < lines.length && lines[end].indent > childIndent) {
+      visit()
+      end += 1
+    }
+    const entry = entryOf(server[1] ?? '', lines.slice(at + 1, end), visit)
     if (entry) found.push(entry)
     else unknownForm = true
   }
-  // The same name twice: which one Hermes takes is not Mentat's to guess.
-  if (unknownForm || found.length > 1) return { state: 'unreadable' }
+  if (unknownForm) return { state: 'unreadable' }
   return found.length ? { state: 'present', entry: found[0] } : { state: 'absent' }
 }

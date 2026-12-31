@@ -151,6 +151,8 @@ export interface HeadlessReview {
   wrote?: OwnedRule[]
   /** In memory only, never stored: this is a result of the allow-rule code (`toldWrote`), so its `wrote` is what Mentat has written now. */
   told?: true
+  /** In memory only, never stored: the settings file in which the rule Mentat wrote was seen and could not be taken out, so that it still allows the tool. */
+  active?: string
 }
 
 /**
@@ -373,7 +375,12 @@ export function removeAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev?: Head
   const { mine, rest } = split(all, file, io.stale)
   const elsewhere = rest.length && unknownIsNews ? `A rule Mentat wrote may remain in ${rest.map((entry) => entry.file).join(', ')}: Mentat changes only the settings file ${LABEL[id]} uses now. If ${rule} is still there, take it out by hand.` : ''
   const answer = (wrote: readonly OwnedRule[], detail = ''): HeadlessReview => ({ allowed: false, detail: [detail, elsewhere].filter(Boolean).join(' '), ...withWrote(wrote) })
-  const left = (why: string): HeadlessReview => answer(all, `Mentat could not look for its allow rule for headless ${LABEL[id]} reviews: ${why}. If ${rule} is still there, take it out by hand.`)
+  // Set once the rule Mentat wrote was seen in the file: what fails after that leaves a rule that is known to be in force.
+  let activeIn = ''
+  const left = (why: string): HeadlessReview =>
+    activeIn
+      ? { ...answer(all, `The allow rule Mentat wrote for headless ${LABEL[id]} reviews is still active in ${activeIn}: ${why}. Remove this line by hand: ${rule}.`), active: activeIn }
+      : answer(all, `Mentat could not look for its allow rule for headless ${LABEL[id]} reviews: ${why}. If ${rule} is still there, take it out by hand.`)
   try {
     const opened = open(id, io)
     if ('problem' in opened) return mine ? left(opened.problem) : answer(all)
@@ -390,6 +397,7 @@ export function removeAllowRule(id: AllowRuleAgent, io: AllowRuleIo, prev?: Head
       return answer(rest, unknown ? `The allow rule for headless ${LABEL[id]} reviews is still in ${opened.file}: Mentat has no record that it wrote it, so it left it. Take it out by hand if you do not want it.` : '')
     }
     if (mine.unsure) return answer([...rest, mine], `The allow rule for headless ${LABEL[id]} reviews is still in ${opened.file}: a write of Mentat's failed there and Mentat cannot tell whether it wrote this rule, so it may be yours and Mentat left it. Take it out by hand if you do not want it.`)
+    activeIn = opened.file
     const next = id === 'codex' ? dropCodexRule(opened.text) : dropJsonRule(opened.text, JSON_RULES[id].rule, mine.made ?? [])
     const unsafe = editProblem(id, opened, next, 'absent')
     if (unsafe) return left(unsafe)
@@ -519,7 +527,7 @@ export function keepHeadless<R extends { headless?: HeadlessReview }, S extends 
   const kept: Partial<Record<string, R>> = { ...next }
   for (const [id, record] of Object.entries(next)) {
     if (!record) continue
-    const { told, wrote: said, ...rest } = record.headless ?? ({} as Partial<HeadlessReview>)
+    const { told, active: _active, wrote: said, ...rest } = record.headless ?? ({} as Partial<HeadlessReview>)
     // The allow-rule code's word (`toldWrote`) is what Mentat has written now. Anything else, a list that came along with an older record included, says nothing: what is stored stands.
     const wrote = told ? said : before[id]?.headless?.wrote
     if (wrote?.length) kept[id] = { ...record, headless: { allowed: false, detail: '', ...rest, wrote } }

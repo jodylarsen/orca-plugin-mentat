@@ -18,7 +18,7 @@ import { mcpFileEntry, mcpServerEntry, prepareStableCopy, wantedTree, type Stabl
 import { headlessAfterInstall, headlessAfterRemove, headlessSettled, keepHeadless, toldWrote, type AllowRuleIo, type HeadlessReview, type RuleLedger } from './agent-plugin-allow-rule'
 import { canonicalJson, type ToolRecord } from './agent-plugin-records'
 import { AGENT_PLUGIN_AGENTS, HEADLESS_BY_DEFAULT, NAMED_MENTAT_ONLY, RECORD_ONLY_WITH_TOOLS, agentDef, installSteps, refreshSteps, removeSteps, type AgentDef, type AgentPluginAgentId, type CommandStep, type McpArgs, type RunResult } from './agent-plugin-commands'
-import { headlessWithoutRule, identityWritten, notMentatsProblem, qwenServerProblem, showsWritten, type OwnershipFacts } from './agent-plugin-ownership'
+import { expectedEntry, headlessWithoutRule, identityWritten, notMentatsProblem, qwenServerProblem, showsEntry, type OwnershipFacts } from './agent-plugin-ownership'
 import { runPlan, takeBack, type PlanHost } from './agent-plugin-run'
 import type { SkillLinkIo } from './agent-plugin-skill-link'
 import { MAX_DETAIL_CHARS, STATE_FILE_MODE, loadAgentPluginState, readAgentPluginState, scrubDetail, stableCopyDir, stateFile, type AgentPluginRecord, type AgentPluginState, type StoredAgentPluginState } from './agent-plugin-state'
@@ -281,7 +281,11 @@ async function runInstall(setup: AgentPluginSetup, agent: AgentDef, executable: 
     if (unstored) return refused(unstored)
   }
   // The server's entry is written by more than one command, and the tool has no lock: before every one after the first, and after the last, the entry must be what this attempt wrote. What another saved in between is not written over.
-  const written = (whole: boolean): boolean => showsWritten(agent.id, toolRecordOf(setup, agent.id), ownershipFacts(setup), whole)
+  // The whole entry is compared, every key of it: one that another added (`enabled`) makes it another's.
+  const mcp = ownershipFacts(setup).mcp
+  const was = before.state === 'present' ? before.entry : undefined
+  const shows = (seen: ToolRecord, whole: boolean): boolean => mcp !== null && showsEntry(seen, expectedEntry(was, mcp.args, whole))
+  const written = (whole: boolean): boolean => shows(toolRecordOf(setup, agent.id), whole)
   const CHANGED = `the server mentat in ${agent.label}'s configuration was changed by another while Mentat was installing, so Mentat wrote nothing more`
   const host: PlanHost = { ...hostOf(setup), guard: (step, soFar) => (step.answer === 'hermes-set' && soFar.serverTouched && !written(false) ? sentence(CHANGED) : '') }
   const ran = await runPlan(host, agent, executable, steps)
@@ -291,12 +295,15 @@ async function runInstall(setup: AgentPluginSetup, agent: AgentDef, executable: 
   const wasThere = before.state === 'present' || before.state === 'disabled'
   const removed = done.removed || (done.removalFailed && wasThere && toolRecordOf(setup, agent.id).state === 'absent')
   // An entry there before stays, half written as it may be: it is on record as what this attempt wrote, so that a later version still knows it for Mentat's.
-  const identity = done.serverTouched && before.state !== 'absent' && written(false) ? (identityWritten(agent.id, ownershipFacts(setup)) ?? undefined) : undefined
-  // Another session of the tool may have put its own server there meanwhile: only an entry that is what this attempt wrote is taken back, and only where none was before.
-  const now = done.serverTouched && before.state === 'absent' ? toolRecordOf(setup, agent.id) : null
-  const foreignNow = now ? foreignProblem(setup, agent.id, now, undefined) : ''
+  const now = done.serverTouched ? toolRecordOf(setup, agent.id) : null
+  const mine = now !== null && (shows(now, false) || shows(now, true))
+  const identity = mine && before.state !== 'absent' ? (identityWritten(agent.id, ownershipFacts(setup)) ?? undefined) : undefined
+  // Another session of the tool may have put its own server there meanwhile, or changed this one: only an entry that is, key for key, what this attempt wrote is taken back, and only where none was before.
+  const takes = mine && before.state === 'absent'
+  const changed = `the server mentat in ${agent.label}'s configuration is not what this attempt wrote, so Mentat left it as it is`
+  const foreignNow = !now || before.state !== 'absent' || now.state === 'absent' || mine ? '' : foreignProblem(setup, agent.id, now, undefined) || changed
   // The link this attempt put where nothing was goes in either case.
-  const undone = await takeBack(host, agent, executable, { ...done, serverTouched: now !== null && now.state !== 'absent' && !foreignNow })
+  const undone = await takeBack(host, agent, executable, { ...done, serverTouched: takes })
   const left = [foreignNow, undone.problem].filter(Boolean).join('; ')
   const problem = left ? scrubDetail(`What this attempt made could not be taken back (${left.slice(0, 200)}). ${done.problem}`, setup.io.home) : done.problem
   return { problem, ran: [...done.ran, ...undone.ran], removed, ...(identity ? { identity } : {}) }
@@ -357,6 +364,8 @@ function notOurs(setup: AgentPluginSetup, id: AgentPluginAgentId, record: AgentP
   // What the record said before goes: only what the removal itself leaves (a rule it could not take out, and why) is kept.
   const { headless: _before, ...bare } = record
   const left = toldWrote(headlessAfterRemove(setup.io, id, scrubDetail, stored.state[id]?.headless, ruleLedger(setup, id, bare))).headless
+  // The rule could not be taken out: it still allows whatever is named mentat there, and the row says that first.
+  if (left?.active) return { ...bare, headless: { ...left, allowed: 'unknown', detail: scrubDetail(`${left.detail} It allows what is named mentat in ${label} now, which is not Mentat's.`, setup.io.home) } }
   const detail = scrubDetail(`Headless ${label} sessions cannot start a review with Mentat's tools: ${why}.${left?.detail ? ` ${left.detail}` : ''}`, setup.io.home)
   return { ...bare, headless: { ...left, allowed: false, detail } }
 }

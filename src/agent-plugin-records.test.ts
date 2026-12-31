@@ -7,7 +7,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { MAX_ENTRY_ARGS } from './agent-plugin-hermes-record'
+import { MAX_ENTRY_ARGS, hermesRecord } from './agent-plugin-hermes-record'
 import { MAX_RECORD_BYTES, claudeRecordState, codexRecordState, hermesRecordState, qwenRecordState, readToolRecord, toolRecordPath } from './agent-plugin-records'
 
 const tempDirs: string[] = []
@@ -313,7 +313,7 @@ describe('agent tool records, review round 1', () => {
       off: false,
       plain: true
     })
-    assert.deepEqual(entryOf('mcp_servers:\n  mentat:\n    command: "node"   # mine\n    args:\n    - a b\n    - \'it\'\'s\'\n    enabled: false\n'), { command: 'node', args: ['a b', "it's"], off: true, plain: true })
+    assert.deepEqual(entryOf('mcp_servers:\n  mentat:\n    command: "node"   # mine\n    args:\n    - a b\n    - \'it\'\'s\'\n    enabled: false\n'), { command: 'node', args: ['a b', "it's"], off: true, enabled: false, plain: true })
     assert.deepEqual(entryOf('mcp_servers:\n  mentat:\n    args:\n      - x\n'), { args: ['x'], off: false, plain: true })
     // More than Mentat writes, or a value it does not decode: there, and not plain.
     for (const text of [
@@ -417,5 +417,24 @@ describe('agent tool records, review of the whole diff', () => {
     put(path.join(folder, 'qwen-extension.json'), 'not json')
     assert.equal(read().state, 'present')
     assert.match(read().serverProblem ?? '', /qwen-extension\.json cannot be read/)
+  })
+})
+
+describe('agent tool records, review of the whole diff, round 2', () => {
+  it('Hermes: the reader goes through the file once, and stops at the second server of the name', () => {
+    const count = (text: string): { state: string; visits: number } => {
+      let visits = 0
+      const state = hermesRecord(text, () => {
+        visits += 1
+      }).state
+      return { state, visits }
+    }
+    const LINES = 20000
+    const twice = count(`mcp_servers:\n${'  mentat:\n'.repeat(LINES)}`)
+    assert.equal(twice.state, 'unreadable')
+    assert.ok(twice.visits <= 4, `visited ${twice.visits} lines`)
+    const long = count(`mcp_servers:\n  mentat:\n    command: node\n${'    env_x: 1\n'.repeat(LINES)}${'  other:\n    command: x\n'.repeat(LINES)}`)
+    assert.equal(long.state, 'present')
+    assert.ok(long.visits > LINES && long.visits <= 3 * LINES * 3, `visited ${long.visits} lines`)
   })
 })
