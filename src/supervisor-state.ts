@@ -1,4 +1,6 @@
 import { slugProject } from './blocker-document'
+import { followSession } from './supervisor-handle'
+import { identityFileStore, supervisorIdentityFile } from './supervisor-identity-file'
 import { computeBlockerState, opScopeMatchesProject } from './blocker-state'
 import { launchArgs, launchNote, readSelection } from './launch'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
@@ -2286,7 +2288,9 @@ async function performWake(
   // The session the owner picked: a named one, the one in a project's "mentat" worktree, or (default) the stored one.
   const target = parseSupervisorTarget(settings.supervisorTarget)
   let projectTarget: ProjectTarget | undefined
-  let supervisor = target.kind === 'session' ? target.handle : settings.supervisorTerminal
+  // A picked session is followed across a restart that gave it another handle (see supervisor-handle.ts).
+  const followed = target.kind === 'session' ? followSession(target.handle, identityFileStore(supervisorIdentityFile(paths.stateDir)), agents, terminals, new Set(readAskSessions(paths)), Boolean(agentRes) && !(agentRes?.truncated || termList.truncated)) : undefined
+  let supervisor = target.kind === 'session' ? followed?.handle ?? '' : settings.supervisorTerminal
   let term = supervisor ? terminals.find((t) => t.handle === supervisor) : undefined
   if (target.kind === 'project') {
     const resolved = await resolveProjectTarget(cli, target.project)
@@ -2334,7 +2338,7 @@ async function performWake(
       return {
         action: 'skipped',
         warning: true,
-        message: `The selected supervisor session ${target.handle} is not connected; pick another session or a project in Mentat.`
+        message: `The selected supervisor session ${target.handle} is not connected${followed?.why ? ` (${followed.why})` : ''}; pick another session or a project in Mentat.`
       }
     }
     let targetWorktree = `path:${paths.home}`

@@ -7,6 +7,7 @@ import { agentWorktree, readList, terminalOf, type SessionLists } from './driver
 import { canonicalPath } from './driver-place'
 import { MENTAT_WORKTREE_NAME, findMentatWorktree, findTargetProject, parseSupervisorTarget, pickWorktreeSession } from './supervisor-target'
 import { TERMINAL_LIST_LIMIT, type CliRunner } from './supervisor-state'
+import { followSession, type SupervisorIdentityStore } from './supervisor-handle'
 
 type Row = Record<string, unknown>
 
@@ -20,6 +21,8 @@ export interface SupervisorQuery {
   /** The folder of the supervisor home. */
   home: string
   cli: CliRunner
+  /** What is kept of the picked session, for finding it again after a restart gave it another handle. */
+  identity?: SupervisorIdentityStore
 }
 
 export interface SupervisorFound {
@@ -28,6 +31,8 @@ export interface SupervisorFound {
   sessionsThere: ReadonlySet<string>
   /** The terminal messages are sent as; '' when no supervisor session runs. */
   sender: string
+  /** Why there is no sender, when a picked session could not be found; the owner is shown it. */
+  why?: string
 }
 
 /** Part of a session's role: it has the supervisor's only because it is in the supervisor's worktree. */
@@ -89,14 +94,18 @@ async function ofProject(key: string, query: SupervisorQuery, lists: SessionList
   return inWorktree(worktree, query, lists, taken) ?? { problem: `several sessions run in the "${MENTAT_WORKTREE_NAME}" worktree of the picked project ${JSON.stringify(key)}` }
 }
 
+/** The picked session, followed across a restart (`followSession`); no sender, with the reason, when it cannot be told from others. */
+function ofSession(handle: string, query: SupervisorQuery, lists: SessionLists, taken: ReadonlySet<string>): SupervisorFound {
+  const followed = followSession(handle, query.identity, lists.agents, lists.terminals, taken)
+  // With no sender the picked handle is still not driven while it is listed: protecting too much only holds a session back.
+  return { ...byHandles([followed.handle, followed.identified ?? '', handle], [], lists, followed.handle), ...(followed.why ? { why: followed.why } : {}) }
+}
+
 /** The supervisor among the sessions of `lists`, a complete listing. `taken`: handles with another role, which are never it. */
 export async function findSupervisor(query: SupervisorQuery, lists: SessionLists, taken: ReadonlySet<string>): Promise<SupervisorFound | SupervisorUnknown> {
   const target = parseSupervisorTarget(query.target)
   if (target.kind === 'project') return ofProject(target.project, query, lists, taken)
-  if (target.kind === 'session') {
-    const isListed = rowsOf(lists.terminals).some((t) => t.handle === target.handle)
-    return byHandles([target.handle], [], lists, isListed ? target.handle : '')
-  }
+  if (target.kind === 'session') return ofSession(target.handle, query, lists, taken)
   if (query.resolved === null) return { problem: 'Mentat has not looked for it yet' }
   return byHandles([query.resolved, query.configured], [query.home], lists, query.resolved)
 }

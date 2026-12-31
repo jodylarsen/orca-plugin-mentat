@@ -342,7 +342,8 @@ function noteForges(run: PassRun, stored: unknown): { reads: ForgeHostReads[]; h
 /** What the pass learned about sending. Like a forge that does not answer, it is about the driver and no session, but only `act` mode sends. */
 function noteSender(run: PassRun, stored: unknown): SenderHealth | undefined {
   if (run.deps.settings.mode !== 'act') return undefined
-  const { health, notify } = trackSender(stored, { problem: run.deps.senderProblem(), held: run.waitingForSender })
+  const { health, notify, fault } = trackSender(stored, { problem: run.deps.senderProblem(), held: run.waitingForSender, now: run.deps.now() })
+  if (fault) run.deps.logError?.('driver', fault)
   if (notify) tell(run, notify)
   return health
 }
