@@ -1220,7 +1220,9 @@ How a dispatch runs:
    or timeout), the next pass **reads and never repeats**: it reads the Task and its latest dispatch (`dispatch-show --task`),
    finding the Task by the step key in its spec, and calls `request-show` only when it holds an ID Orca reported.
    Check these cases **in this order**; the first that matches decides:
-   1. The Task shows a dispatch, or `request-show` says `completed`: the engine adopts it.
+   1. The Task shows a dispatch **that no earlier attempt of the series recorded** (its dispatch id is not in the
+      record's attempts; `dispatch-show --task` answers the latest dispatch, which may be an earlier attempt's),
+      or `request-show` says `completed` for the ID of this attempt: the engine adopts it.
    2. `request-show` says `absent` for an ID Orca reported (Orca says the request never existed): the engine may
       start a new attempt, once, with the attempt counters of §8.1 applying, and only if the head still equals the
       dispatch's head (if it moved, the record is re-evaluated from `ci_pending` instead).
@@ -1228,6 +1230,9 @@ How a dispatch runs:
       the original call may still take effect, so the engine **starts nothing** and keeps the reservation. After
       the ambiguity window (`docs/orchestration.md` §5 step 4) it follows the hold and the owner's "release" of
       `docs/orchestration.md` §5; only after the release may the next series start, on a new Task.
+
+   The "one retry" of the dispatch timeout (step 5 and §10) applies only to a dispatch that **started** (case 1)
+   and pushed no new head; an ambiguous start (case 3) is never retried automatically.
 4. The engine does not wait on the agent. It watches the forge. A new `head` that is a
    descendant of the old one ends the dispatch and returns the record to `ci_pending`. A head
    that is **not** a descendant means a rewritten history: hold `history-rewritten` and
