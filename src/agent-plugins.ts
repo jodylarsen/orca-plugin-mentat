@@ -227,7 +227,7 @@ function hostOf(setup: AgentPluginSetup, id: AgentPluginAgentId, executable: str
   return {
     run: (program, args, options) => setup.io.run(program, args, options),
     links: setup.io.links,
-    ...(placed ? { place: (what: 'put' | 'remove') => placeAct(setup, placed, what, executable, () => commandBar(setup, placed, ownedRecord(setup, placed), prev).problem) } : {}),
+    ...(placed ? { place: (what: 'put' | 'remove') => placeAct(setup, placed, what, executable, prev) } : {}),
     stateDir: setup.stateDir,
     stableDir: stableCopyDir(setup.stateDir),
     stopped: () => halted(setup),

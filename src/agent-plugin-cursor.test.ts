@@ -9,7 +9,8 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { nodeTreeFs, type TreeFs } from './agent-plugin-copy'
-import { cursorBar, cursorPluginDir, cursorPut, cursorReadBack, cursorRecord, cursorRemove, cursorWanted } from './agent-plugin-cursor'
+import { cursorBar, cursorPluginDir, cursorPut, cursorReadBack, cursorRecord, cursorRemove, cursorSeenAt, cursorWanted, type CursorHow } from './agent-plugin-cursor'
+import { CURSOR_STAGING_FILE, cursorLedger, type StagedFolder } from './agent-plugin-cursor-staging'
 import { NO_FINGERPRINT, treeFingerprint } from './agent-plugin-fingerprint'
 
 const tempDirs: string[] = []
@@ -42,7 +43,14 @@ function world(): World {
 }
 
 const wantedOf = (w: World) => cursorWanted(w.copy, nodeTreeFs)
-const free = (): string => ''
+const stateOf = (w: World): string => path.join(w.home, 'state')
+const ledgerOf = (w: World) => cursorLedger(stateOf(w), nodeTreeFs)
+const staged = (w: World): StagedFolder[] => ledgerOf(w).read()
+/** The gate of a folder that is Mentat's wherever it is; `owns` gives another answer. */
+const how = (w: World, owns: (at: string) => string = () => ''): CursorHow => ({ owns, ledger: ledgerOf(w) })
+/** The gate by a stored fingerprint, as the installer asks it. */
+const byPrint = (stored: string) => (at: string): string => cursorBar(stored, cursorSeenAt(at, nodeTreeFs), (version) => treeFingerprint(at, nodeTreeFs, version)).problem
+const UUID = '01234567-89ab-cdef-0123-456789abcdef'
 const files = (dir: string): string[] => {
   const out: string[] = []
   const walk = (at: string, rel: string): void => {
@@ -57,7 +65,7 @@ const files = (dir: string): string[] => {
 }
 const PLACED = ['.claude-plugin/plugin.json', '.mcp.json', 'plugin.json', 'skills/tdd/SKILL.md']
 const placed = (w: World): void => {
-  const done = cursorPut(w.dir, wantedOf(w), nodeTreeFs, free)
+  const done = cursorPut(w.dir, wantedOf(w), nodeTreeFs, how(w))
   assert.deepEqual([done.problem, done.acted], ['', true])
 }
 const printOf = (w: World): string => treeFingerprint(w.dir, nodeTreeFs).hash!
@@ -117,7 +125,7 @@ describe('Cursor: putting the folder in place', () => {
     fs.rmSync(path.join(w.copy, '.mcp.json'))
     fs.mkdirSync(path.join(w.copy, 'skills', 'pr'))
     fs.writeFileSync(path.join(w.copy, 'skills', 'pr', 'SKILL.md'), '# pr\n')
-    const done = cursorPut(w.dir, wantedOf(w), nodeTreeFs, free)
+    const done = cursorPut(w.dir, wantedOf(w), nodeTreeFs, how(w))
     assert.deepEqual([done.problem, done.acted, done.removed], ['', true, undefined])
     assert.deepEqual(files(w.dir), ['.claude-plugin/plugin.json', 'plugin.json', 'skills/pr/SKILL.md', 'skills/tdd/SKILL.md'])
     assert.equal(fs.readFileSync(path.join(w.dir, 'skills', 'tdd', 'SKILL.md'), 'utf8'), '# tdd, new\n')
@@ -128,7 +136,7 @@ describe('Cursor: putting the folder in place', () => {
     const w = world()
     fs.mkdirSync(w.dir, { recursive: true })
     fs.writeFileSync(path.join(w.dir, 'mine.txt'), 'the owner\'s')
-    const done = cursorPut(w.dir, wantedOf(w), nodeTreeFs, () => 'it is not Mentat\'s')
+    const done = cursorPut(w.dir, wantedOf(w), nodeTreeFs, how(w, () => 'it is not Mentat\'s'))
     assert.deepEqual([done.problem, done.acted], ['it is not Mentat\'s', false])
     assert.deepEqual(files(w.dir), ['mine.txt'])
     assert.deepEqual(fs.readdirSync(w.local), ['mentat'])
@@ -141,7 +149,7 @@ describe('Cursor: putting the folder in place', () => {
     fs.writeFileSync(path.join(w.copy, 'plugin.json'), '{"name":"mentat","version":"0.2.0"}')
     let moves = 0
     const failing: TreeFs = { ...nodeTreeFs, rename: (from, to) => ((moves += 1) === 2 ? (() => { throw new Error('EPERM') })() : nodeTreeFs.rename(from, to)) }
-    const done = cursorPut(w.dir, wantedOf(w), failing, free)
+    const done = cursorPut(w.dir, wantedOf(w), failing, how(w))
     assert.match(done.problem, /EPERM/)
     assert.deepEqual([done.acted, done.removed], [true, undefined])
     assert.equal(printOf(w), before)
@@ -153,30 +161,141 @@ describe('Cursor: putting the folder in place', () => {
     placed(w)
     let moves = 0
     const failing: TreeFs = { ...nodeTreeFs, rename: (from, to) => ((moves += 1) >= 2 ? (() => { throw new Error('EPERM') })() : nodeTreeFs.rename(from, to)) }
-    const done = cursorPut(w.dir, wantedOf(w), failing, free)
+    const done = cursorPut(w.dir, wantedOf(w), failing, how(w))
     assert.match(done.problem, /EPERM/)
     assert.deepEqual([done.acted, done.removed], [true, true])
     assert.equal(fs.existsSync(w.dir), false)
+    // The row names the folder that was there: it stays until the owner acts, also through the next run.
+    const kept = fs.readdirSync(w.local).filter((name) => name.endsWith('.old'))
+    assert.equal(kept.length, 1)
+    assert.equal(done.problem.includes(path.join(w.local, kept[0])), true)
+    assert.deepEqual(staged(w), [])
+    placed(w)
+    assert.deepEqual(fs.readdirSync(w.local).sort(), [kept[0], 'mentat'].sort())
+    assert.deepEqual(files(path.join(w.local, kept[0])), PLACED)
   })
 
-  it('clears what an earlier run of its own left beside the folder once it is old, and nothing else', () => {
+  it('never deletes a folder for its name and its age: only what its own record names, and only after it was verified', () => {
     const w = world()
     fs.mkdirSync(w.local, { recursive: true })
-    const stale = path.join(w.local, '.mentat.tmp-01234567-89ab-cdef-0123-456789abcdef')
-    const fresh = path.join(w.local, '.mentat.tmp-11234567-89ab-cdef-0123-456789abcdef.old')
-    const owners = path.join(w.local, '.mentat.tmp-notes')
-    for (const one of [stale, fresh, owners]) fs.mkdirSync(one)
+    const named = ['.mentat.tmp-' + UUID, `.mentat.tmp-${UUID}.old`, '.mentat.tmp-notes'].map((name) => path.join(w.local, name))
     const old = new Date(Date.now() - 2 * 60 * 60 * 1000)
-    fs.utimesSync(stale, old, old)
-    fs.utimesSync(owners, old, old)
+    for (const one of named) {
+      fs.mkdirSync(one)
+      fs.writeFileSync(path.join(one, 'mine.txt'), 'the owner\'s')
+      fs.utimesSync(one, old, old)
+    }
     placed(w)
-    assert.deepEqual(fs.readdirSync(w.local).sort(), [path.basename(fresh), path.basename(owners), 'mentat'].sort())
+    assert.deepEqual(fs.readdirSync(w.local).sort(), [...named.map((one) => path.basename(one)), 'mentat'].sort())
+    for (const one of named) assert.equal(fs.readFileSync(path.join(one, 'mine.txt'), 'utf8'), 'the owner\'s')
+  })
+
+  it('clears a staging folder its record names when every file in it is one it places, and leaves one that holds anything else', () => {
+    const w = world()
+    const own = path.join(w.local, '.mentat.tmp-' + UUID)
+    const mixed = path.join(w.local, '.mentat.tmp-1' + UUID.slice(1))
+    for (const one of [own, mixed]) {
+      fs.mkdirSync(path.join(one, 'skills', 'tdd'), { recursive: true })
+      fs.writeFileSync(path.join(one, 'skills', 'tdd', 'SKILL.md'), '# tdd\n')
+    }
+    fs.writeFileSync(path.join(mixed, 'mine.txt'), 'saved here by another')
+    ledgerOf(w).write([own, mixed].map((one) => ({ dir: w.local, name: path.basename(one), kind: 'staging' as const })))
+    placed(w)
+    assert.deepEqual(fs.readdirSync(w.local).sort(), [path.basename(mixed), 'mentat'].sort())
+    assert.equal(fs.readFileSync(path.join(mixed, 'mine.txt'), 'utf8'), 'saved here by another')
+    // What could not be verified is the owner's from now on: the record names it no more.
+    assert.deepEqual(staged(w), [])
+  })
+
+  it('clears a folder it set aside only while that still has the fingerprint it was moved with', () => {
+    const w = world()
+    placed(w)
+    const print = printOf(w)
+    const same = path.join(w.local, `.mentat.tmp-${UUID}.old`)
+    const changed = path.join(w.local, `.mentat.tmp-1${UUID.slice(1)}.old`)
+    fs.cpSync(w.dir, same, { recursive: true })
+    fs.cpSync(w.dir, changed, { recursive: true })
+    for (const one of [same, changed]) {
+      fs.chmodSync(one, 0o700)
+      for (const sub of ['.claude-plugin', 'skills', path.join('skills', 'tdd')]) fs.chmodSync(path.join(one, sub), 0o700)
+    }
+    assert.equal(treeFingerprint(same, nodeTreeFs).hash, print)
+    fs.writeFileSync(path.join(changed, 'mine.txt'), 'x')
+    ledgerOf(w).write([same, changed].map((one) => ({ dir: w.local, name: path.basename(one), kind: 'aside' as const, fingerprint: print })))
+    placed(w)
+    assert.deepEqual(fs.readdirSync(w.local).sort(), [path.basename(changed), 'mentat'].sort())
+    assert.deepEqual(staged(w), [])
+  })
+
+  it('puts the name of a folder on record before it makes it, and takes it off once the folder is gone', () => {
+    const w = world()
+    const seenAtFirstWrite: string[][] = []
+    const watching: TreeFs = {
+      ...nodeTreeFs,
+      write: (file, data, opts) => {
+        if (file.startsWith(w.local) && !seenAtFirstWrite.length) seenAtFirstWrite.push(staged(w).map((one) => `${one.kind}:${path.dirname(path.relative(w.local, file)).split(path.sep)[0] === one.name}`))
+        nodeTreeFs.write(file, data, opts)
+      }
+    }
+    assert.equal(cursorPut(w.dir, wantedOf(w), watching, how(w)).problem, '')
+    assert.deepEqual(seenAtFirstWrite, [['staging:true']])
+    assert.deepEqual(staged(w), [])
+    assert.deepEqual(fs.readdirSync(w.local), ['mentat'])
+  })
+
+  it('places nothing while its record of staged folders cannot be used, and deletes nothing by a record that names anything else', () => {
+    const w = world()
+    fs.mkdirSync(w.dir, { recursive: true })
+    fs.writeFileSync(path.join(w.dir, 'mine.txt'), 'x')
+    for (const text of ['{', JSON.stringify({ schema: 1, entries: [{ dir: w.local, name: 'mentat', kind: 'staging' }] }), JSON.stringify({ schema: 1, entries: [{ dir: w.local, name: '../local/mentat', kind: 'aside', fingerprint: `2:${'a'.repeat(64)}` }] })]) {
+      fs.writeFileSync(path.join(stateOf(w), CURSOR_STAGING_FILE), text)
+      const done = cursorPut(w.dir, wantedOf(w), nodeTreeFs, how(w))
+      assert.deepEqual([done.acted, done.problem !== ''], [false, true], text)
+      assert.equal(cursorRemove(w.dir, nodeTreeFs, how(w)).acted, false, text)
+      assert.deepEqual(files(w.dir), ['mine.txt'], text)
+    }
+  })
+
+  it('does not lose a file saved into the folder between its last look and the move: the folder is back as it was', () => {
+    const w = world()
+    placed(w)
+    const stored = printOf(w)
+    fs.writeFileSync(path.join(w.copy, 'plugin.json'), '{"name":"mentat","version":"0.2.0"}')
+    let moves = 0
+    const racing: TreeFs = {
+      ...nodeTreeFs,
+      rename: (from, to) => {
+        if ((moves += 1) === 1) fs.writeFileSync(path.join(from, 'saved-meanwhile.md'), 'the owner\'s')
+        nodeTreeFs.rename(from, to)
+      }
+    }
+    const done = cursorPut(w.dir, wantedOf(w), racing, how(w, byPrint(stored)))
+    assert.match(done.problem, /changed/)
+    assert.deepEqual([done.acted, done.removed], [false, undefined])
+    assert.equal(fs.readFileSync(path.join(w.dir, 'saved-meanwhile.md'), 'utf8'), 'the owner\'s')
+    assert.equal(fs.readFileSync(path.join(w.dir, 'plugin.json'), 'utf8'), '{"name":"mentat","version":"0.1.0"}')
+    assert.deepEqual(fs.readdirSync(w.local), ['mentat'])
+    assert.deepEqual(staged(w), [])
+  })
+
+  it('keeps the folder it set aside when that cannot be deleted, says where it is, and never deletes it later', () => {
+    const w = world()
+    placed(w)
+    fs.writeFileSync(path.join(w.copy, 'plugin.json'), '{"name":"mentat","version":"0.2.0"}')
+    const done = cursorPut(w.dir, wantedOf(w), { ...nodeTreeFs, remove: (target) => (target.endsWith('.old') ? undefined : nodeTreeFs.remove(target)) }, how(w))
+    const kept = fs.readdirSync(w.local).filter((name) => name.endsWith('.old'))
+    assert.equal(kept.length, 1)
+    assert.deepEqual([done.problem, done.acted], ['', true])
+    assert.equal((done.note ?? '').includes(path.join(w.local, kept[0])), true)
+    assert.deepEqual(staged(w), [])
+    placed(w)
+    assert.deepEqual(fs.readdirSync(w.local).sort(), [kept[0], 'mentat'].sort())
   })
 
   it('refuses a place that is no folder, and a wanted tree that is empty', () => {
     const w = world()
-    assert.equal(cursorPut('', wantedOf(w), nodeTreeFs, free).acted, false)
-    const none = cursorPut(w.dir, new Map(), nodeTreeFs, free)
+    assert.equal(cursorPut('', wantedOf(w), nodeTreeFs, how(w)).acted, false)
+    const none = cursorPut(w.dir, new Map(), nodeTreeFs, how(w))
     assert.deepEqual([none.acted, none.problem !== ''], [false, true])
     assert.equal(fs.existsSync(w.dir), false)
   })
@@ -270,7 +389,7 @@ describe('Cursor: taking the folder out', () => {
   it('removes it whole', () => {
     const w = world()
     placed(w)
-    const done = cursorRemove(w.dir, nodeTreeFs, free)
+    const done = cursorRemove(w.dir, nodeTreeFs, how(w))
     assert.deepEqual([done.problem, done.acted, done.removed], ['', true, true])
     assert.equal(fs.existsSync(w.dir), false)
     assert.equal(fs.existsSync(w.local), true)
@@ -278,23 +397,65 @@ describe('Cursor: taking the folder out', () => {
 
   it('has nothing to do where nothing is', () => {
     const w = world()
-    const done = cursorRemove(w.dir, nodeTreeFs, free)
+    const done = cursorRemove(w.dir, nodeTreeFs, how(w))
     assert.deepEqual([done.problem, done.acted, done.removed], ['', true, undefined])
   })
 
   it('asks right before, and removes nothing when the answer is no', () => {
     const w = world()
     placed(w)
-    const done = cursorRemove(w.dir, nodeTreeFs, () => 'changed')
+    const done = cursorRemove(w.dir, nodeTreeFs, how(w, () => 'changed'))
     assert.deepEqual([done.problem, done.acted], ['changed', false])
     assert.deepEqual(files(w.dir), PLACED)
   })
 
-  it('says so when the folder is still there afterwards', () => {
+  it('does not delete a file saved into the folder between its last look and the removal: the folder is back as it was', () => {
     const w = world()
     placed(w)
-    const done = cursorRemove(w.dir, { ...nodeTreeFs, remove: () => undefined }, free)
-    assert.match(done.problem, /still there/)
-    assert.deepEqual([done.acted, done.removed], [true, undefined])
+    const stored = printOf(w)
+    const racing: TreeFs = {
+      ...nodeTreeFs,
+      rename: (from, to) => {
+        if (from === w.dir) fs.writeFileSync(path.join(from, 'saved-meanwhile.md'), 'the owner\'s')
+        nodeTreeFs.rename(from, to)
+      }
+    }
+    const done = cursorRemove(w.dir, racing, how(w, byPrint(stored)))
+    assert.match(done.problem, /changed/)
+    assert.deepEqual([done.acted, done.removed], [false, undefined])
+    assert.deepEqual(files(w.dir), [...PLACED, 'saved-meanwhile.md'].sort())
+    assert.deepEqual(fs.readdirSync(w.local), ['mentat'])
+    assert.deepEqual(staged(w), [])
+  })
+
+  it('leaves the folder under the name it was moved to when it changed and the place is taken, and says where it is', () => {
+    const w = world()
+    placed(w)
+    const stored = printOf(w)
+    const racing: TreeFs = {
+      ...nodeTreeFs,
+      rename: (from, to) => {
+        if (from === w.dir) fs.writeFileSync(path.join(from, 'saved-meanwhile.md'), 'x')
+        nodeTreeFs.rename(from, to)
+        if (from === w.dir) fs.mkdirSync(w.dir)
+      }
+    }
+    const done = cursorRemove(w.dir, racing, how(w, byPrint(stored)))
+    const kept = fs.readdirSync(w.local).filter((name) => name.endsWith('.old'))
+    assert.equal(kept.length, 1)
+    assert.equal(done.problem.includes(path.join(w.local, kept[0])), true)
+    assert.equal(done.acted, true)
+    assert.equal(fs.existsSync(path.join(w.local, kept[0], 'saved-meanwhile.md')), true)
+    assert.deepEqual(staged(w), [])
+  })
+
+  it('says where the folder is when it was moved away and could not be deleted', () => {
+    const w = world()
+    placed(w)
+    const done = cursorRemove(w.dir, { ...nodeTreeFs, remove: () => undefined }, how(w))
+    const kept = fs.readdirSync(w.local).filter((name) => name.endsWith('.old'))
+    assert.equal(done.problem.includes(path.join(w.local, kept[0] ?? 'none')), true)
+    assert.deepEqual([done.acted, done.removed, fs.existsSync(w.dir)], [true, true, false])
+    assert.deepEqual(staged(w), [])
   })
 })

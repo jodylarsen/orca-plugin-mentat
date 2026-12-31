@@ -14,10 +14,21 @@
  * A new folder is built whole beside the place under a name Cursor does not load (it skips names
  * that start with a dot) and takes the place by a rename, so Cursor never reads half a plugin and a
  * run that stops leaves the old folder, the new one, or nothing. No Cursor command is run.
+ *
+ * Nothing is deleted where the owner's programs can reach it by the name they know. What is at the
+ * place is first moved, in one step, to a name of this run's own (`setAside`), compared there with
+ * what it was before the move and with what Mentat's record says is its own, and deleted only
+ * then: a file saved into the folder up to the move is seen, and the folder goes back to its
+ * place, or stays under the name it was moved to when the place is taken, and the owner is told
+ * where it is. The folders Mentat makes beside the place are its own by its record of them
+ * (`agent-plugin-cursor-staging.ts`) and by what is in them, never by their name or their age.
+ * What is left: between the last comparison of a folder under a name of this run's own and its
+ * deletion nothing is compared again; a program that holds the folder open, or reads the
+ * directory to find the new name, could still save into it there.
  */
-import { randomUUID } from 'node:crypto'
 import * as path from 'node:path'
 import { AGENT_PLUGIN_NAME, type TreeFs } from './agent-plugin-copy'
+import { asideNameOf, newStagingName, type CursorLedger, type StagedFolder } from './agent-plugin-cursor-staging'
 import { folderBar, treeEntries, treeFingerprint, type CommandBar, type Fingerprint, type FingerprintFs, type FingerprintVersion, type FolderWords, type ReadBack } from './agent-plugin-fingerprint'
 import type { ToolRecord, ToolRecordPlace } from './agent-plugin-records'
 import type { PlaceResult } from './agent-plugin-run'
@@ -25,10 +36,6 @@ import type { PlaceResult } from './agent-plugin-run'
 /** The folder of the plugin Cursor would run as hooks, left out of what is placed. */
 const LEFT_OUT = 'hooks'
 const FILE_MODE = 0o600
-/** What a run of Mentat's builds or sets aside beside the place: a name of its own with a random part, which Cursor does not load. */
-const OWN_TMP = /^\.mentat\.tmp-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.old|\.w)?$/
-/** Such a folder older than this belongs to a run that is over. */
-const STALE_TMP_MS = 60 * 60 * 1000
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 
@@ -45,6 +52,11 @@ export function cursorPluginDir(place: ToolRecordPlace): string {
 export function cursorRecord(place: ToolRecordPlace, tfs: Pick<TreeFs, 'kind'>): ToolRecord {
   const dir = cursorPluginDir(place)
   if (!dir) return { state: 'unreadable', path: '', reason: 'the home folder is not an absolute path' }
+  return cursorSeenAt(dir, tfs)
+}
+
+/** The same look at any path: the plugin's place, or the name a run moved the folder to. */
+export function cursorSeenAt(dir: string, tfs: Pick<TreeFs, 'kind'>): ToolRecord {
   try {
     const kind = tfs.kind(dir)
     if (kind === 'missing') return { state: 'absent', path: dir }
@@ -116,99 +128,235 @@ export function cursorBar(stored: string | undefined, seen: ToolRecord, now: (ve
   return folderBar(CURSOR_WORDS, stored, seen, now, inFlight)
 }
 
-/** Removes what earlier runs of Mentat's left beside the place, once it is old. Nothing else there is touched. */
-function clearOldTmp(local: string, tfs: TreeFs): void {
-  if (tfs.kind(local) !== 'dir') return
-  for (const entry of tfs.list(local)) {
-    const target = path.join(local, entry.name)
-    if (OWN_TMP.test(entry.name) && (tfs.ageMs(target) ?? 0) > STALE_TMP_MS) tfs.remove(target)
-  }
+/** How a put or a Remove stands behind what it deletes. */
+export interface CursorHow {
+  /** The gate for the folder at `at` (the plugin's place, or the name a run moved it to): '' when it is Mentat's own to replace or remove, else why not. */
+  owns(at: string): string
+  /** Mentat's record of the folders it makes beside the place. */
+  ledger: CursorLedger
 }
 
-const gone = (tfs: TreeFs, target: string): void => {
+/** One run's view of Cursor's local plugins folder. */
+interface Local {
+  dir: string
+  tfs: TreeFs
+  ledger: CursorLedger
+}
+const CHANGED = "the plugin folder in Cursor's local plugins was changed while Mentat was about to replace or remove it, so Mentat left it as it is"
+const NOT_FORGOTTEN = '; Mentat could not take it off its record, so a later run deletes it if it is still unchanged then'
+
+const sameFolder = (a: StagedFolder, b: Pick<StagedFolder, 'dir' | 'name'>): boolean => a.dir === b.dir && a.name === b.name
+
+/** Puts a folder on Mentat's record, before it is made or moved to. Throws when the record cannot be used. */
+function remember(local: Local, entry: Omit<StagedFolder, 'dir'>): void {
+  const whole = { ...entry, dir: local.dir }
+  local.ledger.write([...local.ledger.read().filter((one) => !sameFolder(one, whole)), whole])
+}
+
+/** Takes a folder off Mentat's record: it is gone, or it is the owner's from now on. '' or what to add to what the owner is told. */
+function forget(local: Local, name: string): string {
   try {
-    if (tfs.kind(target) !== 'missing') tfs.remove(target)
+    const all = local.ledger.read()
+    const rest = all.filter((one) => !sameFolder(one, { dir: local.dir, name }))
+    if (rest.length !== all.length) local.ledger.write(rest)
+    return ''
   } catch {
-    // What is left has a name of Mentat's own and is cleared by a later run.
+    return NOT_FORGOTTEN
   }
-}
-
-/** The new folder takes the place: what is there is set aside first, and put back when the new one cannot be moved in. */
-function swapIn(dir: string, built: string, aside: string, tfs: TreeFs): PlaceResult {
-  const wasThere = tfs.kind(dir) !== 'missing'
-  try {
-    if (wasThere) tfs.rename(dir, aside)
-  } catch (err: unknown) {
-    return { problem: `the plugin folder ${dir} could not be replaced (${errorText(err)})`, acted: true }
-  }
-  try {
-    tfs.rename(built, dir)
-  } catch (err: unknown) {
-    const why = `the new plugin folder could not be moved to ${dir} (${errorText(err)})`
-    if (!wasThere) return { problem: why, acted: true }
-    try {
-      tfs.rename(aside, dir)
-      return { problem: `${why}; the folder that was there is back`, acted: true }
-    } catch (back: unknown) {
-      return { problem: `${why}, and the folder that was there could not be put back (${errorText(back)}): it is ${aside}`, acted: true, removed: true }
-    }
-  }
-  gone(tfs, aside)
-  return { problem: '', acted: true }
 }
 
 /**
- * Puts a folder with exactly `wanted` at `dir`. `check`: the gate, asked once more right before
- * what is there is touched ('' to go on); with an answer nothing is changed. Never throws.
+ * Whether a folder on Mentat's record still holds what Mentat put into it: the fingerprint the
+ * record has of it, or, for a folder a run was still building, nothing but files Mentat places
+ * (`wanted`), each with its bytes.
  */
-export function cursorPut(dir: string, wanted: ReadonlyMap<string, Buffer>, tfs: TreeFs, check: () => string): PlaceResult {
+function isAsRecorded(entry: Omit<StagedFolder, 'dir'>, at: string, tfs: TreeFs, wanted: ReadonlyMap<string, Buffer> | null): boolean {
+  if (entry.fingerprint) return treeFingerprint(at, tfs).hash === entry.fingerprint
+  if (entry.kind !== 'staging' || !wanted) return false
+  try {
+    for (const [key, data] of treeEntries(at, tfs)) if (!wanted.get(key)?.equals(data)) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Deletes a folder on Mentat's record when it still holds what Mentat put into it, and takes it
+ * off the record: a folder that holds anything else stays where it is and is the owner's from
+ * then on. Returns '' when no folder is left, else why it was kept. Never throws.
+ */
+function discard(local: Local, entry: Omit<StagedFolder, 'dir'>, wanted: ReadonlyMap<string, Buffer> | null): string {
+  const at = path.join(local.dir, entry.name)
+  let kept: string
+  try {
+    if (local.tfs.kind(at) === 'missing') kept = ''
+    else if (local.tfs.kind(at) !== 'dir' || !isAsRecorded(entry, at, local.tfs, wanted)) kept = 'it is not as Mentat left it'
+    else {
+      local.tfs.remove(at)
+      kept = local.tfs.kind(at) === 'missing' ? '' : 'it could not be deleted'
+    }
+  } catch (err: unknown) {
+    kept = errorText(err)
+  }
+  const left = forget(local, entry.name)
+  return kept ? `${kept}${left}` : ''
+}
+
+/** Clears what earlier runs left beside the place: only folders Mentat's record names, each only after it was compared. Throws when the record cannot be used. */
+function clearStaged(local: Local, wanted: ReadonlyMap<string, Buffer>): void {
+  for (const entry of local.ledger.read()) if (entry.dir === local.dir) discard(local, entry, wanted)
+}
+
+const ask = (how: CursorHow, at: string): string => {
+  try {
+    return how.owns(at)
+  } catch (err: unknown) {
+    return `Mentat could not make sure that what is at ${at} is its own (${errorText(err)})`
+  }
+}
+
+/** A folder that was moved from the plugin's place to a name of this run's own, and is Mentat's there. */
+interface Aside {
+  name: string
+  at: string
+  fingerprint: string
+}
+
+/**
+ * Moves the folder at the plugin's place to a name of this run's own, in one step, and makes
+ * sure there that it is what it was before the move and Mentat's own (`how.owns`). When it is
+ * not, it goes back to its place; when the place is taken by then, it stays under the name it
+ * has, and the result says where. Returns the folder set aside, or why there is none.
+ */
+function setAside(local: Local, dir: string, name: string, how: CursorHow): Aside | PlaceResult {
+  const why = ask(how, dir)
+  if (why) return { problem: why, acted: false }
+  const before = treeFingerprint(dir, local.tfs)
+  if (before.hash === undefined) return { problem: CURSOR_WORDS.cannotTell(before.problem), acted: false }
+  const at = path.join(local.dir, name)
+  try {
+    remember(local, { name, kind: 'aside', fingerprint: before.hash })
+  } catch (err: unknown) {
+    return { problem: `${errorText(err)}, so Mentat left the plugin folder ${dir} as it is`, acted: false }
+  }
+  try {
+    local.tfs.rename(dir, at)
+  } catch (err: unknown) {
+    forget(local, name)
+    return { problem: `the plugin folder ${dir} could not be moved out of its place (${errorText(err)})`, acted: true }
+  }
+  const moved = treeFingerprint(at, local.tfs).hash === before.hash ? ask(how, at) : CHANGED
+  if (!moved) return { name, at, fingerprint: before.hash }
+  // Not known to be Mentat's as it was moved: it is never deleted, and no later run takes it for its own.
+  const left = forget(local, name)
+  try {
+    local.tfs.rename(at, dir)
+    return { problem: moved, acted: false }
+  } catch (err: unknown) {
+    return { problem: `${moved}; it could not be put back at ${dir} (${errorText(err)}) and is now ${at}, where Mentat leaves it${left}`, acted: true, removed: true }
+  }
+}
+
+/** The new folder takes the place: what is there is set aside first, put back when the new one cannot be moved in, and deleted only as the folder that was set aside. */
+function swapIn(local: Local, dir: string, staging: string, how: CursorHow): PlaceResult {
+  let aside: Aside | null = null
+  if (local.tfs.kind(dir) === 'missing') {
+    const why = ask(how, dir)
+    if (why) return { problem: why, acted: false }
+  } else {
+    const out = setAside(local, dir, asideNameOf(staging), how)
+    if ('problem' in out) return out
+    aside = out
+  }
+  try {
+    local.tfs.rename(path.join(local.dir, staging), dir)
+  } catch (err: unknown) {
+    const why = `the new plugin folder could not be moved to ${dir} (${errorText(err)})`
+    return aside ? putBack(local, dir, aside, why) : { problem: why, acted: true }
+  }
+  if (!aside) return { problem: '', acted: true }
+  const kept = discard(local, { name: aside.name, kind: 'aside', fingerprint: aside.fingerprint }, null)
+  return { problem: '', acted: true, ...(kept ? { note: `The plugin folder that was there before is now ${aside.at} and was not deleted (${kept}): delete it yourself.` } : {}) }
+}
+
+function putBack(local: Local, dir: string, aside: Aside, why: string): PlaceResult {
+  try {
+    local.tfs.rename(aside.at, dir)
+  } catch (back: unknown) {
+    const left = forget(local, aside.name)
+    return { problem: `${why}, and the folder that was there could not be put back (${errorText(back)}): it is ${aside.at}, where Mentat leaves it${left}`, acted: true, removed: true }
+  }
+  forget(local, aside.name)
+  return { problem: `${why}; the folder that was there is back`, acted: true }
+}
+
+/** Builds the new folder under `staging` and compares it with `wanted`: its fingerprint, or why there is none. */
+function build(local: Local, staging: string, wanted: ReadonlyMap<string, Buffer>, names: readonly string[]): ReadBack {
+  const built = path.join(local.dir, staging)
+  try {
+    // The temporary file of each write is made in the folder itself: nothing else is made beside the place.
+    for (const key of names) local.tfs.write(path.join(built, ...key.slice(2).split('/')), wanted.get(key)!, { tmpDir: built, mode: FILE_MODE })
+    return cursorReadBack(built, () => wanted, local.tfs)
+  } catch (err: unknown) {
+    return { problem: errorText(err) }
+  }
+}
+
+/**
+ * Puts a folder with exactly `wanted` at `dir`. `how.owns`: the gate, asked right before what is
+ * there is moved, and again for the folder as it was moved; with an answer nothing is replaced.
+ * Never throws.
+ */
+export function cursorPut(dir: string, wanted: ReadonlyMap<string, Buffer>, tfs: TreeFs, how: CursorHow): PlaceResult {
   if (!dir) return { problem: 'where Cursor keeps its local plugins is unknown', acted: false }
   const names = [...wanted.keys()].filter((key) => key.startsWith('f:')).sort()
   if (!names.length) return { problem: 'the copy of the plugin holds no file, so nothing was placed for Cursor', acted: false }
-  const local = path.dirname(dir)
-  const built = path.join(local, `.mentat.tmp-${randomUUID()}`)
-  const work = `${built}.w`
+  const local: Local = { dir: path.dirname(dir), tfs, ledger: how.ledger }
+  const staging = newStagingName()
   try {
+    clearStaged(local, wanted)
+    remember(local, { name: staging, kind: 'staging' })
+  } catch (err: unknown) {
+    return { problem: `${errorText(err)}, so nothing was placed for Cursor`, acted: false }
+  }
+  let entry: Omit<StagedFolder, 'dir'> = { name: staging, kind: 'staging' }
+  try {
+    const whole = build(local, staging, wanted, names)
+    if (whole.fingerprint === undefined) return { problem: `the new plugin folder for Cursor could not be built (${whole.problem})`, acted: false }
+    entry = { ...entry, fingerprint: whole.fingerprint }
     try {
-      clearOldTmp(local, tfs)
-      for (const key of names) tfs.write(path.join(built, ...key.slice(2).split('/')), wanted.get(key)!, { tmpDir: work, mode: FILE_MODE })
-      gone(tfs, work)
-      const whole = cursorReadBack(built, () => wanted, tfs)
-      if (whole.problem) return { problem: `the new plugin folder for Cursor could not be built (${whole.problem})`, acted: false }
+      remember(local, entry)
     } catch (err: unknown) {
-      return { problem: `the new plugin folder for Cursor could not be built (${errorText(err)})`, acted: false }
+      return { problem: `${errorText(err)}, so nothing was placed for Cursor`, acted: false }
     }
-    let why: string
     try {
-      why = check()
-    } catch (err: unknown) {
-      why = `Mentat could not make sure that what is at ${dir} is its own (${errorText(err)})`
-    }
-    if (why) return { problem: why, acted: false }
-    try {
-      return swapIn(dir, built, `${built}.old`, tfs)
+      return swapIn(local, dir, staging, how)
     } catch (err: unknown) {
       return { problem: `the plugin folder ${dir} could not be replaced (${errorText(err)})`, acted: true }
     }
   } finally {
-    gone(tfs, work)
-    gone(tfs, built)
+    // Moved in, it is gone from here; else it is deleted as what this run built, or left.
+    discard(local, entry, wanted)
   }
 }
 
-/** Removes the folder at `dir`. `check`: the gate, asked right before ('' to go on). Never throws. */
-export function cursorRemove(dir: string, tfs: TreeFs, check: () => string): PlaceResult {
+/**
+ * Removes the folder at `dir`: moved to a name of this run's own first, and deleted there only
+ * as Mentat's own (`setAside`). Never throws.
+ */
+export function cursorRemove(dir: string, tfs: TreeFs, how: CursorHow): PlaceResult {
   if (!dir) return { problem: 'where Cursor keeps its local plugins is unknown', acted: false }
+  const local: Local = { dir: path.dirname(dir), tfs, ledger: how.ledger }
   try {
-    const why = check()
-    if (why) return { problem: why, acted: false }
-    if (tfs.kind(dir) === 'missing') return { problem: '', acted: true }
-  } catch (err: unknown) {
-    return { problem: `Mentat could not make sure that what is at ${dir} is its own (${errorText(err)})`, acted: false }
-  }
-  try {
-    tfs.remove(dir)
-    if (tfs.kind(dir) !== 'missing') return { problem: `the plugin folder ${dir} is still there`, acted: true }
+    if (tfs.kind(dir) === 'missing') {
+      const why = ask(how, dir)
+      return why ? { problem: why, acted: false } : { problem: '', acted: true }
+    }
+    const aside = setAside(local, dir, asideNameOf(newStagingName()), how)
+    if ('problem' in aside) return aside
+    const kept = discard(local, { name: aside.name, kind: 'aside', fingerprint: aside.fingerprint }, null)
+    if (kept) return { problem: `the plugin folder was moved out of Cursor's local plugins and not deleted (${kept}): it is ${aside.at}, delete it yourself`, acted: true, removed: true }
     return { problem: '', acted: true, removed: true }
   } catch (err: unknown) {
     return { problem: `the plugin folder ${dir} could not be removed (${errorText(err)})`, acted: true }

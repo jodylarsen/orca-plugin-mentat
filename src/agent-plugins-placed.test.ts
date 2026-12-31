@@ -146,6 +146,26 @@ describe('agent plugins: Cursor', () => {
     assert.deepEqual(fs.readdirSync(path.dirname(w.cursorDir)), ['mentat'])
   })
 
+  it('deletes beside its folder only what its own record names: a folder of such a name that another made stays through every run', async () => {
+    const w = world({ found: ['cursor-agent'] })
+    const local = path.dirname(w.cursorDir)
+    const theirs = path.join(local, '.mentat.tmp-01234567-89ab-cdef-0123-456789abcdef.old')
+    fs.mkdirSync(theirs, { recursive: true })
+    fs.writeFileSync(path.join(theirs, 'mine.txt'), 'kept')
+    const old = new Date(NOW - 24 * 60 * 60 * 1000)
+    fs.utimesSync(theirs, old, old)
+    await start(w)
+    newTree(w)
+    await start(w)
+    await installAgentPlugin(w.setup, 'cursor')
+    assert.deepEqual(fs.readdirSync(local).sort(), [path.basename(theirs), 'mentat'].sort())
+    await removeAgentPlugin(w.setup, 'cursor')
+    assert.deepEqual(fs.readdirSync(local), [path.basename(theirs)])
+    assert.equal(fs.readFileSync(path.join(theirs, 'mine.txt'), 'utf8'), 'kept')
+    // Every folder of its own is off the record again.
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(w.stateDir, 'agent-plugin-cursor-staging.json'), 'utf8')), { schema: 1, entries: [] })
+  })
+
   it('leaves a folder the owner changed, at a refresh, at Reinstall and at Remove', async () => {
     const w = world({ found: ['cursor-agent'] })
     await start(w)

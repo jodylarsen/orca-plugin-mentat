@@ -7,7 +7,7 @@
 import * as path from 'node:path'
 import { AGENT_PLUGIN_NAME } from './agent-plugin-copy'
 import { FOLDER_PRINT, type AgentPluginAgentId } from './agent-plugin-commands'
-import { cursorBar, cursorReadBack, cursorWanted } from './agent-plugin-cursor'
+import { cursorBar, cursorReadBack, cursorSeenAt, cursorWanted } from './agent-plugin-cursor'
 import { FREE, NO_FINGERPRINT, qwenExtensionDir, qwenFolderBar, treeFingerprint, versionOf, type CommandBar } from './agent-plugin-fingerprint'
 import { knownForeign } from './agent-plugin-ownership'
 import { qwenLanded } from './agent-plugin-qwen-landed'
@@ -58,6 +58,13 @@ export function commandBar(setup: AgentPluginSetup, id: AgentPluginAgentId, seen
   if (id === 'cursor') return cursorBar(prev?.fingerprint, seen, now, prev?.inFlight ? { landed: () => cursorReadBack(dir, cursorWants(setup), setup.io.fs).problem } : undefined)
   return qwenFolderBar(prev?.fingerprint, seen, now, prev?.inFlight ? { landed: () => qwenLanded(dir, copyOf(setup), setup.io.fs) } : undefined)
 }
+
+/**
+ * The gate for Cursor's plugin folder wherever it is now: at its place, or under the name a run
+ * moved it to before deleting it (`setAside` in `agent-plugin-cursor.ts`). The same judgement as
+ * `commandBar`, by the same record, about the folder at `at`.
+ */
+export const cursorOwns = (setup: AgentPluginSetup, prev: AgentPluginRecord | undefined) => (at: string): string => commandBar(setup, 'cursor', cursorSeenAt(at, setup.io.fs), prev).problem
 
 /** What a record says that was written before a first install and never replaced. */
 export const IN_FLIGHT = 'An install of the plugin was started and has not finished.'

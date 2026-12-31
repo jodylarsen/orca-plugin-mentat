@@ -8,11 +8,12 @@
 import * as path from 'node:path'
 import { MCP_FILES } from './agent-plugin-copy'
 import { agentDef, type PlacedAgentId } from './agent-plugin-commands'
-import { cursorPut, cursorRemove } from './agent-plugin-cursor'
+import { cursorPut, cursorRemove, type CursorHow } from './agent-plugin-cursor'
+import { cursorLedger } from './agent-plugin-cursor-staging'
 import { opencodeOwn, opencodePut, opencodeRemove } from './agent-plugin-opencode'
 import type { PlaceResult } from './agent-plugin-run'
-import { stableCopyDir } from './agent-plugin-state'
-import { cursorWants, noteIdentity } from './agent-plugins-gate'
+import { stableCopyDir, type AgentPluginRecord } from './agent-plugin-state'
+import { cursorOwns, cursorWants, noteIdentity } from './agent-plugins-gate'
 import { errorText, load, opencodeIoOf, opencodeWantOf, toolRecordOf, type AgentPluginSetup } from './agent-plugins-setup'
 
 /** What the owner is told when Mentat does not edit opencode's file: where the entries are, and where they go. */
@@ -23,17 +24,18 @@ function byHand(setup: AgentPluginSetup): string {
   return `To add Mentat's entries by hand: ${server}${want.skills} in the list "skills"`
 }
 
-function cursorStep(setup: AgentPluginSetup, what: 'put' | 'remove', bar: () => string): PlaceResult {
+function cursorStep(setup: AgentPluginSetup, what: 'put' | 'remove', prev: AgentPluginRecord | undefined): PlaceResult {
   // Where the folder is, as the gate saw it: the same read.
   const dir = toolRecordOf(setup, 'cursor').path
-  if (what === 'remove') return cursorRemove(dir, setup.io.fs, bar)
+  const how: CursorHow = { owns: cursorOwns(setup, prev), ledger: cursorLedger(setup.stateDir, setup.io.fs) }
+  if (what === 'remove') return cursorRemove(dir, setup.io.fs, how)
   let wanted: ReadonlyMap<string, Buffer>
   try {
     wanted = cursorWants(setup)()
   } catch (err: unknown) {
     return { problem: `the copy of the plugin cannot be read whole (${errorText(err)}), so nothing was placed for Cursor`, acted: false }
   }
-  return cursorPut(dir, wanted, setup.io.fs, bar)
+  return cursorPut(dir, wanted, setup.io.fs, how)
 }
 
 function opencodeStep(setup: AgentPluginSetup, what: 'put' | 'remove', executable: string): PlaceResult {
@@ -46,12 +48,13 @@ function opencodeStep(setup: AgentPluginSetup, what: 'put' | 'remove', executabl
 }
 
 /**
- * One place step. `bar`: the gate, asked once more right before anything of the tool is removed
- * or replaced ('' to go on). What it did before it threw is not known, so that counts as tried.
+ * One place step. `prev`: the record the gate judges by, once more right before anything of the
+ * tool is removed or replaced, and for Cursor's folder again once it is moved out of its place.
+ * What the step did before it threw is not known, so that counts as tried.
  */
-export function placeAct(setup: AgentPluginSetup, id: PlacedAgentId, what: 'put' | 'remove', executable: string, bar: () => string): PlaceResult {
+export function placeAct(setup: AgentPluginSetup, id: PlacedAgentId, what: 'put' | 'remove', executable: string, prev: AgentPluginRecord | undefined): PlaceResult {
   try {
-    return id === 'cursor' ? cursorStep(setup, what, bar) : opencodeStep(setup, what, executable)
+    return id === 'cursor' ? cursorStep(setup, what, prev) : opencodeStep(setup, what, executable)
   } catch (err: unknown) {
     return { problem: `${agentDef(id).label}: ${errorText(err)}`, acted: true }
   }
