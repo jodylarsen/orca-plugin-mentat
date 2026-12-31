@@ -84,14 +84,18 @@ jobs:
             # bump (a rerun, or a run whose merge an earlier run covered): nothing to do. A bump
             # commit is told by its exact author and the start of its subject, never by a search. The awk
             # reads to the end on purpose: leaving early would kill git log with SIGPIPE, which pipefail fails.
-            # A candidate is a commit by the bot with exactly that subject; it is a bump only when the
-            # manifest it holds says the version its subject claims. The newest one that is wins.
-            candidates="$(git log --first-parent --format='%H%x09%an%x09%s' "$base" | awk -F'\t' '$2 == "github-actions[bot]" && $3 ~ /^chore: bump version to [0-9]+\.[0-9]+\.[0-9]+$/ { print $1 }')"
+            # A candidate is a commit by the bot with that subject (a hand squash-merge adds " (#N)"); it is a
+            # bump only when it changed the manifest to the version its subject claims. The newest wins.
+            candidates="$(git log --first-parent --format='%H%x09%an%x09%s' "$base" | awk -F'\t' '$2 == "github-actions[bot]" && $3 ~ /^chore: bump version to [0-9]+\.[0-9]+\.[0-9]+( \(#[0-9]+\))?$/ { print $1 }')"
             last_bump=''
             for candidate in $candidates; do
               claimed="$(git log -1 --format=%s "$candidate")"
+              claimed="${claimed#chore: bump version to }"
+              claimed="${claimed%% *}"
               held="$(git show "$candidate:orca-plugin.json" | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")"
-              if [ "${claimed#chore: bump version to }" = "$held" ]; then last_bump="$candidate"; break; fi
+              # It must have changed the version, not only hold it: an empty commit with the right words is no bump.
+              before="$(git show "$candidate^:orca-plugin.json" | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")"
+              if [ "$claimed" = "$held" ] && [ "$before" != "$held" ]; then last_bump="$candidate"; break; fi
             done
             found_bump=yes
             if [ -z "$last_bump" ]; then
@@ -105,6 +109,7 @@ jobs:
             if [ "$found_bump" = yes ]; then
               caught_up="$(git log -1 --format=%s "$last_bump")"
               caught_up="${caught_up#chore: bump version to }"
+              caught_up="${caught_up%% *}"
               have="$(remote_tag_commit "v$caught_up")"
               if [ -z "$have" ]; then
                 git tag -a -f "v$caught_up" -m "Mentat $caught_up" "$last_bump"

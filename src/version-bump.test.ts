@@ -203,7 +203,7 @@ describe('the real manifests and the workflow', () => {
     assert.match(workflow, /^ {2}BUMP_PART: minor$/m)
   })
   it('never forces a push or bypasses protection: main only moves by a rebase-merged pull request after CI passed on its head', () => {
-    assert.doesNotMatch(workflow, /--force|--no-verify|--admin|git push\b[^\n]*(\s-[a-zA-Z]*f\b|:main|refs\/heads\/main)/)
+    assert.doesNotMatch(workflow, /--force|--no-verify|--admin|git push\b[^\n]*(\s-[a-zA-Z]*f[a-zA-Z]*\b|\s["']?\+|:main|refs\/heads\/main|\smain\b)/)
     assert.match(workflow, /gh run watch "\$run_id" --exit-status/)
     assert.ok(workflow.indexOf('gh run watch') < workflow.indexOf('gh pr merge'))
     assert.match(workflow, /git rev-parse origin\/main\)" = "\$base"/)

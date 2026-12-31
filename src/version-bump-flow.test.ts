@@ -146,6 +146,15 @@ function makeSim(): Sim {
   }
 }
 
+/** A commit by the bot on main that bumps the manifests one minor step, as a hand squash-merge or a forgery would leave it. */
+function forgeBump(sim: Sim, subject: string, trailer?: string): void {
+  sh(sim.work, 'fetch', '-q', 'origin')
+  sh(sim.work, 'switch', '-q', '--detach', 'origin/main')
+  execFileSync('node', [join(REPO, 'src/version-bump-cli.ts'), '--part', 'minor', '--root', sim.work])
+  sh(sim.work, '-c', 'user.name=github-actions[bot]', 'commit', '-q', '-a', '-m', subject, ...(trailer ? ['-m', trailer] : []))
+  sh(sim.work, 'push', '-q', 'origin', 'HEAD:main')
+}
+
 function inSim(test: (sim: Sim) => void): () => void {
   return () => {
     const sim = makeSim()
@@ -280,8 +289,46 @@ describe('the version-bump step, run against a local remote', { skip: process.pl
   }))
 
   it('never tags a commit that only looks like a bump: the one before the workflow, before the first bump', inSim((sim) => {
-    sim.run()
-    assert.ok(!sim.tags().includes('v0.1.7'))
+    assert.equal(sim.run().status, 0)
+    assert.deepEqual(sim.tags(), ['v0.3.0'])
+  }))
+
+  it('does not take an empty commit with a bump subject for a bump, before the first bump or after one', inSim((sim) => {
+    sim.land('a merge')
+    sh(sim.work, '-c', 'user.name=github-actions[bot]', 'commit', '-q', '--allow-empty', '-m', 'chore: bump version to 0.1.7')
+    sh(sim.work, 'push', '-q', 'origin', 'HEAD:main')
+    assert.equal(sim.run().status, 0)
+    assert.equal(sim.version(), '0.5.0')
+    sh(sim.work, 'fetch', '-q', 'origin')
+    sh(sim.work, 'switch', '-q', '--detach', 'origin/main')
+    sh(sim.work, '-c', 'user.name=github-actions[bot]', 'commit', '-q', '--allow-empty', '-m', 'chore: bump version to 0.5.0')
+    sh(sim.work, 'push', '-q', 'origin', 'HEAD:main')
+    sim.land('another merge')
+    assert.equal(sim.run().status, 0)
+    assert.deepEqual(sim.tags(), ['v0.5.0', 'v0.7.0'].sort())
+  }))
+
+  it('takes a hand squash-merged bump (subject with a pull request number) for the last bump and tags it', inSim((sim) => {
+    assert.equal(sim.run().status, 0)
+    sim.land('a merge')
+    forgeBump(sim, 'chore: bump version to 0.4.0 (#9)')
+    sim.freshCheckout()
+    sim.land('another merge')
+    assert.equal(sim.run().status, 0, 'run')
+    assert.equal(sim.version(), '0.5.0')
+    assert.deepEqual(sim.tags(), ['v0.3.0', 'v0.4.0', 'v0.5.0'])
+  }))
+
+  it('stops when a bump says it counted through a commit that cannot be checked', inSim((sim) => {
+    assert.equal(sim.run().status, 0)
+    forgeBump(sim, 'chore: bump version to 0.4.0', 'Counted-through: 0000000000000000000000000000000000000001')
+    sim.freshCheckout()
+    sim.land('a merge')
+    const before = sim.subjects()
+    const result = sim.run()
+    assert.notEqual(result.status, 0)
+    assert.match(result.out, /counted through/)
+    assert.deepEqual(sim.subjects(), before)
   }))
 
   it('does not take a commit for a bump because of its author and subject alone', inSim((sim) => {
