@@ -589,9 +589,13 @@ Mentat made, are taken out again. Everything under "What Mentat does with it" ab
   as "Pending approval" (`qwen mcp approve`), with and without the user-level one. Running the
   list also rewrote the user `settings.json` (it added `"$version": 4`). Which server a model
   session calls was not run; the list is what Qwen Code says it has configured.
-  So the rule `mcp__mentat__review_work` would approve a tool of the owner's own server. Before
-  the rule is written or kept, Mentat reads `mcpServers` of the settings file the rule goes into
-  (`qwenSettingsServer` in `src/agent-plugin-allow-rule.ts`): with a `mentat` there, no rule is
+  So the rule `mcp__mentat__review_work` would approve a tool of the owner's own server. The
+  allow-rule code judges `mcpServers` on the very text it read to edit the rule (`forbiddenBy`
+  in `src/agent-plugin-allow-rule.ts`): one read of the settings decides whether the rule is
+  added, kept, reported as allowing, or taken out, and the write is made only while the file
+  still holds that text, so a server Qwen Code saves after the read gets no rule. (After a
+  write that failed, the file is read once more, only to settle what stays on record.) With a
+  `mentat` there, no rule is
   written, a rule Mentat wrote is taken out, and the row says "Headless Qwen Code sessions
   cannot start a review with Mentat's tools: another server named mentat is defined in <file>,
   and Qwen Code runs that one under the name"; a rule the owner wrote stays. A file that is not
@@ -702,6 +706,38 @@ record carries along from an older one. What a record says of headless reviews (
 `detail`) is never handed on from an older record by a start or an Install either: it is said
 again from what is read now, or left out. Mentat edits no settings file of Hermes;
 `config.yaml` is changed only by Hermes' own commands.
+
+### The order of what is known
+
+What a row says of headless reviews, and what happens to the rule, is decided by one ordered
+list (`HEADLESS_ORDER` in `src/agent-plugin-headless-order.ts`, run by `withHeadless`); the
+first row that applies decides. The rule of the order: **what is known to make the rule wrong
+takes it out, whatever else is not known; only when nothing is known to be wrong does something
+unknown leave things as they are**, and the row then says `unknown`.
+
+| # | What is known | Kind | The rule Mentat wrote | The row says |
+|---|---|---|---|---|
+| 0 | The owner removed the plugin (Remove, or found removed in the tool) | certain | taken out by Remove; tried again at every start while it is still on record | removed |
+| 0 | Mentat's own record cannot be read, or the worker is stopping | (nothing is done) | untouched: what Mentat wrote is not known | as before |
+| 1 | What is named `mentat` in the tool is not Mentat's (another source or kind; a folder with no install record) | certain | taken out | cannot start a review with Mentat's tools, and why |
+| 2 | The installed extension's own server is not the one Mentat installed (Qwen Code) | certain | taken out | the same |
+| 3 | The plugin is not in the tool's record (Qwen Code, Hermes) | certain | taken out | nothing of headless reviews |
+| 4 | The plugin is installed without the review tools (Qwen Code, Hermes) | certain | taken out | nothing |
+| S | The settings file defines a server `mentat` itself (Qwen Code) | certain | taken out, in rows 5 to 9 alike | cannot start a review with Mentat's tools, and why |
+| 5 | Hermes' entry is in a form the reader does not decode | unknown | (Hermes has none) | cannot tell |
+| 6 | The tool's own record cannot be read | unknown | left | cannot tell, and why |
+| 7 | The installed extension's manifest cannot be read (Qwen Code) | unknown | left | cannot tell, and why |
+| 8 | Not installed with the tools by Mentat's record (a failed install: a tree that cannot be read, a copy that cannot be made, a refused run), or the tool is off PATH | not looked at | left, none written | cannot tell: Mentat wrote a rule and did not look at it this time (nothing, when it wrote none) |
+| 9 | None of the above | all as installed | looked at; written when missing; with `mcpServers` not understood (S, unknown): left, cannot tell | may start, or why not |
+
+Row S is read with the settings file and so cannot stand in the list with the others: it is
+judged inside the allow-rule code on the text the rule is edited in, and applied in every row
+that would leave the rule in (5 to 9). Rows 1 to 4 take the rule out without it. Each pair of a
+certainty with something unknown has a test in `src/agent-plugins-ownership.test.ts` ("round
+6"), but for the pairs where the unknown hides the certainty itself: a changed server in a
+manifest that cannot be read, or behind an install record that cannot be read, is not known to
+be changed. A rule that is known to be wrong and cannot be taken out (a settings file that is
+not JSON, a write that fails) stays on record and is said to be still active.
 
 ## The state file
 
@@ -1136,6 +1172,17 @@ folders the tests lay out. One finding of review round 2 did not hold on Node 26
 that names a file never made the look-up fail; the test for it is kept.
 
 ## Limits
+
+- A record of an agent tool and a settings file are read through one descriptor
+  (`readRegularFile` in `src/agent-plugin-bounded-read.ts`): one open that does not wait
+  (`O_NONBLOCK`), `fstat` on what was opened (a regular file, at most 4 MiB), and a read of at
+  most that from the descriptor. So a file replaced between a look and a read by a FIFO or a
+  larger file neither blocks the worker nor is read. A settings file is opened without following
+  a link (`O_NOFOLLOW`); a tool's record is read through a link, as before, since it is only
+  read. Windows has neither flag (Node leaves them out of `fs.constants`): the open is a plain
+  one there, which meets no FIFO in the file system, and what was opened is still judged by
+  `fstat`. Not run on Windows. Before, the record was looked at by name and then read by name;
+  the settings file was opened once already, but with an open that waits at a FIFO.
 
 - Not run on Windows or macOS yet. On Windows a `.cmd` or `.bat` launcher is started through
   `cmd.exe /d /v:off /s /c` with every part quoted, and refused when a part holds `"` or `%`.
