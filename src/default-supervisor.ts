@@ -11,7 +11,8 @@ export const CHECK_COMPLETE_MARKER = 'check_complete tool of the mentat MCP serv
 export function completionInstructions(cycle: number, completedPath: string): string {
   return (
     `Record check ${cycle} as completed with the ${CHECK_COMPLETE_MARKER} (cycle ${cycle}) before you finish; Mentat writes ${completedPath} from it. ` +
-    'Where this prompt says to write that file, call the tool instead, and never write it yourself.'
+    'Where this prompt says to write that file, call the tool instead, and never write it yourself. ' +
+    'If you have no such tool, say so in your reply: the Mentat agent plugin is missing from your session.'
   )
 }
 
@@ -62,7 +63,7 @@ Tools before prose. Where the owner has given you a script or command for a step
 
 7. Secrets. Never print, log, mail or write a token or password, and never put one on a command line. Read named keys only; never dump environment variables or files that may hold secrets.
 
-8. Report and complete. Reply with your actions and judgments, not a restatement of the facts: what merged, what became mergeable, what blocks each project, which projects nobody covers. A check with open pull requests, no merge and no change in blockers is a failure to explain, not a quiet check. Every item waiting on the owner must have a brief written under step 5. List the choices you settled under step 6 without asking, each with the rule, earlier answer or standing default it rested on. Before finishing, record the check with the check_complete tool of the mentat MCP server (cycle {cycle}); Mentat writes \`{completed_path}\` from it; never write that file yourself.`
+8. Report and complete. Reply with your actions and judgments, not a restatement of the facts: what merged, what became mergeable, what blocks each project, which projects nobody covers. A check with open pull requests, no merge and no change in blockers is a failure to explain, not a quiet check. Every item waiting on the owner must have a brief written under step 5. List the choices you settled under step 6 without asking, each with the rule, earlier answer or standing default it rested on. Before finishing, record the check with the check_complete tool of the mentat MCP server (cycle {cycle}); Mentat writes \`{completed_path}\` from it; never write that file yourself, and if you have no such tool, say so in your reply.`
 
 export const DEFAULT_SELF_REVIEW_INSTRUCTIONS = `Scheduled supervisor self-review after completed check #{completed}.
 

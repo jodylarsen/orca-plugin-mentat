@@ -1299,6 +1299,23 @@ describe('ask policy in the supervisor check', () => {
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(paths.stateDir, CHECK_RECIPIENT_FILE), 'utf8')), { cycle: 1, handle: 'term_sup', pane: 't:l' })
   })
 
+  it('puts the earlier recipient back when the send fails, so the open check can still be recorded (review)', async () => {
+    const paths = askPaths()
+    fs.mkdirSync(paths.stateDir, { recursive: true })
+    const earlier = `${JSON.stringify({ cycle: 7, handle: 'term_sup', pane: 't:l' })}\n`
+    fs.writeFileSync(path.join(paths.stateDir, CHECK_RECIPIENT_FILE), earlier)
+    const { cli } = recordingCli((args) => {
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return { terminals: [{ handle: 'term_sup', tabId: 't', leafId: 'l', connected: true, writable: true }], totalCount: 1 }
+      }
+      if (args[0] === 'agent' && args[1] === 'list') return { agents: [{ paneKey: 't:l', state: 'idle', title: 'x' }] }
+      if (args[0] === 'orchestration' && args[1] === 'send') return new Error('send failed')
+      return {}
+    })
+    await assert.rejects(executeWake(SETTINGS, 'check', { paths, cli, skipLockCheck: true, nowMs: EARLY }))
+    assert.equal(fs.readFileSync(path.join(paths.stateDir, CHECK_RECIPIENT_FILE), 'utf8'), earlier)
+  })
+
   it('points the supervisor at an earlier answer that names the same PR', async () => {
     const paths = askPaths()
     fs.appendFileSync(

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -149,6 +150,17 @@ describe('check_complete tool', () => {
     writeCheckRecipient(dir, 13, { handle: SUPERVISOR, pane: PANE })
     await call(dir, { cycle: 13 })
     assert.equal(completedOf(dir), '13\n')
+  })
+
+  it('never blocks on a FIFO in place of a counter or the recipient record (review)', { skip: process.platform === 'win32' }, async () => {
+    const dir = stateDir('12\n', '11\n')
+    fs.rmSync(path.join(dir, CHECK_RECIPIENT_FILE))
+    execFileSync('mkfifo', [path.join(dir, CHECK_RECIPIENT_FILE)])
+    await assert.rejects(call(dir, { cycle: 12 }), TaskRefused)
+    fs.rmSync(path.join(dir, REQUESTED_FILE))
+    execFileSync('mkfifo', [path.join(dir, REQUESTED_FILE)])
+    await assert.rejects(call(dir, { cycle: 12 }), TaskRefused)
+    assert.equal(completedOf(dir), '11\n')
   })
 
   it('refuses another tool name', async () => {

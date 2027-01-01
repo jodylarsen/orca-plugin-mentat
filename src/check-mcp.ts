@@ -51,18 +51,39 @@ export const CHECK_TOOL_DEFINITIONS: readonly ToolDefinition[] = [
 
 const COUNT_RE = /^\d+$/
 
+/** The bytes of a small regular file, read without blocking (never a FIFO); 'missing', or null when it is something else. */
+function readSmallFile(file: string): Buffer | 'missing' | null {
+  let fd: number | undefined
+  try {
+    if (!fs.lstatSync(file).isFile()) return null
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0))
+    if (!fs.fstatSync(fd).isFile()) return null
+    const buffer = Buffer.alloc(MAX_STATE_BYTES + 1)
+    let total = 0
+    for (;;) {
+      const read = fs.readSync(fd, buffer, total, buffer.length - total, null)
+      if (read === 0) break
+      total += read
+      if (total > MAX_STATE_BYTES) return null
+    }
+    return buffer.subarray(0, total)
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : null
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd)
+  }
+}
+
+const MAX_STATE_BYTES = 4096
+
 /** A counter file: 0 when it is missing. Refuses a file that is not a number rather than guessing. */
 function readCounter(file: string): number {
-  let raw: string
-  try {
-    raw = fs.readFileSync(file, 'utf8').trim()
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 0
-    throw new TaskRefused(`Mentat's ${path.basename(file)} counter cannot be read (${(err as Error).message}), so nothing was recorded`)
-  }
+  const bytes = readSmallFile(file)
+  if (bytes === 'missing') return 0
+  const raw = bytes === null ? '' : bytes.toString('utf8').trim()
   const value = Number(raw)
-  if (!COUNT_RE.test(raw) || !Number.isSafeInteger(value)) {
-    throw new TaskRefused(`Mentat's ${path.basename(file)} counter does not hold a number, so nothing was recorded; tell the owner`)
+  if (bytes === null || !COUNT_RE.test(raw) || !Number.isSafeInteger(value)) {
+    throw new TaskRefused(`Mentat's ${path.basename(file)} counter is not a small file holding a number, so nothing was recorded; tell the owner`)
   }
   return value
 }
@@ -102,14 +123,26 @@ export function writeCheckRecipient(stateDir: string, cycle: number, recipient: 
   writeAtomically(path.join(stateDir, CHECK_RECIPIENT_FILE), `${JSON.stringify({ cycle, handle: recipient.handle, pane: recipient.pane })}\n`)
 }
 
-const MAX_RECIPIENT_BYTES = 4096
+/** The recipient record as it is now, to put back with `restoreCheckRecipient` when a delivery fails. */
+export function saveCheckRecipient(stateDir: string): string | null {
+  const bytes = readSmallFile(path.join(stateDir, CHECK_RECIPIENT_FILE))
+  return bytes === null || bytes === 'missing' ? null : bytes.toString('utf8')
+}
+
+/** Puts back what `saveCheckRecipient` returned; null removes the record. */
+export function restoreCheckRecipient(stateDir: string, saved: string | null): void {
+  const file = path.join(stateDir, CHECK_RECIPIENT_FILE)
+  if (saved === null) fs.rmSync(file, { force: true })
+  else writeAtomically(file, saved)
+}
 
 /** The recorded recipient: which check went to which session; null when there is no readable record. */
 function readRecipient(stateDir: string): ({ cycle: number } & CheckRecipient) | null {
+  const bytes = readSmallFile(path.join(stateDir, CHECK_RECIPIENT_FILE))
+  if (bytes === null || bytes === 'missing') return null
   let record: unknown
   try {
-    const raw = fs.readFileSync(path.join(stateDir, CHECK_RECIPIENT_FILE), 'utf8')
-    record = raw.length <= MAX_RECIPIENT_BYTES ? JSON.parse(raw) : null
+    record = JSON.parse(bytes.toString('utf8'))
   } catch {
     return null
   }
@@ -161,7 +194,7 @@ function completeCheck(io: CheckToolsIo, args: Record<string, unknown>): Record<
     }
     if (cycle !== open) throw new TaskRefused(`Check ${cycle} is not the open check: Mentat sent check ${open}. Nothing was recorded.`)
     if (!recipient || recipient.cycle !== cycle || (!recipient.handle && !recipient.pane)) {
-      throw new TaskRefused(`Mentat has no record of the session it sent check ${cycle} to, so nothing was recorded; the check will be sent again`)
+      throw new TaskRefused(`Mentat has no record of the session it sent check ${cycle} to, so nothing was recorded. Call ${CHECK_COMPLETE_TOOL} again in a minute: Mentat may still be recording it; otherwise the check will be sent again`)
     }
     if (!sameSession(recipient, io.session())) {
       throw new TaskRefused(`Check ${cycle} was sent to another session: only the supervisor session that received it records it. Nothing was recorded.`)
