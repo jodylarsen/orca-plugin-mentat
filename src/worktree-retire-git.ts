@@ -8,7 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { CachedPrLookup } from './driver-forge'
-import type { GitFact } from './driver-types'
+import type { GitFact, PrFact } from './driver-types'
 import { collectGitFact, gitEnvironment, type GitRunner } from './driver-git'
 import { INTEGRATION_BRANCHES, isIntegrationBranch } from './integration-branch'
 import { keptIgnoredEntries, outermost, type GitView } from './worktree-retire'
@@ -279,7 +279,11 @@ interface Target {
   mergeCommit?: string
   /** The forge says, or cannot rule out, that the work is not merged: ancestry elsewhere does not count. */
   unmerged?: boolean
+  /** Why, for the report, when it is the forge or a pull request that says so. */
+  mergeBlocked?: string
 }
+
+const UNREAD = { unmerged: true, mergeBlocked: 'the pull request could not be read from the forge' }
 
 async function inTrackingRef(git: GitRunner, cwd: string, commit: string, base: string): Promise<boolean> {
   return (await git(cwd, ['merge-base', '--is-ancestor', commit, `refs/remotes/origin/${base}`], { timeoutMs: 30_000 })).code === 0
@@ -298,14 +302,18 @@ async function mergeTarget(git: GitRunner, cwd: string, fact: GitFact, lookup: C
   const unread = found === null || found?.source === 'error'
   const pr = found?.pr
   if (await inTrackingRef(git, cwd, tip, fallback)) {
-    const isOpen = !!pr && pr !== 'none' && !pr.merged && !pr.closed
-    return { base: fallback, ...(unread || isOpen ? { unmerged: true } : {}) }
+    if (unread) return { base: fallback, ...UNREAD }
+    // A merge into a stack parent does not count against it: the default branch has the work.
+    const blocked = !pr || pr === 'none' || pr.merged ? null : !pr.closed ? 'open' : pr.head === tip ? 'closed without a merge' : null
+    return blocked === null ? { base: fallback } : { base: fallback, unmerged: true, mergeBlocked: `pull request #${(pr as PrFact).number} is ${blocked}` }
   }
   if (lookup) {
-    if (unread) return { base: fallback, unmerged: true }
+    if (unread) return { base: fallback, ...UNREAD }
     if (pr && pr !== 'none') {
       // Open, closed unmerged, or merged into a stack parent: the work has not reached the project.
-      if (!pr.merged || !isIntegrationBranch(pr.base, fallback)) return { base: fallback, unmerged: true }
+      if (!pr.merged || !isIntegrationBranch(pr.base, fallback)) {
+        return { base: fallback, unmerged: true, mergeBlocked: `pull request #${pr.number} is not merged into an integration branch` }
+      }
       if (await inTrackingRef(git, cwd, tip, pr.base)) return { base: pr.base }
       // A squash or rebase merge counts only while the base still has what it left there (it may have been reset).
       return pr.head === tip && pr.mergeCommit !== undefined ? { base: pr.base, mergedPr: pr.number, mergeCommit: pr.mergeCommit } : { base: pr.base, unmerged: true }
@@ -319,7 +327,7 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
   const found = await collectGitFact(git, worktreePath, '')
   if (found === null) return { error: 'the worktree could not be read (not a work tree, no commit, or a git filter that cannot be switched off)' }
   const f = found.fact
-  const { base, mergedPr, mergeCommit, unmerged } = await mergeTarget(git, worktreePath, f, lookup)
+  const { base, mergedPr, mergeCommit, unmerged, mergeBlocked } = await mergeTarget(git, worktreePath, f, lookup)
   const refTip = async (): Promise<string | null> => {
     if (base === null) return null
     const sha = ((await out(git, worktreePath, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base}`])) ?? '').trim()
@@ -355,6 +363,7 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
     untracked: f.untracked,
     ...(f.treeUnknown !== undefined ? { treeUnknown: f.treeUnknown } : {}),
     mergedIntoBase: merged,
+    ...(mergeBlocked !== undefined ? { mergeBlocked } : {}),
     ...(mergedPr !== undefined && merged === true ? { mergedPr } : {}),
     aheadOfBase: ahead,
     mainCheckout: f.mainCheckout,

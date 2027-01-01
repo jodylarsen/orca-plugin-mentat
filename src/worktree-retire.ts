@@ -72,6 +72,8 @@ export interface GitView {
   untracked: number
   treeUnknown?: string
   mergedIntoBase: boolean | null
+  /** Why the forge or a pull request keeps this from counting as merged. */
+  mergeBlocked?: string
   /** The merged pull request into `base` whose head is the tip: a squash or rebase merge, which ancestry does not show. */
   mergedPr?: number
   aheadOfBase: number | null
@@ -289,7 +291,7 @@ function gitReasons(w: WorktreeRow, g: GitView, finished: boolean): Reason[] {
   if (g.branch !== w.branch) out.push({ code: 'branch-mismatch', text: `Orca says branch "${w.branch}", git says "${g.branch}"` })
   if (g.liveBaseTip === null) out.push({ code: 'base-unverified', text: 'the live tip of the base branch on origin could not be read' })
   else if (g.baseRefTip !== g.liveBaseTip) out.push({ code: 'base-unverified', text: 'origin has a newer base than this checkout last fetched; fetch first' })
-  if (g.mergedIntoBase !== true || g.aheadOfBase !== 0) out.push({ code: 'not-merged', text: `HEAD ${g.tip.slice(0, 8)} is not proven to be in ${g.base ?? 'the base branch'}` })
+  if (g.mergedIntoBase !== true || g.aheadOfBase !== 0) out.push({ code: 'not-merged', text: `HEAD ${g.tip.slice(0, 8)} is not proven to be in ${g.base ?? 'the base branch'}${g.mergeBlocked ? ` (${g.mergeBlocked})` : ''}` })
   if (!finished && (g.hasOwnWork !== true || (g.liveBaseTip !== null && g.tip === g.liveBaseTip))) out.push({ code: 'no-own-work', text: 'no commit of its own is on record (or HEAD is the base tip): a new, unused worktree looks the same as a finished one; name it in finished to retire it' })
   if (g.treeUnknown !== undefined) out.push({ code: 'tree-unknown', text: `whether the tree is clean is unknown: ${g.treeUnknown}` })
   if (g.dirty > 0) out.push({ code: 'dirty', text: `${g.dirty} tracked file(s) changed` })

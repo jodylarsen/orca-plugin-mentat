@@ -91,6 +91,21 @@ describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3
     }
   })
 
+  it('takes no target tip in place of the local branch in a repository without remotes', () => {
+    const { main, wt } = setup(false)
+    const head = git(wt, 'rev-parse', 'HEAD')
+    assert.notEqual(run(wt, '--target', 'develop', '--target-tip', head).status, 0)
+    git(main, 'branch', 'develop', 'main')
+    assert.notEqual(run(wt, '--target', 'develop', '--target-tip', head).status, 0)
+  })
+
+  it('takes the merged head and the merge commit only together', () => {
+    const { wt } = setup()
+    for (const more of [['--merged-head', ''], ['--merged-head', git(wt, 'rev-parse', 'HEAD')]]) {
+      assert.notEqual(run(wt, ...more).status, 0, more.join(' '))
+    }
+  })
+
   it('takes a default branch of another name, from origin/HEAD or from the caller', () => {
     const { main, wt } = setup(false)
     const head = git(wt, 'rev-parse', 'HEAD')

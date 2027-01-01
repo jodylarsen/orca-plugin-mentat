@@ -66,3 +66,25 @@ describe('session driver: following a merge is not for good', () => {
     assert.equal(next.record.work?.base, 'main')
   })
 })
+
+describe('session driver: an unknown or changed default branch', () => {
+  it('follows no merge while the default branch is not known', () => {
+    const { record } = decide({ facts: facts({ git: git({ base: null, baseRef: null }), pr: intoDevelop }) })
+    assert.notEqual(record.work?.base, 'develop')
+    const known = decide({ facts: facts({ pr: intoDevelop }) })
+    const lost = decide({ record: known.record, facts: facts({ git: git({ base: null, baseRef: null }), pr: intoDevelop }) })
+    assert.equal(lost.record.work?.base, 'main')
+  })
+
+  it('remembers the base to go back to when the default branch changes', () => {
+    const merged = decide({ facts: facts({ pr: intoDevelop }) })
+    const renamed = decide({ record: merged.record, facts: facts({ git: git({ base: 'master', baseRef: 'origin/master' }), pr: intoDevelop }) })
+    assert.deepEqual([renamed.record.work?.base, renamed.record.work?.followedFrom], ['develop', 'master'])
+  })
+
+  it('goes back in the same pass that sets criteria of the owner on a newer commit', () => {
+    const merged = decide({ facts: facts({ pr: intoDevelop }) })
+    const next = decide({ ...withKinds(['pushed', 'pr-merged']), record: merged.record, facts: facts({ git: git({ tip: OTHER }), pr: intoDevelop }) })
+    assert.equal(next.record.work?.base, 'main')
+  })
+})

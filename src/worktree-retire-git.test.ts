@@ -281,6 +281,18 @@ describe('readGitView: a merge into an integration branch', () => {
     assert.equal((await view('merged', none)).mergedIntoBase, true)
   })
 
+  it('keeps a branch in the default branch whose pull request for this tip was closed unmerged, and says why', async () => {
+    const head = g(wt('merged'), 'rev-parse', 'HEAD')
+    const closed = await view('merged', answer({ head, merged: false, closed: true }))
+    assert.equal(closed.mergedIntoBase, false)
+    assert.match(closed.mergeBlocked ?? '', /closed without a merge/)
+    // an older pull request, closed unmerged at another commit, says nothing about this one
+    assert.equal((await view('merged', answer({ head: 'f'.repeat(40), merged: false, closed: true }))).mergedIntoBase, true)
+    // merged into a stack parent that reached the default branch since: the work is there
+    assert.equal((await view('merged', answer({ head, base: 'fix-parent' }))).mergedIntoBase, true)
+    assert.match((await view('merged', async () => ({ pr: null, source: 'error' }) as never)).mergeBlocked ?? '', /forge/)
+  })
+
   it('looks for no other target when the default branch is not known', async () => {
     const noDefault: typeof nodeGitRunner = async (cwd, args, opts) =>
       args.includes('refs/remotes/origin/HEAD') || args.some((a) => /^refs\/remotes\/origin\/(main|master)$/.test(a)) && args[0] === 'show-ref'

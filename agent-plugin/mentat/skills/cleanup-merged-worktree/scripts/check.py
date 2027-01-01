@@ -72,8 +72,9 @@ def inspect(tip, target, merged_head, merge_commit, named_default):
     def commit_id(value):
         return len(value) == len(head) and all(c in "0123456789abcdef" for c in value)
 
-    require(merge_commit is None or merged_head, "--merge-commit needs --merged-head")
-    for value in (tip, merge_commit):
+    require(merge_commit is None or merged_head is not None, "--merge-commit needs --merged-head")
+    require(merged_head is None or merge_commit is not None, "--merged-head needs the merge commit: --merge-commit")
+    for value in (tip, merged_head, merge_commit):
         require(value is None or commit_id(value), f"Not a full commit id: {value!r}")
     require(not git("status", "--porcelain=v1", "-uno", "--ignore-submodules=none"),
             "Tracked changes or dirty submodules")
@@ -87,7 +88,9 @@ def inspect(tip, target, merged_head, merge_commit, named_default):
         require(tip, f"Supply --target-tip with the verified live {target} SHA")
     if target != main_branch:
         # No checkout follows the target: only its live tip (or, without a remote, the local branch) counts.
-        reached = tip or git("rev-parse", "--verify", f"refs/heads/{target}").decode().strip()
+        # Without a remote the local branch is the only evidence of what the target holds.
+        reached = tip if remote else git("rev-parse", "--verify", f"refs/heads/{target}").decode().strip()
+        require(not tip or tip == reached, f"--target-tip is not the local {target}")
         require(subprocess.run(["git", "--no-replace-objects", "cat-file", "-e", f"{reached}^{{commit}}"],
                                stderr=subprocess.DEVNULL).returncode == 0,
                 f"The live {target} commit is not in this repository: fetch {target}, then run this again")
@@ -109,13 +112,13 @@ def inspect(tip, target, merged_head, merge_commit, named_default):
         require(False, f"Local {main_branch} is ahead of or has diverged from the live {main_branch}: stop and report it")
     else:
         targets = {local, tip or local}
-    if merged_head:
+    if merged_head is not None:
         # A squash or rebase merge: the forge's merged head must be this very tip.
         require(merged_head == head, f"{head} is not the head of the merged pull request ({merged_head}): "
                 "the branch has commits it did not carry, or this is another pull request")
         # The target may have been reset since: it must still have what the merge left there.
         for reached in targets:
-            require(merge_commit and subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor",
+            require(subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor",
                                                      merge_commit, reached], stderr=subprocess.DEVNULL).returncode == 0,
                     f"The merge commit of the pull request ({merge_commit}) is not proven to be in {reached}")
     else:

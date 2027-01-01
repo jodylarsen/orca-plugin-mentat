@@ -54,8 +54,8 @@ export function baseKept(work: WorkItem | null, policy: ProjectPolicy | null, gi
  * remembered. Null when there is none, or the project rules name the base: theirs stays.
  */
 function mergedInto(work: WorkItem | null, git: GitFact, { policy, facts }: DecideInput): string | null {
-  // A repository whose default branch is none of these has a scheme of its own.
-  if (policy?.base || (git.base && !INTEGRATION_BRANCHES.includes(git.base))) return null
+  // A repository whose default branch is none of these has a scheme of its own, and an unknown one may have.
+  if (policy?.base || !git.base || !INTEGRATION_BRANCHES.includes(git.base)) return null
   const remembered = work?.mergeRead?.tip === git.tip && work.mergeRead.repo === git.remoteRepo ? work.mergeRead.pr : null
   const pr = facts.pr === null ? remembered : facts.pr
   if (!pr || pr === 'none' || !pr.merged || pr.head !== git.tip) return null
@@ -77,14 +77,15 @@ function refreshDefaults(current: WorkItem, git: GitFact, input: DecideInput): R
   const { policy, settings, facts } = input
   const same: Resolution = { work: current, kept: current, none: '', changed: false }
   const isFollowed = !current.base || (current.source === 'default' && baseKept(current, policy, git) === undefined)
-  const own = (isFollowed ? baseBranch(policy, git) : '') || current.followedFrom || current.base
+  const own = (isFollowed ? baseBranch(policy, git) : '') || (current.followedFrom ?? current.base)
   const followed = followMerge(current, own, git, input)
   const { base } = followed
-  if (current.source !== 'default') return base === current.base ? same : refreshed(followed)
+  const isSameBase = base === current.base && followed.followedFrom === current.followedFrom
+  if (current.source !== 'default') return isSameBase ? same : refreshed(followed)
   const found = defaultWorkCriteria(policy, effectiveDefaultCriteria(policy, settings))
   // The record keeps the work: a session that is there is not driven until there are criteria again, and one that is gone has lost work under the terms it had.
   if ('none' in found) return facts.session.present ? { ...same, work: null, none: found.none } : same
-  return base === current.base && termsOf(found.criteria) === termsOf(current.criteria) ? same : refreshed({ ...followed, criteria: found.criteria })
+  return isSameBase && termsOf(found.criteria) === termsOf(current.criteria) ? same : refreshed({ ...followed, criteria: found.criteria })
 }
 
 /** A stored work item without criteria that are not objects. */
@@ -123,9 +124,15 @@ function ownerWork(criteria: readonly Criterion[], git: GitFact, input: DecideIn
   const { identity, policy, now } = input
   const problems = criteriaProblems(criteria)
   if (problems.length > 0) return { work: null, kept: null, none: `the criteria the owner set cannot be used (${oneLine(problems.join('; '))})`, changed: true }
-  if (before?.source === 'owner' && termsOf(before.criteria) === termsOf(criteria)) return { work: before, kept: before, none: '', changed: true }
+  // Work that followed a merge goes back here too, once that merge no longer covers the tip.
+  const held = before?.followedFrom === undefined ? before : followMerge(before, before.followedFrom, git, input)
+  if (held?.source === 'owner' && before && termsOf(held.criteria) === termsOf(criteria)) {
+    const same = held.base === before.base && held.followedFrom === before.followedFrom
+    const work = same ? before : { ...held, rev: (before.rev ?? 0) + 1 }
+    return { work, kept: work, none: '', changed: true }
+  }
   const fresh = newWorkItem({ identity, git, policy, criteria, source: 'owner', now })
-  const work: WorkItem = before ? { ...before, criteria: fresh.criteria, source: 'owner', rev: (before.rev ?? 0) + 1 } : fresh
+  const work: WorkItem = held ? { ...held, criteria: fresh.criteria, source: 'owner', rev: (held.rev ?? 0) + 1 } : fresh
   return { work, kept: work, none: '', changed: true }
 }
 
