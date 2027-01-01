@@ -348,6 +348,7 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
     tip: f.tip,
     branch: f.branch,
     base,
+    defaultBranch: f.base,
     dirty: f.dirty,
     untracked: f.untracked,
     ...(f.treeUnknown !== undefined ? { treeUnknown: f.treeUnknown } : {}),

@@ -55,7 +55,10 @@ describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3
   it('accepts a squash-merged branch whose tip is the merged pull request head', () => {
     const { wt } = setup(false)
     const head = git(wt, 'rev-parse', 'HEAD')
-    const result = run(wt, '--merged-head', head, '--merge-commit', git(wt, 'rev-parse', 'main'))
+    const main = dirname(wt) + '/main'
+    git(main, 'merge', '-q', '--squash', 'feature')
+    git(main, 'commit', '-q', '-m', 'squash (#7)')
+    const result = run(wt, '--merged-head', head, '--merge-commit', git(main, 'rev-parse', 'HEAD'))
     assert.equal(result.status, 0, result.stderr)
   })
 

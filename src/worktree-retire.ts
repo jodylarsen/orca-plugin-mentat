@@ -66,6 +66,8 @@ export interface GitView {
   tip: string
   branch: string
   base: string | null
+  /** The repository's default branch, which `base` need not be; it is never retired either. */
+  defaultBranch?: string | null
   dirty: number
   untracked: number
   treeUnknown?: string
@@ -283,7 +285,7 @@ function gitReasons(w: WorktreeRow, g: GitView, finished: boolean): Reason[] {
   const out: Reason[] = []
   if (g.mainCheckout) out.push({ code: 'main-checkout', text: 'git says this is the main checkout' })
   if (g.branch === '') out.push({ code: 'no-branch', text: 'HEAD is detached' })
-  else if (isIntegrationBranch(g.branch, g.base)) out.push({ code: 'base-branch', text: `the branch is the base or an integration branch: ${g.branch}` })
+  else if (isIntegrationBranch(g.branch, g.base) || g.branch === g.defaultBranch) out.push({ code: 'base-branch', text: `the branch is the base or an integration branch: ${g.branch}` })
   if (g.branch !== w.branch) out.push({ code: 'branch-mismatch', text: `Orca says branch "${w.branch}", git says "${g.branch}"` })
   if (g.liveBaseTip === null) out.push({ code: 'base-unverified', text: 'the live tip of the base branch on origin could not be read' })
   else if (g.baseRefTip !== g.liveBaseTip) out.push({ code: 'base-unverified', text: 'origin has a newer base than this checkout last fetched; fetch first' })
