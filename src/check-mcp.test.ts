@@ -4,6 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { CHECK_COMPLETE_TOOL, CHECK_RECIPIENT_FILE, COMPLETED_FILE, REQUESTED_FILE, createCheckTools, writeCheckRecipient } from './check-mcp'
+import { tryLock } from './lock-file'
 import { TaskRefused } from './task-store'
 
 const tempDirs: string[] = []
@@ -123,17 +124,18 @@ describe('check_complete tool', () => {
     assert.equal(completedOf(dir), '12\n')
   })
 
-  it('refuses while another call holds the counter lock, and clears a stale lock (review round 2)', async () => {
+  it('refuses while another live process holds the counter lock, however old its claim (review rounds 2 and 3)', async () => {
     const dir = stateDir('12\n', '11\n')
-    const lock = path.join(dir, 'completed.lock')
-    fs.writeFileSync(lock, '1\n')
+    const held = tryLock(path.join(dir, 'completed.lock'))
+    assert.ok(held)
+    const old = new Date(Date.now() - 60 * 60_000)
+    for (const name of fs.readdirSync(dir).filter((n) => n.startsWith('completed.lock'))) fs.utimesSync(path.join(dir, name), old, old)
     await assert.rejects(call(dir, { cycle: 12 }), (err: unknown) => err instanceof TaskRefused && /call again/.test((err as Error).message))
     assert.equal(completedOf(dir), '11\n')
-    const old = new Date(Date.now() - 60_000)
-    fs.utimesSync(lock, old, old)
+    held.release()
     await call(dir, { cycle: 12 })
     assert.equal(completedOf(dir), '12\n')
-    assert.equal(fs.existsSync(lock), false)
+    assert.deepEqual(fs.readdirSync(dir).filter((n) => n.startsWith('completed.lock')), [])
   })
 
   it('refuses another tool name', async () => {

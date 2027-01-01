@@ -7,11 +7,12 @@
  * by the session Mentat sent it to: the wake records that session's terminal handle and pane
  * (`writeCheckRecipient`), and the server compares them with the `ORCA_TERMINAL_HANDLE` and
  * `ORCA_PANE_KEY` Orca gave the terminal the server runs in, which the calling agent cannot change.
- * Reading and writing the counter happen under `completed.lock`, so a late call never puts back an older number.
+ * Reading and writing the counter happen under `completed.lock` (lock-file.ts), so a late call never puts back an older number.
  * Node runs this without Orca's loader: `node:` builtins only and `.ts` suffixes.
  */
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { tryLock } from './lock-file.ts'
 import { TaskRefused } from './task-store.ts'
 import type { ToolDefinition, ToolGroup } from './tool-group.ts'
 
@@ -128,44 +129,28 @@ function recipientOf(stateDir: string, cycle: number): CheckRecipient {
 const sameSession = (a: CheckRecipient, b: CheckRecipient): boolean => (a.handle !== '' && a.handle === b.handle) || (a.pane !== '' && a.pane === b.pane)
 
 const LOCK_FILE = 'completed.lock'
-/** A lock older than this was left by a server that stopped while holding it. */
-const LOCK_STALE_MS = 10_000
+const BUSY = 'Another call is recording a check right now; call again in a moment.'
 
 /**
- * Runs `fn` holding `<stateDir>/completed.lock`, so two servers cannot both check and write the counter
- * and a late call cannot put back an older number. Refuses when another call holds it.
+ * Runs `fn` holding `<stateDir>/completed.lock` (lock-file.ts: a live holder keeps it however long it is
+ * suspended), so two servers cannot both check and write the counter and a late call cannot put back an
+ * older number. `fn` gets `isMine` to ask right before it writes. Refuses when another call holds it.
  */
-function withCounterLock<T>(stateDir: string, fn: () => T): T {
-  const lock = path.join(stateDir, LOCK_FILE)
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let fd: number
-    try {
-      fd = fs.openSync(lock, 'wx')
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
-      const age = Date.now() - (fs.statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now())
-      if (attempt === 0 && age > LOCK_STALE_MS) {
-        fs.rmSync(lock, { force: true })
-        continue
-      }
-      throw new TaskRefused('Another call is recording a check right now; call again in a moment.')
-    }
-    try {
-      fs.writeSync(fd, `${process.pid}\n`)
-      return fn()
-    } finally {
-      fs.closeSync(fd)
-      fs.rmSync(lock, { force: true })
-    }
+function withCounterLock<T>(stateDir: string, fn: (isMine: () => boolean) => T): T {
+  const held = tryLock(path.join(stateDir, LOCK_FILE))
+  if (!held) throw new TaskRefused(BUSY)
+  try {
+    return fn(held.isMine)
+  } finally {
+    held.release()
   }
-  throw new TaskRefused('Another call is recording a check right now; call again in a moment.')
 }
 
 /** Records `cycle` as completed when it is the open check. Returns what the agent reads. */
 function completeCheck(io: CheckToolsIo, args: Record<string, unknown>): Record<string, unknown> {
   const cycle = cycleOf(args)
   if (!fs.existsSync(io.stateDir)) throw new TaskRefused('No check is open: Mentat has not sent one yet. Nothing was recorded.')
-  return withCounterLock(io.stateDir, () => {
+  return withCounterLock(io.stateDir, (isMine) => {
     const completedFile = path.join(io.stateDir, COMPLETED_FILE)
     const requested = readCounter(path.join(io.stateDir, REQUESTED_FILE))
     const completed = readCounter(completedFile)
@@ -175,6 +160,7 @@ function completeCheck(io: CheckToolsIo, args: Record<string, unknown>): Record<
     if (!sameSession(recipientOf(io.stateDir, cycle), io.session())) {
       throw new TaskRefused(`Check ${cycle} was sent to another session: only the supervisor session that received it records it. Nothing was recorded.`)
     }
+    if (!isMine()) throw new TaskRefused(BUSY)
     writeAtomically(completedFile, `${cycle}\n`)
     return { recorded: true, cycle, message: `Check ${cycle} is recorded as completed.` }
   })
