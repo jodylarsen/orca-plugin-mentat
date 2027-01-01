@@ -128,7 +128,8 @@ describe('check_complete tool', () => {
     const dir = stateDir('12\n', '11\n')
     const held = tryLock(path.join(dir, 'completed.lock'))
     assert.ok(held)
-    const old = new Date(Date.now() - 60 * 60_000)
+    // Older than any age-based takeover would allow, and younger than the machine (lock-file.ts clears claims from before a boot).
+    const old = new Date(Date.now() - 30_000)
     for (const name of fs.readdirSync(dir).filter((n) => n.startsWith('completed.lock'))) fs.utimesSync(path.join(dir, name), old, old)
     await assert.rejects(call(dir, { cycle: 12 }), (err: unknown) => err instanceof TaskRefused && /call again/.test((err as Error).message))
     assert.equal(completedOf(dir), '11\n')
