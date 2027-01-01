@@ -295,7 +295,7 @@ describe('readGitView: a merge into an integration branch', () => {
 
   it('looks for no other target when the default branch is not known', async () => {
     const noDefault: typeof nodeGitRunner = async (cwd, args, opts) =>
-      args.includes('refs/remotes/origin/HEAD') || args.some((a) => /^refs\/remotes\/origin\/(main|master)$/.test(a)) && args[0] === 'show-ref'
+      args.includes('refs/remotes/origin/HEAD') || args.some((a) => /^refs\/remotes\/origin\/(main|master)$/.test(a)) && args.includes('show-ref')
         ? { code: 1, stdout: '', stderr: '' } as never
         : nodeGitRunner(cwd, args, opts)
     const v = await readGitView(noDefault, wt('in-develop'), undefined, undefined, none)
