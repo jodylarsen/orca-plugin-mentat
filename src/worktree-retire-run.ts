@@ -59,7 +59,8 @@ export interface RetireDeps {
   claimCleanup?: (row: WorktreeRow, tip: string) => () => void
   git: GitRunner
   /** Reads one worktree's git facts; the real one is in `src/worktree-retire-git.ts`. */
-  gitView: (git: GitRunner, worktreePath: string) => Promise<GitView | { error: string }>
+  /** `repo`: the repository's name, by which the project rules are found. */
+  gitView: (git: GitRunner, worktreePath: string, repo?: string) => Promise<GitView | { error: string }>
   /** The holds stored on this machine (`repo/name` entries and paused projects). Throws when unreadable. */
   readHolds: () => string[]
   /** Appends one line to the backlog file. */
@@ -222,15 +223,15 @@ async function readLists(deps: RetireDeps): Promise<{ worktrees: WorktreeRow[]; 
 }
 
 /** Reads every fact; `only` limits the git reads to one worktree (the re-read before an act). Throws when Orca's lists cannot be read. */
-async function collect(deps: RetireDeps, request: RetireRequest, only?: string, caller: 'driver' | 'command' = 'command'): Promise<RetireFacts> {
+async function collect(deps: RetireDeps, request: RetireRequest, only?: string, caller: 'driver' | 'command' = 'command', repo?: string): Promise<RetireFacts> {
   const canon = makeCanon(deps)
   // For the re-read, git (slow, and it asks the remote) comes first and Orca's volatile lists after, so what
   // an agent or terminal did meanwhile is seen and not the other way round.
-  const early = only === undefined ? undefined : await deps.gitView(deps.git, canon(only)).catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }))
+  const early = only === undefined ? undefined : await deps.gitView(deps.git, canon(only), repo).catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }))
   const { worktrees, terminals } = await readLists(deps)
   const asks = await readAsks(deps, [...terminals.map((t) => t.handle), ...worktrees.flatMap((w) => w.agents.flatMap((a) => a.address ?? []))])
   const wanted = only === undefined ? worktrees.filter((w) => w.kind === 'git') : []
-  const views = await inPool(wanted, GIT_PARALLEL, async (w) => [w.path, await deps.gitView(deps.git, w.path).catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }))] as const)
+  const views = await inPool(wanted, GIT_PARALLEL, async (w) => [w.path, await deps.gitView(deps.git, w.path, w.repo).catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }))] as const)
   const git = new Map(views)
   if (only !== undefined && early !== undefined) git.set(canon(only), early)
   const abs = (entry: string): string => canonEntry(canon, entry)
@@ -292,7 +293,7 @@ export async function retirementProblem(deps: RetireDeps, who: SessionIdentity, 
   if (who.host !== LOCAL_HOST || !address || !branch || !SHA_RE.test(tip)) return 'cannot verify the local cleanup target'
   const folder = makeCanon(deps)(who.worktreePath)
   // The driver reads roles, pauses, open merges and its own intent in the final look.
-  const facts = await collect(deps, { callerPath: '', finished: [], holds: [], allowProtected: [], reviewOnly: false, apply: false, planHash: '' }, folder, 'driver')
+  const facts = await collect(deps, { callerPath: '', finished: [], holds: [], allowProtected: [], reviewOnly: false, apply: false, planHash: '' }, folder, 'driver', who.project)
   const row = facts.worktrees.find((w) => w.path === folder)
   const view = facts.git.get(folder)
   if (!row || row.repo.toLowerCase() !== who.project || row.branch !== branch || tipOf(view) !== tip) return 'the retirement worktree, branch or tip differs'
@@ -312,7 +313,7 @@ interface Planned extends Pick<Verdict, 'cleanup' | 'disconnectedOwner' | 'conne
 
 /** Reads the worktree again and returns its verdict, or why it is no longer what was planned. */
 async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned, closed: readonly string[] = [], afterMove = false): Promise<{ ok: true; verdict: Verdict; row: WorktreeRow; view: GitView } | { ok: false; error: string }> {
-  const facts = await collect(deps, request, planned.row.path)
+  const facts = await collect(deps, request, planned.row.path, 'command', planned.row.repo)
   const row = facts.worktrees.find((w) => w.path === planned.row.path)
   const view = facts.git.get(planned.row.path)
   if (!row || !view || 'error' in view) return { ok: false, error: 'changed since the plan: the worktree or its git state could not be read again' }

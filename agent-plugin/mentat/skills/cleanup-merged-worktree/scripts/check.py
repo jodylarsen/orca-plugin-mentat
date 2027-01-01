@@ -91,6 +91,10 @@ def inspect(tip, target, merged_head, merge_commit, named_default):
         # Without a remote the local branch is the only evidence of what the target holds.
         reached = tip if remote else git("rev-parse", "--verify", f"refs/heads/{target}").decode().strip()
         require(not tip or tip == reached, f"--target-tip is not the local {target}")
+        if remote:
+            fetched = git("for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes").decode().split()
+            require(any(sha == tip and name.split("/", 3)[3:] == [target] for sha, name in zip(fetched[::2], fetched[1::2])),
+                    f"--target-tip is not the {target} this repository has from its remote: fetch {target}, then run this again")
         require(subprocess.run(["git", "--no-replace-objects", "cat-file", "-e", f"{reached}^{{commit}}"],
                                stderr=subprocess.DEVNULL).returncode == 0,
                 f"The live {target} commit is not in this repository: fetch {target}, then run this again")

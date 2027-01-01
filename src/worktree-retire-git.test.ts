@@ -326,3 +326,41 @@ describe('readGitView: a merge into an integration branch', () => {
     assert.equal((await view('in-develop', none)).mergedIntoBase, true)
   })
 })
+
+describe('readGitView: what keeps another target from counting', () => {
+  const none = async () => ({ pr: 'none', source: 'ok' }) as never
+  const view = async (name: string, lookup: Parameters<typeof readGitView>[4], required?: Parameters<typeof readGitView>[5], git = nodeGitRunner) => {
+    const v = await readGitView(git, wt(name), undefined, undefined, lookup, required)
+    assert.ok(!('error' in v), JSON.stringify(v))
+    return v
+  }
+
+  it('judges only the base the project rules name, and nothing when the rules cannot be read', async () => {
+    assert.notEqual((await view('in-develop', none, 'main')).mergedIntoBase, true)
+    const named = await view('in-develop', none, 'develop')
+    assert.deepEqual([named.base, named.mergedIntoBase], ['develop', true])
+    const unread = await view('merged', none, null)
+    assert.notEqual(unread.mergedIntoBase, true)
+    assert.match(unread.mergeBlocked ?? '', /rules/)
+  })
+
+  it('tries no other branch when git cannot compare with the default one', async () => {
+    const failing: typeof nodeGitRunner = async (cwd, args, opts) =>
+      args[0] === 'merge-base' && args.includes('refs/remotes/origin/main') ? ({ code: 128, stdout: '', stderr: '' }) as never : nodeGitRunner(cwd, args, opts)
+    const v = await view('in-develop', none, undefined, failing)
+    assert.notEqual(v.mergedIntoBase, true)
+    assert.match(v.mergeBlocked ?? '', /compare/)
+  })
+
+  it('tries no other branch when the repository has a forge that was not asked', async () => {
+    g(main, 'config', `url.${path.join(root, 'origin.git')}.insteadOf`, 'https://forge.example/o/r.git')
+    const url = g(main, 'remote', 'get-url', 'origin')
+    g(main, 'config', 'remote.origin.url', 'https://forge.example/o/r.git')
+    try {
+      const silent = async () => ({ pr: null, source: 'unconfigured' }) as never
+      assert.notEqual((await view('in-develop', silent)).mergedIntoBase, true)
+    } finally {
+      g(main, 'config', 'remote.origin.url', url)
+    }
+  })
+})

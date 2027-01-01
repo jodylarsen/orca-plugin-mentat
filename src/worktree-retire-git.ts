@@ -283,51 +283,68 @@ interface Target {
   mergeBlocked?: string
 }
 
-const UNREAD = { unmerged: true, mergeBlocked: 'the pull request could not be read from the forge' }
 
-async function inTrackingRef(git: GitRunner, cwd: string, commit: string, base: string): Promise<boolean> {
-  return (await git(cwd, ['merge-base', '--is-ancestor', commit, `refs/remotes/origin/${base}`], { timeoutMs: 30_000 })).code === 0
+/** Whether the tracking ref of `base` has `commit`; false without such a ref, null when git cannot tell. */
+async function inTrackingRef(git: GitRunner, cwd: string, commit: string, base: string): Promise<boolean | null> {
+  const ref = `refs/remotes/origin/${base}`
+  const there = await git(cwd, ['show-ref', '--verify', '--quiet', ref], { timeoutMs: 30_000 })
+  if (there.code !== 0) return there.code === 1 ? false : null
+  const anc = await git(cwd, ['merge-base', '--is-ancestor', commit, ref], { timeoutMs: 30_000 })
+  return anc.code === 0 ? true : anc.code === 1 ? false : null
 }
+
+const blockedBy = (base: string | null, mergeBlocked: string): Target => ({ base, unmerged: true, mergeBlocked })
+const UNREAD = 'the pull request could not be read from the forge'
+const UNCOMPARED = 'git could not compare the tip with the integration branches'
 
 /**
- * The branch the work was to reach. The default branch when it has the tip. Else the base of the
- * branch's merged pull request, and without a forge or a pull request, an integration branch that
- * has the tip.
+ * The branch the work was to reach. A base the project rules name is the only one. Else the default
+ * branch when it has the tip, else the base of the branch's merged pull request, and without a forge
+ * or a pull request, an integration branch that has the tip. `required` null: the rules cannot be read.
  */
-async function mergeTarget(git: GitRunner, cwd: string, fact: GitFact, lookup: CachedPrLookup | undefined): Promise<Target> {
-  const { base: fallback, tip, branch } = fact
+async function mergeTarget(git: GitRunner, cwd: string, fact: GitFact, lookup: CachedPrLookup | undefined, required: string | null | undefined): Promise<Target> {
+  const { tip, branch } = fact
+  if (required === null) return blockedBy(fact.base, 'the approved project rules could not be read')
+  const first = required ?? fact.base
   // Without a known default branch none can be told apart from it, so no other target is looked for.
-  if (branch === '' || fallback === null) return { base: fallback }
+  if (branch === '' || first === null) return { base: first }
   const found = lookup ? await lookup(fact.remoteHost ?? '', fact.remoteRepo ?? '', branch, tip).catch(() => null) : undefined
-  const unread = found === null || found?.source === 'error'
+  if (found === null || found?.source === 'error') return blockedBy(first, UNREAD)
   const pr = found?.pr
-  if (await inTrackingRef(git, cwd, tip, fallback)) {
-    if (unread) return { base: fallback, ...UNREAD }
-    // A merge into a stack parent does not count against it: the default branch has the work.
-    const blocked = !pr || pr === 'none' || pr.merged ? null : !pr.closed ? 'open' : pr.head === tip ? 'closed without a merge' : null
-    return blocked === null ? { base: fallback } : { base: fallback, unmerged: true, mergeBlocked: `pull request #${(pr as PrFact).number} is ${blocked}` }
+  const inFirst = await inTrackingRef(git, cwd, tip, first)
+  if (inFirst === null) return blockedBy(first, UNCOMPARED)
+  if (inFirst) {
+    // A merge into a stack parent does not count against it: the branch has the work.
+    if (!pr || pr === 'none' || pr.merged) return { base: first }
+    const state = !pr.closed ? 'open' : pr.head === tip ? 'closed without a merge' : null
+    return state === null ? { base: first } : blockedBy(first, `pull request #${pr.number} is ${state}`)
   }
-  if (lookup) {
-    if (unread) return { base: fallback, ...UNREAD }
-    if (pr && pr !== 'none') {
-      // Open, closed unmerged, or merged into a stack parent: the work has not reached the project.
-      if (!pr.merged || !isIntegrationBranch(pr.base, fallback)) {
-        return { base: fallback, unmerged: true, mergeBlocked: `pull request #${pr.number} is not merged into an integration branch` }
-      }
-      if (await inTrackingRef(git, cwd, tip, pr.base)) return { base: pr.base }
-      // A squash or rebase merge counts only while the base still has what it left there (it may have been reset).
-      return pr.head === tip && pr.mergeCommit !== undefined ? { base: pr.base, mergedPr: pr.number, mergeCommit: pr.mergeCommit } : { base: pr.base, unmerged: true }
-    }
+  if (pr && pr !== 'none') {
+    const counts = required === undefined ? isIntegrationBranch(pr.base, first) : pr.base === required
+    // Open, closed unmerged, or merged elsewhere: the work has not reached the project.
+    if (!pr.merged || !counts) return blockedBy(first, `pull request #${pr.number} is not merged into an integration branch`)
+    const landed = await inTrackingRef(git, cwd, tip, pr.base)
+    if (landed === null) return blockedBy(pr.base, UNCOMPARED)
+    if (landed) return { base: pr.base }
+    return pr.head === tip && pr.mergeCommit !== undefined ? { base: pr.base, mergedPr: pr.number, mergeCommit: pr.mergeCommit } : { base: pr.base, unmerged: true }
   }
-  for (const name of INTEGRATION_BRANCHES) if (name !== fallback && (await inTrackingRef(git, cwd, tip, name))) return { base: name }
-  return { base: fallback }
+  if (required !== undefined) return { base: first }
+  // A forge that gave no answer at all may have an open pull request: only its "none" lets another branch count.
+  if (lookup && !pr && fact.remoteHost) return blockedBy(first, 'there is no forge access to tell whether a pull request is open')
+  for (const name of INTEGRATION_BRANCHES) {
+    if (name === first) continue
+    const has = await inTrackingRef(git, cwd, tip, name)
+    if (has === null) return blockedBy(first, UNCOMPARED)
+    if (has) return { base: name }
+  }
+  return { base: first }
 }
 
-export async function readGitView(git: GitRunner, worktreePath: string, ask: RemoteAsk = askRemote, list: RemoteListAsk = askRemoteRefs, lookup?: CachedPrLookup): Promise<GitView | { error: string }> {
+export async function readGitView(git: GitRunner, worktreePath: string, ask: RemoteAsk = askRemote, list: RemoteListAsk = askRemoteRefs, lookup?: CachedPrLookup, required?: string | null): Promise<GitView | { error: string }> {
   const found = await collectGitFact(git, worktreePath, '')
   if (found === null) return { error: 'the worktree could not be read (not a work tree, no commit, or a git filter that cannot be switched off)' }
   const f = found.fact
-  const { base, mergedPr, mergeCommit, unmerged, mergeBlocked } = await mergeTarget(git, worktreePath, f, lookup)
+  const { base, mergedPr, mergeCommit, unmerged, mergeBlocked } = await mergeTarget(git, worktreePath, f, lookup, required)
   const refTip = async (): Promise<string | null> => {
     if (base === null) return null
     const sha = ((await out(git, worktreePath, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base}`])) ?? '').trim()

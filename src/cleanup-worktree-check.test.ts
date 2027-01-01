@@ -91,6 +91,19 @@ describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3
     }
   })
 
+  it('takes only the fetched tip of the target in a repository with a remote', () => {
+    const { main, wt } = setup(false)
+    const head = git(wt, 'rev-parse', 'HEAD')
+    const base = git(main, 'rev-parse', 'main')
+    git(main, 'remote', 'add', 'origin', main)
+    git(main, 'update-ref', 'refs/remotes/origin/develop', head)
+    assert.equal(run(wt, '--target', 'develop', '--target-tip', head).status, 0)
+    git(main, 'update-ref', 'refs/remotes/origin/develop', base)
+    const result = run(wt, '--target', 'develop', '--target-tip', head)
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /fetch develop/)
+  })
+
   it('takes no target tip in place of the local branch in a repository without remotes', () => {
     const { main, wt } = setup(false)
     const head = git(wt, 'rev-parse', 'HEAD')
