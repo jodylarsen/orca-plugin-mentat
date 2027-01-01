@@ -299,13 +299,22 @@ export async function refreshSupervisorSettings(dir: string, io: SupervisorHomeI
     return { updated: false, reason: `${SETTINGS_FILE} has changes that are not committed; commit or discard them (machine-specific rules go in ${LOCAL_SETTINGS_FILE})` }
   }
   if (!io.fs.replaceIf(file, current, profile)) return { updated: false, reason: `${SETTINGS_FILE} changed while it was being updated` }
+  // Once more right before staging, so an edit staged while the file was replaced is neither committed nor unstaged.
+  const stagedSince = await io.git(dir, ['diff', '--cached', '--quiet', 'HEAD', '--', SETTINGS_FILE])
+  if (stagedSince.code !== 0) {
+    io.fs.replaceIf(file, profile, current)
+    return { updated: false, reason: `${SETTINGS_FILE} was staged while it was being updated; nothing was committed` }
+  }
   try {
     await runGit(io, dir, ['add', '--', SETTINGS_FILE], 'git add')
     await runGit(io, dir, commitArgs('chore: update the supervisor settings to the profile of this Mentat', [SETTINGS_FILE]), 'git commit')
   } catch (err) {
     // Put the committed text back, so a later start sees the old state and tries again instead of an edit of the owner's.
-    await io.git(dir, ['reset', '-q', '--', SETTINGS_FILE]).catch(() => undefined)
+    const unstaged = await io.git(dir, ['reset', '-q', '--', SETTINGS_FILE]).catch(() => null)
     io.fs.replaceIf(file, profile, current)
+    if (!unstaged || unstaged.code !== 0) {
+      throw new Error(`${(err as Error).message}; the new profile may still be staged in ${SETTINGS_FILE} (git reset failed)`)
+    }
     throw err
   }
   return { updated: true }
