@@ -24,7 +24,8 @@ import {
   type PriorAnswer,
   type StandingDefaultsRead
 } from './ask-policy'
-import { DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT } from './default-supervisor'
+import { restoreCheckRecipient, saveCheckRecipient, writeCheckRecipient } from './check-mcp'
+import { CHECK_COMPLETE_MARKER, DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT, completionInstructions } from './default-supervisor'
 import {
   crossTaskPrompt,
   emptyHandoffPlan,
@@ -2180,6 +2181,17 @@ function readDriverNote(opts: WakeOptions): string {
   }
 }
 
+/** The pane (`tabId:leafId`) of a terminal just launched, or '' when the list does not show it yet. */
+async function launchedPane(cli: CliRunner, handle: string): Promise<string> {
+  if (!handle) return ''
+  try {
+    const row = (await listAllTerminals(cli)).terminals.find((t) => t.handle === handle)
+    return row?.tabId && row?.leafId ? `${row.tabId}:${row.leafId}` : ''
+  } catch {
+    return ''
+  }
+}
+
 async function performWake(
   settings: PluginSettings,
   mode: WakeMode,
@@ -2251,6 +2263,10 @@ async function performWake(
     if (!template.includes(BRIEF_RULES_MARKER)) {
       // Custom prompt versions written before the brief rules still get them.
       body = `${body}\n\n${briefInstructions(decisionsDir(paths))}`
+    }
+    if (!template.includes(CHECK_COMPLETE_MARKER)) {
+      // A prompt written before the check_complete tool still says to write the file, which the profile denies.
+      body = `${body}\n\n${completionInstructions(cycle, paths.completedPath)}`
     }
     if (!template.includes(ASK_POLICY_MARKER) && settings.askPolicyForCustomPrompts !== false) {
       body = `${body}\n\n${askPolicyInstructions(defaultsDir(paths))}`
@@ -2383,7 +2399,13 @@ async function performWake(
     ])
     const launchedHandle = String(launched?.outcome?.handle || launched?.terminalHandle || '')
     recorder.decision(decision, completed)
+    // The launch names its terminal only once it has started; before the counter, as on the other path.
+    if (!launchedHandle) opts.logError?.('supervisor', `orca agent launch named no terminal for check ${cycle}, so the supervisor cannot record it; it will be sent again`)
+    writeCheckRecipient(paths.stateDir, cycle, { handle: launchedHandle, pane: '' })
     writeCount(paths.requestedPath, cycle)
+    // The pane comes after the counter, so that lookup never delays the record; it is added while the check is still this one.
+    const launchPane = await launchedPane(cli, launchedHandle)
+    if (launchPane && readCount(paths.requestedPath) === cycle) writeCheckRecipient(paths.stateDir, cycle, { handle: launchedHandle, pane: launchPane })
     markDigestSent(paths, digestCarried)
     const handedOut = await runAskHandoff(handoffPlan, {
       cli,
@@ -2501,25 +2523,35 @@ async function performWake(
 
   const refused = refuseUncounted(decision, completed)
   if (refused) return found(refused)
-  const res = await cli(
-    [
-      'orchestration',
-      'send',
-      '--environment',
-      'local',
-      '--from',
-      activeHandle,
-      '--to',
-      activeHandle,
-      '--type',
-      'dispatch',
-      '--subject',
-      `Scheduled backlog check ${cycle}`,
-      '--body-file',
-      '-'
-    ],
-    { stdin: body }
-  )
+  // Before the check can reach the supervisor, so a check it finishes at once can be recorded.
+  // A failed send puts the earlier record back, so the check that is really open can still be recorded.
+  const savedRecipient = saveCheckRecipient(paths.stateDir)
+  writeCheckRecipient(paths.stateDir, cycle, { handle: activeHandle, pane })
+  let res: any
+  try {
+    res = await cli(
+      [
+        'orchestration',
+        'send',
+        '--environment',
+        'local',
+        '--from',
+        activeHandle,
+        '--to',
+        activeHandle,
+        '--type',
+        'dispatch',
+        '--subject',
+        `Scheduled backlog check ${cycle}`,
+        '--body-file',
+        '-'
+      ],
+      { stdin: body }
+    )
+  } catch (err: unknown) {
+    restoreCheckRecipient(paths.stateDir, savedRecipient)
+    throw err
+  }
   recorder.decision(decision, completed)
   writeCount(paths.requestedPath, cycle)
   markDigestSent(paths, digestCarried)

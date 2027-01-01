@@ -6,7 +6,8 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { DRIVER_SETTING_DEFAULTS } from './driver-settings'
 import { ASK_POLICY_MARKER } from './ask-policy'
-import { DEFAULT_SELF_REVIEW_INSTRUCTIONS } from './default-supervisor'
+import { CHECK_RECIPIENT_FILE } from './check-mcp'
+import { CHECK_COMPLETE_MARKER, DEFAULT_SELF_REVIEW_INSTRUCTIONS } from './default-supervisor'
 import { readSelection } from './launch'
 import type { PluginSettings } from './protocol'
 import {
@@ -1275,6 +1276,44 @@ describe('ask policy in the supervisor check', () => {
     const without = await checkBody(paths, EARLY, { ...SETTINGS, askPolicyForCustomPrompts: false })
     assert.ok(!without.includes(ASK_POLICY_MARKER))
     assert.match(without, /Ask digest: Outside the batch window/, 'the per-check note is still added')
+  })
+
+  it('tells the supervisor to record completion with the check_complete tool, never by writing the file (issue: checks #492 and #493 timed out)', async () => {
+    const builtin = await checkBody(askPaths(), EARLY)
+    assert.doesNotMatch(builtin, /temporary file|rename it into place|atomically write/i)
+    assert.match(builtin, /check_complete tool of the mentat MCP server \(cycle 1\)/)
+    assert.match(builtin, /never write that file yourself/, 'no direct write, not even as a fallback (review)')
+    assert.equal(builtin.split(CHECK_COMPLETE_MARKER).length - 1, 1, 'said once, by the prompt itself')
+
+    const paths = askPaths()
+    fs.writeFileSync(paths.promptFile, 'Custom check {cycle}; atomically write {completed_path}.', 'utf8')
+    const custom = await checkBody(paths, EARLY)
+    assert.match(custom, /^Custom check 1;/)
+    assert.match(custom, /check_complete tool of the mentat MCP server \(cycle 1\)/, 'a custom prompt without the tool gets the line from code')
+    assert.equal(custom.split(CHECK_COMPLETE_MARKER).length - 1, 1)
+  })
+
+  it('records which session a dispatched check went to, for the check_complete tool', async () => {
+    const paths = askPaths()
+    await checkBody(paths, EARLY)
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(paths.stateDir, CHECK_RECIPIENT_FILE), 'utf8')), { cycle: 1, handle: 'term_sup', pane: 't:l' })
+  })
+
+  it('puts the earlier recipient back when the send fails, so the open check can still be recorded (review)', async () => {
+    const paths = askPaths()
+    fs.mkdirSync(paths.stateDir, { recursive: true })
+    const earlier = `${JSON.stringify({ cycle: 7, handle: 'term_sup', pane: 't:l' })}\n`
+    fs.writeFileSync(path.join(paths.stateDir, CHECK_RECIPIENT_FILE), earlier)
+    const { cli } = recordingCli((args) => {
+      if (args[0] === 'terminal' && args[1] === 'list') {
+        return { terminals: [{ handle: 'term_sup', tabId: 't', leafId: 'l', connected: true, writable: true }], totalCount: 1 }
+      }
+      if (args[0] === 'agent' && args[1] === 'list') return { agents: [{ paneKey: 't:l', state: 'idle', title: 'x' }] }
+      if (args[0] === 'orchestration' && args[1] === 'send') return new Error('send failed')
+      return {}
+    })
+    await assert.rejects(executeWake(SETTINGS, 'check', { paths, cli, skipLockCheck: true, nowMs: EARLY }))
+    assert.equal(fs.readFileSync(path.join(paths.stateDir, CHECK_RECIPIENT_FILE), 'utf8'), earlier)
   })
 
   it('points the supervisor at an earlier answer that names the same PR', async () => {

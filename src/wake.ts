@@ -21,6 +21,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { CHECK_COMPLETE_MARKER } from './default-supervisor'
 
 export const DEFAULT_SELF_REVIEW_EVERY_WAKES = 50
 export const MAX_SELF_REVIEW_EVERY_WAKES = 10_000
@@ -213,7 +214,7 @@ function openCheckAtWake(f: WakeFacts, launch: boolean): WakeDecision {
 export function resendNote(state: WakeState, cycle: number, nowMs: number): string {
   return (
     `Check ${cycle} was sent ${minutesText(nowMs - state.checkSentAtMs)} ago and is not recorded as completed. ` +
-    `Finish it now and write ${cycle} to the completed file as your prompt says. (Re-send ${state.checkResends + 1} of ${MAX_CHECK_RESENDS}.)`
+    `Finish it now and record it with the ${CHECK_COMPLETE_MARKER} (cycle ${cycle}). (Re-send ${state.checkResends + 1} of ${MAX_CHECK_RESENDS}.)`
   )
 }
 

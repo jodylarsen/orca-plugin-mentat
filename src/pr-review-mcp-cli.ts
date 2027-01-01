@@ -11,6 +11,7 @@
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createCheckTools } from './check-mcp.ts'
 import { forgeSettingsOf } from './forge-origin.ts'
 import { createGhRunner } from './github-cli.ts'
 import { createPrTools } from './pr-mcp.ts'
@@ -51,7 +52,7 @@ const knownSecrets = () => forgeTokenOf(configPath)
 // These tools are offered only inside an Orca session (docs/tasks.md); elsewhere they are not listed.
 const shared = { stateDir: path.dirname(configPath), scope, now: Date.now, git: runGit, gh: createGhRunner(), forge: { settings: () => forgeSettingsOf(configPath) }, knownSecrets, outwardProblem: () => outwardProblem(place, inspectRepo) }
 const groups = inOrca(process.env)
-  ? [createTaskTools({ stateDir: shared.stateDir, scope, now: Date.now, agent: agentName }), createTicketTools(shared), createPrTools(shared)]
+  ? [createTaskTools({ stateDir: shared.stateDir, scope, now: Date.now, agent: agentName }), createTicketTools(shared), createPrTools(shared), createCheckTools({ stateDir: shared.stateDir, session: () => ({ handle: process.env.ORCA_TERMINAL_HANDLE ?? '', pane: process.env.ORCA_PANE_KEY ?? '' }) })]
   : []
 const server = createMcpServer({
   groups,
