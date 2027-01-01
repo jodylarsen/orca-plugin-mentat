@@ -140,10 +140,11 @@ goes wrong (errors go to the error log):
   created for your machine-specific permissions and is gitignored. Existing files
   are never overwritten and an existing repository's history is never touched,
   with one exception: a committed `.claude/settings.json` that differs from the
-  profile of the running Mentat is replaced with it and committed alone
-  (`chore: update the supervisor settings to the profile of this Mentat`). When
+  profile of the running Mentat is replaced with it in a commit of its own
+  (`chore: update the supervisor settings to the profile of this Mentat`), so keep
+  your own rules in `.claude/settings.local.json`, which is never touched. When
   that file has changes you have not committed, or was never committed, it is left
-  alone and the error log says why; `.claude/settings.local.json` is never touched.
+  alone and the error log says why.
 - **Registers it with Orca** (`repo add --path <dir> --kind git`), matched by real
   path, never by name, and only when it is not registered yet.
 - **Launches the supervisor there** by default (the main worktree of this
