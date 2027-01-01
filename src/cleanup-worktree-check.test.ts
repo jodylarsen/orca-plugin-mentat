@@ -42,6 +42,39 @@ function setup(merged = true): { main: string; wt: string } {
 const run = (cwd: string, ...args: string[]) => spawnSync('python3', ['-I', SCRIPT, ...args], { cwd, env: ENV, encoding: 'utf8' })
 
 describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3 and git' }, () => {
+  it('accepts a branch merged into develop with --target, and not without it', () => {
+    const { main, wt } = setup(false)
+    const head = git(wt, 'rev-parse', 'HEAD')
+    git(main, 'branch', 'develop', head)
+    assert.notEqual(run(wt).status, 0)
+    const result = run(wt, '--target', 'develop')
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(JSON.parse(result.stdout).target, 'develop')
+  })
+
+  it('accepts a squash-merged branch whose tip is the merged pull request head', () => {
+    const { wt } = setup(false)
+    const result = run(wt, '--merged-head', git(wt, 'rev-parse', 'HEAD'))
+    assert.equal(result.status, 0, result.stderr)
+  })
+
+  it('refuses a branch with a commit beyond the merged pull request head', () => {
+    const { wt } = setup(false)
+    const head = git(wt, 'rev-parse', 'HEAD')
+    git(wt, 'commit', '-q', '--allow-empty', '-m', 'more')
+    const result = run(wt, '--merged-head', head)
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /merged pull request/)
+  })
+
+  it('refuses a target that is no integration branch', () => {
+    const { main, wt } = setup(false)
+    git(main, 'branch', 'fix-parent', git(wt, 'rev-parse', 'HEAD'))
+    const result = run(wt, '--target', 'fix-parent')
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /not an integration branch/)
+  })
+
   it('refuses a branch with a commit that is not in main', () => {
     const { wt } = setup(false)
     const result = run(wt)

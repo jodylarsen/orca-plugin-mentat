@@ -181,3 +181,74 @@ describe('readGitView on real repositories', () => {
     assert.ok('error' in v)
   })
 })
+
+describe('readGitView: a merge into an integration branch', () => {
+  /** A worktree on `name` with one commit, pushed nowhere; returns its tip. */
+  const branch = (name: string): string => {
+    g(main, 'worktree', 'add', '-b', name, wt(name), 'origin/develop')
+    fs.writeFileSync(path.join(wt(name), `${name}.txt`), `${name}\n`)
+    g(wt(name), 'add', '.')
+    g(wt(name), 'commit', '-m', name)
+    return g(wt(name), 'rev-parse', 'HEAD')
+  }
+  const answer = (over: Record<string, unknown>) => async () => ({ pr: { number: 7, base: 'develop', merged: true, closed: true, ...over }, source: 'ok' }) as never
+  const none = async () => ({ pr: 'none', source: 'ok' }) as never
+  const view = async (name: string, lookup?: Parameters<typeof readGitView>[4]) => {
+    const v = await readGitView(nodeGitRunner, wt(name), undefined, undefined, lookup)
+    assert.ok(!('error' in v), JSON.stringify(v))
+    return v
+  }
+
+  before(() => {
+    g(main, 'remote', 'set-url', 'origin', path.join(root, 'origin.git'))
+    g(main, 'fetch', 'origin')
+    g(main, 'push', 'origin', 'origin/main:refs/heads/develop')
+    g(main, 'fetch', 'origin')
+    // ancestry: the branch is fast-forwarded into develop only
+    branch('in-develop')
+    g(wt('in-develop'), 'push', 'origin', 'HEAD:refs/heads/develop')
+    // squash: develop gets another commit with the same change
+    branch('squashed')
+    branch('squashed-more')
+    g(main, 'fetch', 'origin')
+  })
+
+  it('finds a branch that is in develop and not in main', async () => {
+    const v = await view('in-develop')
+    assert.equal(v.base, 'develop')
+    assert.equal(v.mergedIntoBase, true)
+    assert.equal(v.aheadOfBase, 0)
+    assert.equal(v.liveBaseTip, v.baseRefTip)
+  })
+
+  it('takes the merged pull request whose head is the tip (squash or rebase merge)', async () => {
+    const tip = g(wt('squashed'), 'rev-parse', 'HEAD')
+    const v = await view('squashed', answer({ head: tip }))
+    assert.equal(v.base, 'develop')
+    assert.equal(v.mergedIntoBase, true)
+    assert.equal(v.aheadOfBase, 0)
+    assert.equal(v.mergedPr, 7)
+  })
+
+  it('refuses a branch with a commit beyond the merged head', async () => {
+    const head = g(wt('squashed-more'), 'rev-parse', 'HEAD')
+    fs.writeFileSync(path.join(wt('squashed-more'), 'extra.txt'), 'x\n')
+    g(wt('squashed-more'), 'add', '.')
+    g(wt('squashed-more'), 'commit', '-m', 'extra')
+    const v = await view('squashed-more', answer({ head }))
+    assert.notEqual(v.mergedIntoBase, true)
+  })
+
+  it('refuses a merge into a branch that is not an integration branch', async () => {
+    const head = g(wt('squashed'), 'rev-parse', 'HEAD')
+    assert.notEqual((await view('squashed', answer({ head, base: 'fix-parent' }))).mergedIntoBase, true)
+  })
+
+  it('keeps a branch in develop whose pull request is open, or when the forge cannot be read', async () => {
+    const open = await view('in-develop', answer({ merged: false, closed: false, base: 'main', head: g(wt('in-develop'), 'rev-parse', 'HEAD') }))
+    assert.notEqual(open.mergedIntoBase, true)
+    const failed = await view('in-develop', async () => ({ pr: null, source: 'error' }) as never)
+    assert.notEqual(failed.mergedIntoBase, true)
+    assert.equal((await view('in-develop', none)).mergedIntoBase, true)
+  })
+})

@@ -12,6 +12,7 @@ import { holdFact, holdReason, sessionIdentity, type HoldsRead } from './driver-
 import { LOCAL_HOST } from './driver-place'
 import { cleanText } from './driver-scrub'
 import type { SessionIdentity } from './driver-types'
+import { isIntegrationBranch } from './integration-branch'
 import { quoteName } from './work-item'
 
 /** Repositories never retired without an explicit override (Jody's list). Compared without regard to case. */
@@ -69,6 +70,8 @@ export interface GitView {
   untracked: number
   treeUnknown?: string
   mergedIntoBase: boolean | null
+  /** The merged pull request into `base` whose head is the tip: a squash or rebase merge, which ancestry does not show. */
+  mergedPr?: number
   aheadOfBase: number | null
   mainCheckout: boolean
   /** The tip of the base branch on origin, asked of the remote just now; null when it could not be. */
@@ -280,7 +283,7 @@ function gitReasons(w: WorktreeRow, g: GitView, finished: boolean): Reason[] {
   const out: Reason[] = []
   if (g.mainCheckout) out.push({ code: 'main-checkout', text: 'git says this is the main checkout' })
   if (g.branch === '') out.push({ code: 'no-branch', text: 'HEAD is detached' })
-  else if (g.base !== null && g.branch === g.base) out.push({ code: 'base-branch', text: `the branch is the base branch ${g.base}` })
+  else if (isIntegrationBranch(g.branch, g.base)) out.push({ code: 'base-branch', text: `the branch is the base or an integration branch: ${g.branch}` })
   if (g.branch !== w.branch) out.push({ code: 'branch-mismatch', text: `Orca says branch "${w.branch}", git says "${g.branch}"` })
   if (g.liveBaseTip === null) out.push({ code: 'base-unverified', text: 'the live tip of the base branch on origin could not be read' })
   else if (g.baseRefTip !== g.liveBaseTip) out.push({ code: 'base-unverified', text: 'origin has a newer base than this checkout last fetched; fetch first' })
@@ -404,7 +407,6 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow, finishedAddres
   const owner = review === null && !reasons.length && g && !('error' in g) ? cleanupSession(facts, w, g.tip, disconnected, add) : undefined
   const cleanup = disconnected ? undefined : owner
   const disconnectedOwner = disconnected ? owner : undefined
-  if (cleanup && g && !('error' in g) && g.base !== 'main') add('cleanup-base', 'cleanup-merged-worktree requires a merge into main')
   const keep = reasons.length > 0
   return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close.filter((h) => h !== disconnectedOwner?.address), closeConnected: keep ? [] : closeConnected, connected, review, moveEntries: keep || reviewGit === null ? [] : moveEntriesOf(reviewGit), ...(!keep && cleanup ? { cleanup } : {}), ...(!keep && disconnectedOwner ? { disconnectedOwner } : {}) }
 }

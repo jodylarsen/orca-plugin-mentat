@@ -7,7 +7,10 @@ import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import type { CachedPrLookup } from './driver-forge'
+import type { GitFact } from './driver-types'
 import { collectGitFact, gitEnvironment, type GitRunner } from './driver-git'
+import { INTEGRATION_BRANCHES, isIntegrationBranch } from './integration-branch'
 import { keptIgnoredEntries, outermost, type GitView } from './worktree-retire'
 import { moveProblem, newestChangeMs } from './worktree-review-move'
 import { MARKER_FILE } from './worktree-review-record'
@@ -269,11 +272,48 @@ async function reviewFacts(git: GitRunner, list: RemoteListAsk, worktreePath: st
   }
 }
 
-export async function readGitView(git: GitRunner, worktreePath: string, ask: RemoteAsk = askRemote, list: RemoteListAsk = askRemoteRefs): Promise<GitView | { error: string }> {
+interface Target {
+  base: string | null
+  /** The merged pull request whose head is the tip, when ancestry does not show the merge (squash or rebase). */
+  mergedPr?: number
+  /** The forge says, or cannot rule out, that the work is not merged: ancestry elsewhere does not count. */
+  unmerged?: boolean
+}
+
+async function inTrackingRef(git: GitRunner, cwd: string, tip: string, base: string): Promise<boolean> {
+  return (await git(cwd, ['merge-base', '--is-ancestor', tip, `refs/remotes/origin/${base}`], { timeoutMs: 30_000 })).code === 0
+}
+
+/**
+ * The branch the work was to reach. The default branch when it has the tip. Else the base of the
+ * branch's merged pull request, and without a forge or a pull request, an integration branch that
+ * has the tip.
+ */
+async function mergeTarget(git: GitRunner, cwd: string, fact: GitFact, lookup: CachedPrLookup | undefined): Promise<Target> {
+  const { base: fallback, tip, branch } = fact
+  if (branch === '' || (fallback !== null && (await inTrackingRef(git, cwd, tip, fallback)))) return { base: fallback }
+  if (lookup) {
+    const found = await lookup(fact.remoteHost ?? '', fact.remoteRepo ?? '', branch, tip).catch(() => null)
+    if (!found || found.source === 'error') return { base: fallback, unmerged: true }
+    const pr = found.pr
+    if (pr && pr !== 'none') {
+      if (!pr.merged) return { base: fallback, unmerged: true }
+      if (isIntegrationBranch(pr.base, fallback)) {
+        if (pr.head === tip) return { base: pr.base, mergedPr: pr.number }
+        if (await inTrackingRef(git, cwd, tip, pr.base)) return { base: pr.base }
+        return { base: pr.base, unmerged: true }
+      }
+    }
+  }
+  for (const name of INTEGRATION_BRANCHES) if (name !== fallback && (await inTrackingRef(git, cwd, tip, name))) return { base: name }
+  return { base: fallback }
+}
+
+export async function readGitView(git: GitRunner, worktreePath: string, ask: RemoteAsk = askRemote, list: RemoteListAsk = askRemoteRefs, lookup?: CachedPrLookup): Promise<GitView | { error: string }> {
   const found = await collectGitFact(git, worktreePath, '')
   if (found === null) return { error: 'the worktree could not be read (not a work tree, no commit, or a git filter that cannot be switched off)' }
   const f = found.fact
-  const base = f.base
+  const { base, mergedPr, unmerged } = await mergeTarget(git, worktreePath, f, lookup)
   const refTip = async (): Promise<string | null> => {
     if (base === null) return null
     const sha = ((await out(git, worktreePath, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base}`])) ?? '').trim()
@@ -286,7 +326,10 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
   // Merge evidence is computed here against that one commit, never taken from a name that can move.
   let merged: boolean | null = null
   let ahead: number | null = null
-  if (before !== null) {
+  if (before !== null && mergedPr !== undefined) {
+    merged = true
+    ahead = 0
+  } else if (before !== null && !unmerged) {
     const anc = await git(worktreePath, ['merge-base', '--is-ancestor', f.tip, before])
     merged = anc.code === 0 ? true : anc.code === 1 ? false : null
     const count = Number((await out(git, worktreePath, ['rev-list', '--count', `${before}..${f.tip}`]))?.trim())
@@ -307,6 +350,7 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
     untracked: f.untracked,
     ...(f.treeUnknown !== undefined ? { treeUnknown: f.treeUnknown } : {}),
     mergedIntoBase: merged,
+    ...(mergedPr !== undefined ? { mergedPr } : {}),
     aheadOfBase: ahead,
     mainCheckout: f.mainCheckout,
     liveBaseTip: live,

@@ -3,6 +3,7 @@
  * default work that follow the project rules, and the history that comes back when a session returns
  * to a branch or that moves to the session taking the work over. Pure.
  */
+import { INTEGRATION_BRANCHES, isIntegrationBranch } from './integration-branch'
 import type { SiblingListing } from './driver-listed-twice'
 import type { Criterion, DriverRecord, GitFact, PastWork, ProjectPolicy, SessionFact, WorkItem } from './driver-types'
 import { MAX_PAST_WORK } from './driver-limits'
@@ -48,11 +49,31 @@ export function baseKept(work: WorkItem | null, policy: ProjectPolicy | null, gi
   return missing && `${missing}; the base of this work stays ${quoteName(work.base)}`
 }
 
+/**
+ * The integration branch the merged pull request of exactly this tip went into, as read now or
+ * remembered. Null when there is none, or the project rules name the base: theirs stays.
+ */
+function mergedInto(work: WorkItem | null, git: GitFact, { policy, facts }: DecideInput): string | null {
+  // A repository whose default branch is none of these has a scheme of its own.
+  if (policy?.base || (git.base && !INTEGRATION_BRANCHES.includes(git.base))) return null
+  const remembered = work?.mergeRead?.tip === git.tip && work.mergeRead.repo === git.remoteRepo ? work.mergeRead.pr : null
+  const pr = facts.pr === null ? remembered : facts.pr
+  if (!pr || pr === 'none' || !pr.merged || pr.head !== git.tip) return null
+  return isIntegrationBranch(pr.base, git.base) && pr.base !== git.branch ? pr.base : null
+}
+
+/** Work that follows the merge of its branch into another integration branch than the default one. */
+function followMerge(work: WorkItem, git: GitFact, input: DecideInput): WorkItem {
+  const base = mergedInto(work, git, input)
+  return base && base !== work.base ? { ...work, base } : work
+}
+
 /** The base and the criteria of default work follow the project rules and the settings at every pass; the owner's own stay as set. A base git does not have replaces none that is known. */
-function refreshDefaults(current: WorkItem, git: GitFact, { policy, settings, facts }: DecideInput): Resolution {
+function refreshDefaults(current: WorkItem, git: GitFact, input: DecideInput): Resolution {
+  const { policy, settings, facts } = input
   const same: Resolution = { work: current, kept: current, none: '', changed: false }
   const isFollowed = !current.base || (current.source === 'default' && baseKept(current, policy, git) === undefined)
-  const base = (isFollowed ? baseBranch(policy, git) : '') || current.base
+  const base = mergedInto(current, git, input) ?? ((isFollowed ? baseBranch(policy, git) : '') || current.base)
   if (current.source !== 'default') return base === current.base ? same : refreshed({ ...current, base })
   const found = defaultWorkCriteria(policy, effectiveDefaultCriteria(policy, settings))
   // The record keeps the work: a session that is there is not driven until there are criteria again, and one that is gone has lost work under the terms it had.
@@ -92,12 +113,13 @@ function roundsOf({ failedGateTips, failedCiHeads, failedReviewHeads, roundsPr, 
 const pastWorkOf = (record: DriverRecord | null): PastWork[] => objectsIn(record?.pastWork).filter((p) => readable(p.work) !== null)
 
 /** The owner's criteria on work the session had before, or on new work. */
-function ownerWork(criteria: readonly Criterion[], git: GitFact, { identity, policy, now }: DecideInput, before: WorkItem | undefined): Resolution {
+function ownerWork(criteria: readonly Criterion[], git: GitFact, input: DecideInput, before: WorkItem | undefined): Resolution {
+  const { identity, policy, now } = input
   const problems = criteriaProblems(criteria)
   if (problems.length > 0) return { work: null, kept: null, none: `the criteria the owner set cannot be used (${oneLine(problems.join('; '))})`, changed: true }
   if (before?.source === 'owner' && termsOf(before.criteria) === termsOf(criteria)) return { work: before, kept: before, none: '', changed: true }
   const fresh = newWorkItem({ identity, git, policy, criteria, source: 'owner', now })
-  const work: WorkItem = before ? { ...before, criteria: fresh.criteria, source: 'owner', rev: (before.rev ?? 0) + 1 } : fresh
+  const work: WorkItem = before ? { ...before, criteria: fresh.criteria, source: 'owner', rev: (before.rev ?? 0) + 1 } : followMerge(fresh, git, input)
   return { work, kept: work, none: '', changed: true }
 }
 
@@ -110,7 +132,8 @@ function workOnBranch(input: DecideInput, git: GitFact, past: PastWork | undefin
   if (before) return { ...refreshDefaults(before, git, input), changed: true, ...rounds }
   const adopted = adoptWork({ identity, git, pr: facts.pr, policy, defaultCriteria: effectiveDefaultCriteria(policy, settings), now })
   if ('none' in adopted) return { work: null, kept: null, none: adopted.none, changed: true }
-  return { work: adopted.work, kept: adopted.work, none: '', changed: true }
+  const work = followMerge(adopted.work, git, input)
+  return { work, kept: work, none: '', changed: true }
 }
 
 function resolve(input: DecideInput, current: WorkItem | null, past: readonly PastWork[]): Resolution {

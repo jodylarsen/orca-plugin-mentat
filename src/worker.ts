@@ -72,7 +72,7 @@ import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } 
 import { bindShownHolds, noteAgentPause, noteProjectPause, pausesOf, readHeldSessions, unseenPauses } from './driver-held-sessions'
 import { isPausedAsWorker } from './driver-facts'
 import { withProjects } from './coordinator-links'
-import { changeDriverMode, holdsAsStored, readHolds, retirementHolds, registerDriverHandlers, setupDriver } from './driver-wiring'
+import { changeDriverMode, createForgeLookup, holdsAsStored, readHolds, retirementHolds, registerDriverHandlers, setupDriver } from './driver-wiring'
 import { workStateMachineView } from './work-states'
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
 import {
@@ -668,6 +668,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     readStored: (key: string) => orca.storage.get(key)
   }
   const retireWorktrees = createRetireService({
+    prLookup: createForgeLookup(sessionSources),
     cli, paths: basePaths, logError, quietHours: () => settings.retireReviewQuietHours ?? 24,
     supervisorHandle: sessionSources.supervisorHandle,
     sessionHolds: (caller, repos) => caller === 'driver' ? readHolds(sessionSources, undefined, repos) : retirementHolds(sessionSources)

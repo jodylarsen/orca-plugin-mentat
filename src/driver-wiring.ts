@@ -253,7 +253,7 @@ function reviewConfig(stateDir: string): PrReviewConfig | null {
 }
 
 /** The pull request reader. Its cache starts anew when the forge address or the token file changes. */
-export function createForgeLookup(deps: DriverWiringDeps, meter: ForgeMeter = createForgeMeter()): CachedPrLookup {
+export function createForgeLookup(deps: Pick<DriverWiringDeps, 'paths' | 'env' | 'fetchFn'>, meter: ForgeMeter = createForgeMeter()): CachedPrLookup {
   const env = deps.env ?? process.env
   const fetchFn: FetchFn = deps.fetchFn ?? ((url, init) => fetch(url, init))
   const githubToken = (): string | null => env.GH_TOKEN || env.GITHUB_TOKEN || null
