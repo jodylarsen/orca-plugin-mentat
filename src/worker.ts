@@ -1,4 +1,7 @@
 import fs from 'node:fs'
+import { projectPolicy } from './quality-gates'
+import { driverPaths } from './driver-store'
+import { policyState } from './driver-policy-store'
 import pathMod from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { models, readSelection, saveSelection, tools } from './launch'
@@ -20,7 +23,7 @@ import { ensureOwnerBriefingPrompt, writeBuiltinBriefingCopy } from './briefing-
 import { createBriefingRunner } from './briefing-runner'
 import { gitCommitExists, loadAgentMessages, loadSourceMessages, sourceFileExists } from './brief-sources'
 import { containingWorkspace, ensureGitExcluded, findProject, mentatLocation, type MentatLocation } from './mentat-location'
-import { DRIVER_SETTING_DEFAULTS, storedDriverSettings } from './driver-settings'
+import { driverSettingsFrom, DRIVER_SETTING_DEFAULTS, storedDriverSettings } from './driver-settings'
 import type { DriverMode } from './driver-types'
 import { createErrorLogger } from './error-log'
 import {
@@ -73,7 +76,7 @@ import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } 
 import { bindShownHolds, noteAgentPause, noteProjectPause, pausesOf, readHeldSessions, unseenPauses } from './driver-held-sessions'
 import { isPausedAsWorker } from './driver-facts'
 import { withProjects } from './coordinator-links'
-import { changeDriverMode, holdsAsStored, readHolds, retirementHolds, registerDriverHandlers, setupDriver } from './driver-wiring'
+import { changeDriverMode, createForgeLookup, holdsAsStored, readHolds, retirementHolds, registerDriverHandlers, setupDriver } from './driver-wiring'
 import { workStateMachineView } from './work-states'
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
 import {
@@ -678,6 +681,12 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     readStored: (key: string) => orca.storage.get(key)
   }
   const retireWorktrees = createRetireService({
+    prLookup: createForgeLookup(sessionSources),
+    requiredBase: (repo) => {
+      const { policyFile } = driverSettingsFrom(settings, basePaths.home)
+      const rules = policyState({ paths: driverPaths(basePaths.stateDir), policyFile })
+      return rules.error !== undefined ? null : projectPolicy(rules.config, repo)?.base.replace(/^origin\//, '') || undefined
+    },
     cli, paths: basePaths, logError, quietHours: () => settings.retireReviewQuietHours ?? 24,
     supervisorHandle: sessionSources.supervisorHandle,
     sessionHolds: (caller, repos) => caller === 'driver' ? readHolds(sessionSources, undefined, repos) : retirementHolds(sessionSources)

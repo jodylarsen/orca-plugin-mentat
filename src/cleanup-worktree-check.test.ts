@@ -42,6 +42,111 @@ function setup(merged = true): { main: string; wt: string } {
 const run = (cwd: string, ...args: string[]) => spawnSync('python3', ['-I', SCRIPT, ...args], { cwd, env: ENV, encoding: 'utf8' })
 
 describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3 and git' }, () => {
+  it('accepts a branch merged into develop with --target, and not without it', () => {
+    const { main, wt } = setup(false)
+    const head = git(wt, 'rev-parse', 'HEAD')
+    git(main, 'branch', 'develop', head)
+    assert.notEqual(run(wt).status, 0)
+    const result = run(wt, '--target', 'develop')
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(JSON.parse(result.stdout).target, 'develop')
+  })
+
+  it('accepts a squash-merged branch whose tip is the merged pull request head', () => {
+    const { wt } = setup(false)
+    const head = git(wt, 'rev-parse', 'HEAD')
+    const main = dirname(wt) + '/main'
+    git(main, 'merge', '-q', '--squash', 'feature')
+    git(main, 'commit', '-q', '-m', 'squash (#7)')
+    const result = run(wt, '--merged-head', head, '--merge-commit', git(main, 'rev-parse', 'HEAD'))
+    assert.equal(result.status, 0, result.stderr)
+  })
+
+  it('refuses a squash merge without its merge commit, or when the target no longer has it', () => {
+    const { wt } = setup(false)
+    const head = git(wt, 'rev-parse', 'HEAD')
+    for (const more of [[], ['--merge-commit', head], ['--merge-commit', 'f'.repeat(40)]]) {
+      const result = run(wt, '--merged-head', head, ...more)
+      assert.notEqual(result.status, 0, more.join(' '))
+      assert.match(result.stderr, /merge commit/)
+    }
+  })
+
+  it('refuses a branch with a commit beyond the merged pull request head', () => {
+    const { wt } = setup(false)
+    const head = git(wt, 'rev-parse', 'HEAD')
+    git(wt, 'commit', '-q', '--allow-empty', '-m', 'more')
+    const result = run(wt, '--merged-head', head, '--merge-commit', git(wt, 'rev-parse', 'main'))
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /merged pull request/)
+  })
+
+  it('takes no name in place of a commit id', () => {
+    const { wt } = setup(false)
+    const head = git(wt, 'rev-parse', 'HEAD')
+    for (const more of [['--merged-head', head, '--merge-commit', 'main'], ['--merge-commit', head], ['--main-tip', 'main']]) {
+      const result = run(wt, ...more)
+      assert.notEqual(result.status, 0, more.join(' '))
+      assert.match(result.stderr, /full commit id|needs --merged-head/)
+    }
+  })
+
+  it('takes only the fetched tip of the target in a repository with a remote', () => {
+    const { main, wt } = setup(false)
+    const head = git(wt, 'rev-parse', 'HEAD')
+    const base = git(main, 'rev-parse', 'main')
+    git(main, 'remote', 'add', 'origin', main)
+    git(main, 'update-ref', 'refs/remotes/origin/develop', head)
+    assert.equal(run(wt, '--target', 'develop', '--target-tip', head).status, 0)
+    git(main, 'update-ref', 'refs/remotes/origin/develop', base)
+    const result = run(wt, '--target', 'develop', '--target-tip', head)
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /fetch develop/)
+    // another remote's branch of that name says nothing about origin's
+    git(main, 'remote', 'add', 'fork', main)
+    git(main, 'update-ref', 'refs/remotes/fork/develop', head)
+    assert.notEqual(run(wt, '--target', 'develop', '--target-tip', head).status, 0)
+    // nor does a local branch spelled like origin's ref, when that ref is not there
+    git(main, 'update-ref', '-d', 'refs/remotes/origin/develop')
+    git(main, 'branch', 'refs/remotes/origin/develop', head)
+    assert.notEqual(run(wt, '--target', 'develop', '--target-tip', head).status, 0)
+  })
+
+  it('takes no target tip in place of the local branch in a repository without remotes', () => {
+    const { main, wt } = setup(false)
+    const head = git(wt, 'rev-parse', 'HEAD')
+    assert.notEqual(run(wt, '--target', 'develop', '--target-tip', head).status, 0)
+    git(main, 'branch', 'develop', 'main')
+    assert.notEqual(run(wt, '--target', 'develop', '--target-tip', head).status, 0)
+  })
+
+  it('takes the merged head and the merge commit only together', () => {
+    const { wt } = setup()
+    for (const more of [['--merged-head', ''], ['--merged-head', git(wt, 'rev-parse', 'HEAD')]]) {
+      assert.notEqual(run(wt, ...more).status, 0, more.join(' '))
+    }
+  })
+
+  it('takes a default branch of another name, from origin/HEAD or from the caller', () => {
+    const { main, wt } = setup(false)
+    const head = git(wt, 'rev-parse', 'HEAD')
+    git(main, 'branch', 'trunk', head)
+    assert.notEqual(run(wt, '--target', 'trunk').status, 0)
+    const given = run(wt, '--target', 'trunk', '--default-branch', 'trunk')
+    assert.equal(given.status, 0, given.stderr)
+    git(main, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/trunk')
+    const named = run(wt, '--target', 'trunk')
+    assert.equal(named.status, 0, named.stderr)
+  })
+
+  it('refuses a target that is no integration branch', () => {
+    const { main, wt } = setup(false)
+    git(main, 'branch', 'fix-parent', git(wt, 'rev-parse', 'HEAD'))
+    const result = run(wt, '--target', 'fix-parent')
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /not an integration branch/)
+  })
+
   it('refuses a branch with a commit that is not in main', () => {
     const { wt } = setup(false)
     const result = run(wt)

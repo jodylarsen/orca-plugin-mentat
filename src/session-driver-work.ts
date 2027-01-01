@@ -3,6 +3,7 @@
  * default work that follow the project rules, and the history that comes back when a session returns
  * to a branch or that moves to the session taking the work over. Pure.
  */
+import { INTEGRATION_BRANCHES, isIntegrationBranch } from './integration-branch'
 import type { SiblingListing } from './driver-listed-twice'
 import type { Criterion, DriverRecord, GitFact, PastWork, ProjectPolicy, SessionFact, WorkItem } from './driver-types'
 import { MAX_PAST_WORK } from './driver-limits'
@@ -48,16 +49,43 @@ export function baseKept(work: WorkItem | null, policy: ProjectPolicy | null, gi
   return missing && `${missing}; the base of this work stays ${quoteName(work.base)}`
 }
 
+/**
+ * The integration branch the merged pull request of exactly this tip went into, as read now or
+ * remembered. Null when there is none, or the project rules name the base: theirs stays.
+ */
+function mergedInto(work: WorkItem | null, git: GitFact, { policy, facts }: DecideInput): string | null {
+  // A repository whose default branch is none of these has a scheme of its own, and an unknown one may have.
+  if (policy?.base || !git.base || !INTEGRATION_BRANCHES.includes(git.base)) return null
+  const remembered = work?.mergeRead?.tip === git.tip && work.mergeRead.repo === git.remoteRepo ? work.mergeRead.pr : null
+  const pr = facts.pr === null ? remembered : facts.pr
+  if (!pr || pr === 'none' || !pr.merged || pr.head !== git.tip) return null
+  return isIntegrationBranch(pr.base, git.base) && pr.base !== git.branch ? pr.base : null
+}
+
+/**
+ * `work` on the integration branch its branch was merged into, and back on its own base once that
+ * merge no longer covers the tip. Only default work starts to follow one.
+ */
+function followMerge(work: WorkItem, own: string, git: GitFact, input: DecideInput): WorkItem {
+  const { followedFrom, ...rest } = work
+  const target = work.source === 'default' || followedFrom !== undefined ? mergedInto(work, git, input) : null
+  return target && target !== own ? { ...rest, base: target, followedFrom: own } : { ...rest, base: own }
+}
+
 /** The base and the criteria of default work follow the project rules and the settings at every pass; the owner's own stay as set. A base git does not have replaces none that is known. */
-function refreshDefaults(current: WorkItem, git: GitFact, { policy, settings, facts }: DecideInput): Resolution {
+function refreshDefaults(current: WorkItem, git: GitFact, input: DecideInput): Resolution {
+  const { policy, settings, facts } = input
   const same: Resolution = { work: current, kept: current, none: '', changed: false }
   const isFollowed = !current.base || (current.source === 'default' && baseKept(current, policy, git) === undefined)
-  const base = (isFollowed ? baseBranch(policy, git) : '') || current.base
-  if (current.source !== 'default') return base === current.base ? same : refreshed({ ...current, base })
+  const own = (isFollowed ? baseBranch(policy, git) : '') || (current.followedFrom ?? current.base)
+  const followed = followMerge(current, own, git, input)
+  const { base } = followed
+  const isSameBase = base === current.base && followed.followedFrom === current.followedFrom
+  if (current.source !== 'default') return isSameBase ? same : refreshed(followed)
   const found = defaultWorkCriteria(policy, effectiveDefaultCriteria(policy, settings))
   // The record keeps the work: a session that is there is not driven until there are criteria again, and one that is gone has lost work under the terms it had.
   if ('none' in found) return facts.session.present ? { ...same, work: null, none: found.none } : same
-  return base === current.base && termsOf(found.criteria) === termsOf(current.criteria) ? same : refreshed({ ...current, base, criteria: found.criteria })
+  return isSameBase && termsOf(found.criteria) === termsOf(current.criteria) ? same : refreshed({ ...followed, criteria: found.criteria })
 }
 
 /** A stored work item without criteria that are not objects. */
@@ -92,12 +120,19 @@ function roundsOf({ failedGateTips, failedCiHeads, failedReviewHeads, roundsPr, 
 const pastWorkOf = (record: DriverRecord | null): PastWork[] => objectsIn(record?.pastWork).filter((p) => readable(p.work) !== null)
 
 /** The owner's criteria on work the session had before, or on new work. */
-function ownerWork(criteria: readonly Criterion[], git: GitFact, { identity, policy, now }: DecideInput, before: WorkItem | undefined): Resolution {
+function ownerWork(criteria: readonly Criterion[], git: GitFact, input: DecideInput, before: WorkItem | undefined): Resolution {
+  const { identity, policy, now } = input
   const problems = criteriaProblems(criteria)
   if (problems.length > 0) return { work: null, kept: null, none: `the criteria the owner set cannot be used (${oneLine(problems.join('; '))})`, changed: true }
-  if (before?.source === 'owner' && termsOf(before.criteria) === termsOf(criteria)) return { work: before, kept: before, none: '', changed: true }
+  // Work that followed a merge goes back here too, once that merge no longer covers the tip.
+  const held = before?.followedFrom === undefined ? before : followMerge(before, before.followedFrom, git, input)
+  if (held?.source === 'owner' && before && termsOf(held.criteria) === termsOf(criteria)) {
+    const same = held.base === before.base && held.followedFrom === before.followedFrom
+    const work = same ? before : { ...held, rev: (before.rev ?? 0) + 1 }
+    return { work, kept: work, none: '', changed: true }
+  }
   const fresh = newWorkItem({ identity, git, policy, criteria, source: 'owner', now })
-  const work: WorkItem = before ? { ...before, criteria: fresh.criteria, source: 'owner', rev: (before.rev ?? 0) + 1 } : fresh
+  const work: WorkItem = held ? { ...held, criteria: fresh.criteria, source: 'owner', rev: (held.rev ?? 0) + 1 } : fresh
   return { work, kept: work, none: '', changed: true }
 }
 
@@ -110,7 +145,8 @@ function workOnBranch(input: DecideInput, git: GitFact, past: PastWork | undefin
   if (before) return { ...refreshDefaults(before, git, input), changed: true, ...rounds }
   const adopted = adoptWork({ identity, git, pr: facts.pr, policy, defaultCriteria: effectiveDefaultCriteria(policy, settings), now })
   if ('none' in adopted) return { work: null, kept: null, none: adopted.none, changed: true }
-  return { work: adopted.work, kept: adopted.work, none: '', changed: true }
+  const work = followMerge(adopted.work, adopted.work.base, git, input)
+  return { work, kept: work, none: '', changed: true }
 }
 
 function resolve(input: DecideInput, current: WorkItem | null, past: readonly PastWork[]): Resolution {

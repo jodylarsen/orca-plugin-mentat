@@ -99,6 +99,12 @@ function latest(pulls: readonly Json[]): Json | undefined {
   return pulls.reduce<Json | undefined>((best, p) => (!best || time(p) > time(best) ? p : best), undefined)
 }
 
+/** The commit the merge left on the base, as a field; none for a pull request that was not merged. */
+function mergeCommitOf(pull: Json, merged: boolean): { mergeCommit?: string } {
+  const sha = text(pull.merge_commit_sha)
+  return merged && SHA_RE.test(sha) ? { mergeCommit: sha } : {}
+}
+
 function hasHead(pull: Json, tip: string | undefined): boolean {
   return tip !== undefined && rec(pull.head).sha === tip
 }
@@ -185,6 +191,7 @@ async function findOnGithub(client: ForgeReader, repo: string, branch: string, t
     base: facts.base,
     draft: facts.draft,
     merged: facts.merged,
+    ...mergeCommitOf(pull, facts.merged),
     closed: facts.closed,
     mergeable: githubMergeable(facts),
     ci: isUnread || isUndecided ? 'unknown' : isBlocked ? 'pending' : checked,
@@ -304,6 +311,7 @@ async function findOnGitea(client: ForgeReader, repo: string, branch: string, ti
     base,
     draft: pull.draft === true,
     merged: pull.merged === true,
+    ...mergeCommitOf(pull, pull.merged === true),
     closed: pull.state === 'closed',
     mergeable: pull.mergeable === true ? 'yes' : 'unknown',
     ...(maybeConflict ? { conflictSuspected: true } : {}),

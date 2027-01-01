@@ -796,3 +796,15 @@ describe('reviewFactFor', () => {
     assert.deepEqual(reviewFactFor(file, 'owner/repo', 7, HEAD), { review: null, source: 'error' })
   })
 })
+
+describe('the merge commit of a merged pull request', () => {
+  it('is read from GitHub and from Forgejo, and not from an open one', async () => {
+    const sha = 'd'.repeat(40)
+    const done = ghPull({ state: 'closed', merged_at: '2026-03-01T00:00:00Z', merge_commit_sha: sha })
+    assert.equal(((await findGh(github({ pulls: [done] }))).pr as PrFact).mergeCommit, sha)
+    // GitHub names a test merge commit on an open pull request too
+    assert.equal(((await findGh(github({ pulls: [ghPull({ merge_commit_sha: sha })] }))).pr as PrFact).mergeCommit, undefined)
+    const closed = gtPull('fix-x', { number: 9, state: 'closed', merged: true, merge_commit_sha: sha })
+    assert.equal(((await findGt(gitea({ closed: [[closed]] }))).pr as PrFact).mergeCommit, sha)
+  })
+})

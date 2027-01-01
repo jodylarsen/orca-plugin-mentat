@@ -20,6 +20,7 @@ import { callerProblem } from './setting-change'
 import { readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
 import { DEFAULT_QUIET_MS, parseWorktrees } from './worktree-retire'
 import type { WorktreeRow } from './worktree-retire'
+import type { CachedPrLookup } from './driver-forge'
 import { readGitView } from './worktree-retire-git'
 import { checkRequest, retirementProblem, runRetirement, type RetireDeps, type RetireOutcome, type RetireRequest } from './worktree-retire-run'
 import { moveToQueue } from './worktree-review-move'
@@ -39,6 +40,10 @@ export interface RetireServiceDeps {
   home?: string
   git?: GitRunner
   gitView?: RetireDeps['gitView']
+  /** The forge's pull request of a branch: how a squash or rebase merge, or one into another integration branch, is known. */
+  prLookup?: CachedPrLookup
+  /** The base the approved project rules name for a repository; undefined for none, null when the rules cannot be read. */
+  requiredBase?: (repo: string) => string | null | undefined
   realPath?: RetireDeps['realPath']
   now?: () => Date
   /** Hours a review worktree must be unchanged (the `retireReviewQuietHours` setting, read at each run). */
@@ -130,7 +135,7 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
       return () => fs.unlinkSync(file)
     },
     git: deps.git ?? nodeGitRunner,
-    gitView: deps.gitView ?? readGitView,
+    gitView: deps.gitView ?? ((git, worktreePath, repo) => readGitView(git, worktreePath, undefined, undefined, deps.prLookup, repo === undefined ? undefined : deps.requiredBase?.(repo))),
     realPath: deps.realPath ?? ((p) => fs.realpathSync.native(p)),
     readHolds: () => readStoredHolds(deps.paths),
     appendBacklog: (line) => appendBacklogLine(path.join(home, 'reports', 'orca-backlog.md'), line),

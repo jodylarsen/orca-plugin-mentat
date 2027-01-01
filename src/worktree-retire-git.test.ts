@@ -181,3 +181,195 @@ describe('readGitView on real repositories', () => {
     assert.ok('error' in v)
   })
 })
+
+describe('readGitView: a merge into an integration branch', () => {
+  /** A worktree on `name` with one commit, pushed nowhere; returns its tip. */
+  const branch = (name: string): string => {
+    g(main, 'worktree', 'add', '-b', name, wt(name), 'origin/develop')
+    fs.writeFileSync(path.join(wt(name), `${name}.txt`), `${name}\n`)
+    g(wt(name), 'add', '.')
+    g(wt(name), 'commit', '-m', name)
+    return g(wt(name), 'rev-parse', 'HEAD')
+  }
+  let squash = ''
+  const answer = (over: Record<string, unknown>) => async () => ({ pr: { number: 7, base: 'develop', merged: true, closed: true, mergeCommit: squash, ...over }, source: 'ok' }) as never
+  const none = async () => ({ pr: 'none', source: 'ok' }) as never
+  const view = async (name: string, lookup?: Parameters<typeof readGitView>[4]) => {
+    const v = await readGitView(nodeGitRunner, wt(name), undefined, undefined, lookup)
+    assert.ok(!('error' in v), JSON.stringify(v))
+    return v
+  }
+
+  before(() => {
+    g(main, 'remote', 'set-url', 'origin', path.join(root, 'origin.git'))
+    g(main, 'fetch', 'origin')
+    g(main, 'push', 'origin', 'origin/main:refs/heads/develop')
+    g(main, 'fetch', 'origin')
+    // ancestry: the branch is fast-forwarded into develop only
+    branch('in-develop')
+    g(wt('in-develop'), 'push', 'origin', 'HEAD:refs/heads/develop')
+    // squash: develop gets another commit with the same change
+    branch('squashed')
+    branch('squashed-more')
+    // what the squash merges left on develop: commits of their own, with neither head in their history
+    g(main, 'worktree', 'add', '--detach', wt('develop-tip'), 'origin/develop')
+    g(main, 'fetch', 'origin')
+    g(wt('develop-tip'), 'reset', '--hard', 'origin/develop')
+    g(wt('develop-tip'), 'merge', '--squash', 'squashed')
+    g(wt('develop-tip'), 'commit', '-m', 'squash (#7)')
+    squash = g(wt('develop-tip'), 'rev-parse', 'HEAD')
+    g(wt('develop-tip'), 'push', 'origin', 'HEAD:refs/heads/develop')
+    g(main, 'fetch', 'origin')
+  })
+
+  it('finds a branch that is in develop and not in main', async () => {
+    const v = await view('in-develop')
+    assert.equal(v.base, 'develop')
+    assert.equal(v.mergedIntoBase, true)
+    assert.equal(v.aheadOfBase, 0)
+    assert.equal(v.liveBaseTip, v.baseRefTip)
+  })
+
+  it('takes the merged pull request whose head is the tip (squash or rebase merge)', async () => {
+    const tip = g(wt('squashed'), 'rev-parse', 'HEAD')
+    const v = await view('squashed', answer({ head: tip }))
+    assert.equal(v.base, 'develop')
+    assert.equal(v.mergedIntoBase, true)
+    assert.equal(v.aheadOfBase, 0)
+    assert.equal(v.mergedPr, 7)
+  })
+
+  it('checks the merge commit against the very tip it compares with the remote, when a fetch moves the ref meanwhile', async () => {
+    const head = g(wt('squashed'), 'rev-parse', 'HEAD')
+    const ref = 'refs/remotes/origin/develop'
+    const now = g(main, 'rev-parse', ref)
+    let moved = false
+    const moving: typeof nodeGitRunner = async (cwd, args, opts) => {
+      if (!moved && args[0] === 'rev-parse' && args.includes('--quiet') && args.includes(ref)) {
+        moved = true
+        g(main, 'update-ref', ref, `${squash}~1`)
+      }
+      return nodeGitRunner(cwd, args, opts)
+    }
+    try {
+      const v = await readGitView(moving, wt('squashed'), undefined, undefined, answer({ head }))
+      assert.ok(moved && !('error' in v))
+      assert.notEqual(v.mergedIntoBase, true)
+    } finally {
+      g(main, 'update-ref', ref, now)
+    }
+  })
+
+  it('refuses a squash merge whose commit the target no longer has, or the forge does not name', async () => {
+    const head = g(wt('squashed'), 'rev-parse', 'HEAD')
+    for (const mergeCommit of [head, 'f'.repeat(40), undefined]) {
+      assert.notEqual((await view('squashed', answer({ head, mergeCommit }))).mergedIntoBase, true, String(mergeCommit))
+    }
+  })
+
+  it('does not count develop for a pull request that went into a stack parent', async () => {
+    const head = g(wt('in-develop'), 'rev-parse', 'HEAD')
+    assert.notEqual((await view('in-develop', answer({ head, base: 'fix-parent' }))).mergedIntoBase, true)
+  })
+
+  it('keeps a branch that is in the default branch while its pull request is open, or the forge cannot be read', async () => {
+    const head = g(wt('merged'), 'rev-parse', 'HEAD')
+    const open = await view('merged', answer({ head, merged: false, closed: false }))
+    assert.equal(open.mergedIntoBase, false)
+    assert.equal(open.aheadOfBase, 0)
+    assert.equal((await view('merged', async () => ({ pr: null, source: 'error' }) as never)).mergedIntoBase, false)
+    assert.equal((await view('merged', none)).mergedIntoBase, true)
+  })
+
+  it('keeps a branch in the default branch whose pull request for this tip was closed unmerged, and says why', async () => {
+    const head = g(wt('merged'), 'rev-parse', 'HEAD')
+    const closed = await view('merged', answer({ head, merged: false, closed: true }))
+    assert.equal(closed.mergedIntoBase, false)
+    assert.match(closed.mergeBlocked ?? '', /closed without a merge/)
+    // an older pull request, closed unmerged at another commit, says nothing about this one
+    assert.equal((await view('merged', answer({ head: 'f'.repeat(40), merged: false, closed: true }))).mergedIntoBase, true)
+    // merged into a stack parent that reached the default branch since: the work is there
+    assert.equal((await view('merged', answer({ head, base: 'fix-parent' }))).mergedIntoBase, true)
+    assert.match((await view('merged', async () => ({ pr: null, source: 'error' }) as never)).mergeBlocked ?? '', /forge/)
+  })
+
+  it('looks for no other target when the default branch is not known', async () => {
+    const noDefault: typeof nodeGitRunner = async (cwd, args, opts) =>
+      args.includes('refs/remotes/origin/HEAD') || args.some((a) => /^refs\/remotes\/origin\/(main|master)$/.test(a)) && args.includes('show-ref')
+        ? { code: 1, stdout: '', stderr: '' } as never
+        : nodeGitRunner(cwd, args, opts)
+    const v = await readGitView(noDefault, wt('in-develop'), undefined, undefined, none)
+    assert.ok(!('error' in v))
+    assert.equal(v.base, null)
+    assert.notEqual(v.mergedIntoBase, true)
+  })
+
+  it('refuses a branch with a commit beyond the merged head', async () => {
+    const head = g(wt('squashed-more'), 'rev-parse', 'HEAD')
+    fs.writeFileSync(path.join(wt('squashed-more'), 'extra.txt'), 'x\n')
+    g(wt('squashed-more'), 'add', '.')
+    g(wt('squashed-more'), 'commit', '-m', 'extra')
+    const v = await view('squashed-more', answer({ head }))
+    assert.notEqual(v.mergedIntoBase, true)
+  })
+
+  it('refuses a merge into a branch that is not an integration branch', async () => {
+    const head = g(wt('squashed'), 'rev-parse', 'HEAD')
+    assert.notEqual((await view('squashed', answer({ head, base: 'fix-parent' }))).mergedIntoBase, true)
+  })
+
+  it('keeps a branch in develop whose pull request is open, or when the forge cannot be read', async () => {
+    const open = await view('in-develop', answer({ merged: false, closed: false, base: 'main', head: g(wt('in-develop'), 'rev-parse', 'HEAD') }))
+    assert.notEqual(open.mergedIntoBase, true)
+    const failed = await view('in-develop', async () => ({ pr: null, source: 'error' }) as never)
+    assert.notEqual(failed.mergedIntoBase, true)
+    assert.equal((await view('in-develop', none)).mergedIntoBase, true)
+  })
+})
+
+describe('readGitView: what keeps another target from counting', () => {
+  const none = async () => ({ pr: 'none', source: 'ok' }) as never
+  const view = async (name: string, lookup: Parameters<typeof readGitView>[4], required?: Parameters<typeof readGitView>[5], git = nodeGitRunner) => {
+    const v = await readGitView(git, wt(name), undefined, undefined, lookup, required)
+    assert.ok(!('error' in v), JSON.stringify(v))
+    return v
+  }
+
+  it('judges only the base the project rules name, and nothing when the rules cannot be read', async () => {
+    assert.notEqual((await view('in-develop', none, 'main')).mergedIntoBase, true)
+    const named = await view('in-develop', none, 'develop')
+    assert.deepEqual([named.base, named.mergedIntoBase], ['develop', true])
+    const unread = await view('merged', none, null)
+    assert.notEqual(unread.mergedIntoBase, true)
+    assert.match(unread.mergeBlocked ?? '', /rules/)
+  })
+
+  it('keeps a worktree whose named base the cleanup skill cannot verify', async () => {
+    const v = await view('in-develop', none, 'release')
+    assert.notEqual(v.mergedIntoBase, true)
+    assert.match(v.mergeBlocked ?? '', /release/)
+  })
+
+  it('tries no other branch when git cannot compare with the default one', async () => {
+    const failing: typeof nodeGitRunner = async (cwd, args, opts) =>
+      args[0] === 'merge-base' && args.includes('refs/remotes/origin/main') ? ({ code: 128, stdout: '', stderr: '' }) as never : nodeGitRunner(cwd, args, opts)
+    const v = await view('in-develop', none, undefined, failing)
+    assert.notEqual(v.mergedIntoBase, true)
+    assert.match(v.mergeBlocked ?? '', /compare/)
+  })
+
+  it('tries no other branch when the repository has a forge that was not asked', async () => {
+    g(main, 'config', `url.${path.join(root, 'origin.git')}.insteadOf`, 'https://forge.example/o/r.git')
+    const url = g(main, 'remote', 'get-url', 'origin')
+    g(main, 'config', 'remote.origin.url', 'https://forge.example/o/r.git')
+    try {
+      const silent = async () => ({ pr: null, source: 'unconfigured' }) as never
+      assert.notEqual((await view('in-develop', silent)).mergedIntoBase, true)
+      assert.notEqual((await view('in-develop', silent, 'develop')).mergedIntoBase, true)
+      // a fetch can bring the tip into the named base between the first look and the comparison
+      assert.match((await view('squashed', silent, 'develop')).mergeBlocked ?? '', /forge access/)
+    } finally {
+      g(main, 'config', 'remote.origin.url', url)
+    }
+  })
+})

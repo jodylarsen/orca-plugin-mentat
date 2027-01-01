@@ -19,7 +19,15 @@ def git(*args, cwd=None):
 def paths(*args, cwd=None):
     return {os.fsdecode(p) for p in git("ls-files", "-z", *args, cwd=cwd).split(b"\0") if p}
 
-def inspect(tip):
+INTEGRATION_BRANCHES = ("main", "master", "develop")
+
+def default_branch():
+    """The branch origin's HEAD names; '' without one."""
+    found = subprocess.run(["git", "--no-optional-locks", "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+                           capture_output=True)
+    return os.fsdecode(found.stdout).strip().removeprefix("refs/remotes/origin/") if found.returncode == 0 else ""
+
+def inspect(tip, target, merged_head, merge_commit, named_default):
     require(not any(k in os.environ for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
                                               "GIT_COMMON_DIR")), "Unset Git path overrides")
     root = Path(os.fsdecode(git("rev-parse", "--show-toplevel")[:-1])).resolve()
@@ -28,10 +36,15 @@ def inspect(tip):
     entries = {Path(os.fsdecode(r.split(b"\0")[0][9:])).resolve(): r.split(b"\0")
                for r in records if r}
     require(root in entries and root != next(iter(entries)), "Need a linked worktree")
-    mains = [p for p, fields in entries.items() if b"branch refs/heads/main" in fields]
-    require(len(mains) == 1 and mains[0] != root, "Need a distinct main checkout")
-    main = mains[0]
-    require(main == next(iter(entries)), "Main must be the primary checkout, not a linked worktree")
+    integration = {*INTEGRATION_BRANCHES, default_branch(), named_default or ""} - {""}
+    require(target in integration, f"{target!r} is not an integration branch: {sorted(integration)}")
+    main = next(iter(entries))
+    checked_out = [n for n in integration if f"branch refs/heads/{n}".encode() in entries[main]]
+    require(len(checked_out) == 1 and main != root,
+            "Need a distinct main checkout: the primary checkout must be on an integration branch")
+    main_branch = checked_out[0]
+    require(main_branch == "main" or not any(b"branch refs/heads/main" in f for f in entries.values()),
+            "Main must be the primary checkout, not a linked worktree")
     require(root not in main.parents, "Nested checkouts: this worktree contains the main checkout")
     if main in root.parents:
         # A worktree under the main checkout (<main>/.worktrees/<slug>) is fine only while main ignores
@@ -52,41 +65,77 @@ def inspect(tip):
     ref = os.fsdecode(git("symbolic-ref", "HEAD")).removesuffix("\n")
     require(ref.startswith("refs/heads/"), "HEAD is not on a local branch")
     branch = ref[len("refs/heads/"):]
-    require(branch != "main" and git("symbolic-ref", "HEAD", cwd=main) == b"refs/heads/main\n",
-            "Branch mismatch")
+    require(branch not in integration and git("symbolic-ref", "HEAD", cwd=main)
+            == f"refs/heads/{main_branch}\n".encode(), "Branch mismatch")
     head = git("rev-parse", "HEAD").decode().strip()
+
+    def commit_id(value):
+        return len(value) == len(head) and all(c in "0123456789abcdef" for c in value)
+
+    require(merge_commit is None or merged_head is not None, "--merge-commit needs --merged-head")
+    require(merged_head is None or merge_commit is not None, "--merged-head needs the merge commit: --merge-commit")
+    for value in (tip, merged_head, merge_commit):
+        require(value is None or commit_id(value), f"Not a full commit id: {value!r}")
     require(not git("status", "--porcelain=v1", "-uno", "--ignore-submodules=none"),
             "Tracked changes or dirty submodules")
     require(not any(x[:1].islower() or x.startswith(b"S ") for x in
                     git("ls-files", "-v", "-z").split(b"\0")), "Hidden index flags")
     require(not any(x.startswith(b"160000 ") for x in git("ls-files", "-s", "-z").split(b"\0")),
             "Inspect submodules separately")
-    local = git("rev-parse", "refs/heads/main").decode().strip()
-    if git("remote").strip():
-        require(tip and len(tip) == len(head) and all(c in "0123456789abcdef" for c in tip),
-                "Supply --main-tip with the verified live main SHA")
-    if tip and local != tip:
+    local = git("rev-parse", f"refs/heads/{main_branch}").decode().strip()
+    remote = bool(git("remote").strip())
+    if remote:
+        require(tip, f"Supply --target-tip with the verified live {target} SHA")
+    if target != main_branch:
+        # No checkout follows the target: only its live tip (or, without a remote, the local branch) counts.
+        # Without a remote the local branch is the only evidence of what the target holds.
+        reached = tip if remote else git("rev-parse", "--verify", f"refs/heads/{target}").decode().strip()
+        require(not tip or tip == reached, f"--target-tip is not the local {target}")
+        if remote:
+            names = git("remote").split()
+            origin = os.fsdecode(b"origin" if b"origin" in names or len(names) != 1 else names[0])
+            fetched = subprocess.run(["git", "--no-optional-locks", "show-ref", "--verify", "--hash",
+                                      f"refs/remotes/{origin}/{target}"], capture_output=True)
+            require(fetched.returncode == 0 and fetched.stdout.decode().strip() == tip,
+                    f"--target-tip is not the {target} this repository has from {origin}: fetch {target}, then run this again")
+        require(subprocess.run(["git", "--no-replace-objects", "cat-file", "-e", f"{reached}^{{commit}}"],
+                               stderr=subprocess.DEVNULL).returncode == 0,
+                f"The live {target} commit is not in this repository: fetch {target}, then run this again")
+        targets = {reached}
+    elif tip and local != tip:
         require(subprocess.run(["git", "--no-replace-objects", "cat-file", "-e", f"{tip}^{{commit}}"],
                                stderr=subprocess.DEVNULL).returncode == 0,
-                "The live main commit is not in this repository: fetch main, then run this again")
+                f"The live {target} commit is not in this repository: fetch {target}, then run this again")
         def ancestor(a, b):
             code = subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor", a, b]).returncode
-            require(code in (0, 1), "git could not compare local main with the live main")
+            require(code in (0, 1), f"git could not compare local {main_branch} with the live {main_branch}")
             return code == 0
         if ancestor(local, tip):
             changed = {os.fsdecode(x) for x in git("diff", "--name-only", "-z", local, tip).split(b"\0") if x}
             ignored_in_main = paths("--others", "--ignored", "--exclude-standard", cwd=main)
             clash = sorted(changed & ignored_in_main)
-            require(not clash, f"Local main lags the live main, but a fast-forward would overwrite ignored files in the main checkout: {clash[:5]}")
-            require(False, "Local main lags the live main: fast-forward the main checkout with git merge --ff-only, then run this again")
-        require(False, "Local main is ahead of or has diverged from the live main: stop and report it")
-    for target in {local, tip or local}:
-        require(subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor",
-                                head, target]).returncode == 0, f"{head} not proven merged into {target}")
+            require(not clash, f"Local {main_branch} lags the live {main_branch}, but a fast-forward would overwrite ignored files in the main checkout: {clash[:5]}")
+            require(False, f"Local {main_branch} lags the live {main_branch}: fast-forward the main checkout with git merge --ff-only, then run this again")
+        require(False, f"Local {main_branch} is ahead of or has diverged from the live {main_branch}: stop and report it")
+    else:
+        targets = {local, tip or local}
+    if merged_head is not None:
+        # A squash or rebase merge: the forge's merged head must be this very tip.
+        require(merged_head == head, f"{head} is not the head of the merged pull request ({merged_head}): "
+                "the branch has commits it did not carry, or this is another pull request")
+        # The target may have been reset since: it must still have what the merge left there.
+        for reached in targets:
+            require(subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor",
+                                                     merge_commit, reached], stderr=subprocess.DEVNULL).returncode == 0,
+                    f"The merge commit of the pull request ({merge_commit}) is not proven to be in {reached}")
+    else:
+        for reached in targets:
+            require(subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor",
+                                    head, reached]).returncode == 0, f"{head} not proven merged into {reached}")
     files = paths("--others", "--exclude-standard")
     ignored = paths("--others", "--ignored", "--exclude-standard")
-    return dict(root=str(root), main=str(main), branch=branch, head=head, local_main=local,
-                remote_main=tip, untracked=sorted(files), ignored=sorted(ignored))
+    return dict(root=str(root), main=str(main), branch=branch, head=head, target=target,
+                merged_head=merged_head, local_main=local, remote_main=tip, untracked=sorted(files), ignored=sorted(ignored))
 
 def worktree_roots():
     """Every registered worktree folder, main's included."""
@@ -252,7 +301,11 @@ def exists_at(dir_fd, name):
         return False
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--main-tip")
+parser.add_argument("--target", default="main", help="the integration branch the work was merged into")
+parser.add_argument("--default-branch", help="the remote's default branch, verified on the remote, when origin/HEAD does not name it")
+parser.add_argument("--main-tip", "--target-tip", dest="main_tip", help="the live tip of --target on the remote")
+parser.add_argument("--merged-head", help="head SHA of the merged pull request, for a squash or rebase merge")
+parser.add_argument("--merge-commit", help="the merged pull request's merge commit SHA; required with --merged-head")
 parser.add_argument("--move", nargs="*", metavar="PATH",
                     help="regular files to preserve; put names that start with '-' after a lone --")
 argv = sys.argv[1:]
@@ -265,7 +318,7 @@ selected = None if args.move is None else args.move + literal
 require(selected is None or selected, "--move needs at least one path")
 require(not literal or args.move is not None, "Paths after -- need --move")
 try:
-    info = inspect(args.main_tip)
+    info = inspect(args.main_tip, args.target, args.merged_head, args.merge_commit, args.default_branch)
     print(json.dumps(info,indent=2),flush=True)
     if selected:
         move(info,selected)

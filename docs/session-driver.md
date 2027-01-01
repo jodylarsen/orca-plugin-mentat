@@ -192,6 +192,13 @@ branch as the target, in full, and says that the target has that same name whate
 that ref is the work's base; otherwise it is unknown. A pull request into another branch (a stack
 parent) meets no criterion: the work is `blocked` with rule `pr-base-mismatch`, open or merged.
 
+**A merge into an integration branch.** When the project rules name no base, the default branch is
+`main`, `master` or `develop`, and the forge reports the
+pull request of the local tip merged into `main`, `master`, `develop` or the default branch, the work's
+base follows that pull request (a repository whose default is `main` may merge into `develop`). A merge
+into any other branch, or with commits beyond the merged head, does not move it, and the base goes
+back when a later commit is not covered. Work with criteria of the owner does not start to follow one.
+
 **A merge is delivery, not verification.** When the forge says the pull request is merged into the
 work's base and its head is the local tip (or the tip is in the base), `pushed`, `pr-open` and
 `pr-merged` are met: the remote branch is usually deleted at the merge. Nothing is asked for any more

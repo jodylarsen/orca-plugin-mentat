@@ -33,16 +33,15 @@ The separate hourly job still handles only recorded detached reviews.
 | `protected-repo` | ITMC, ITMCOld, NASDTEC, mars_demo, unless named in `allowProtected` |
 | `hold` | listed in `holds`, in `<stateDir>/retire-holds.json` (`{"holds":["repo/name"]}`), or its project is paused in the panel (matched by repository name or slug); `repo/name` matches Orca's display name and the folder's name; a hold list that cannot be read stops the whole run |
 | `git-unread` | git could not be read (hardened git of the session driver: no filter or hook program runs) |
-| `no-branch`, `base-branch`, `branch-mismatch` | detached HEAD; the branch is the base branch; Orca and git name different branches |
+| `no-branch`, `base-branch`, `branch-mismatch` | detached HEAD; the branch is the base or an integration branch; Orca and git name different branches |
 | `base-unverified` | the live tip of the base branch (`git ls-remote` of the URL `origin` resolves to, run outside any repository) could not be read, differs from the checkout's `origin/<base>` (fetch first), or that ref moved while it was read |
-| `not-merged` | HEAD is not an ancestor of that one base commit, or the branch has commits it lacks (so nothing is only local or unpushed; squash merges fail this on purpose, as in the skill) |
+| `not-merged` | HEAD is not proven to be in the integration target. A base the approved project rules name is the only target. Else the default branch counts when it has HEAD, unless a pull request of the branch is open, one for HEAD was closed unmerged, or the forge cannot be read. Else the base of the branch's merged pull request (`main`, `master`, `develop` or the default; a stack parent does not count), where a head equal to HEAD counts for a squash or rebase merge while the base still has its merge commit. Else, without a forge or a pull request, one of those branches that has HEAD |
 | `no-own-work` | the branch's own log records no commit, cherry-pick, revert, patch or non-fast-forward merge (bringing a branch up to date is no work), or HEAD is the base tip. Name an unused worktree explicitly in `finished`. For a verified merge the driver accepts HEAD at the base tip only for the exact owning session and only when the branch records work of its own |
 | `dirty`, `tree-unknown`, `untracked` | tracked changes; a git filter makes the tree unknown; untracked files |
 | `ignored-files` | ignored paths other than build-output directories (`node_modules/`, `target/`, `dist/`, ..., at any depth); a file with such a name is not build output |
 | `live-agent` | an agent whose state is not `done` (working, waiting, blocked, unknown), or a connected terminal except the driver's verified recipient or one in a worktree named in `finished` |
 | `open-ask`, `asks-unread` | a connected terminal is named in an open owner question (`orchestration inbox --pending-questions`), or those could not be read, are malformed, or may be cut at the limit |
 | `cleanup-session` | a merged worktree has multiple sessions, or Orca cannot verify the agent's address in that worktree |
-| `cleanup-base` | the skill requires a merge into `main` and the verified base differs |
 | `cleanup-requested` | Mentat already requested cleanup for this worktree instance, branch and tip, or delivery is uncertain |
 
 Mentat requests local lists and ignores rows explicitly marked as belonging to another host. Orca's lists must be whole and well formed: a missing repository, name, branch, kind, `isArchived`, `isMainWorktree`, `connected`, `orphaned`, worktree path (except of an orphan), `agents` or state field, a truncated worktree or terminal list, or one at its limit, stops the run, because a missing field is no evidence that nothing is running.

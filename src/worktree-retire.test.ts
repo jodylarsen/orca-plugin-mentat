@@ -416,3 +416,19 @@ describe('reports', () => {
     assert.ok(!line.includes('\n'))
   })
 })
+
+describe('judgeWorktree: integration branches', () => {
+  it('never retires a worktree that is on an integration branch', () => {
+    const rows = [wt({ branch: 'develop' })]
+    const f = facts({ git: new Map([[rows[0].path, git({ branch: 'develop' })]]) }, rows)
+    assert.ok(reasonsOf(f, rows[0].path).includes('base-branch'))
+  })
+})
+
+describe('judgeWorktree: the default branch under another merge target', () => {
+  it('stays protected when the work was found in develop', () => {
+    const rows = [wt({ branch: 'trunk' })]
+    const f = facts({ git: new Map([[rows[0].path, git({ branch: 'trunk', base: 'develop', defaultBranch: 'trunk' })]]) }, rows)
+    assert.ok(reasonsOf(f, rows[0].path).includes('base-branch'))
+  })
+})

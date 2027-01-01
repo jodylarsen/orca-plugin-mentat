@@ -77,6 +77,8 @@ export interface WorkItem extends MergeHistory {
   branch: string
   /** Base branch name, without a remote prefix. */
   base: string
+  /** Set while `base` is the integration branch the work was merged into: the base it had before. */
+  followedFrom?: string
   /** Project slug, lower case, as in the `excludedProjects` setting. */
   project: string
   criteria: Criterion[]
@@ -239,6 +241,8 @@ export interface PrFact {
   base: string
   draft: boolean
   merged: boolean
+  /** For a merged pull request, the commit the forge says the merge left on the base. */
+  mergeCommit?: string
   closed: boolean
   /** `no`: the forge reports a conflict with the base. Only `yes` allows a merge nudge. */
   mergeable: 'yes' | 'no' | 'unknown'
