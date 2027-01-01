@@ -328,7 +328,8 @@ export async function refreshSupervisorSettings(dir: string, io: SupervisorHomeI
   const staged = await io.git(dir, ['diff', '--cached', '--quiet', head, '--', SETTINGS_FILE])
   if (staged.code > 1) throw failure('git diff --cached', staged)
   if (staged.code === 1 || !asCommitted) return { updated: false, reason: uncommitted }
-  if (!(options.knownProfiles ?? KNOWN_PROFILE_BLOBS).includes(oldBlob)) {
+  // The list holds sha1 ids; the bytes are HEAD's blob by now, so they are hashed in sha1 whatever the repository uses.
+  if (!(options.knownProfiles ?? KNOWN_PROFILE_BLOBS).includes(blobId(bytes, 'sha1'))) {
     return { updated: false, reason: `${SETTINGS_FILE} is committed with content no earlier Mentat shipped, so it is the owner's and was not updated; move your own rules to ${LOCAL_SETTINGS_FILE} and restore the profile to have it kept up to date` }
   }
   if (await hasFilters(dir, io)) return { updated: false, reason: `${SETTINGS_FILE} has git attributes that change its text (filter, text or eol), so it was not updated` }
@@ -354,11 +355,24 @@ export async function refreshSupervisorSettings(dir: string, io: SupervisorHomeI
     if (checkout && checkout.code === 0) return { updated: true }
     why = checkout ? `the checkout refused (${firstLine(checkout)})` : 'the repository switched branches'
   } catch (err) {
+    // The checkout may have finished before git's answer was lost: then it stays, and nothing is undone.
+    if (await checkedOut(dir, io, file, format, newBlob)) return { updated: true }
     why = `git failed (${errorText(err)})`
   }
   const back = await io.git(dir, ['update-ref', '-m', `undo: ${SETTINGS_COMMIT_MESSAGE}`, branch, head, commit]).catch((err: unknown) => ({ code: -1, stdout: '', stderr: errorText(err) }))
   if (back.code !== 0) throw new Error(`${why} after ${branch} moved to ${commit}, and moving it back to ${head} failed (${firstLine(back)})`)
   return { updated: false, reason: `${why}; the branch was moved back and nothing was changed` }
+}
+
+/** True when both the index entry and the file hold `blob`: the checkout is done. */
+async function checkedOut(dir: string, io: SupervisorHomeIo, file: string, format: string, blob: string): Promise<boolean> {
+  try {
+    const entry = await io.git(dir, ['ls-files', '-s', '--', SETTINGS_FILE])
+    const bytes = io.fs.read(file)
+    return entry.code === 0 && entry.stdout.trim().split(/\s+/)[1] === blob && bytes !== null && blobId(bytes, format) === blob
+  } catch {
+    return false
+  }
 }
 
 /** The checkout writes the blob as it is: no line-ending conversion from the repository's configuration. */

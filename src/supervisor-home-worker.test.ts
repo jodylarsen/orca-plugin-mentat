@@ -238,7 +238,7 @@ describe('worker: supervisor home at startup', { skip: !hasGit }, () => {
   it('brings the committed settings of an existing home up to date with the profile, and logs when it may not', async () => {
     const paths = freshPaths()
     const settingsFile = path.join(paths.supervisorHome, '.claude', 'settings.json')
-    const stale = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', 'supervisor-settings-before-check-complete.json'), 'utf8')
+    const stale = fs.readFileSync(new URL('./fixtures/supervisor-settings-before-check-complete.json', import.meta.url), 'utf8')
     // A home made by an older Mentat, its settings committed.
     const first = await mount(paths, makeCli().cli)
     await ready(paths)

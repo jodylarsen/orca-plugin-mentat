@@ -783,6 +783,31 @@ describe('refreshSupervisorSettings', { skip: !hasGit }, () => {
     assert.equal(settingsOf(dir), STALE)
   })
 
+  it('keeps a checkout that finished before git failed to answer (review round 3)', async () => {
+    const dir = await staleHome()
+    const late: GitRunner = async (cwd, args, options) => {
+      const res = await nodeGit(cwd, args, options)
+      if (args.includes('read-tree') && !args.includes('-n') && args.includes('-u')) throw Object.assign(new Error('git timed out'), { code: 'ETIMEDOUT' })
+      return res
+    }
+    assert.equal((await refreshSupervisorSettings(dir, { git: late, fs: nodeHomeFs })).updated, true)
+    assert.equal(settingsOf(dir), supervisorSettingsText())
+    assert.equal(git(dir, 'show', `HEAD:${SETTINGS}`) + '\n', supervisorSettingsText())
+    assert.equal(git(dir, 'status', '--porcelain'), '')
+  })
+
+  it('knows an earlier profile in a sha256 repository (review round 3)', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    fs.mkdirSync(dir)
+    git(dir, 'init', '-q', '--object-format=sha256', '--initial-branch=main')
+    fs.mkdirSync(path.join(dir, '.claude'))
+    fs.writeFileSync(path.join(dir, SETTINGS), STALE)
+    git(dir, 'add', '--', SETTINGS)
+    git(dir, '-c', 'user.name=Old', '-c', 'user.email=old@example.com', 'commit', '-q', '-m', 'old profile')
+    assert.equal((await refreshSupervisorSettings(dir, io)).updated, true)
+    assert.equal(settingsOf(dir), supervisorSettingsText())
+  })
+
   it('stages nothing when the file is saved before the index is refreshed (review)', async () => {
     const dir = await staleHome()
     const edited = '{"saved":"before refresh"}\n'
