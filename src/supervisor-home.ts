@@ -284,16 +284,30 @@ export async function refreshSupervisorSettings(dir: string, io: SupervisorHomeI
   const problem = await homeRepositoryProblem(dir, io)
   if (problem) return { updated: false, reason: problem }
   if (current === null) return { updated: false, reason: `${SETTINGS_FILE} cannot be read` }
-  const tracked = await io.git(dir, ['ls-files', '--error-unmatch', '--', SETTINGS_FILE])
-  if (tracked.code !== 0) return { updated: false, reason: `${SETTINGS_FILE} is not committed in the repository, so it is the owner's file and was not updated` }
-  const changed = await io.git(dir, ['diff', '--quiet', 'HEAD', '--', SETTINGS_FILE])
-  if (changed.code === 1) {
+  const merging = await io.git(dir, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])
+  if (merging.code === 0) return { updated: false, reason: 'a merge is in progress in the repository' }
+  const committed = await io.git(dir, ['rev-parse', '-q', '--verify', `HEAD:${SETTINGS_FILE}`])
+  if (committed.code !== 0) return { updated: false, reason: `${SETTINGS_FILE} is not committed in the repository, so it is the owner's file and was not updated` }
+  // The index and the file itself are both compared with HEAD, so neither a staged edit nor one that
+  // skip-worktree or assume-unchanged hides from `git diff` is overwritten.
+  const [staged, onDisk] = await Promise.all([
+    io.git(dir, ['diff', '--cached', '--quiet', 'HEAD', '--', SETTINGS_FILE]),
+    io.git(dir, ['hash-object', '--', SETTINGS_FILE])
+  ])
+  if (staged.code > 1 || onDisk.code !== 0) throw failure('git diff', staged.code > 1 ? staged : onDisk)
+  if (staged.code === 1 || onDisk.stdout.trim() !== committed.stdout.trim()) {
     return { updated: false, reason: `${SETTINGS_FILE} has changes that are not committed; commit or discard them (machine-specific rules go in ${LOCAL_SETTINGS_FILE})` }
   }
-  if (changed.code !== 0) throw failure('git diff', changed)
   if (!io.fs.replaceIf(file, current, profile)) return { updated: false, reason: `${SETTINGS_FILE} changed while it was being updated` }
-  await runGit(io, dir, ['add', '--', SETTINGS_FILE], 'git add')
-  await runGit(io, dir, commitArgs('chore: update the supervisor settings to the profile of this Mentat', [SETTINGS_FILE]), 'git commit')
+  try {
+    await runGit(io, dir, ['add', '--', SETTINGS_FILE], 'git add')
+    await runGit(io, dir, commitArgs('chore: update the supervisor settings to the profile of this Mentat', [SETTINGS_FILE]), 'git commit')
+  } catch (err) {
+    // Put the committed text back, so a later start sees the old state and tries again instead of an edit of the owner's.
+    await io.git(dir, ['reset', '-q', '--', SETTINGS_FILE]).catch(() => undefined)
+    io.fs.replaceIf(file, profile, current)
+    throw err
+  }
   return { updated: true }
 }
 

@@ -645,6 +645,44 @@ describe('refreshSupervisorSettings', { skip: !hasGit }, () => {
     assert.equal(settingsOf(dir), '{"mine":true}\n')
   })
 
+  it('leaves a staged edit alone even when the working copy matches HEAD (review round 1)', async () => {
+    const dir = await staleHome()
+    fs.writeFileSync(path.join(dir, SETTINGS), '{"staged":true}\n')
+    git(dir, 'add', '--', SETTINGS)
+    fs.writeFileSync(path.join(dir, SETTINGS), STALE)
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /not committed/)
+    assert.equal(git(dir, 'show', `:${SETTINGS}`), '{"staged":true}')
+  })
+
+  it('leaves an edit hidden by skip-worktree alone (review round 1)', async () => {
+    const dir = await staleHome()
+    git(dir, 'update-index', '--skip-worktree', '--', SETTINGS)
+    fs.writeFileSync(path.join(dir, SETTINGS), '{"hidden":true}\n')
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.equal(settingsOf(dir), '{"hidden":true}\n')
+  })
+
+  it('does nothing while a merge is in progress (review round 1)', async () => {
+    const dir = await staleHome()
+    fs.writeFileSync(path.join(dir, '.git', 'MERGE_HEAD'), `${git(dir, 'rev-parse', 'HEAD')}\n`)
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /merge/)
+    assert.equal(settingsOf(dir), STALE)
+  })
+
+  it('puts the old text back when the commit fails, so a later start tries again (review round 1)', async () => {
+    const dir = await staleHome()
+    const failingCommit: GitRunner = async (cwd, args) => (args.includes('commit') ? { code: 1, stdout: '', stderr: 'fatal: index.lock exists' } : nodeGit(cwd, args))
+    await assert.rejects(refreshSupervisorSettings(dir, { git: failingCommit, fs: nodeHomeFs }), /index\.lock/)
+    assert.equal(settingsOf(dir), STALE)
+    assert.equal(git(dir, 'status', '--porcelain'), '', 'nothing left staged or changed')
+    assert.equal((await refreshSupervisorSettings(dir, io)).updated, true)
+  })
+
   it('does nothing outside a repository or on a detached HEAD', async () => {
     const plain = tempDir()
     assert.equal((await refreshSupervisorSettings(plain, io)).updated, false)
