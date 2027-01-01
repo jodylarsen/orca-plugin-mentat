@@ -139,8 +139,8 @@ goes wrong (errors go to the error log):
   and `prompts/.gitkeep`. `.claude/settings.local.json` (an empty object) is
   created for your machine-specific permissions and is gitignored. Existing files
   are never overwritten and an existing repository's history is never touched,
-  with one exception: a committed `.claude/settings.json` that differs from the
-  profile of the running Mentat is replaced with it in a commit of its own
+  with one exception: a committed `.claude/settings.json` that holds a profile an
+  earlier Mentat shipped is replaced with the current one in a commit of its own
   (`chore: update the supervisor settings to the profile of this Mentat`), so keep
   your own rules in `.claude/settings.local.json`, which is never touched. When
   that file has changes you have not committed, or was never committed, it is left
