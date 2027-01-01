@@ -272,6 +272,26 @@ describe('readGitView: a merge into an integration branch', () => {
     assert.notEqual((await view('in-develop', answer({ head, base: 'fix-parent' }))).mergedIntoBase, true)
   })
 
+  it('keeps a branch that is in the default branch while its pull request is open, or the forge cannot be read', async () => {
+    const head = g(wt('merged'), 'rev-parse', 'HEAD')
+    const open = await view('merged', answer({ head, merged: false, closed: false }))
+    assert.equal(open.mergedIntoBase, false)
+    assert.equal(open.aheadOfBase, 0)
+    assert.equal((await view('merged', async () => ({ pr: null, source: 'error' }) as never)).mergedIntoBase, false)
+    assert.equal((await view('merged', none)).mergedIntoBase, true)
+  })
+
+  it('looks for no other target when the default branch is not known', async () => {
+    const noDefault: typeof nodeGitRunner = async (cwd, args, opts) =>
+      args.includes('refs/remotes/origin/HEAD') || args.some((a) => /^refs\/remotes\/origin\/(main|master)$/.test(a)) && args[0] === 'show-ref'
+        ? { code: 1, stdout: '', stderr: '' } as never
+        : nodeGitRunner(cwd, args, opts)
+    const v = await readGitView(noDefault, wt('in-develop'), undefined, undefined, none)
+    assert.ok(!('error' in v))
+    assert.equal(v.base, null)
+    assert.notEqual(v.mergedIntoBase, true)
+  })
+
   it('refuses a branch with a commit beyond the merged head', async () => {
     const head = g(wt('squashed-more'), 'rev-parse', 'HEAD')
     fs.writeFileSync(path.join(wt('squashed-more'), 'extra.txt'), 'x\n')

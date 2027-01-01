@@ -27,7 +27,7 @@ def default_branch():
                            capture_output=True)
     return os.fsdecode(found.stdout).strip().removeprefix("refs/remotes/origin/") if found.returncode == 0 else ""
 
-def inspect(tip, target, merged_head, merge_commit):
+def inspect(tip, target, merged_head, merge_commit, named_default):
     require(not any(k in os.environ for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
                                               "GIT_COMMON_DIR")), "Unset Git path overrides")
     root = Path(os.fsdecode(git("rev-parse", "--show-toplevel")[:-1])).resolve()
@@ -36,7 +36,7 @@ def inspect(tip, target, merged_head, merge_commit):
     entries = {Path(os.fsdecode(r.split(b"\0")[0][9:])).resolve(): r.split(b"\0")
                for r in records if r}
     require(root in entries and root != next(iter(entries)), "Need a linked worktree")
-    integration = {*INTEGRATION_BRANCHES, default_branch()} - {""}
+    integration = {*INTEGRATION_BRANCHES, default_branch(), named_default or ""} - {""}
     require(target in integration, f"{target!r} is not an integration branch: {sorted(integration)}")
     main = next(iter(entries))
     checked_out = [n for n in integration if f"branch refs/heads/{n}".encode() in entries[main]]
@@ -68,6 +68,13 @@ def inspect(tip, target, merged_head, merge_commit):
     require(branch not in integration and git("symbolic-ref", "HEAD", cwd=main)
             == f"refs/heads/{main_branch}\n".encode(), "Branch mismatch")
     head = git("rev-parse", "HEAD").decode().strip()
+
+    def commit_id(value):
+        return len(value) == len(head) and all(c in "0123456789abcdef" for c in value)
+
+    require(merge_commit is None or merged_head, "--merge-commit needs --merged-head")
+    for value in (tip, merge_commit):
+        require(value is None or commit_id(value), f"Not a full commit id: {value!r}")
     require(not git("status", "--porcelain=v1", "-uno", "--ignore-submodules=none"),
             "Tracked changes or dirty submodules")
     require(not any(x[:1].islower() or x.startswith(b"S ") for x in
@@ -77,8 +84,7 @@ def inspect(tip, target, merged_head, merge_commit):
     local = git("rev-parse", f"refs/heads/{main_branch}").decode().strip()
     remote = bool(git("remote").strip())
     if remote:
-        require(tip and len(tip) == len(head) and all(c in "0123456789abcdef" for c in tip),
-                "Supply --main-tip with the verified live main SHA")
+        require(tip, f"Supply --target-tip with the verified live {target} SHA")
     if target != main_branch:
         # No checkout follows the target: only its live tip (or, without a remote, the local branch) counts.
         reached = tip or git("rev-parse", "--verify", f"refs/heads/{target}").decode().strip()
@@ -89,7 +95,7 @@ def inspect(tip, target, merged_head, merge_commit):
     elif tip and local != tip:
         require(subprocess.run(["git", "--no-replace-objects", "cat-file", "-e", f"{tip}^{{commit}}"],
                                stderr=subprocess.DEVNULL).returncode == 0,
-                "The live main commit is not in this repository: fetch main, then run this again")
+                f"The live {target} commit is not in this repository: fetch {target}, then run this again")
         def ancestor(a, b):
             code = subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor", a, b]).returncode
             require(code in (0, 1), f"git could not compare local {main_branch} with the live {main_branch}")
@@ -286,6 +292,7 @@ def exists_at(dir_fd, name):
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--target", default="main", help="the integration branch the work was merged into")
+parser.add_argument("--default-branch", help="the remote's default branch, verified on the remote, when origin/HEAD does not name it")
 parser.add_argument("--main-tip", "--target-tip", dest="main_tip", help="the live tip of --target on the remote")
 parser.add_argument("--merged-head", help="head SHA of the merged pull request, for a squash or rebase merge")
 parser.add_argument("--merge-commit", help="the merged pull request's merge commit SHA; required with --merged-head")
@@ -301,7 +308,7 @@ selected = None if args.move is None else args.move + literal
 require(selected is None or selected, "--move needs at least one path")
 require(not literal or args.move is not None, "Paths after -- need --move")
 try:
-    info = inspect(args.main_tip, args.target, args.merged_head, args.merge_commit)
+    info = inspect(args.main_tip, args.target, args.merged_head, args.merge_commit, args.default_branch)
     print(json.dumps(info,indent=2),flush=True)
     if selected:
         move(info,selected)

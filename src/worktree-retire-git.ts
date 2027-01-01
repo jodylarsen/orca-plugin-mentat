@@ -292,11 +292,17 @@ async function inTrackingRef(git: GitRunner, cwd: string, commit: string, base: 
  */
 async function mergeTarget(git: GitRunner, cwd: string, fact: GitFact, lookup: CachedPrLookup | undefined): Promise<Target> {
   const { base: fallback, tip, branch } = fact
-  if (branch === '' || (fallback !== null && (await inTrackingRef(git, cwd, tip, fallback)))) return { base: fallback }
+  // Without a known default branch none can be told apart from it, so no other target is looked for.
+  if (branch === '' || fallback === null) return { base: fallback }
+  const found = lookup ? await lookup(fact.remoteHost ?? '', fact.remoteRepo ?? '', branch, tip).catch(() => null) : undefined
+  const unread = found === null || found?.source === 'error'
+  const pr = found?.pr
+  if (await inTrackingRef(git, cwd, tip, fallback)) {
+    const isOpen = !!pr && pr !== 'none' && !pr.merged && !pr.closed
+    return { base: fallback, ...(unread || isOpen ? { unmerged: true } : {}) }
+  }
   if (lookup) {
-    const found = await lookup(fact.remoteHost ?? '', fact.remoteRepo ?? '', branch, tip).catch(() => null)
-    if (!found || found.source === 'error') return { base: fallback, unmerged: true }
-    const pr = found.pr
+    if (unread) return { base: fallback, unmerged: true }
     if (pr && pr !== 'none') {
       // Open, closed unmerged, or merged into a stack parent: the work has not reached the project.
       if (!pr.merged || !isIntegrationBranch(pr.base, fallback)) return { base: fallback, unmerged: true }
@@ -326,16 +332,12 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
   // Merge evidence is computed here against that one commit, never taken from a name that can move.
   let merged: boolean | null = null
   let ahead: number | null = null
-  if (before !== null && mergeCommit !== undefined) {
+  if (before !== null) {
     // A squash or rebase merge counts only while the base still has what it left there (it may have been reset).
-    const landed = await git(worktreePath, ['merge-base', '--is-ancestor', mergeCommit, before])
-    merged = landed.code === 0 ? true : null
-    ahead = landed.code === 0 ? 0 : null
-  } else if (before !== null && !unmerged) {
-    const anc = await git(worktreePath, ['merge-base', '--is-ancestor', f.tip, before])
-    merged = anc.code === 0 ? true : anc.code === 1 ? false : null
+    const anc = await git(worktreePath, ['merge-base', '--is-ancestor', mergeCommit ?? f.tip, before])
+    merged = anc.code === 0 ? !unmerged : anc.code === 1 ? false : null
     const count = Number((await out(git, worktreePath, ['rev-list', '--count', `${before}..${f.tip}`]))?.trim())
-    ahead = Number.isInteger(count) && count >= 0 ? count : null
+    ahead = mergeCommit !== undefined && merged === true ? 0 : Number.isInteger(count) && count >= 0 ? count : null
   }
   // The branch's own log: a worker's commit, merge or rebase. A branch only created has none.
   const log = f.branch === '' ? null : await out(git, worktreePath, ['reflog', 'show', '--format=%gs', `refs/heads/${f.branch}`, '--'])

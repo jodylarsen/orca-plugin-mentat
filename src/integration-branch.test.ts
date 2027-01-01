@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { MERGED, POLICY, decide, facts, git, pr } from './session-driver-fixtures'
+import { MERGED, POLICY, decide, facts, git, pr, withKinds } from './session-driver-fixtures'
 
 const OTHER = 'f'.repeat(40)
 const intoDevelop = pr({ merged: true, closed: true, base: 'develop' })
@@ -42,5 +42,27 @@ describe('session driver: a merge into an integration branch', () => {
   it('is unchanged for a merge into the default branch', () => {
     assert.equal(decide({ facts: MERGED }).record.work?.base, 'main')
     assert.equal(decide({ facts: MERGED }).decision.rule, 'exit-routine')
+  })
+})
+
+describe('session driver: following a merge is not for good', () => {
+  const merged = decide({ facts: facts({ pr: intoDevelop }) })
+
+  it('goes back to the default base when the branch gets a commit after the merge', () => {
+    const next = decide({ record: merged.record, facts: facts({ git: git({ tip: OTHER }), pr: intoDevelop }) })
+    assert.equal(next.record.work?.base, 'main')
+  })
+
+  it('leaves the base of work with criteria of the owner', () => {
+    const own = decide({ ...withKinds(['pushed', 'pr-merged']), facts: facts() })
+    const next = decide({ record: own.record, facts: facts({ pr: intoDevelop }) })
+    assert.equal(next.record.work?.base, 'main')
+  })
+
+  it('goes back also when the owner changed the criteria after the merge', () => {
+    const owned = decide({ ...withKinds(['pushed', 'pr-merged']), record: merged.record, facts: facts({ pr: intoDevelop }) })
+    assert.equal(owned.record.work?.base, 'develop')
+    const next = decide({ record: owned.record, facts: facts({ git: git({ tip: OTHER }), pr: intoDevelop }) })
+    assert.equal(next.record.work?.base, 'main')
   })
 })

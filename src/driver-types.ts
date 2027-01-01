@@ -77,6 +77,8 @@ export interface WorkItem extends MergeHistory {
   branch: string
   /** Base branch name, without a remote prefix. */
   base: string
+  /** Set while `base` is the integration branch the work was merged into: the base it had before. */
+  followedFrom?: string
   /** Project slug, lower case, as in the `excludedProjects` setting. */
   project: string
   criteria: Criterion[]

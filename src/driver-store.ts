@@ -224,6 +224,7 @@ const isWork = shape({
   worktreePath: isText,
   branch: isText,
   base: isText,
+  followedFrom: optional(isText),
   project: isText,
   criteria: listOf(shape({ id: isText, kind: isText, path: optional(isText) }), MAX_CRITERIA),
   acceptedAt: optional(isNumber),

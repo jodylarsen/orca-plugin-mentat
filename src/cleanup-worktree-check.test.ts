@@ -81,6 +81,28 @@ describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3
     assert.match(result.stderr, /merged pull request/)
   })
 
+  it('takes no name in place of a commit id', () => {
+    const { wt } = setup(false)
+    const head = git(wt, 'rev-parse', 'HEAD')
+    for (const more of [['--merged-head', head, '--merge-commit', 'main'], ['--merge-commit', head], ['--main-tip', 'main']]) {
+      const result = run(wt, ...more)
+      assert.notEqual(result.status, 0, more.join(' '))
+      assert.match(result.stderr, /full commit id|needs --merged-head/)
+    }
+  })
+
+  it('takes a default branch of another name, from origin/HEAD or from the caller', () => {
+    const { main, wt } = setup(false)
+    const head = git(wt, 'rev-parse', 'HEAD')
+    git(main, 'branch', 'trunk', head)
+    assert.notEqual(run(wt, '--target', 'trunk').status, 0)
+    const given = run(wt, '--target', 'trunk', '--default-branch', 'trunk')
+    assert.equal(given.status, 0, given.stderr)
+    git(main, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/trunk')
+    const named = run(wt, '--target', 'trunk')
+    assert.equal(named.status, 0, named.stderr)
+  })
+
   it('refuses a target that is no integration branch', () => {
     const { main, wt } = setup(false)
     git(main, 'branch', 'fix-parent', git(wt, 'rev-parse', 'HEAD'))
