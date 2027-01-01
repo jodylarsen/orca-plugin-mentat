@@ -53,6 +53,13 @@ export interface HomeFs {
   mkdirp(dir: string): void
   /** Creates `file` with `text` unless it exists; true when it created it. Never overwrites. */
   createExclusive(file: string, text: string): boolean
+  /** The text of `file`, or null when it cannot be read. */
+  read(file: string): string | null
+  /**
+   * Replaces `file` with `text` through a temporary file and a rename, only while it still holds
+   * `expected`; true when it replaced it.
+   */
+  replaceIf(file: string, expected: string, text: string): boolean
 }
 
 export interface SupervisorHomeIo {
@@ -116,6 +123,26 @@ export const nodeHomeFs: HomeFs = {
         if ((inner as NodeJS.ErrnoException)?.code === 'EEXIST') return false
         throw inner
       }
+    } finally {
+      fs.rmSync(tmp, { force: true })
+    }
+  },
+  read(file) {
+    try {
+      return fs.readFileSync(file, 'utf8')
+    } catch {
+      return null
+    }
+  },
+  replaceIf(file, expected, text) {
+    tmpCounter += 1
+    const tmp = `${file}.tmp.${process.pid}.${tmpCounter}`
+    fs.writeFileSync(tmp, text, { encoding: 'utf8', flag: 'wx' })
+    try {
+      // Read again right before the rename: an edit made since the caller read the file is kept.
+      if (nodeHomeFs.read(file) !== expected) return false
+      fs.renameSync(tmp, file)
+      return true
     } finally {
       fs.rmSync(tmp, { force: true })
     }
@@ -234,6 +261,53 @@ export async function ensureSupervisorHome(dir: string, io: SupervisorHomeIo): P
   return result
 }
 
+export interface SettingsRefreshResult {
+  /** True when this run replaced `.claude/settings.json` with the current profile and committed it. */
+  updated: boolean
+  /** Why the file differs from the profile and was left as it is. */
+  reason?: string
+}
+
+/**
+ * Bring the committed `.claude/settings.json` of an existing supervisor home up to date with the profile
+ * Mentat ships (`supervisorSettingsText`), so a home made by an older Mentat does not keep an older
+ * profile for ever. The file is replaced only when git has it committed with no change on top: an edit
+ * that is not committed, or a file that was never committed, is the owner's and is left alone with the
+ * reason. Only that file is staged and committed, as Mentat; `.claude/settings.local.json` is never
+ * read or written. Does nothing outside the top level of a repository or on a detached HEAD.
+ */
+export async function refreshSupervisorSettings(dir: string, io: SupervisorHomeIo): Promise<SettingsRefreshResult> {
+  const file = path.join(dir, ...SETTINGS_FILE.split('/'))
+  const profile = supervisorSettingsText()
+  const current = io.fs.read(file)
+  if (current === profile) return { updated: false }
+  const problem = await homeRepositoryProblem(dir, io)
+  if (problem) return { updated: false, reason: problem }
+  if (current === null) return { updated: false, reason: `${SETTINGS_FILE} cannot be read` }
+  const tracked = await io.git(dir, ['ls-files', '--error-unmatch', '--', SETTINGS_FILE])
+  if (tracked.code !== 0) return { updated: false, reason: `${SETTINGS_FILE} is not committed in the repository, so it is the owner's file and was not updated` }
+  const changed = await io.git(dir, ['diff', '--quiet', 'HEAD', '--', SETTINGS_FILE])
+  if (changed.code === 1) {
+    return { updated: false, reason: `${SETTINGS_FILE} has changes that are not committed; commit or discard them (machine-specific rules go in ${LOCAL_SETTINGS_FILE})` }
+  }
+  if (changed.code !== 0) throw failure('git diff', changed)
+  if (!io.fs.replaceIf(file, current, profile)) return { updated: false, reason: `${SETTINGS_FILE} changed while it was being updated` }
+  await runGit(io, dir, ['add', '--', SETTINGS_FILE], 'git add')
+  await runGit(io, dir, commitArgs('chore: update the supervisor settings to the profile of this Mentat', [SETTINGS_FILE]), 'git commit')
+  return { updated: true }
+}
+
+/** Why Mentat may not commit in `dir`, or null: it must be the top level of a repository, on a branch. */
+async function homeRepositoryProblem(dir: string, io: SupervisorHomeIo): Promise<string | null> {
+  if (!io.fs.exists(path.join(dir, '.git'))) return 'not a git repository'
+  // An incomplete .git would make git use a parent repository: commit only where git's top level is this folder.
+  const top = await io.git(dir, ['rev-parse', '--show-toplevel'])
+  if (top.code !== 0 || !sameRealPath(top.stdout.trim(), dir)) return 'not the top level of a git repository'
+  const head = await io.git(dir, ['symbolic-ref', '-q', 'HEAD'])
+  if (head.code !== 0) return 'HEAD is not on a branch'
+  return null
+}
+
 /** `child` is `parent` or inside it (both already real paths). */
 function isInside(parent: string, child: string): boolean {
   const rel = path.relative(parent, child)
@@ -285,12 +359,8 @@ export async function commitSupervisorHome(
   io: SupervisorHomeIo,
   options: { exclude?: string[]; only?: string[] } = {}
 ): Promise<CommitResult> {
-  if (!io.fs.exists(path.join(dir, '.git'))) return { committed: false, reason: 'not a git repository' }
-  // An incomplete .git would make git use a parent repository: commit only where git's top level is this folder.
-  const top = await io.git(dir, ['rev-parse', '--show-toplevel'])
-  if (top.code !== 0 || !sameRealPath(top.stdout.trim(), dir)) return { committed: false, reason: 'not the top level of a git repository' }
-  const head = await io.git(dir, ['symbolic-ref', '-q', 'HEAD'])
-  if (head.code !== 0) return { committed: false, reason: 'HEAD is not on a branch' }
+  const problem = await homeRepositoryProblem(dir, io)
+  if (problem) return { committed: false, reason: problem }
   const excluded = [LOCAL_SETTINGS_FILE]
   const realDir = realOrSelf(dir)
   for (const abs of options.exclude ?? []) {

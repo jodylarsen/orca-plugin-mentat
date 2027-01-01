@@ -14,6 +14,7 @@ import {
   nodeGit,
   nodeHomeFs,
   promptDirInsideHome,
+  refreshSupervisorSettings,
   registerSupervisorHome,
   supervisorHomeDir,
   type GitResult,
@@ -560,5 +561,92 @@ describe('findSupervisorHomeWorktree', () => {
 
   it('ignores malformed rows', () => {
     assert.equal(findSupervisorHomeWorktree([null, {}, { path: 5 }] as any, '/real/supervisor', (p) => p), undefined)
+  })
+})
+
+describe('refreshSupervisorSettings', { skip: !hasGit }, () => {
+  const SETTINGS = '.claude/settings.json'
+  const LOCAL = '.claude/settings.local.json'
+  const STALE = '{\n  "permissions": {\n    "deny": ["Bash(python3:*)"]\n  }\n}\n'
+  const settingsOf = (dir: string): string => fs.readFileSync(path.join(dir, SETTINGS), 'utf8')
+
+  /** A supervisor home made by an older Mentat: its committed settings are not the current profile. */
+  async function staleHome(): Promise<string> {
+    const dir = path.join(tempDir(), 'sv')
+    await ensureSupervisorHome(dir, io)
+    fs.writeFileSync(path.join(dir, SETTINGS), STALE)
+    git(dir, 'add', '--', SETTINGS)
+    git(dir, '-c', 'user.name=Old', '-c', 'user.email=old@example.com', 'commit', '-m', 'old profile')
+    return dir
+  }
+
+  it('brings committed settings that differ from the profile up to date, and commits only that file as Mentat', async () => {
+    const dir = await staleHome()
+    fs.writeFileSync(path.join(dir, 'notes.txt'), 'mine\n')
+    const before = Number(git(dir, 'rev-list', '--count', 'HEAD'))
+
+    const res = await refreshSupervisorSettings(dir, io)
+
+    assert.equal(res.updated, true)
+    assert.equal(settingsOf(dir), supervisorSettingsText())
+    assert.equal(Number(git(dir, 'rev-list', '--count', 'HEAD')), before + 1)
+    assert.deepEqual(git(dir, 'show', '--name-only', '--format=', 'HEAD').split('\n'), [SETTINGS])
+    assert.equal(git(dir, 'log', '-1', '--format=%an <%ae>'), `${COMMIT_IDENTITY.name} <${COMMIT_IDENTITY.email}>`)
+    assert.equal(git(dir, 'status', '--porcelain'), '?? notes.txt', 'nothing else staged or changed')
+  })
+
+  it('never touches the local settings file', async () => {
+    const dir = await staleHome()
+    const local = '{"permissions":{"allow":["Bash(site-tool:*)"]}}\n'
+    fs.writeFileSync(path.join(dir, LOCAL), local)
+    await refreshSupervisorSettings(dir, io)
+    assert.equal(fs.readFileSync(path.join(dir, LOCAL), 'utf8'), local)
+    assert.equal(git(dir, 'ls-files').split('\n').includes(LOCAL), false)
+  })
+
+  it('does nothing when the settings already are the profile', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    await ensureSupervisorHome(dir, io)
+    const head = git(dir, 'rev-parse', 'HEAD')
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.deepEqual(res, { updated: false })
+    assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
+  })
+
+  it('leaves settings with changes that are not committed alone, and says why', async () => {
+    const dir = await staleHome()
+    const edited = STALE.replace('python3', 'python3 --edited')
+    fs.writeFileSync(path.join(dir, SETTINGS), edited)
+    const head = git(dir, 'rev-parse', 'HEAD')
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /not committed/)
+    assert.equal(settingsOf(dir), edited)
+    assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
+  })
+
+  it('leaves settings that were never committed alone, and says why', async () => {
+    const dir = tempDir()
+    git(dir, 'init', '--initial-branch=main')
+    fs.writeFileSync(path.join(dir, 'README.md'), 'mine\n')
+    git(dir, 'add', '--', 'README.md')
+    git(dir, '-c', 'user.name=Me', '-c', 'user.email=me@example.com', 'commit', '-m', 'mine')
+    fs.mkdirSync(path.join(dir, '.claude'))
+    fs.writeFileSync(path.join(dir, SETTINGS), '{"mine":true}\n')
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /not committed/)
+    assert.equal(settingsOf(dir), '{"mine":true}\n')
+  })
+
+  it('does nothing outside a repository or on a detached HEAD', async () => {
+    const plain = tempDir()
+    assert.equal((await refreshSupervisorSettings(plain, io)).updated, false)
+    assert.equal(fs.existsSync(path.join(plain, SETTINGS)), false)
+    const dir = await staleHome()
+    git(dir, 'checkout', '-q', '--detach')
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.equal(settingsOf(dir), STALE)
   })
 })
