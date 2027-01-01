@@ -239,6 +239,8 @@ export interface PrFact {
   base: string
   draft: boolean
   merged: boolean
+  /** For a merged pull request, the commit the forge says the merge left on the base. */
+  mergeCommit?: string
   closed: boolean
   /** `no`: the forge reports a conflict with the base. Only `yes` allows a merge nudge. */
   mergeable: 'yes' | 'no' | 'unknown'

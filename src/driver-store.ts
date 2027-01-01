@@ -208,6 +208,7 @@ const isMergedPull = shape({
   base: isText,
   draft: isFlag,
   merged: oneOf([true]),
+  mergeCommit: optional(isText),
   closed: isFlag,
   mergeable: oneOf(['yes', 'no', 'unknown']),
   conflictSuspected: optional(isFlag),

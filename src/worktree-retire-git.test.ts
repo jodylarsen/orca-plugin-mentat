@@ -191,7 +191,8 @@ describe('readGitView: a merge into an integration branch', () => {
     g(wt(name), 'commit', '-m', name)
     return g(wt(name), 'rev-parse', 'HEAD')
   }
-  const answer = (over: Record<string, unknown>) => async () => ({ pr: { number: 7, base: 'develop', merged: true, closed: true, ...over }, source: 'ok' }) as never
+  let squash = ''
+  const answer = (over: Record<string, unknown>) => async () => ({ pr: { number: 7, base: 'develop', merged: true, closed: true, mergeCommit: squash, ...over }, source: 'ok' }) as never
   const none = async () => ({ pr: 'none', source: 'ok' }) as never
   const view = async (name: string, lookup?: Parameters<typeof readGitView>[4]) => {
     const v = await readGitView(nodeGitRunner, wt(name), undefined, undefined, lookup)
@@ -210,6 +211,13 @@ describe('readGitView: a merge into an integration branch', () => {
     // squash: develop gets another commit with the same change
     branch('squashed')
     branch('squashed-more')
+    // what the squash merges left on develop: commits of their own, with neither head in their history
+    g(main, 'worktree', 'add', '--detach', wt('develop-tip'), 'origin/develop')
+    g(main, 'fetch', 'origin')
+    g(wt('develop-tip'), 'reset', '--hard', 'origin/develop')
+    g(wt('develop-tip'), 'commit', '--allow-empty', '-m', 'squash (#7)')
+    squash = g(wt('develop-tip'), 'rev-parse', 'HEAD')
+    g(wt('develop-tip'), 'push', 'origin', 'HEAD:refs/heads/develop')
     g(main, 'fetch', 'origin')
   })
 
@@ -228,6 +236,18 @@ describe('readGitView: a merge into an integration branch', () => {
     assert.equal(v.mergedIntoBase, true)
     assert.equal(v.aheadOfBase, 0)
     assert.equal(v.mergedPr, 7)
+  })
+
+  it('refuses a squash merge whose commit the target no longer has, or the forge does not name', async () => {
+    const head = g(wt('squashed'), 'rev-parse', 'HEAD')
+    for (const mergeCommit of [head, 'f'.repeat(40), undefined]) {
+      assert.notEqual((await view('squashed', answer({ head, mergeCommit }))).mergedIntoBase, true, String(mergeCommit))
+    }
+  })
+
+  it('does not count develop for a pull request that went into a stack parent', async () => {
+    const head = g(wt('in-develop'), 'rev-parse', 'HEAD')
+    assert.notEqual((await view('in-develop', answer({ head, base: 'fix-parent' }))).mergedIntoBase, true)
   })
 
   it('refuses a branch with a commit beyond the merged head', async () => {

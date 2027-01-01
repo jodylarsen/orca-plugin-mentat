@@ -54,15 +54,26 @@ describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3
 
   it('accepts a squash-merged branch whose tip is the merged pull request head', () => {
     const { wt } = setup(false)
-    const result = run(wt, '--merged-head', git(wt, 'rev-parse', 'HEAD'))
+    const head = git(wt, 'rev-parse', 'HEAD')
+    const result = run(wt, '--merged-head', head, '--merge-commit', git(wt, 'rev-parse', 'main'))
     assert.equal(result.status, 0, result.stderr)
+  })
+
+  it('refuses a squash merge without its merge commit, or when the target no longer has it', () => {
+    const { wt } = setup(false)
+    const head = git(wt, 'rev-parse', 'HEAD')
+    for (const more of [[], ['--merge-commit', head], ['--merge-commit', 'f'.repeat(40)]]) {
+      const result = run(wt, '--merged-head', head, ...more)
+      assert.notEqual(result.status, 0, more.join(' '))
+      assert.match(result.stderr, /merge commit/)
+    }
   })
 
   it('refuses a branch with a commit beyond the merged pull request head', () => {
     const { wt } = setup(false)
     const head = git(wt, 'rev-parse', 'HEAD')
     git(wt, 'commit', '-q', '--allow-empty', '-m', 'more')
-    const result = run(wt, '--merged-head', head)
+    const result = run(wt, '--merged-head', head, '--merge-commit', git(wt, 'rev-parse', 'main'))
     assert.notEqual(result.status, 0)
     assert.match(result.stderr, /merged pull request/)
   })

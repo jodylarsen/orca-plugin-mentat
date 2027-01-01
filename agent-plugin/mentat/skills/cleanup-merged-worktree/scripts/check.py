@@ -27,7 +27,7 @@ def default_branch():
                            capture_output=True)
     return os.fsdecode(found.stdout).strip().removeprefix("refs/remotes/origin/") if found.returncode == 0 else ""
 
-def inspect(tip, target, merged_head):
+def inspect(tip, target, merged_head, merge_commit):
     require(not any(k in os.environ for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
                                               "GIT_COMMON_DIR")), "Unset Git path overrides")
     root = Path(os.fsdecode(git("rev-parse", "--show-toplevel")[:-1])).resolve()
@@ -92,7 +92,7 @@ def inspect(tip, target, merged_head):
                 "The live main commit is not in this repository: fetch main, then run this again")
         def ancestor(a, b):
             code = subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor", a, b]).returncode
-            require(code in (0, 1), "git could not compare local main with the live {main_branch}")
+            require(code in (0, 1), f"git could not compare local {main_branch} with the live {main_branch}")
             return code == 0
         if ancestor(local, tip):
             changed = {os.fsdecode(x) for x in git("diff", "--name-only", "-z", local, tip).split(b"\0") if x}
@@ -107,6 +107,11 @@ def inspect(tip, target, merged_head):
         # A squash or rebase merge: the forge's merged head must be this very tip.
         require(merged_head == head, f"{head} is not the head of the merged pull request ({merged_head}): "
                 "the branch has commits it did not carry, or this is another pull request")
+        # The target may have been reset since: it must still have what the merge left there.
+        for reached in targets:
+            require(merge_commit and subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor",
+                                                     merge_commit, reached], stderr=subprocess.DEVNULL).returncode == 0,
+                    f"The merge commit of the pull request ({merge_commit}) is not proven to be in {reached}")
     else:
         for reached in targets:
             require(subprocess.run(["git", "--no-replace-objects", "merge-base", "--is-ancestor",
@@ -283,6 +288,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--target", default="main", help="the integration branch the work was merged into")
 parser.add_argument("--main-tip", "--target-tip", dest="main_tip", help="the live tip of --target on the remote")
 parser.add_argument("--merged-head", help="head SHA of the merged pull request, for a squash or rebase merge")
+parser.add_argument("--merge-commit", help="the merged pull request's merge commit SHA; required with --merged-head")
 parser.add_argument("--move", nargs="*", metavar="PATH",
                     help="regular files to preserve; put names that start with '-' after a lone --")
 argv = sys.argv[1:]
@@ -295,7 +301,7 @@ selected = None if args.move is None else args.move + literal
 require(selected is None or selected, "--move needs at least one path")
 require(not literal or args.move is not None, "Paths after -- need --move")
 try:
-    info = inspect(args.main_tip, args.target, args.merged_head)
+    info = inspect(args.main_tip, args.target, args.merged_head, args.merge_commit)
     print(json.dumps(info,indent=2),flush=True)
     if selected:
         move(info,selected)

@@ -280,8 +280,8 @@ interface Target {
   unmerged?: boolean
 }
 
-async function inTrackingRef(git: GitRunner, cwd: string, tip: string, base: string): Promise<boolean> {
-  return (await git(cwd, ['merge-base', '--is-ancestor', tip, `refs/remotes/origin/${base}`], { timeoutMs: 30_000 })).code === 0
+async function inTrackingRef(git: GitRunner, cwd: string, commit: string, base: string): Promise<boolean> {
+  return (await git(cwd, ['merge-base', '--is-ancestor', commit, `refs/remotes/origin/${base}`], { timeoutMs: 30_000 })).code === 0
 }
 
 /**
@@ -297,12 +297,12 @@ async function mergeTarget(git: GitRunner, cwd: string, fact: GitFact, lookup: C
     if (!found || found.source === 'error') return { base: fallback, unmerged: true }
     const pr = found.pr
     if (pr && pr !== 'none') {
-      if (!pr.merged) return { base: fallback, unmerged: true }
-      if (isIntegrationBranch(pr.base, fallback)) {
-        if (pr.head === tip) return { base: pr.base, mergedPr: pr.number }
-        if (await inTrackingRef(git, cwd, tip, pr.base)) return { base: pr.base }
-        return { base: pr.base, unmerged: true }
-      }
+      // Open, closed unmerged, or merged into a stack parent: the work has not reached the project.
+      if (!pr.merged || !isIntegrationBranch(pr.base, fallback)) return { base: fallback, unmerged: true }
+      if (await inTrackingRef(git, cwd, tip, pr.base)) return { base: pr.base }
+      // A squash or rebase merge counts only while the base still has what it left there (it may have been reset).
+      const landed = pr.head === tip && pr.mergeCommit !== undefined && (await inTrackingRef(git, cwd, pr.mergeCommit, pr.base))
+      return landed ? { base: pr.base, mergedPr: pr.number } : { base: pr.base, unmerged: true }
     }
   }
   for (const name of INTEGRATION_BRANCHES) if (name !== fallback && (await inTrackingRef(git, cwd, tip, name))) return { base: name }
