@@ -20,7 +20,7 @@ import {
   type GitResult,
   type GitRunner
 } from './supervisor-home'
-import { SUPERVISOR_SETTINGS, supervisorSettingsText } from './supervisor-home-settings'
+import { KNOWN_PROFILE_BLOBS, SUPERVISOR_SETTINGS, supervisorSettingsText } from './supervisor-home-settings'
 
 const tempDirs: string[] = []
 const tempDir = (prefix = 'mentat-svhome-'): string => {
@@ -573,7 +573,8 @@ describe('findSupervisorHomeWorktree', () => {
 describe('refreshSupervisorSettings', { skip: !hasGit }, () => {
   const SETTINGS = '.claude/settings.json'
   const LOCAL = '.claude/settings.local.json'
-  const STALE = '{\n  "permissions": {\n    "deny": ["Bash(python3:*)"]\n  }\n}\n'
+  // The profile the Mentat before check_complete shipped: one an older home really has committed.
+  const STALE = fs.readFileSync(path.join(path.dirname(FIXTURE), 'supervisor-settings-before-check-complete.json'), 'utf8')
   const settingsOf = (dir: string): string => fs.readFileSync(path.join(dir, SETTINGS), 'utf8')
 
   /** A supervisor home made by an older Mentat: its committed settings are not the current profile. */
@@ -743,6 +744,56 @@ describe('refreshSupervisorSettings', { skip: !hasGit }, () => {
     assert.equal((await refreshSupervisorSettings(dir, io)).updated, true)
     assert.deepEqual(names('HEAD'), before)
     assert.equal(git(dir, 'status', '--porcelain'), 'A  staged.txt')
+  })
+
+  it('replaces only a profile an earlier Mentat shipped: committed owner content is left, with the reason (review)', async () => {
+    assert.ok(KNOWN_PROFILE_BLOBS.includes(git(path.dirname(FIXTURE), 'hash-object', 'supervisor-settings-before-check-complete.json')))
+    const dir = await staleHome()
+    const mine = STALE.replace('"Bash(awk:*)",', '"Bash(awk:*)",\n      "Bash(gh api:*)",')
+    assert.notEqual(mine, STALE)
+    fs.writeFileSync(path.join(dir, SETTINGS), mine)
+    git(dir, 'add', '--', SETTINGS)
+    git(dir, '-c', 'user.name=Me', '-c', 'user.email=me@example.com', 'commit', '-m', 'my deny rule')
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /no earlier Mentat shipped/)
+    assert.equal(settingsOf(dir), mine)
+    assert.equal(git(dir, 'log', '-1', '--format=%s'), 'my deny rule')
+  })
+
+  it('accepts -text and never writes CRLF, whatever core.autocrlf says (review)', async () => {
+    const dir = await staleHome()
+    fs.writeFileSync(path.join(dir, '.git', 'info', 'attributes'), '.claude/settings.json -text\n')
+    git(dir, 'config', 'core.autocrlf', 'true')
+    assert.equal((await refreshSupervisorSettings(dir, io)).updated, true)
+    assert.equal(settingsOf(dir), supervisorSettingsText())
+  })
+
+  it('moves the branch back when a git call fails after it moved (review)', async () => {
+    const dir = await staleHome()
+    const head = git(dir, 'rev-parse', 'HEAD')
+    const rejecting: GitRunner = async (cwd, args, options) => {
+      if (args.includes('read-tree') && !args.includes('-n') && args.includes('-u')) throw Object.assign(new Error('git timed out'), { code: 'ETIMEDOUT' })
+      return nodeGit(cwd, args, options)
+    }
+    const res = await refreshSupervisorSettings(dir, { git: rejecting, fs: nodeHomeFs })
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /timed out.*moved back/)
+    assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
+    assert.equal(settingsOf(dir), STALE)
+  })
+
+  it('stages nothing when the file is saved before the index is refreshed (review)', async () => {
+    const dir = await staleHome()
+    const edited = '{"saved":"before refresh"}\n'
+    const racing: GitRunner = async (cwd, args, options) => {
+      if (args.includes('update-index') && args.includes('--refresh')) fs.writeFileSync(path.join(dir, SETTINGS), edited)
+      return nodeGit(cwd, args, options)
+    }
+    const res = await refreshSupervisorSettings(dir, { git: racing, fs: nodeHomeFs })
+    assert.equal(res.updated, false)
+    assert.equal(git(dir, 'diff', '--cached', '--name-only'), '', 'the edit is not staged')
+    assert.equal(settingsOf(dir), edited)
   })
 
   it('does nothing outside a repository or on a detached HEAD', async () => {

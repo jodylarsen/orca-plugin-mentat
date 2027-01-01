@@ -385,6 +385,19 @@ export const SUPERVISOR_SETTINGS = {
 }
 
 /** The file's text: two-space JSON and a final newline. */
+/**
+ * Git blob ids (sha1) of the profiles earlier Mentat versions shipped, the only committed settings the
+ * refresh replaces (`refreshSupervisorSettings`); a file the owner wrote is left alone. Add the id of the
+ * current text here whenever the profile changes: `git hash-object src/fixtures/supervisor-settings.json`.
+ */
+export const KNOWN_PROFILE_BLOBS: readonly string[] = [
+  '77cc5f634cf58d10a8059e1f46402a3aa705646a', // 01b0f18, the first profile
+  'c1080b5da2302983c17e1e02f50fe8f8790d2ccb', // 3300faa
+  'a5356bbc6355f2234c98de893bca955738fd2674', // ccc70ce
+  '541c215c09fc64e215ec7b296a69afffae55be85', // 6f51989
+  'f027d50b37e6a4b0e27bbffd22bb59b18ecfd8e8' // aee0185, the profile before check_complete
+]
+
 export function supervisorSettingsText(): string {
   return `${JSON.stringify(SUPERVISOR_SETTINGS, null, 2)}\n`
 }
