@@ -2388,7 +2388,8 @@ async function performWake(
     ])
     const launchedHandle = String(launched?.outcome?.handle || launched?.terminalHandle || '')
     recorder.decision(decision, completed)
-    // Before the counter: the check_complete tool reads the recipient for the check the counter names.
+    // The launch names its terminal only once it has started; before the counter, as on the other path.
+    if (!launchedHandle) opts.logError?.('supervisor', `orca agent launch named no terminal for check ${cycle}, so the supervisor cannot record it; it will be sent again`)
     writeCheckRecipient(paths.stateDir, cycle, { handle: launchedHandle, pane: '' })
     writeCount(paths.requestedPath, cycle)
     markDigestSent(paths, digestCarried)
@@ -2508,6 +2509,8 @@ async function performWake(
 
   const refused = refuseUncounted(decision, completed)
   if (refused) return found(refused)
+  // Before the check can reach the supervisor, so a check it finishes at once can be recorded.
+  writeCheckRecipient(paths.stateDir, cycle, { handle: activeHandle, pane })
   const res = await cli(
     [
       'orchestration',
@@ -2528,7 +2531,6 @@ async function performWake(
     { stdin: body }
   )
   recorder.decision(decision, completed)
-  writeCheckRecipient(paths.stateDir, cycle, { handle: activeHandle, pane: pane })
   writeCount(paths.requestedPath, cycle)
   markDigestSent(paths, digestCarried)
   const handedOut = await runAskHandoff(handoffPlan, { cli, paths, supervisorHandle: activeHandle, supervisorWorktree, listedTerminals, logError: opts.logError })

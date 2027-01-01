@@ -1282,7 +1282,7 @@ describe('ask policy in the supervisor check', () => {
     const builtin = await checkBody(askPaths(), EARLY)
     assert.doesNotMatch(builtin, /temporary file|rename it into place|atomically write/i)
     assert.match(builtin, /check_complete tool of the mentat MCP server \(cycle 1\)/)
-    assert.match(builtin, /Only a session with no such tool writes/, 'an agent without the tool can still complete a check')
+    assert.match(builtin, /never write that file yourself/, 'no direct write, not even as a fallback (review)')
     assert.equal(builtin.split(CHECK_COMPLETE_MARKER).length - 1, 1, 'said once, by the prompt itself')
 
     const paths = askPaths()

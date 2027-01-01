@@ -290,7 +290,7 @@ describe('an open check past its timeout', () => {
   it('names the check, its age and the re-send in the note for the supervisor', () => {
     assert.equal(
       resendNote(state({ sentCheck: 11, checkSentAtMs: NOW - 42 * MINUTE, checkResends: 1 }), 11, NOW),
-      'Check 11 was sent 42 minutes ago and is not recorded as completed. Finish it now and record it with the check_complete tool of the mentat MCP server (cycle 11), or, in a session with no such tool, write 11 and a newline to the completed file. (Re-send 2 of 3.)'
+      'Check 11 was sent 42 minutes ago and is not recorded as completed. Finish it now and record it with the check_complete tool of the mentat MCP server (cycle 11). (Re-send 2 of 3.)'
     )
   })
 })

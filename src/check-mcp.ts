@@ -104,22 +104,19 @@ export function writeCheckRecipient(stateDir: string, cycle: number, recipient: 
 
 const MAX_RECIPIENT_BYTES = 4096
 
-/** The session the open check `cycle` was sent to. Refuses when there is no record of it, rather than guessing. */
-function recipientOf(stateDir: string, cycle: number): CheckRecipient {
-  const file = path.join(stateDir, CHECK_RECIPIENT_FILE)
+/** The recorded recipient: which check went to which session; null when there is no readable record. */
+function readRecipient(stateDir: string): ({ cycle: number } & CheckRecipient) | null {
   let record: unknown
   try {
-    const raw = fs.readFileSync(file, 'utf8')
+    const raw = fs.readFileSync(path.join(stateDir, CHECK_RECIPIENT_FILE), 'utf8')
     record = raw.length <= MAX_RECIPIENT_BYTES ? JSON.parse(raw) : null
   } catch {
-    record = null
+    return null
   }
-  const { cycle: recorded, handle, pane } = (record ?? {}) as { cycle?: unknown; handle?: unknown; pane?: unknown }
+  const { cycle, handle, pane } = (record ?? {}) as { cycle?: unknown; handle?: unknown; pane?: unknown }
   const text = (v: unknown): string => (typeof v === 'string' ? v : '')
-  if (recorded !== cycle || (!text(handle) && !text(pane))) {
-    throw new TaskRefused(`Mentat has no record of the session it sent check ${cycle} to, so nothing was recorded; the check will be sent again`)
-  }
-  return { handle: text(handle), pane: text(pane) }
+  if (typeof cycle !== 'number' || !Number.isSafeInteger(cycle) || cycle < 1) return null
+  return { cycle, handle: text(handle), pane: text(pane) }
 }
 
 /**
@@ -154,10 +151,19 @@ function completeCheck(io: CheckToolsIo, args: Record<string, unknown>): Record<
     const completedFile = path.join(io.stateDir, COMPLETED_FILE)
     const requested = readCounter(path.join(io.stateDir, REQUESTED_FILE))
     const completed = readCounter(completedFile)
-    if (cycle === completed) return { recorded: false, cycle, message: `Check ${cycle} is already recorded as completed.` }
-    if (requested <= completed) throw new TaskRefused(`No check is open: the last check Mentat sent, ${requested}, is already recorded as completed. Nothing was recorded.`)
-    if (cycle !== requested) throw new TaskRefused(`Check ${cycle} is not the open check: Mentat sent check ${requested}. Nothing was recorded.`)
-    if (!sameSession(recipientOf(io.stateDir, cycle), io.session())) {
+    // The wake records the recipient before it delivers a check and the counter after, so the open
+    // check is the later of the two.
+    const recipient = readRecipient(io.stateDir)
+    const open = Math.max(requested, recipient?.cycle ?? 0)
+    if (open <= completed) {
+      if (cycle === completed) return { recorded: false, cycle, message: `Check ${cycle} is already recorded as completed.` }
+      throw new TaskRefused(`No check is open: the last check Mentat sent, ${open}, is already recorded as completed. Nothing was recorded.`)
+    }
+    if (cycle !== open) throw new TaskRefused(`Check ${cycle} is not the open check: Mentat sent check ${open}. Nothing was recorded.`)
+    if (!recipient || recipient.cycle !== cycle || (!recipient.handle && !recipient.pane)) {
+      throw new TaskRefused(`Mentat has no record of the session it sent check ${cycle} to, so nothing was recorded; the check will be sent again`)
+    }
+    if (!sameSession(recipient, io.session())) {
       throw new TaskRefused(`Check ${cycle} was sent to another session: only the supervisor session that received it records it. Nothing was recorded.`)
     }
     if (!isMine()) throw new TaskRefused(BUSY)

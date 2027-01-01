@@ -138,6 +138,18 @@ describe('check_complete tool', () => {
     assert.deepEqual(fs.readdirSync(dir).filter((n) => n.startsWith('completed.lock')), [])
   })
 
+  it('refuses the last completed number while a newer check is open (review)', async () => {
+    const dir = stateDir('9\n', '8\n')
+    await assert.rejects(call(dir, { cycle: 8 }), (err: unknown) => err instanceof TaskRefused && /Mentat sent check 9/.test((err as Error).message))
+  })
+
+  it('records a check the supervisor finished before Mentat wrote the counter: the recipient is written before delivery (review)', async () => {
+    const dir = stateDir('12\n', '12\n')
+    writeCheckRecipient(dir, 13, { handle: SUPERVISOR, pane: PANE })
+    await call(dir, { cycle: 13 })
+    assert.equal(completedOf(dir), '13\n')
+  })
+
   it('refuses another tool name', async () => {
     const group = createCheckTools({ stateDir: stateDir('1\n'), session: () => ({ handle: SUPERVISOR, pane: PANE }) })
     await assert.rejects(group.call('check_other', { cycle: 1 }), TaskRefused)
