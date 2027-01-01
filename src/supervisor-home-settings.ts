@@ -81,7 +81,9 @@ export const SUPERVISOR_SETTINGS = {
       'Bash(orca-ide terminal wait:*)',
       'Bash(orca-ide worktree list:*)',
       'Bash(orca-ide worktree ps:*)',
-      'Bash(python3 -I ~/.mentat/supervisor/scripts/orca-sup/sup.py:*)'
+      'Bash(python3 -I ~/.mentat/supervisor/scripts/orca-sup/sup.py:*)',
+      // The profile denies Write, so a check is recorded as completed through this tool of Mentat's MCP server (check-mcp.ts).
+      'mcp__plugin_mentat_mentat__check_complete'
     ],
     deny: [
       'Agent',

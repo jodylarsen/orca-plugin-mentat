@@ -1,0 +1,100 @@
+import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import { CHECK_COMPLETE_TOOL, COMPLETED_FILE, REQUESTED_FILE, createCheckTools } from './check-mcp'
+import { TaskRefused } from './task-store'
+
+const tempDirs: string[] = []
+const stateDir = (requested?: string, completed?: string): string => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-check-mcp-'))
+  tempDirs.push(dir)
+  if (requested !== undefined) fs.writeFileSync(path.join(dir, REQUESTED_FILE), requested)
+  if (completed !== undefined) fs.writeFileSync(path.join(dir, COMPLETED_FILE), completed)
+  return dir
+}
+afterEach(() => {
+  while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
+
+const completedOf = (dir: string): string => fs.readFileSync(path.join(dir, COMPLETED_FILE), 'utf8')
+const call = (dir: string, args: Record<string, unknown>) => createCheckTools({ stateDir: dir }).call(CHECK_COMPLETE_TOOL, args)
+
+describe('check_complete tool', () => {
+  it('offers one tool that takes only the cycle, and no path', () => {
+    const group = createCheckTools({ stateDir: stateDir() })
+    assert.deepEqual(group.definitions.map((d) => d.name), [CHECK_COMPLETE_TOOL])
+    const schema = group.definitions[0].inputSchema as { properties: Record<string, unknown>; required: string[]; additionalProperties: boolean }
+    assert.deepEqual(Object.keys(schema.properties), ['cycle'])
+    assert.deepEqual(schema.required, ['cycle'])
+    assert.equal(schema.additionalProperties, false)
+  })
+
+  it('records the open check in the completed file of its own state folder, as the number and a newline', async () => {
+    const dir = stateDir('493\n', '491\n')
+    const result = (await call(dir, { cycle: 493 })) as Record<string, unknown>
+    assert.equal(completedOf(dir), '493\n')
+    assert.equal(result.recorded, true)
+    assert.equal(result.cycle, 493)
+  })
+
+  it('writes through a temporary file and a rename, leaving no temporary file behind', async () => {
+    const dir = stateDir('7\n', '6\n')
+    const before = fs.statSync(path.join(dir, COMPLETED_FILE)).ino
+    await call(dir, { cycle: 7 })
+    assert.notEqual(fs.statSync(path.join(dir, COMPLETED_FILE)).ino, before, 'the file was replaced, not written in place')
+    assert.deepEqual(fs.readdirSync(dir).sort(), [COMPLETED_FILE, REQUESTED_FILE].sort())
+  })
+
+  it('creates the completed file when no check has completed yet', async () => {
+    const dir = stateDir('1\n')
+    await call(dir, { cycle: 1 })
+    assert.equal(completedOf(dir), '1\n')
+  })
+
+  it('a second call for the same check changes nothing and says it is already recorded', async () => {
+    const dir = stateDir('5\n', '5\n')
+    const result = (await call(dir, { cycle: 5 })) as Record<string, unknown>
+    assert.equal(result.recorded, false)
+    assert.match(String(result.message), /already recorded/)
+    assert.equal(completedOf(dir), '5\n')
+  })
+
+  it('refuses a cycle that is not the check Mentat sent', async () => {
+    const dir = stateDir('9\n', '8\n')
+    await assert.rejects(call(dir, { cycle: 10 }), (err: unknown) => err instanceof TaskRefused && /check 9/.test((err as Error).message))
+    await assert.rejects(call(dir, { cycle: 7 }), TaskRefused)
+    assert.equal(completedOf(dir), '8\n')
+  })
+
+  it('refuses when no check is open', async () => {
+    const dir = stateDir('4\n', '4\n')
+    await assert.rejects(call(dir, { cycle: 6 }), (err: unknown) => err instanceof TaskRefused && /no check is open/i.test((err as Error).message))
+    const none = stateDir()
+    await assert.rejects(call(none, { cycle: 1 }), TaskRefused)
+    assert.equal(fs.existsSync(path.join(none, COMPLETED_FILE)), false)
+  })
+
+  it('refuses anything but a positive whole cycle, and any other argument such as a path', async () => {
+    const dir = stateDir('3\n', '2\n')
+    for (const cycle of [0, -3, 2.5, '3', null, Number.MAX_SAFE_INTEGER + 1]) {
+      await assert.rejects(call(dir, { cycle }), TaskRefused, String(cycle))
+    }
+    await assert.rejects(call(dir, {}), TaskRefused)
+    await assert.rejects(call(dir, { cycle: 3, completed_path: path.join(dir, 'elsewhere') }), TaskRefused)
+    assert.equal(completedOf(dir), '2\n')
+    assert.equal(fs.existsSync(path.join(dir, 'elsewhere')), false)
+  })
+
+  it('refuses to guess when a counter file is not a number', async () => {
+    const dir = stateDir('garbage', '2\n')
+    await assert.rejects(call(dir, { cycle: 3 }), (err: unknown) => err instanceof TaskRefused && /requested/.test((err as Error).message))
+    assert.equal(completedOf(dir), '2\n')
+  })
+
+  it('refuses another tool name', async () => {
+    const group = createCheckTools({ stateDir: stateDir('1\n') })
+    await assert.rejects(group.call('check_other', { cycle: 1 }), TaskRefused)
+  })
+})

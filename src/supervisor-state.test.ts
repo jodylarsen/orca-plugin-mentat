@@ -6,7 +6,7 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { DRIVER_SETTING_DEFAULTS } from './driver-settings'
 import { ASK_POLICY_MARKER } from './ask-policy'
-import { DEFAULT_SELF_REVIEW_INSTRUCTIONS } from './default-supervisor'
+import { CHECK_COMPLETE_MARKER, DEFAULT_SELF_REVIEW_INSTRUCTIONS } from './default-supervisor'
 import { readSelection } from './launch'
 import type { PluginSettings } from './protocol'
 import {
@@ -1275,6 +1275,20 @@ describe('ask policy in the supervisor check', () => {
     const without = await checkBody(paths, EARLY, { ...SETTINGS, askPolicyForCustomPrompts: false })
     assert.ok(!without.includes(ASK_POLICY_MARKER))
     assert.match(without, /Ask digest: Outside the batch window/, 'the per-check note is still added')
+  })
+
+  it('tells the supervisor to record completion with the check_complete tool, never by writing the file (issue: checks #492 and #493 timed out)', async () => {
+    const builtin = await checkBody(askPaths(), EARLY)
+    assert.doesNotMatch(builtin, /temporary file|rename it into place|atomically write/i)
+    assert.match(builtin, /check_complete tool of the mentat MCP server \(cycle 1\)/)
+    assert.equal(builtin.split(CHECK_COMPLETE_MARKER).length - 1, 1, 'said once, by the prompt itself')
+
+    const paths = askPaths()
+    fs.writeFileSync(paths.promptFile, 'Custom check {cycle}; atomically write {completed_path}.', 'utf8')
+    const custom = await checkBody(paths, EARLY)
+    assert.match(custom, /^Custom check 1;/)
+    assert.match(custom, /check_complete tool of the mentat MCP server \(cycle 1\)/, 'a custom prompt without the tool gets the line from code')
+    assert.equal(custom.split(CHECK_COMPLETE_MARKER).length - 1, 1)
   })
 
   it('points the supervisor at an earlier answer that names the same PR', async () => {

@@ -81,6 +81,12 @@ describe('supervisor home settings', () => {
     assert.equal((SUPERVISOR_SETTINGS.permissions.allow as string[]).some((rule) => rule.includes('git rev-list:*')), false)
   })
 
+  it('allows the one MCP tool that records a finished check, and no other MCP tool (the profile cannot write the file itself)', () => {
+    const { allow, deny } = SUPERVISOR_SETTINGS.permissions as { allow: string[]; deny: string[] }
+    assert.deepEqual(allow.filter((rule) => rule.startsWith('mcp__')), ['mcp__plugin_mentat_mentat__check_complete'])
+    for (const tool of ['Edit', 'Write', 'Bash(mv:*)']) assert.ok(deny.includes(tool), `${tool} still denied`)
+  })
+
   it('carries nothing that belongs to one machine or site', () => {
     const text = fs.readFileSync(FIXTURE, 'utf8')
     for (const needle of ['sup-forgejo', 'forgejo', '/home/', '/Users/', 'C:\\', os.hostname(), os.userInfo().username]) {

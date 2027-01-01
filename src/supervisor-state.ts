@@ -24,7 +24,7 @@ import {
   type PriorAnswer,
   type StandingDefaultsRead
 } from './ask-policy'
-import { DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT } from './default-supervisor'
+import { CHECK_COMPLETE_MARKER, DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT, completionInstructions } from './default-supervisor'
 import {
   crossTaskPrompt,
   emptyHandoffPlan,
@@ -2251,6 +2251,10 @@ async function performWake(
     if (!template.includes(BRIEF_RULES_MARKER)) {
       // Custom prompt versions written before the brief rules still get them.
       body = `${body}\n\n${briefInstructions(decisionsDir(paths))}`
+    }
+    if (!template.includes(CHECK_COMPLETE_MARKER)) {
+      // A prompt written before the check_complete tool still says to write the file, which the profile denies.
+      body = `${body}\n\n${completionInstructions(cycle, paths.completedPath)}`
     }
     if (!template.includes(ASK_POLICY_MARKER) && settings.askPolicyForCustomPrompts !== false) {
       body = `${body}\n\n${askPolicyInstructions(defaultsDir(paths))}`
