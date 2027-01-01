@@ -366,6 +366,8 @@ describe('readGitView: what keeps another target from counting', () => {
       const silent = async () => ({ pr: null, source: 'unconfigured' }) as never
       assert.notEqual((await view('in-develop', silent)).mergedIntoBase, true)
       assert.notEqual((await view('in-develop', silent, 'develop')).mergedIntoBase, true)
+      // a fetch can bring the tip into the named base between the first look and the comparison
+      assert.match((await view('squashed', silent, 'develop')).mergeBlocked ?? '', /forge access/)
     } finally {
       g(main, 'config', 'remote.origin.url', url)
     }

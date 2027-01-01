@@ -106,6 +106,10 @@ describe('cleanup-merged-worktree check.py', { skip: !hasTools && 'needs python3
     git(main, 'remote', 'add', 'fork', main)
     git(main, 'update-ref', 'refs/remotes/fork/develop', head)
     assert.notEqual(run(wt, '--target', 'develop', '--target-tip', head).status, 0)
+    // nor does a local branch spelled like origin's ref, when that ref is not there
+    git(main, 'update-ref', '-d', 'refs/remotes/origin/develop')
+    git(main, 'branch', 'refs/remotes/origin/develop', head)
+    assert.notEqual(run(wt, '--target', 'develop', '--target-tip', head).status, 0)
   })
 
   it('takes no target tip in place of the local branch in a repository without remotes', () => {

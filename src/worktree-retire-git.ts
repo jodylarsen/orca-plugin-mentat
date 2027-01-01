@@ -319,8 +319,9 @@ async function mergeTarget(git: GitRunner, cwd: string, fact: GitFact, lookup: C
   // A forge that gave no answer at all may have an open pull request: then only the default branch counts.
   const silent = lookup !== undefined && !pr && !!fact.remoteHost
   const noAccess = 'there is no forge access to tell whether a pull request is open'
+  // Whatever the first look found: a fetch may bring the tip in before the caller compares.
+  if (silent && first !== fact.base) return blockedBy(first, noAccess)
   if (inFirst) {
-    if (silent && first !== fact.base) return blockedBy(first, noAccess)
     // A merge into a stack parent does not count against it: the branch has the work.
     if (!pr || pr === 'none' || pr.merged) return { base: first }
     const state = !pr.closed ? 'open' : pr.head === tip ? 'closed without a merge' : null
@@ -335,8 +336,8 @@ async function mergeTarget(git: GitRunner, cwd: string, fact: GitFact, lookup: C
     if (landed) return { base: pr.base }
     return pr.head === tip && pr.mergeCommit !== undefined ? { base: pr.base, mergedPr: pr.number, mergeCommit: pr.mergeCommit } : { base: pr.base, unmerged: true }
   }
-  if (required !== undefined) return { base: first }
   if (silent) return blockedBy(first, noAccess)
+  if (required !== undefined) return { base: first }
   for (const name of INTEGRATION_BRANCHES) {
     if (name === first) continue
     const has = await inTrackingRef(git, cwd, tip, name)

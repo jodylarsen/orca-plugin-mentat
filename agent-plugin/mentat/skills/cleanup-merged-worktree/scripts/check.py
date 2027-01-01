@@ -94,7 +94,7 @@ def inspect(tip, target, merged_head, merge_commit, named_default):
         if remote:
             names = git("remote").split()
             origin = os.fsdecode(b"origin" if b"origin" in names or len(names) != 1 else names[0])
-            fetched = subprocess.run(["git", "--no-optional-locks", "rev-parse", "--verify", "--quiet",
+            fetched = subprocess.run(["git", "--no-optional-locks", "show-ref", "--verify", "--hash",
                                       f"refs/remotes/{origin}/{target}"], capture_output=True)
             require(fetched.returncode == 0 and fetched.stdout.decode().strip() == tip,
                     f"--target-tip is not the {target} this repository has from {origin}: fetch {target}, then run this again")
