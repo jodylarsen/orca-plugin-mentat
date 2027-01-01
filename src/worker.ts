@@ -344,6 +344,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
       try {
         const refreshed = await homeQueue(() => refreshSupervisorSettings(dir, homeIo))
         if (refreshed.updated) orca.log(`Supervisor settings in ${dir} brought up to date with this Mentat's profile`)
+        if (refreshed.updated && refreshed.reason) logError('supervisor-home', `The supervisor settings in ${dir} were ${refreshed.reason}`)
         else if (refreshed.reason) logError('supervisor-home', `The supervisor settings in ${dir} differ from this Mentat's profile and were not updated: ${refreshed.reason}`)
       } catch (err: unknown) {
         logError('supervisor-home', `Could not bring the supervisor settings in ${dir} up to date: ${errorMessage(err)}`)

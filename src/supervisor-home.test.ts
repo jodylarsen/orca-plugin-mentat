@@ -674,13 +674,34 @@ describe('refreshSupervisorSettings', { skip: !hasGit }, () => {
     assert.equal(settingsOf(dir), STALE)
   })
 
-  it('puts the old text back when the commit fails, so a later start tries again (review round 1)', async () => {
+  it('changes nothing when the commit cannot be made or the branch moved, so a later start tries again (review rounds 1 and 3)', async () => {
     const dir = await staleHome()
-    const failingCommit: GitRunner = async (cwd, args) => (args.includes('commit') ? { code: 1, stdout: '', stderr: 'fatal: index.lock exists' } : nodeGit(cwd, args))
-    await assert.rejects(refreshSupervisorSettings(dir, { git: failingCommit, fs: nodeHomeFs }), /index\.lock/)
+    const head = git(dir, 'rev-parse', 'HEAD')
+    const failing = (what: string): GitRunner => async (cwd, args, input) => (args.includes(what) ? { code: 1, stdout: '', stderr: `fatal: ${what} failed` } : nodeGit(cwd, args, input))
+    await assert.rejects(refreshSupervisorSettings(dir, { git: failing('commit-tree'), fs: nodeHomeFs }), /commit-tree failed/)
+    const moved = await refreshSupervisorSettings(dir, { git: failing('update-ref'), fs: nodeHomeFs })
+    assert.equal(moved.updated, false)
+    assert.match(String(moved.reason), /branch moved/)
     assert.equal(settingsOf(dir), STALE)
+    assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
     assert.equal(git(dir, 'status', '--porcelain'), '', 'nothing left staged or changed')
     assert.equal((await refreshSupervisorSettings(dir, io)).updated, true)
+  })
+
+  it('commits the profile itself, never what is in the index or the file, and keeps an edit made meanwhile (review round 3)', async () => {
+    const dir = await staleHome()
+    const edited = '{"saved":"meanwhile"}\n'
+    // The owner saves an edit right after the commit is made, before the file is replaced.
+    const racing: GitRunner = async (cwd, args, input) => {
+      const res = await nodeGit(cwd, args, input)
+      if (args.includes('update-ref')) fs.writeFileSync(path.join(dir, SETTINGS), edited)
+      return res
+    }
+    const res = await refreshSupervisorSettings(dir, { git: racing, fs: nodeHomeFs })
+    assert.equal(res.updated, true)
+    assert.match(String(res.reason), /changed meanwhile/)
+    assert.equal(git(dir, 'show', `HEAD:${SETTINGS}`) + '\n', supervisorSettingsText())
+    assert.equal(settingsOf(dir), edited, 'the edit is kept')
   })
 
   it('does nothing outside a repository or on a detached HEAD', async () => {
