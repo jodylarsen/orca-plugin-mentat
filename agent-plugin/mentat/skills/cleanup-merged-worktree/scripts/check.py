@@ -92,9 +92,12 @@ def inspect(tip, target, merged_head, merge_commit, named_default):
         reached = tip if remote else git("rev-parse", "--verify", f"refs/heads/{target}").decode().strip()
         require(not tip or tip == reached, f"--target-tip is not the local {target}")
         if remote:
-            fetched = git("for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes").decode().split()
-            require(any(sha == tip and name.split("/", 3)[3:] == [target] for sha, name in zip(fetched[::2], fetched[1::2])),
-                    f"--target-tip is not the {target} this repository has from its remote: fetch {target}, then run this again")
+            names = git("remote").split()
+            origin = os.fsdecode(b"origin" if b"origin" in names or len(names) != 1 else names[0])
+            fetched = subprocess.run(["git", "--no-optional-locks", "rev-parse", "--verify", "--quiet",
+                                      f"refs/remotes/{origin}/{target}"], capture_output=True)
+            require(fetched.returncode == 0 and fetched.stdout.decode().strip() == tip,
+                    f"--target-tip is not the {target} this repository has from {origin}: fetch {target}, then run this again")
         require(subprocess.run(["git", "--no-replace-objects", "cat-file", "-e", f"{reached}^{{commit}}"],
                                stderr=subprocess.DEVNULL).returncode == 0,
                 f"The live {target} commit is not in this repository: fetch {target}, then run this again")

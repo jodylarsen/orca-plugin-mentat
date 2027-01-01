@@ -306,6 +306,9 @@ async function mergeTarget(git: GitRunner, cwd: string, fact: GitFact, lookup: C
   const { tip, branch } = fact
   if (required === null) return blockedBy(fact.base, 'the approved project rules could not be read')
   const first = required ?? fact.base
+  if (required !== undefined && !isIntegrationBranch(required, fact.base)) {
+    return blockedBy(fact.base, `the project rules name the base ${required}, which the cleanup skill cannot verify`)
+  }
   // Without a known default branch none can be told apart from it, so no other target is looked for.
   if (branch === '' || first === null) return { base: first }
   const found = lookup ? await lookup(fact.remoteHost ?? '', fact.remoteRepo ?? '', branch, tip).catch(() => null) : undefined
@@ -313,7 +316,11 @@ async function mergeTarget(git: GitRunner, cwd: string, fact: GitFact, lookup: C
   const pr = found?.pr
   const inFirst = await inTrackingRef(git, cwd, tip, first)
   if (inFirst === null) return blockedBy(first, UNCOMPARED)
+  // A forge that gave no answer at all may have an open pull request: then only the default branch counts.
+  const silent = lookup !== undefined && !pr && !!fact.remoteHost
+  const noAccess = 'there is no forge access to tell whether a pull request is open'
   if (inFirst) {
+    if (silent && first !== fact.base) return blockedBy(first, noAccess)
     // A merge into a stack parent does not count against it: the branch has the work.
     if (!pr || pr === 'none' || pr.merged) return { base: first }
     const state = !pr.closed ? 'open' : pr.head === tip ? 'closed without a merge' : null
@@ -329,8 +336,7 @@ async function mergeTarget(git: GitRunner, cwd: string, fact: GitFact, lookup: C
     return pr.head === tip && pr.mergeCommit !== undefined ? { base: pr.base, mergedPr: pr.number, mergeCommit: pr.mergeCommit } : { base: pr.base, unmerged: true }
   }
   if (required !== undefined) return { base: first }
-  // A forge that gave no answer at all may have an open pull request: only its "none" lets another branch count.
-  if (lookup && !pr && fact.remoteHost) return blockedBy(first, 'there is no forge access to tell whether a pull request is open')
+  if (silent) return blockedBy(first, noAccess)
   for (const name of INTEGRATION_BRANCHES) {
     if (name === first) continue
     const has = await inTrackingRef(git, cwd, tip, name)

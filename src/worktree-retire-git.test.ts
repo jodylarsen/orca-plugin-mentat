@@ -344,6 +344,12 @@ describe('readGitView: what keeps another target from counting', () => {
     assert.match(unread.mergeBlocked ?? '', /rules/)
   })
 
+  it('keeps a worktree whose named base the cleanup skill cannot verify', async () => {
+    const v = await view('in-develop', none, 'release')
+    assert.notEqual(v.mergedIntoBase, true)
+    assert.match(v.mergeBlocked ?? '', /release/)
+  })
+
   it('tries no other branch when git cannot compare with the default one', async () => {
     const failing: typeof nodeGitRunner = async (cwd, args, opts) =>
       args[0] === 'merge-base' && args.includes('refs/remotes/origin/main') ? ({ code: 128, stdout: '', stderr: '' }) as never : nodeGitRunner(cwd, args, opts)
@@ -359,6 +365,7 @@ describe('readGitView: what keeps another target from counting', () => {
     try {
       const silent = async () => ({ pr: null, source: 'unconfigured' }) as never
       assert.notEqual((await view('in-develop', silent)).mergedIntoBase, true)
+      assert.notEqual((await view('in-develop', silent, 'develop')).mergedIntoBase, true)
     } finally {
       g(main, 'config', 'remote.origin.url', url)
     }
