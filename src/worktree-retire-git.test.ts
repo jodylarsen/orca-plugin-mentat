@@ -215,7 +215,8 @@ describe('readGitView: a merge into an integration branch', () => {
     g(main, 'worktree', 'add', '--detach', wt('develop-tip'), 'origin/develop')
     g(main, 'fetch', 'origin')
     g(wt('develop-tip'), 'reset', '--hard', 'origin/develop')
-    g(wt('develop-tip'), 'commit', '--allow-empty', '-m', 'squash (#7)')
+    g(wt('develop-tip'), 'merge', '--squash', 'squashed')
+    g(wt('develop-tip'), 'commit', '-m', 'squash (#7)')
     squash = g(wt('develop-tip'), 'rev-parse', 'HEAD')
     g(wt('develop-tip'), 'push', 'origin', 'HEAD:refs/heads/develop')
     g(main, 'fetch', 'origin')
@@ -236,6 +237,27 @@ describe('readGitView: a merge into an integration branch', () => {
     assert.equal(v.mergedIntoBase, true)
     assert.equal(v.aheadOfBase, 0)
     assert.equal(v.mergedPr, 7)
+  })
+
+  it('checks the merge commit against the very tip it compares with the remote, when a fetch moves the ref meanwhile', async () => {
+    const head = g(wt('squashed'), 'rev-parse', 'HEAD')
+    const ref = 'refs/remotes/origin/develop'
+    const now = g(main, 'rev-parse', ref)
+    let moved = false
+    const moving: typeof nodeGitRunner = async (cwd, args, opts) => {
+      if (!moved && args[0] === 'rev-parse' && args.includes('--quiet') && args.includes(ref)) {
+        moved = true
+        g(main, 'update-ref', ref, `${squash}~1`)
+      }
+      return nodeGitRunner(cwd, args, opts)
+    }
+    try {
+      const v = await readGitView(moving, wt('squashed'), undefined, undefined, answer({ head }))
+      assert.ok(moved && !('error' in v))
+      assert.notEqual(v.mergedIntoBase, true)
+    } finally {
+      g(main, 'update-ref', ref, now)
+    }
   })
 
   it('refuses a squash merge whose commit the target no longer has, or the forge does not name', async () => {

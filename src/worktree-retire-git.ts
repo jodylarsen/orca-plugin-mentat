@@ -274,8 +274,9 @@ async function reviewFacts(git: GitRunner, list: RemoteListAsk, worktreePath: st
 
 interface Target {
   base: string | null
-  /** The merged pull request whose head is the tip, when ancestry does not show the merge (squash or rebase). */
+  /** The merged pull request whose head is the tip, when ancestry does not show the merge (squash or rebase), and what it left on the base. */
   mergedPr?: number
+  mergeCommit?: string
   /** The forge says, or cannot rule out, that the work is not merged: ancestry elsewhere does not count. */
   unmerged?: boolean
 }
@@ -301,8 +302,7 @@ async function mergeTarget(git: GitRunner, cwd: string, fact: GitFact, lookup: C
       if (!pr.merged || !isIntegrationBranch(pr.base, fallback)) return { base: fallback, unmerged: true }
       if (await inTrackingRef(git, cwd, tip, pr.base)) return { base: pr.base }
       // A squash or rebase merge counts only while the base still has what it left there (it may have been reset).
-      const landed = pr.head === tip && pr.mergeCommit !== undefined && (await inTrackingRef(git, cwd, pr.mergeCommit, pr.base))
-      return landed ? { base: pr.base, mergedPr: pr.number } : { base: pr.base, unmerged: true }
+      return pr.head === tip && pr.mergeCommit !== undefined ? { base: pr.base, mergedPr: pr.number, mergeCommit: pr.mergeCommit } : { base: pr.base, unmerged: true }
     }
   }
   for (const name of INTEGRATION_BRANCHES) if (name !== fallback && (await inTrackingRef(git, cwd, tip, name))) return { base: name }
@@ -313,7 +313,7 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
   const found = await collectGitFact(git, worktreePath, '')
   if (found === null) return { error: 'the worktree could not be read (not a work tree, no commit, or a git filter that cannot be switched off)' }
   const f = found.fact
-  const { base, mergedPr, unmerged } = await mergeTarget(git, worktreePath, f, lookup)
+  const { base, mergedPr, mergeCommit, unmerged } = await mergeTarget(git, worktreePath, f, lookup)
   const refTip = async (): Promise<string | null> => {
     if (base === null) return null
     const sha = ((await out(git, worktreePath, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base}`])) ?? '').trim()
@@ -326,9 +326,11 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
   // Merge evidence is computed here against that one commit, never taken from a name that can move.
   let merged: boolean | null = null
   let ahead: number | null = null
-  if (before !== null && mergedPr !== undefined) {
-    merged = true
-    ahead = 0
+  if (before !== null && mergeCommit !== undefined) {
+    // A squash or rebase merge counts only while the base still has what it left there (it may have been reset).
+    const landed = await git(worktreePath, ['merge-base', '--is-ancestor', mergeCommit, before])
+    merged = landed.code === 0 ? true : null
+    ahead = landed.code === 0 ? 0 : null
   } else if (before !== null && !unmerged) {
     const anc = await git(worktreePath, ['merge-base', '--is-ancestor', f.tip, before])
     merged = anc.code === 0 ? true : anc.code === 1 ? false : null
@@ -350,7 +352,7 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
     untracked: f.untracked,
     ...(f.treeUnknown !== undefined ? { treeUnknown: f.treeUnknown } : {}),
     mergedIntoBase: merged,
-    ...(mergedPr !== undefined ? { mergedPr } : {}),
+    ...(mergedPr !== undefined && merged === true ? { mergedPr } : {}),
     aheadOfBase: ahead,
     mainCheckout: f.mainCheckout,
     liveBaseTip: live,
