@@ -3,7 +3,10 @@
  * The supervisor's profile denies Write, Edit and every command that writes a file, so the supervisor
  * cannot write Mentat's completed counter itself. This tool writes that one file and nothing else: the
  * path is fixed here (`<stateDir>/completed`, read by `readCount` in supervisor-state.ts), never taken
- * from the call, and only the check Mentat sent last (`<stateDir>/requested`) may be recorded.
+ * from the call, and only the check Mentat sent last (`<stateDir>/requested`) may be recorded, and only
+ * by the session Mentat sent it to: the wake records that session's terminal handle
+ * (`writeCheckRecipient`), and the server compares it with the `ORCA_TERMINAL_HANDLE` Orca gave the
+ * terminal the server runs in, which the calling agent cannot change.
  * Node runs this without Orca's loader: `node:` builtins only and `.ts` suffixes.
  */
 import * as fs from 'node:fs'
@@ -15,10 +18,14 @@ export const CHECK_COMPLETE_TOOL = 'check_complete'
 /** The counters Mentat keeps in its state folder; the same names as `completedPath` and `requestedPath`. */
 export const COMPLETED_FILE = 'completed'
 export const REQUESTED_FILE = 'requested'
+/** Which session the open check was sent to: `{ cycle, handle }`, written by the wake. */
+export const CHECK_RECIPIENT_FILE = 'check-recipient.json'
 
 export interface CheckToolsIo {
   /** Mentat's state folder, the one that holds the counters. */
   stateDir: string
+  /** The Orca terminal handle of the session the server serves (`ORCA_TERMINAL_HANDLE`), '' when unknown. */
+  terminalHandle: () => string
 }
 
 const INSTRUCTIONS = `A Mentat supervisor records the end of a scheduled check with ${CHECK_COMPLETE_TOOL}, never by writing the completed file.`
@@ -81,6 +88,31 @@ function writeAtomically(file: string, text: string): void {
   }
 }
 
+/** Records that check `cycle` went to the session with terminal `handle` ('' when unknown). Throws on a write failure. */
+export function writeCheckRecipient(stateDir: string, cycle: number, handle: string): void {
+  fs.mkdirSync(stateDir, { recursive: true })
+  writeAtomically(path.join(stateDir, CHECK_RECIPIENT_FILE), `${JSON.stringify({ cycle, handle })}\n`)
+}
+
+const MAX_RECIPIENT_BYTES = 4096
+
+/** The handle the open check `cycle` was sent to. Refuses when there is no record of it, rather than guessing. */
+function recipientOf(stateDir: string, cycle: number): string {
+  const file = path.join(stateDir, CHECK_RECIPIENT_FILE)
+  let record: unknown
+  try {
+    const raw = fs.readFileSync(file, 'utf8')
+    record = raw.length <= MAX_RECIPIENT_BYTES ? JSON.parse(raw) : null
+  } catch {
+    record = null
+  }
+  const { cycle: recorded, handle } = (record ?? {}) as { cycle?: unknown; handle?: unknown }
+  if (recorded !== cycle || typeof handle !== 'string' || !handle) {
+    throw new TaskRefused(`Mentat has no record of the session it sent check ${cycle} to, so nothing was recorded; the check will be sent again`)
+  }
+  return handle
+}
+
 /** Records `cycle` as completed when it is the open check. Returns what the agent reads. */
 function completeCheck(io: CheckToolsIo, args: Record<string, unknown>): Record<string, unknown> {
   const cycle = cycleOf(args)
@@ -90,6 +122,9 @@ function completeCheck(io: CheckToolsIo, args: Record<string, unknown>): Record<
   if (cycle === completed) return { recorded: false, cycle, message: `Check ${cycle} is already recorded as completed.` }
   if (requested <= completed) throw new TaskRefused(`No check is open: the last check Mentat sent, ${requested}, is already recorded as completed. Nothing was recorded.`)
   if (cycle !== requested) throw new TaskRefused(`Check ${cycle} is not the open check: Mentat sent check ${requested}. Nothing was recorded.`)
+  if (recipientOf(io.stateDir, cycle) !== io.terminalHandle()) {
+    throw new TaskRefused(`Check ${cycle} was sent to another session: only the supervisor session that received it records it. Nothing was recorded.`)
+  }
   writeAtomically(completedFile, `${cycle}\n`)
   return { recorded: true, cycle, message: `Check ${cycle} is recorded as completed.` }
 }

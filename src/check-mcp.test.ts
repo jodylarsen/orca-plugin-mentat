@@ -3,7 +3,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { CHECK_COMPLETE_TOOL, COMPLETED_FILE, REQUESTED_FILE, createCheckTools } from './check-mcp'
+import { CHECK_COMPLETE_TOOL, CHECK_RECIPIENT_FILE, COMPLETED_FILE, REQUESTED_FILE, createCheckTools, writeCheckRecipient } from './check-mcp'
 import { TaskRefused } from './task-store'
 
 const tempDirs: string[] = []
@@ -12,18 +12,22 @@ const stateDir = (requested?: string, completed?: string): string => {
   tempDirs.push(dir)
   if (requested !== undefined) fs.writeFileSync(path.join(dir, REQUESTED_FILE), requested)
   if (completed !== undefined) fs.writeFileSync(path.join(dir, COMPLETED_FILE), completed)
+  // Mentat records which session it sent the open check to.
+  if (requested !== undefined && /^\d+\n?$/.test(requested)) writeCheckRecipient(dir, Number(requested), SUPERVISOR)
   return dir
 }
+const SUPERVISOR = 'term_sup'
 afterEach(() => {
   while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
 })
 
 const completedOf = (dir: string): string => fs.readFileSync(path.join(dir, COMPLETED_FILE), 'utf8')
-const call = (dir: string, args: Record<string, unknown>) => createCheckTools({ stateDir: dir }).call(CHECK_COMPLETE_TOOL, args)
+const call = (dir: string, args: Record<string, unknown>, handle = SUPERVISOR) =>
+  createCheckTools({ stateDir: dir, terminalHandle: () => handle }).call(CHECK_COMPLETE_TOOL, args)
 
 describe('check_complete tool', () => {
   it('offers one tool that takes only the cycle, and no path', () => {
-    const group = createCheckTools({ stateDir: stateDir() })
+    const group = createCheckTools({ stateDir: stateDir(), terminalHandle: () => SUPERVISOR })
     assert.deepEqual(group.definitions.map((d) => d.name), [CHECK_COMPLETE_TOOL])
     const schema = group.definitions[0].inputSchema as { properties: Record<string, unknown>; required: string[]; additionalProperties: boolean }
     assert.deepEqual(Object.keys(schema.properties), ['cycle'])
@@ -44,7 +48,7 @@ describe('check_complete tool', () => {
     const before = fs.statSync(path.join(dir, COMPLETED_FILE)).ino
     await call(dir, { cycle: 7 })
     assert.notEqual(fs.statSync(path.join(dir, COMPLETED_FILE)).ino, before, 'the file was replaced, not written in place')
-    assert.deepEqual(fs.readdirSync(dir).sort(), [COMPLETED_FILE, REQUESTED_FILE].sort())
+    assert.deepEqual(fs.readdirSync(dir).sort(), [CHECK_RECIPIENT_FILE, COMPLETED_FILE, REQUESTED_FILE].sort())
   })
 
   it('creates the completed file when no check has completed yet', async () => {
@@ -93,8 +97,26 @@ describe('check_complete tool', () => {
     assert.equal(completedOf(dir), '2\n')
   })
 
+  it('refuses a session other than the one Mentat sent the check to (review round 1)', async () => {
+    const dir = stateDir('12\n', '11\n')
+    await assert.rejects(call(dir, { cycle: 12 }, 'term_other'), (err: unknown) => err instanceof TaskRefused && /sent to another session/.test((err as Error).message))
+    await assert.rejects(call(dir, { cycle: 12 }, ''), TaskRefused, 'a session outside an Orca terminal')
+    assert.equal(completedOf(dir), '11\n')
+  })
+
+  it('refuses when Mentat has no record of the session for the open check', async () => {
+    const dir = stateDir('12\n', '11\n')
+    writeCheckRecipient(dir, 11, SUPERVISOR)
+    await assert.rejects(call(dir, { cycle: 12 }), TaskRefused, 'a record of another check')
+    fs.rmSync(path.join(dir, CHECK_RECIPIENT_FILE))
+    await assert.rejects(call(dir, { cycle: 12 }), TaskRefused, 'no record')
+    fs.writeFileSync(path.join(dir, CHECK_RECIPIENT_FILE), 'not json')
+    await assert.rejects(call(dir, { cycle: 12 }), TaskRefused, 'an unreadable record')
+    assert.equal(completedOf(dir), '11\n')
+  })
+
   it('refuses another tool name', async () => {
-    const group = createCheckTools({ stateDir: stateDir('1\n') })
+    const group = createCheckTools({ stateDir: stateDir('1\n'), terminalHandle: () => SUPERVISOR })
     await assert.rejects(group.call('check_other', { cycle: 1 }), TaskRefused)
   })
 })

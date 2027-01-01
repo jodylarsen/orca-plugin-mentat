@@ -24,6 +24,7 @@ import {
   type PriorAnswer,
   type StandingDefaultsRead
 } from './ask-policy'
+import { writeCheckRecipient } from './check-mcp'
 import { CHECK_COMPLETE_MARKER, DEFAULT_SELF_REVIEW_INSTRUCTIONS, DEFAULT_SUPERVISOR_PROMPT, completionInstructions } from './default-supervisor'
 import {
   crossTaskPrompt,
@@ -2387,6 +2388,8 @@ async function performWake(
     ])
     const launchedHandle = String(launched?.outcome?.handle || launched?.terminalHandle || '')
     recorder.decision(decision, completed)
+    // Before the counter: the check_complete tool reads the recipient for the check the counter names.
+    writeCheckRecipient(paths.stateDir, cycle, launchedHandle)
     writeCount(paths.requestedPath, cycle)
     markDigestSent(paths, digestCarried)
     const handedOut = await runAskHandoff(handoffPlan, {
@@ -2525,6 +2528,7 @@ async function performWake(
     { stdin: body }
   )
   recorder.decision(decision, completed)
+  writeCheckRecipient(paths.stateDir, cycle, activeHandle)
   writeCount(paths.requestedPath, cycle)
   markDigestSent(paths, digestCarried)
   const handedOut = await runAskHandoff(handoffPlan, { cli, paths, supervisorHandle: activeHandle, supervisorWorktree, listedTerminals, logError: opts.logError })

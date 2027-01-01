@@ -6,6 +6,7 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { DRIVER_SETTING_DEFAULTS } from './driver-settings'
 import { ASK_POLICY_MARKER } from './ask-policy'
+import { CHECK_RECIPIENT_FILE } from './check-mcp'
 import { CHECK_COMPLETE_MARKER, DEFAULT_SELF_REVIEW_INSTRUCTIONS } from './default-supervisor'
 import { readSelection } from './launch'
 import type { PluginSettings } from './protocol'
@@ -1281,6 +1282,7 @@ describe('ask policy in the supervisor check', () => {
     const builtin = await checkBody(askPaths(), EARLY)
     assert.doesNotMatch(builtin, /temporary file|rename it into place|atomically write/i)
     assert.match(builtin, /check_complete tool of the mentat MCP server \(cycle 1\)/)
+    assert.match(builtin, /Only a session with no such tool writes/, 'an agent without the tool can still complete a check')
     assert.equal(builtin.split(CHECK_COMPLETE_MARKER).length - 1, 1, 'said once, by the prompt itself')
 
     const paths = askPaths()
@@ -1289,6 +1291,12 @@ describe('ask policy in the supervisor check', () => {
     assert.match(custom, /^Custom check 1;/)
     assert.match(custom, /check_complete tool of the mentat MCP server \(cycle 1\)/, 'a custom prompt without the tool gets the line from code')
     assert.equal(custom.split(CHECK_COMPLETE_MARKER).length - 1, 1)
+  })
+
+  it('records which session a dispatched check went to, for the check_complete tool', async () => {
+    const paths = askPaths()
+    await checkBody(paths, EARLY)
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(paths.stateDir, CHECK_RECIPIENT_FILE), 'utf8')), { cycle: 1, handle: 'term_sup' })
   })
 
   it('points the supervisor at an earlier answer that names the same PR', async () => {
