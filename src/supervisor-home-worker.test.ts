@@ -10,6 +10,7 @@ import { readApprovedRecord } from './prompt-approval'
 import { ERROR_LOG_FILE } from './error-log'
 import { defaultPaths, type SupervisorPaths } from './supervisor-state'
 import { nodeGit, nodeHomeFs, type GitRunner, type SupervisorHomeIo } from './supervisor-home'
+import { supervisorSettingsText } from './supervisor-home-settings'
 import activate, { deactivate } from './worker'
 
 const hasGit = spawnSync('git', ['--version']).status === 0
@@ -232,6 +233,32 @@ describe('worker: supervisor home at startup', { skip: !hasGit }, () => {
     const snap: any = await w.request('supervisor.snapshot')
     assert.ok(snap.clock)
     await w.deactivate()
+  })
+
+  it('brings the committed settings of an existing home up to date with the profile, and logs when it may not', async () => {
+    const paths = freshPaths()
+    const settingsFile = path.join(paths.supervisorHome, '.claude', 'settings.json')
+    const stale = fs.readFileSync(new URL('./fixtures/supervisor-settings-before-check-complete.json', import.meta.url), 'utf8')
+    // A home made by an older Mentat, its settings committed.
+    const first = await mount(paths, makeCli().cli)
+    await ready(paths)
+    await first.w.deactivate()
+    fs.writeFileSync(settingsFile, stale)
+    git(paths.supervisorHome, 'add', '--', '.claude/settings.json')
+    git(paths.supervisorHome, '-c', 'user.name=Old', '-c', 'user.email=old@example.com', 'commit', '-m', 'old profile')
+
+    const second = await mount(paths, makeCli().cli)
+    await waitFor(() => fs.readFileSync(settingsFile, 'utf8') === supervisorSettingsText(), 'the settings to be brought up to date')
+    await waitFor(() => subjects(paths.supervisorHome).at(-1) !== 'old profile', 'the commit')
+    assert.equal(git(paths.supervisorHome, 'status', '--porcelain'), '')
+    await second.w.deactivate()
+
+    // An edit the owner has not committed is kept, and the log says why the file was not updated.
+    fs.writeFileSync(settingsFile, stale)
+    const third = await mount(paths, makeCli().cli)
+    await waitFor(() => /settings\.json.*not committed/.test(errorLog(paths)), 'the logged reason')
+    assert.equal(fs.readFileSync(settingsFile, 'utf8'), stale)
+    await third.w.deactivate()
   })
 
   it('is left alone when turned off', async () => {

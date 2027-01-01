@@ -14,12 +14,13 @@ import {
   nodeGit,
   nodeHomeFs,
   promptDirInsideHome,
+  refreshSupervisorSettings,
   registerSupervisorHome,
   supervisorHomeDir,
   type GitResult,
   type GitRunner
 } from './supervisor-home'
-import { SUPERVISOR_SETTINGS, supervisorSettingsText } from './supervisor-home-settings'
+import { KNOWN_PROFILE_BLOBS, SUPERVISOR_SETTINGS, supervisorSettingsText } from './supervisor-home-settings'
 
 const tempDirs: string[] = []
 const tempDir = (prefix = 'mentat-svhome-'): string => {
@@ -78,6 +79,12 @@ describe('supervisor home settings', () => {
       assert.equal(deny.includes(`Bash(${exe} -*)`), true, `${exe} with a flag before the command`)
     }
     assert.equal((SUPERVISOR_SETTINGS.permissions.allow as string[]).some((rule) => rule.includes('git rev-list:*')), false)
+  })
+
+  it('allows the one MCP tool that records a finished check, and no other MCP tool (the profile cannot write the file itself)', () => {
+    const { allow, deny } = SUPERVISOR_SETTINGS.permissions as { allow: string[]; deny: string[] }
+    assert.deepEqual(allow.filter((rule) => rule.startsWith('mcp__')), ['mcp__plugin_mentat_mentat__check_complete'])
+    for (const tool of ['Edit', 'Write', 'Bash(mv:*)']) assert.ok(deny.includes(tool), `${tool} still denied`)
   })
 
   it('carries nothing that belongs to one machine or site', () => {
@@ -560,5 +567,268 @@ describe('findSupervisorHomeWorktree', () => {
 
   it('ignores malformed rows', () => {
     assert.equal(findSupervisorHomeWorktree([null, {}, { path: 5 }] as any, '/real/supervisor', (p) => p), undefined)
+  })
+})
+
+describe('refreshSupervisorSettings', { skip: !hasGit }, () => {
+  const SETTINGS = '.claude/settings.json'
+  const LOCAL = '.claude/settings.local.json'
+  // The profile the Mentat before check_complete shipped: one an older home really has committed.
+  const STALE = fs.readFileSync(path.join(path.dirname(FIXTURE), 'supervisor-settings-before-check-complete.json'), 'utf8')
+  const settingsOf = (dir: string): string => fs.readFileSync(path.join(dir, SETTINGS), 'utf8')
+
+  /** A supervisor home made by an older Mentat: its committed settings are not the current profile. */
+  async function staleHome(): Promise<string> {
+    const dir = path.join(tempDir(), 'sv')
+    await ensureSupervisorHome(dir, io)
+    fs.writeFileSync(path.join(dir, SETTINGS), STALE)
+    git(dir, 'add', '--', SETTINGS)
+    git(dir, '-c', 'user.name=Old', '-c', 'user.email=old@example.com', 'commit', '-m', 'old profile')
+    return dir
+  }
+
+  it('brings committed settings that differ from the profile up to date, and commits only that file as Mentat', async () => {
+    const dir = await staleHome()
+    fs.writeFileSync(path.join(dir, 'notes.txt'), 'mine\n')
+    const before = Number(git(dir, 'rev-list', '--count', 'HEAD'))
+
+    const res = await refreshSupervisorSettings(dir, io)
+
+    assert.equal(res.updated, true)
+    assert.equal(settingsOf(dir), supervisorSettingsText())
+    assert.equal(Number(git(dir, 'rev-list', '--count', 'HEAD')), before + 1)
+    assert.deepEqual(git(dir, 'show', '--name-only', '--format=', 'HEAD').split('\n'), [SETTINGS])
+    assert.equal(git(dir, 'log', '-1', '--format=%an <%ae>'), `${COMMIT_IDENTITY.name} <${COMMIT_IDENTITY.email}>`)
+    assert.equal(git(dir, 'status', '--porcelain'), '?? notes.txt', 'nothing else staged or changed')
+  })
+
+  it('never touches the local settings file', async () => {
+    const dir = await staleHome()
+    const local = '{"permissions":{"allow":["Bash(site-tool:*)"]}}\n'
+    fs.writeFileSync(path.join(dir, LOCAL), local)
+    await refreshSupervisorSettings(dir, io)
+    assert.equal(fs.readFileSync(path.join(dir, LOCAL), 'utf8'), local)
+    assert.equal(git(dir, 'ls-files').split('\n').includes(LOCAL), false)
+  })
+
+  it('does nothing when the settings already are the profile', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    await ensureSupervisorHome(dir, io)
+    const head = git(dir, 'rev-parse', 'HEAD')
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.deepEqual(res, { updated: false })
+    assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
+  })
+
+  it('leaves settings with changes that are not committed alone, and says why', async () => {
+    const dir = await staleHome()
+    const edited = STALE.replace('python3', 'python3 --edited')
+    fs.writeFileSync(path.join(dir, SETTINGS), edited)
+    const head = git(dir, 'rev-parse', 'HEAD')
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /not committed/)
+    assert.equal(settingsOf(dir), edited)
+    assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
+  })
+
+  it('leaves settings that were never committed alone, and says why', async () => {
+    const dir = tempDir()
+    git(dir, 'init', '--initial-branch=main')
+    fs.writeFileSync(path.join(dir, 'README.md'), 'mine\n')
+    git(dir, 'add', '--', 'README.md')
+    git(dir, '-c', 'user.name=Me', '-c', 'user.email=me@example.com', 'commit', '-m', 'mine')
+    fs.mkdirSync(path.join(dir, '.claude'))
+    fs.writeFileSync(path.join(dir, SETTINGS), '{"mine":true}\n')
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /not committed/)
+    assert.equal(settingsOf(dir), '{"mine":true}\n')
+  })
+
+  it('leaves a staged edit alone even when the working copy matches HEAD (review round 1)', async () => {
+    const dir = await staleHome()
+    fs.writeFileSync(path.join(dir, SETTINGS), '{"staged":true}\n')
+    git(dir, 'add', '--', SETTINGS)
+    fs.writeFileSync(path.join(dir, SETTINGS), STALE)
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /not committed/)
+    assert.equal(git(dir, 'show', `:${SETTINGS}`), '{"staged":true}')
+  })
+
+  it('leaves an edit hidden by skip-worktree alone (review round 1)', async () => {
+    const dir = await staleHome()
+    git(dir, 'update-index', '--skip-worktree', '--', SETTINGS)
+    fs.writeFileSync(path.join(dir, SETTINGS), '{"hidden":true}\n')
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.equal(settingsOf(dir), '{"hidden":true}\n')
+  })
+
+  it('does nothing while a merge is in progress (review round 1)', async () => {
+    const dir = await staleHome()
+    fs.writeFileSync(path.join(dir, '.git', 'MERGE_HEAD'), `${git(dir, 'rev-parse', 'HEAD')}\n`)
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /merge/)
+    assert.equal(settingsOf(dir), STALE)
+  })
+
+  it('changes nothing when the commit cannot be made or the branch moved, so a later start tries again (review rounds 1 and 3)', async () => {
+    const dir = await staleHome()
+    const head = git(dir, 'rev-parse', 'HEAD')
+    const failing = (what: string): GitRunner => async (cwd, args, options) => (args.includes(what) ? { code: 1, stdout: '', stderr: `fatal: ${what} failed` } : nodeGit(cwd, args, options))
+    await assert.rejects(refreshSupervisorSettings(dir, { git: failing('commit-tree'), fs: nodeHomeFs }), /commit-tree failed/)
+    const moved = await refreshSupervisorSettings(dir, { git: failing('update-ref'), fs: nodeHomeFs })
+    assert.equal(moved.updated, false)
+    assert.match(String(moved.reason), /could not be moved .*update-ref failed/)
+    assert.equal(settingsOf(dir), STALE)
+    assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
+    assert.equal(git(dir, 'status', '--porcelain'), '', 'nothing left staged or changed')
+    assert.equal((await refreshSupervisorSettings(dir, io)).updated, true)
+  })
+
+  it('moves the branch back and keeps an edit saved while the branch moved (review rounds 3 and 5)', async () => {
+    const dir = await staleHome()
+    const head = git(dir, 'rev-parse', 'HEAD')
+    const edited = '{"saved":"meanwhile"}\n'
+    const racing: GitRunner = async (cwd, args, options) => {
+      const res = await nodeGit(cwd, args, options)
+      if (args.includes('update-ref') && !args.some((a) => a.startsWith('undo:'))) fs.writeFileSync(path.join(dir, SETTINGS), edited)
+      return res
+    }
+    const res = await refreshSupervisorSettings(dir, { git: racing, fs: nodeHomeFs })
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /moved back/)
+    assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
+    assert.equal(settingsOf(dir), edited, 'the edit is kept')
+  })
+
+  it('refuses a file git would store differently: a clean filter or a line-ending attribute (review)', async () => {
+    const dir = await staleHome()
+    fs.writeFileSync(path.join(dir, '.gitattributes'), '.claude/settings.json filter=strip\n')
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /attributes/)
+    assert.equal(settingsOf(dir), STALE)
+  })
+
+  it('updates a file whose stat data alone changed (review)', async () => {
+    const dir = await staleHome()
+    const later = new Date(Date.now() + 5_000)
+    fs.utimesSync(path.join(dir, SETTINGS), later, later)
+    assert.equal((await refreshSupervisorSettings(dir, io)).updated, true)
+    assert.equal(settingsOf(dir), supervisorSettingsText())
+  })
+
+  it('never blocks on a FIFO in place of the settings (review)', { skip: process.platform === 'win32' }, async () => {
+    const dir = await staleHome()
+    fs.rmSync(path.join(dir, SETTINGS))
+    execFileSync('mkfifo', [path.join(dir, SETTINGS)])
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /not a regular file/)
+  })
+
+  it('keeps every other name of the tree byte for byte, also one that is not UTF-8, and leaves other staged work alone (review round 4)', { skip: process.platform !== 'linux' }, async () => {
+    const dir = await staleHome()
+    const odd = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x2e, 0x74, 0x78, 0x74]) // "caf\xe9.txt" in Latin-1
+    fs.writeFileSync(Buffer.concat([Buffer.from(dir + path.sep), odd]), 'x\n')
+    execFileSync('git', ['add', '--', '.'], { cwd: dir, env: { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_SYSTEM: os.devNull } })
+    git(dir, '-c', 'user.name=Me', '-c', 'user.email=me@example.com', 'commit', '-m', 'odd name')
+    fs.writeFileSync(path.join(dir, 'staged.txt'), 'mine\n')
+    git(dir, 'add', '--', 'staged.txt')
+    const names = (rev: string): Buffer => execFileSync('git', ['ls-tree', '-z', '--name-only', rev], { cwd: dir })
+    const before = names('HEAD')
+    assert.equal((await refreshSupervisorSettings(dir, io)).updated, true)
+    assert.deepEqual(names('HEAD'), before)
+    assert.equal(git(dir, 'status', '--porcelain'), 'A  staged.txt')
+  })
+
+  it('replaces only a profile an earlier Mentat shipped: committed owner content is left, with the reason (review)', async () => {
+    assert.ok(KNOWN_PROFILE_BLOBS.includes(git(path.dirname(FIXTURE), 'hash-object', 'supervisor-settings-before-check-complete.json')))
+    const dir = await staleHome()
+    const mine = STALE.replace('"Bash(awk:*)",', '"Bash(awk:*)",\n      "Bash(gh api:*)",')
+    assert.notEqual(mine, STALE)
+    fs.writeFileSync(path.join(dir, SETTINGS), mine)
+    git(dir, 'add', '--', SETTINGS)
+    git(dir, '-c', 'user.name=Me', '-c', 'user.email=me@example.com', 'commit', '-m', 'my deny rule')
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /no earlier Mentat shipped/)
+    assert.equal(settingsOf(dir), mine)
+    assert.equal(git(dir, 'log', '-1', '--format=%s'), 'my deny rule')
+  })
+
+  it('accepts -text and never writes CRLF, whatever core.autocrlf says (review)', async () => {
+    const dir = await staleHome()
+    fs.writeFileSync(path.join(dir, '.git', 'info', 'attributes'), '.claude/settings.json -text\n')
+    git(dir, 'config', 'core.autocrlf', 'true')
+    assert.equal((await refreshSupervisorSettings(dir, io)).updated, true)
+    assert.equal(settingsOf(dir), supervisorSettingsText())
+  })
+
+  it('moves the branch back when a git call fails after it moved (review)', async () => {
+    const dir = await staleHome()
+    const head = git(dir, 'rev-parse', 'HEAD')
+    const rejecting: GitRunner = async (cwd, args, options) => {
+      if (args.includes('read-tree') && !args.includes('-n') && args.includes('-u')) throw Object.assign(new Error('git timed out'), { code: 'ETIMEDOUT' })
+      return nodeGit(cwd, args, options)
+    }
+    const res = await refreshSupervisorSettings(dir, { git: rejecting, fs: nodeHomeFs })
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /timed out.*moved back/)
+    assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
+    assert.equal(settingsOf(dir), STALE)
+  })
+
+  it('keeps a checkout that finished before git failed to answer (review round 3)', async () => {
+    const dir = await staleHome()
+    const late: GitRunner = async (cwd, args, options) => {
+      const res = await nodeGit(cwd, args, options)
+      if (args.includes('read-tree') && !args.includes('-n') && args.includes('-u')) throw Object.assign(new Error('git timed out'), { code: 'ETIMEDOUT' })
+      return res
+    }
+    assert.equal((await refreshSupervisorSettings(dir, { git: late, fs: nodeHomeFs })).updated, true)
+    assert.equal(settingsOf(dir), supervisorSettingsText())
+    assert.equal(git(dir, 'show', `HEAD:${SETTINGS}`) + '\n', supervisorSettingsText())
+    assert.equal(git(dir, 'status', '--porcelain'), '')
+  })
+
+  it('knows an earlier profile in a sha256 repository (review round 3)', async () => {
+    const dir = path.join(tempDir(), 'sv')
+    fs.mkdirSync(dir)
+    git(dir, 'init', '-q', '--object-format=sha256', '--initial-branch=main')
+    fs.mkdirSync(path.join(dir, '.claude'))
+    fs.writeFileSync(path.join(dir, SETTINGS), STALE)
+    git(dir, 'add', '--', SETTINGS)
+    git(dir, '-c', 'user.name=Old', '-c', 'user.email=old@example.com', 'commit', '-q', '-m', 'old profile')
+    assert.equal((await refreshSupervisorSettings(dir, io)).updated, true)
+    assert.equal(settingsOf(dir), supervisorSettingsText())
+  })
+
+  it('stages nothing when the file is saved before the index is refreshed (review)', async () => {
+    const dir = await staleHome()
+    const edited = '{"saved":"before refresh"}\n'
+    const racing: GitRunner = async (cwd, args, options) => {
+      if (args.includes('update-index') && args.includes('--refresh')) fs.writeFileSync(path.join(dir, SETTINGS), edited)
+      return nodeGit(cwd, args, options)
+    }
+    const res = await refreshSupervisorSettings(dir, { git: racing, fs: nodeHomeFs })
+    assert.equal(res.updated, false)
+    assert.equal(git(dir, 'diff', '--cached', '--name-only'), '', 'the edit is not staged')
+    assert.equal(settingsOf(dir), edited)
+  })
+
+  it('does nothing outside a repository or on a detached HEAD', async () => {
+    const plain = tempDir()
+    assert.equal((await refreshSupervisorSettings(plain, io)).updated, false)
+    assert.equal(fs.existsSync(path.join(plain, SETTINGS)), false)
+    const dir = await staleHome()
+    git(dir, 'checkout', '-q', '--detach')
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.equal(settingsOf(dir), STALE)
   })
 })

@@ -60,6 +60,7 @@ import {
   nodeGit,
   nodeHomeFs,
   promptDirInsideHome,
+  refreshSupervisorSettings,
   registerSupervisorHome,
   type SupervisorHomeIo
 } from './supervisor-home'
@@ -338,6 +339,15 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
       } catch (err: unknown) {
         logError('supervisor-home', `Could not set up the supervisor home ${dir}: ${errorMessage(err)}`)
         return
+      }
+      // A home made by an older Mentat keeps that Mentat's profile until it is brought up to date here.
+      try {
+        const refreshed = await homeQueue(() => refreshSupervisorSettings(dir, homeIo))
+        if (refreshed.updated) orca.log(`Supervisor settings in ${dir} brought up to date with this Mentat's profile`)
+        if (refreshed.updated && refreshed.reason) logError('supervisor-home', `The supervisor settings in ${dir} were ${refreshed.reason}`)
+        else if (refreshed.reason) logError('supervisor-home', `The supervisor settings in ${dir} differ from this Mentat's profile and were not updated: ${refreshed.reason}`)
+      } catch (err: unknown) {
+        logError('supervisor-home', `Could not bring the supervisor settings in ${dir} up to date: ${errorMessage(err)}`)
       }
       try {
         const reg = await registerSupervisorHome(dir, (args) => cli(args))

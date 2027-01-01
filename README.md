@@ -138,7 +138,13 @@ goes wrong (errors go to the error log):
   (a generic, locked-down permission profile for the supervisor), `.gitignore`
   and `prompts/.gitkeep`. `.claude/settings.local.json` (an empty object) is
   created for your machine-specific permissions and is gitignored. Existing files
-  are never overwritten and an existing repository's history is never touched.
+  are never overwritten and an existing repository's history is never touched,
+  with one exception: a committed `.claude/settings.json` that holds a profile an
+  earlier Mentat shipped is replaced with the current one in a commit of its own
+  (`chore: update the supervisor settings to the profile of this Mentat`), so keep
+  your own rules in `.claude/settings.local.json`, which is never touched. When
+  that file has changes you have not committed, or was never committed, it is left
+  alone and the error log says why.
 - **Registers it with Orca** (`repo add --path <dir> --kind git`), matched by real
   path, never by name, and only when it is not registered yet.
 - **Launches the supervisor there** by default (the main worktree of this
@@ -162,6 +168,11 @@ The supervisor profile is deliberately an orchestrator's: it allows the Orca CLI
 but denies editing, shell tools and merging. It allows `gh pr merge` nowhere (add
 it to your gitignored `.claude/settings.local.json` if your supervisor should
 merge) and `python3` only for `~/.mentat/supervisor/scripts/orca-sup/sup.py`.
+Because it denies writing files, the supervisor records a finished check with the
+`check_complete` tool of the `mentat` MCP server (`src/check-mcp.ts`, offered inside
+Orca, the one MCP tool the profile allows): it writes Mentat's `completed` counter
+through a temporary file and a rename, only for the check Mentat sent last and only
+from the session Mentat sent it to (by its Orca terminal handle), and takes no path. A prompt version that does not name the tool gets a line saying so in every check.
 
 Your git configuration is neither read nor changed; every commit sets its identity
 on the command line.
