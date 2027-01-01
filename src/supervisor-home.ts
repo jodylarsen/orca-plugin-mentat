@@ -46,7 +46,13 @@ export interface GitResult {
   stderr: string
 }
 /** Runs `git <args>` in `cwd`. Resolves with the exit code; rejects only when git could not be run at all. */
-export type GitRunner = (cwd: string, args: string[], input?: string) => Promise<GitResult>
+export interface GitOptions {
+  /** Written to git's standard input. */
+  input?: string
+  /** An index file of its own (`GIT_INDEX_FILE`), so the repository's index is not touched. */
+  indexFile?: string
+}
+export type GitRunner = (cwd: string, args: string[], options?: GitOptions) => Promise<GitResult>
 
 export interface HomeFs {
   exists(file: string): boolean
@@ -55,11 +61,6 @@ export interface HomeFs {
   createExclusive(file: string, text: string): boolean
   /** The text of `file`, or null when it cannot be read. */
   read(file: string): string | null
-  /**
-   * Replaces `file` with `text` through a temporary file and a rename, only while it still holds
-   * `expected`; true when it replaced it.
-   */
-  replaceIf(file: string, expected: string, text: string): boolean
 }
 
 export interface SupervisorHomeIo {
@@ -84,11 +85,11 @@ function neutralGitEnv(): NodeJS.ProcessEnv {
   }
 }
 
-export const nodeGit: GitRunner = (cwd, args, input) =>
+export const nodeGit: GitRunner = (cwd, args, options = {}) =>
   new Promise((resolve, reject) => {
     // No hooks and no fsmonitor from the repository's own configuration, whichever command runs.
     const safeArgs = ['-c', `core.hooksPath=${os.devNull}`, '-c', 'core.fsmonitor=false', ...args]
-    const child = execFile('git', safeArgs, { cwd, env: neutralGitEnv(), timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const child = execFile('git', safeArgs, { cwd, env: { ...neutralGitEnv(), ...(options.indexFile ? { GIT_INDEX_FILE: options.indexFile } : {}) }, timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (!err) return resolve({ code: 0, stdout: String(stdout), stderr: String(stderr) })
       const code = (err as NodeJS.ErrnoException & { code?: number | string }).code
       // A number is git's exit status; a string (ENOENT, ETIMEDOUT) means git did not run to its end.
@@ -97,7 +98,7 @@ export const nodeGit: GitRunner = (cwd, args, input) =>
     })
     // Git reads its input to the end or not at all; a pipe it closed early is no error here.
     child.stdin?.on('error', () => undefined)
-    child.stdin?.end(input ?? '')
+    child.stdin?.end(options.input ?? '')
   })
 
 let tmpCounter = 0
@@ -136,28 +137,6 @@ export const nodeHomeFs: HomeFs = {
     } catch {
       return null
     }
-  },
-  replaceIf(file, expected, text) {
-    tmpCounter += 1
-    const tmp = `${file}.tmp.${process.pid}.${tmpCounter}`
-    const aside = `${file}.old.${process.pid}.${tmpCounter}`
-    fs.writeFileSync(tmp, text, { encoding: 'utf8', flag: 'wx' })
-    try {
-      if (nodeHomeFs.read(file) !== expected) return false
-      // The file is moved aside and its bytes judged there, so an edit saved at the last moment is put
-      // back, never overwritten.
-      fs.renameSync(file, aside)
-      if (nodeHomeFs.read(aside) !== expected) {
-        if (!fs.existsSync(file)) fs.renameSync(aside, file)
-        else throw new Error(`${file} was written while it was being replaced; the earlier text is kept in ${aside}`)
-        return false
-      }
-      fs.renameSync(tmp, file)
-      fs.rmSync(aside, { force: true })
-      return true
-    } finally {
-      fs.rmSync(tmp, { force: true })
-    }
   }
 }
 
@@ -174,8 +153,8 @@ export function createSerialQueue(): <T>(task: () => Promise<T>) => Promise<T> {
 const failure = (what: string, res: GitResult): Error =>
   new Error(`${what} failed (exit ${res.code}): ${(res.stderr || res.stdout).trim().split('\n')[0] || 'no message'}`)
 
-async function runGit(io: SupervisorHomeIo, cwd: string, args: string[], what: string, input?: string): Promise<GitResult> {
-  const res = await io.git(cwd, args, input)
+async function runGit(io: SupervisorHomeIo, cwd: string, args: string[], what: string, options?: GitOptions): Promise<GitResult> {
+  const res = await io.git(cwd, args, options)
   if (res.code !== 0) throw failure(what, res)
   return res
 }
@@ -298,80 +277,66 @@ export async function refreshSupervisorSettings(dir: string, io: SupervisorHomeI
   if (current === null) return { updated: false, reason: `${SETTINGS_FILE} cannot be read` }
   const merging = await io.git(dir, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])
   if (merging.code === 0) return { updated: false, reason: 'a merge is in progress in the repository' }
-  const head = (await runGit(io, dir, ['rev-parse', '--verify', 'HEAD'], 'git rev-parse')).stdout.trim()
+  // Everything below is bound to this branch and this commit of it.
+  const branch = (await runGit(io, dir, ['symbolic-ref', '-q', 'HEAD'], 'git symbolic-ref')).stdout.trim()
+  const head = (await runGit(io, dir, ['rev-parse', '--verify', `${branch}^{commit}`], 'git rev-parse')).stdout.trim()
   const committed = await io.git(dir, ['rev-parse', '-q', '--verify', `${head}:${SETTINGS_FILE}`])
   if (committed.code !== 0) return { updated: false, reason: `${SETTINGS_FILE} is not committed in the repository, so it is the owner's file and was not updated` }
   const oldBlob = committed.stdout.trim()
-  const newBlob = (await runGit(io, dir, ['hash-object', '-w', '--stdin', `--path=${SETTINGS_FILE}`], 'git hash-object', profile)).stdout.trim()
+  const newBlob = (await runGit(io, dir, ['hash-object', '-w', '--stdin', `--path=${SETTINGS_FILE}`], 'git hash-object', { input: profile })).stdout.trim()
   // The file is hashed as git would store it (line endings included), so a checkout git changed is still clean.
   const onDisk = (await runGit(io, dir, ['hash-object', '--', SETTINGS_FILE], 'git hash-object')).stdout.trim()
-  const uncommitted = `${SETTINGS_FILE} has changes that are not committed; commit or discard them (machine-specific rules go in ${LOCAL_SETTINGS_FILE})`
+  const uncommitted = `${SETTINGS_FILE} has changes that are not committed; discard them (Mentat replaces this file with its profile, so your own rules go in ${LOCAL_SETTINGS_FILE})`
   if (oldBlob === newBlob) return onDisk === oldBlob ? { updated: false } : { updated: false, reason: uncommitted }
   // The index and the file itself are both compared with HEAD, so neither a staged edit nor one that
-  // skip-worktree or assume-unchanged hides from `git diff` is overwritten.
+  // skip-worktree or assume-unchanged hides from `git diff` is taken.
   const staged = await io.git(dir, ['diff', '--cached', '--quiet', head, '--', SETTINGS_FILE])
   if (staged.code > 1) throw failure('git diff --cached', staged)
   if (staged.code === 1 || onDisk !== oldBlob) return { updated: false, reason: uncommitted }
 
-  // The commit is made from HEAD's own trees, never from the index or the working tree, and the branch
-  // moves only if it still points at `head`. Nothing the owner has staged or saved goes into it.
+  // The commit is made from `head` in an index of its own, never from the repository's index or files,
+  // and the branch moves only if it still points at `head`.
   const commit = await commitProfileBlob(dir, io, head, newBlob)
-  const branch = (await runGit(io, dir, ['symbolic-ref', '-q', 'HEAD'], 'git symbolic-ref')).stdout.trim()
+  if (!(await stillOn(dir, io, branch))) return { updated: false, reason: 'the repository switched branches while the settings were being updated; nothing was changed' }
   const moved = await io.git(dir, ['update-ref', '-m', SETTINGS_COMMIT_MESSAGE, branch, commit, head])
-  if (moved.code !== 0) return { updated: false, reason: `the branch moved while the settings were being updated; nothing was changed` }
-  return { updated: true, ...(await syncCheckout(dir, io, oldBlob, newBlob, current, profile)) }
+  if (moved.code !== 0) return { updated: false, reason: 'the branch moved while the settings were being updated; nothing was changed' }
+  // Git's own two-tree checkout moves the index entry and the file, and refuses when either is no
+  // longer what `head` had: an edit made meanwhile is kept, and then shows as a change.
+  if (!(await stillOn(dir, io, branch))) return { updated: true, reason: 'committed, but the repository switched branches, so the checkout was left as it is' }
+  const checkout = await io.git(dir, ['read-tree', '-m', '-u', head, commit])
+  if (checkout.code !== 0) {
+    return { updated: true, reason: `committed, but ${SETTINGS_FILE} changed meanwhile, so the checkout was left as it is (${firstLine(checkout)})` }
+  }
+  return { updated: true }
 }
 
 const SETTINGS_COMMIT_MESSAGE = 'chore: update the supervisor settings to the profile of this Mentat'
 
-/** A tree listing (`ls-tree -z`) with the entry `name` pointed at `sha`; throws when there is no such entry. */
-function withEntry(listing: string, name: string, sha: string): string {
-  let found = false
-  const entries = listing.split('\0').filter(Boolean).map((entry) => {
-    const tab = entry.indexOf('\t')
-    if (entry.slice(tab + 1) !== name) return entry
-    found = true
-    const [mode, type] = entry.slice(0, tab).split(' ')
-    return `${mode} ${type} ${sha}\t${name}`
-  })
-  if (!found) throw new Error(`${name} is missing from the tree git listed`)
-  return `${entries.join('\0')}\0`
-}
+const firstLine = (res: GitResult): string => (res.stderr || res.stdout).trim().split('\n')[0] || `exit ${res.code}`
 
-/** The commit of `head` with `.claude/settings.json` set to `blob`, as Mentat; the branch is not moved here. */
-async function commitProfileBlob(dir: string, io: SupervisorHomeIo, head: string, blob: string): Promise<string> {
-  const [folder, name] = SETTINGS_FILE.split('/')
-  const inner = (await runGit(io, dir, ['ls-tree', '-z', `${head}:${folder}`], 'git ls-tree')).stdout
-  const innerTree = (await runGit(io, dir, ['mktree', '-z'], 'git mktree', withEntry(inner, name, blob))).stdout.trim()
-  const root = (await runGit(io, dir, ['ls-tree', '-z', head], 'git ls-tree')).stdout
-  const rootTree = (await runGit(io, dir, ['mktree', '-z'], 'git mktree', withEntry(root, folder, innerTree))).stdout.trim()
-  const identity = ['-c', `user.name=${COMMIT_IDENTITY.name}`, '-c', `user.email=${COMMIT_IDENTITY.email}`, '-c', 'commit.gpgsign=false']
-  return (await runGit(io, dir, [...identity, 'commit-tree', '--no-gpg-sign', rootTree, '-p', head, '-m', SETTINGS_COMMIT_MESSAGE], 'git commit-tree')).stdout.trim()
+async function stillOn(dir: string, io: SupervisorHomeIo, branch: string): Promise<boolean> {
+  const now = await io.git(dir, ['symbolic-ref', '-q', 'HEAD'])
+  return now.code === 0 && now.stdout.trim() === branch
 }
 
 /**
- * After the commit: the index entry and the file are moved to the new profile only while they still hold
- * the old one, so an edit made meanwhile stays (it then shows as a change against the new commit).
+ * The commit of `head` with `.claude/settings.json` set to `blob`, as Mentat, built in a temporary index
+ * so names are kept byte for byte and the repository's index is not touched. The branch is not moved here.
  */
-async function syncCheckout(
-  dir: string,
-  io: SupervisorHomeIo,
-  oldBlob: string,
-  newBlob: string,
-  oldText: string,
-  newText: string
-): Promise<{ reason?: string }> {
-  const kept: string[] = []
-  const entry = await io.git(dir, ['ls-files', '-s', '--', SETTINGS_FILE])
-  const [mode, sha] = entry.stdout.trim().split(/\s+/)
-  if (entry.code === 0 && sha === oldBlob) {
-    const set = await io.git(dir, ['update-index', '--cacheinfo', `${mode},${newBlob},${SETTINGS_FILE}`])
-    if (set.code !== 0) kept.push('the index')
-  } else {
-    kept.push('the index')
+async function commitProfileBlob(dir: string, io: SupervisorHomeIo, head: string, blob: string): Promise<string> {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-settings-'))
+  const indexFile = path.join(scratch, 'index')
+  try {
+    await runGit(io, dir, ['read-tree', head], 'git read-tree', { indexFile })
+    const listed = (await runGit(io, dir, ['ls-tree', head, '--', SETTINGS_FILE], 'git ls-tree')).stdout.trim()
+    const mode = listed.split(/\s+/)[0] || '100644'
+    await runGit(io, dir, ['update-index', '--cacheinfo', `${mode},${blob},${SETTINGS_FILE}`], 'git update-index', { indexFile })
+    const tree = (await runGit(io, dir, ['write-tree'], 'git write-tree', { indexFile })).stdout.trim()
+    const identity = ['-c', `user.name=${COMMIT_IDENTITY.name}`, '-c', `user.email=${COMMIT_IDENTITY.email}`, '-c', 'commit.gpgsign=false']
+    return (await runGit(io, dir, [...identity, 'commit-tree', '--no-gpg-sign', tree, '-p', head, '-m', SETTINGS_COMMIT_MESSAGE], 'git commit-tree')).stdout.trim()
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true })
   }
-  if (!io.fs.replaceIf(path.join(dir, ...SETTINGS_FILE.split('/')), oldText, newText)) kept.push('the file')
-  return kept.length ? { reason: `committed, but ${kept.join(' and ')} changed meanwhile and still differ from the new commit` } : {}
 }
 
 /** Why Mentat may not commit in `dir`, or null: it must be the top level of a repository, on a branch. */

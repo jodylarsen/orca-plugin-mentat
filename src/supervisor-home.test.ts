@@ -677,7 +677,7 @@ describe('refreshSupervisorSettings', { skip: !hasGit }, () => {
   it('changes nothing when the commit cannot be made or the branch moved, so a later start tries again (review rounds 1 and 3)', async () => {
     const dir = await staleHome()
     const head = git(dir, 'rev-parse', 'HEAD')
-    const failing = (what: string): GitRunner => async (cwd, args, input) => (args.includes(what) ? { code: 1, stdout: '', stderr: `fatal: ${what} failed` } : nodeGit(cwd, args, input))
+    const failing = (what: string): GitRunner => async (cwd, args, options) => (args.includes(what) ? { code: 1, stdout: '', stderr: `fatal: ${what} failed` } : nodeGit(cwd, args, options))
     await assert.rejects(refreshSupervisorSettings(dir, { git: failing('commit-tree'), fs: nodeHomeFs }), /commit-tree failed/)
     const moved = await refreshSupervisorSettings(dir, { git: failing('update-ref'), fs: nodeHomeFs })
     assert.equal(moved.updated, false)
@@ -692,8 +692,8 @@ describe('refreshSupervisorSettings', { skip: !hasGit }, () => {
     const dir = await staleHome()
     const edited = '{"saved":"meanwhile"}\n'
     // The owner saves an edit right after the commit is made, before the file is replaced.
-    const racing: GitRunner = async (cwd, args, input) => {
-      const res = await nodeGit(cwd, args, input)
+    const racing: GitRunner = async (cwd, args, options) => {
+      const res = await nodeGit(cwd, args, options)
       if (args.includes('update-ref')) fs.writeFileSync(path.join(dir, SETTINGS), edited)
       return res
     }
@@ -702,6 +702,21 @@ describe('refreshSupervisorSettings', { skip: !hasGit }, () => {
     assert.match(String(res.reason), /changed meanwhile/)
     assert.equal(git(dir, 'show', `HEAD:${SETTINGS}`) + '\n', supervisorSettingsText())
     assert.equal(settingsOf(dir), edited, 'the edit is kept')
+  })
+
+  it('keeps every other name of the tree byte for byte, also one that is not UTF-8, and leaves other staged work alone (review round 4)', { skip: process.platform !== 'linux' }, async () => {
+    const dir = await staleHome()
+    const odd = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x2e, 0x74, 0x78, 0x74]) // "caf\xe9.txt" in Latin-1
+    fs.writeFileSync(Buffer.concat([Buffer.from(dir + path.sep), odd]), 'x\n')
+    execFileSync('git', ['add', '--', '.'], { cwd: dir, env: { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_SYSTEM: os.devNull } })
+    git(dir, '-c', 'user.name=Me', '-c', 'user.email=me@example.com', 'commit', '-m', 'odd name')
+    fs.writeFileSync(path.join(dir, 'staged.txt'), 'mine\n')
+    git(dir, 'add', '--', 'staged.txt')
+    const names = (rev: string): Buffer => execFileSync('git', ['ls-tree', '-z', '--name-only', rev], { cwd: dir })
+    const before = names('HEAD')
+    assert.equal((await refreshSupervisorSettings(dir, io)).updated, true)
+    assert.deepEqual(names('HEAD'), before)
+    assert.equal(git(dir, 'status', '--porcelain'), 'A  staged.txt')
   })
 
   it('does nothing outside a repository or on a detached HEAD', async () => {
