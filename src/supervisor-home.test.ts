@@ -681,27 +681,53 @@ describe('refreshSupervisorSettings', { skip: !hasGit }, () => {
     await assert.rejects(refreshSupervisorSettings(dir, { git: failing('commit-tree'), fs: nodeHomeFs }), /commit-tree failed/)
     const moved = await refreshSupervisorSettings(dir, { git: failing('update-ref'), fs: nodeHomeFs })
     assert.equal(moved.updated, false)
-    assert.match(String(moved.reason), /branch moved/)
+    assert.match(String(moved.reason), /could not be moved .*update-ref failed/)
     assert.equal(settingsOf(dir), STALE)
     assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
     assert.equal(git(dir, 'status', '--porcelain'), '', 'nothing left staged or changed')
     assert.equal((await refreshSupervisorSettings(dir, io)).updated, true)
   })
 
-  it('commits the profile itself, never what is in the index or the file, and keeps an edit made meanwhile (review round 3)', async () => {
+  it('moves the branch back and keeps an edit saved while the branch moved (review rounds 3 and 5)', async () => {
     const dir = await staleHome()
+    const head = git(dir, 'rev-parse', 'HEAD')
     const edited = '{"saved":"meanwhile"}\n'
-    // The owner saves an edit right after the commit is made, before the file is replaced.
     const racing: GitRunner = async (cwd, args, options) => {
       const res = await nodeGit(cwd, args, options)
-      if (args.includes('update-ref')) fs.writeFileSync(path.join(dir, SETTINGS), edited)
+      if (args.includes('update-ref') && !args.some((a) => a.startsWith('undo:'))) fs.writeFileSync(path.join(dir, SETTINGS), edited)
       return res
     }
     const res = await refreshSupervisorSettings(dir, { git: racing, fs: nodeHomeFs })
-    assert.equal(res.updated, true)
-    assert.match(String(res.reason), /changed meanwhile/)
-    assert.equal(git(dir, 'show', `HEAD:${SETTINGS}`) + '\n', supervisorSettingsText())
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /moved back/)
+    assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
     assert.equal(settingsOf(dir), edited, 'the edit is kept')
+  })
+
+  it('refuses a file git would store differently: a clean filter or a line-ending attribute (review)', async () => {
+    const dir = await staleHome()
+    fs.writeFileSync(path.join(dir, '.gitattributes'), '.claude/settings.json filter=strip\n')
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /attributes/)
+    assert.equal(settingsOf(dir), STALE)
+  })
+
+  it('updates a file whose stat data alone changed (review)', async () => {
+    const dir = await staleHome()
+    const later = new Date(Date.now() + 5_000)
+    fs.utimesSync(path.join(dir, SETTINGS), later, later)
+    assert.equal((await refreshSupervisorSettings(dir, io)).updated, true)
+    assert.equal(settingsOf(dir), supervisorSettingsText())
+  })
+
+  it('never blocks on a FIFO in place of the settings (review)', { skip: process.platform === 'win32' }, async () => {
+    const dir = await staleHome()
+    fs.rmSync(path.join(dir, SETTINGS))
+    execFileSync('mkfifo', [path.join(dir, SETTINGS)])
+    const res = await refreshSupervisorSettings(dir, io)
+    assert.equal(res.updated, false)
+    assert.match(String(res.reason), /not a regular file/)
   })
 
   it('keeps every other name of the tree byte for byte, also one that is not UTF-8, and leaves other staged work alone (review round 4)', { skip: process.platform !== 'linux' }, async () => {

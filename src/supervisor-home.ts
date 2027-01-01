@@ -102,6 +102,8 @@ export const nodeGit: GitRunner = (cwd, args, options = {}) =>
   })
 
 let tmpCounter = 0
+/** The most of a home file Mentat reads; its own settings are far smaller. */
+const MAX_HOME_FILE_BYTES = 1024 * 1024
 
 export const nodeHomeFs: HomeFs = {
   exists: (file) => fs.existsSync(file),
@@ -132,10 +134,20 @@ export const nodeHomeFs: HomeFs = {
     }
   },
   read(file) {
+    // Only a regular file, opened without blocking (a FIFO would stop the worker) and read within a limit.
+    let fd: number | undefined
     try {
-      return fs.readFileSync(file, 'utf8')
+      if (!fs.lstatSync(file).isFile()) return null
+      fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0))
+      const stat = fs.fstatSync(fd)
+      if (!stat.isFile() || stat.size > MAX_HOME_FILE_BYTES) return null
+      const buffer = Buffer.alloc(stat.size)
+      const read = fs.readSync(fd, buffer, 0, stat.size, 0)
+      return buffer.subarray(0, read).toString('utf8')
     } catch {
       return null
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd)
     }
   }
 }
@@ -274,40 +286,55 @@ export async function refreshSupervisorSettings(dir: string, io: SupervisorHomeI
   if (current === profile) return { updated: false }
   const problem = await homeRepositoryProblem(dir, io)
   if (problem) return { updated: false, reason: problem }
-  if (current === null) return { updated: false, reason: `${SETTINGS_FILE} cannot be read` }
+  if (current === null) return { updated: false, reason: `${SETTINGS_FILE} is not a regular file Mentat can read, so it was not updated` }
   const merging = await io.git(dir, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])
   if (merging.code === 0) return { updated: false, reason: 'a merge is in progress in the repository' }
   // Everything below is bound to this branch and this commit of it.
   const branch = (await runGit(io, dir, ['symbolic-ref', '-q', 'HEAD'], 'git symbolic-ref')).stdout.trim()
-  const head = (await runGit(io, dir, ['rev-parse', '--verify', `${branch}^{commit}`], 'git rev-parse')).stdout.trim()
-  const committed = await io.git(dir, ['rev-parse', '-q', '--verify', `${head}:${SETTINGS_FILE}`])
-  if (committed.code !== 0) return { updated: false, reason: `${SETTINGS_FILE} is not committed in the repository, so it is the owner's file and was not updated` }
-  const oldBlob = committed.stdout.trim()
-  const newBlob = (await runGit(io, dir, ['hash-object', '-w', '--stdin', `--path=${SETTINGS_FILE}`], 'git hash-object', { input: profile })).stdout.trim()
-  // The file is hashed as git would store it (line endings included), so a checkout git changed is still clean.
-  const onDisk = (await runGit(io, dir, ['hash-object', '--', SETTINGS_FILE], 'git hash-object')).stdout.trim()
-  const uncommitted = `${SETTINGS_FILE} has changes that are not committed; discard them (Mentat replaces this file with its profile, so your own rules go in ${LOCAL_SETTINGS_FILE})`
-  if (oldBlob === newBlob) return onDisk === oldBlob ? { updated: false } : { updated: false, reason: uncommitted }
-  // The index and the file itself are both compared with HEAD, so neither a staged edit nor one that
-  // skip-worktree or assume-unchanged hides from `git diff` is taken.
+  const headRead = await io.git(dir, ['rev-parse', '-q', '--verify', `${branch}^{commit}`])
+  const notCommitted = `${SETTINGS_FILE} is not committed in the repository, so it is the owner's file and was not updated`
+  if (headRead.code !== 0) return { updated: false, reason: notCommitted }
+  const head = headRead.stdout.trim()
+  const entry = (await runGit(io, dir, ['ls-tree', head, '--', SETTINGS_FILE], 'git ls-tree')).stdout.trim()
+  const [mode, type, oldBlob] = entry.split(/\s+/)
+  if (!entry) return { updated: false, reason: notCommitted }
+  if (type !== 'blob' || (mode !== '100644' && mode !== '100755')) return { updated: false, reason: `${SETTINGS_FILE} is committed as something other than a plain file, so it was not updated` }
+  const newBlob = (await runGit(io, dir, ['hash-object', '-w', '--stdin', '--no-filters'], 'git hash-object', { input: profile })).stdout.trim()
+  // The file must be byte for byte what HEAD holds: no filter, line-ending change or edit git would hide.
+  const committedText = (await runGit(io, dir, ['cat-file', 'blob', oldBlob], 'git cat-file')).stdout
+  const uncommitted = `${SETTINGS_FILE} has changes that are not committed (it is not byte for byte what HEAD holds); discard them (Mentat replaces this file with its profile, so your own rules go in ${LOCAL_SETTINGS_FILE})`
+  const asCommitted = current === committedText && !current.includes('\uFFFD')
+  if (oldBlob === newBlob) return asCommitted ? { updated: false } : { updated: false, reason: uncommitted }
   const staged = await io.git(dir, ['diff', '--cached', '--quiet', head, '--', SETTINGS_FILE])
   if (staged.code > 1) throw failure('git diff --cached', staged)
-  if (staged.code === 1 || onDisk !== oldBlob) return { updated: false, reason: uncommitted }
+  if (staged.code === 1 || !asCommitted) return { updated: false, reason: uncommitted }
+  if (await hasFilters(dir, io)) return { updated: false, reason: `${SETTINGS_FILE} has git attributes that change its text (filter, text or eol), so it was not updated` }
 
-  // The commit is made from `head` in an index of its own, never from the repository's index or files,
-  // and the branch moves only if it still points at `head`.
-  const commit = await commitProfileBlob(dir, io, head, newBlob)
+  // The commit is made from `head` in an index of its own, never from the repository's index or files.
+  const commit = await commitProfileBlob(dir, io, head, mode, newBlob)
+  // Git's own checkout is tried first without writing anything (`-n`): a stale index, an unmerged
+  // entry or a changed file stops the update before the branch moves.
+  await io.git(dir, ['update-index', '-q', '--refresh', '--', SETTINGS_FILE])
+  const dryRun = await io.git(dir, ['read-tree', '-m', '-u', '-n', head, commit])
+  if (dryRun.code !== 0) return { updated: false, reason: `the checkout cannot take the new profile (${firstLine(dryRun)}); nothing was changed` }
   if (!(await stillOn(dir, io, branch))) return { updated: false, reason: 'the repository switched branches while the settings were being updated; nothing was changed' }
   const moved = await io.git(dir, ['update-ref', '-m', SETTINGS_COMMIT_MESSAGE, branch, commit, head])
-  if (moved.code !== 0) return { updated: false, reason: 'the branch moved while the settings were being updated; nothing was changed' }
-  // Git's own two-tree checkout moves the index entry and the file, and refuses when either is no
-  // longer what `head` had: an edit made meanwhile is kept, and then shows as a change.
-  if (!(await stillOn(dir, io, branch))) return { updated: true, reason: 'committed, but the repository switched branches, so the checkout was left as it is' }
-  const checkout = await io.git(dir, ['read-tree', '-m', '-u', head, commit])
-  if (checkout.code !== 0) {
-    return { updated: true, reason: `committed, but ${SETTINGS_FILE} changed meanwhile, so the checkout was left as it is (${firstLine(checkout)})` }
-  }
-  return { updated: true }
+  if (moved.code !== 0) return { updated: false, reason: `the branch could not be moved (${firstLine(moved)}); nothing was changed` }
+  // Git's two-tree checkout moves the index entry and the file, and refuses when either is no longer
+  // what `head` had. When it cannot, the branch goes back, so a later start tries again from the start.
+  const switched = !(await stillOn(dir, io, branch))
+  const checkout = switched ? null : await io.git(dir, ['read-tree', '-m', '-u', head, commit])
+  if (checkout && checkout.code === 0) return { updated: true }
+  const back = await io.git(dir, ['update-ref', '-m', `undo: ${SETTINGS_COMMIT_MESSAGE}`, branch, head, commit])
+  const why = checkout ? `the checkout refused (${firstLine(checkout)})` : 'the repository switched branches'
+  if (back.code !== 0) throw new Error(`${why} after ${branch} moved to ${commit}, and moving it back to ${head} failed (${firstLine(back)})`)
+  return { updated: false, reason: `${why}; the branch was moved back and nothing was changed` }
+}
+
+/** True when git attributes could change how the settings file is stored or checked out. */
+async function hasFilters(dir: string, io: SupervisorHomeIo): Promise<boolean> {
+  const res = await runGit(io, dir, ['check-attr', 'filter', 'text', 'eol', 'working-tree-encoding', '--', SETTINGS_FILE], 'git check-attr')
+  return res.stdout.split('\n').some((line) => line && !/: unspecified$/.test(line))
 }
 
 const SETTINGS_COMMIT_MESSAGE = 'chore: update the supervisor settings to the profile of this Mentat'
@@ -323,13 +350,11 @@ async function stillOn(dir: string, io: SupervisorHomeIo, branch: string): Promi
  * The commit of `head` with `.claude/settings.json` set to `blob`, as Mentat, built in a temporary index
  * so names are kept byte for byte and the repository's index is not touched. The branch is not moved here.
  */
-async function commitProfileBlob(dir: string, io: SupervisorHomeIo, head: string, blob: string): Promise<string> {
+async function commitProfileBlob(dir: string, io: SupervisorHomeIo, head: string, mode: string, blob: string): Promise<string> {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-settings-'))
   const indexFile = path.join(scratch, 'index')
   try {
     await runGit(io, dir, ['read-tree', head], 'git read-tree', { indexFile })
-    const listed = (await runGit(io, dir, ['ls-tree', head, '--', SETTINGS_FILE], 'git ls-tree')).stdout.trim()
-    const mode = listed.split(/\s+/)[0] || '100644'
     await runGit(io, dir, ['update-index', '--cacheinfo', `${mode},${blob},${SETTINGS_FILE}`], 'git update-index', { indexFile })
     const tree = (await runGit(io, dir, ['write-tree'], 'git write-tree', { indexFile })).stdout.trim()
     const identity = ['-c', `user.name=${COMMIT_IDENTITY.name}`, '-c', `user.email=${COMMIT_IDENTITY.email}`, '-c', 'commit.gpgsign=false']
