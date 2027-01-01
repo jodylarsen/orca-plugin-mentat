@@ -170,8 +170,8 @@ merge) and `python3` only for `~/.mentat/supervisor/scripts/orca-sup/sup.py`.
 Because it denies writing files, the supervisor records a finished check with the
 `check_complete` tool of the `mentat` MCP server (`src/check-mcp.ts`, offered inside
 Orca, the one MCP tool the profile allows): it writes Mentat's `completed` counter
-through a temporary file and a rename, only for the check Mentat sent last, and takes
-no path. A prompt version that does not name the tool gets a line saying so in every check.
+through a temporary file and a rename, only for the check Mentat sent last and only
+from the session Mentat sent it to (by its Orca terminal handle), and takes no path. A prompt version that does not name the tool gets a line saying so in every check.
 
 Your git configuration is neither read nor changed; every commit sets its identity
 on the command line.
