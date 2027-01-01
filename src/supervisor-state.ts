@@ -2401,8 +2401,11 @@ async function performWake(
     recorder.decision(decision, completed)
     // The launch names its terminal only once it has started; before the counter, as on the other path.
     if (!launchedHandle) opts.logError?.('supervisor', `orca agent launch named no terminal for check ${cycle}, so the supervisor cannot record it; it will be sent again`)
-    writeCheckRecipient(paths.stateDir, cycle, { handle: launchedHandle, pane: await launchedPane(cli, launchedHandle) })
+    writeCheckRecipient(paths.stateDir, cycle, { handle: launchedHandle, pane: '' })
     writeCount(paths.requestedPath, cycle)
+    // The pane comes after the counter, so that lookup never delays the record; it is added while the check is still this one.
+    const launchPane = await launchedPane(cli, launchedHandle)
+    if (launchPane && readCount(paths.requestedPath) === cycle) writeCheckRecipient(paths.stateDir, cycle, { handle: launchedHandle, pane: launchPane })
     markDigestSent(paths, digestCarried)
     const handedOut = await runAskHandoff(handoffPlan, {
       cli,

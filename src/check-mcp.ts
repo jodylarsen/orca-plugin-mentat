@@ -190,7 +190,7 @@ function completeCheck(io: CheckToolsIo, args: Record<string, unknown>): Record<
     const open = Math.max(requested, recipient?.cycle ?? 0)
     if (open <= completed) {
       if (cycle === completed) return { recorded: false, cycle, message: `Check ${cycle} is already recorded as completed.` }
-      throw new TaskRefused(`No check is open: the last check Mentat sent, ${open}, is already recorded as completed. Nothing was recorded.`)
+      throw new TaskRefused(`No check is open: the last check Mentat sent, ${open}, is already recorded as completed. Nothing was recorded. If Mentat has just started your session with check ${cycle}, call ${CHECK_COMPLETE_TOOL} again in a minute.`)
     }
     if (cycle !== open) throw new TaskRefused(`Check ${cycle} is not the open check: Mentat sent check ${open}. Nothing was recorded.`)
     if (!recipient || recipient.cycle !== cycle || (!recipient.handle && !recipient.pane)) {
