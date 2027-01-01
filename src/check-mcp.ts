@@ -4,9 +4,10 @@
  * cannot write Mentat's completed counter itself. This tool writes that one file and nothing else: the
  * path is fixed here (`<stateDir>/completed`, read by `readCount` in supervisor-state.ts), never taken
  * from the call, and only the check Mentat sent last (`<stateDir>/requested`) may be recorded, and only
- * by the session Mentat sent it to: the wake records that session's terminal handle
- * (`writeCheckRecipient`), and the server compares it with the `ORCA_TERMINAL_HANDLE` Orca gave the
- * terminal the server runs in, which the calling agent cannot change.
+ * by the session Mentat sent it to: the wake records that session's terminal handle and pane
+ * (`writeCheckRecipient`), and the server compares them with the `ORCA_TERMINAL_HANDLE` and
+ * `ORCA_PANE_KEY` Orca gave the terminal the server runs in, which the calling agent cannot change.
+ * Reading and writing the counter happen under `completed.lock`, so a late call never puts back an older number.
  * Node runs this without Orca's loader: `node:` builtins only and `.ts` suffixes.
  */
 import * as fs from 'node:fs'
@@ -24,8 +25,8 @@ export const CHECK_RECIPIENT_FILE = 'check-recipient.json'
 export interface CheckToolsIo {
   /** Mentat's state folder, the one that holds the counters. */
   stateDir: string
-  /** The Orca terminal handle of the session the server serves (`ORCA_TERMINAL_HANDLE`), '' when unknown. */
-  terminalHandle: () => string
+  /** The session the server serves: `ORCA_TERMINAL_HANDLE` and `ORCA_PANE_KEY` of its terminal, '' when unknown. */
+  session: () => CheckRecipient
 }
 
 const INSTRUCTIONS = `A Mentat supervisor records the end of a scheduled check with ${CHECK_COMPLETE_TOOL}, never by writing the completed file.`
@@ -88,16 +89,22 @@ function writeAtomically(file: string, text: string): void {
   }
 }
 
-/** Records that check `cycle` went to the session with terminal `handle` ('' when unknown). Throws on a write failure. */
-export function writeCheckRecipient(stateDir: string, cycle: number, handle: string): void {
+/** The session a check went to: its Orca terminal handle and its pane (`tabId:leafId`), '' when unknown. */
+export interface CheckRecipient {
+  handle: string
+  pane: string
+}
+
+/** Records that check `cycle` went to `recipient`. Throws on a write failure. */
+export function writeCheckRecipient(stateDir: string, cycle: number, recipient: CheckRecipient): void {
   fs.mkdirSync(stateDir, { recursive: true })
-  writeAtomically(path.join(stateDir, CHECK_RECIPIENT_FILE), `${JSON.stringify({ cycle, handle })}\n`)
+  writeAtomically(path.join(stateDir, CHECK_RECIPIENT_FILE), `${JSON.stringify({ cycle, handle: recipient.handle, pane: recipient.pane })}\n`)
 }
 
 const MAX_RECIPIENT_BYTES = 4096
 
-/** The handle the open check `cycle` was sent to. Refuses when there is no record of it, rather than guessing. */
-function recipientOf(stateDir: string, cycle: number): string {
+/** The session the open check `cycle` was sent to. Refuses when there is no record of it, rather than guessing. */
+function recipientOf(stateDir: string, cycle: number): CheckRecipient {
   const file = path.join(stateDir, CHECK_RECIPIENT_FILE)
   let record: unknown
   try {
@@ -106,27 +113,71 @@ function recipientOf(stateDir: string, cycle: number): string {
   } catch {
     record = null
   }
-  const { cycle: recorded, handle } = (record ?? {}) as { cycle?: unknown; handle?: unknown }
-  if (recorded !== cycle || typeof handle !== 'string' || !handle) {
+  const { cycle: recorded, handle, pane } = (record ?? {}) as { cycle?: unknown; handle?: unknown; pane?: unknown }
+  const text = (v: unknown): string => (typeof v === 'string' ? v : '')
+  if (recorded !== cycle || (!text(handle) && !text(pane))) {
     throw new TaskRefused(`Mentat has no record of the session it sent check ${cycle} to, so nothing was recorded; the check will be sent again`)
   }
-  return handle
+  return { handle: text(handle), pane: text(pane) }
+}
+
+/**
+ * The same session: the same handle, or the same pane. Orca gives a terminal a new handle when it
+ * restarts while its pane stays (supervisor-handle.ts), and a server keeps the handle it started with.
+ */
+const sameSession = (a: CheckRecipient, b: CheckRecipient): boolean => (a.handle !== '' && a.handle === b.handle) || (a.pane !== '' && a.pane === b.pane)
+
+const LOCK_FILE = 'completed.lock'
+/** A lock older than this was left by a server that stopped while holding it. */
+const LOCK_STALE_MS = 10_000
+
+/**
+ * Runs `fn` holding `<stateDir>/completed.lock`, so two servers cannot both check and write the counter
+ * and a late call cannot put back an older number. Refuses when another call holds it.
+ */
+function withCounterLock<T>(stateDir: string, fn: () => T): T {
+  const lock = path.join(stateDir, LOCK_FILE)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let fd: number
+    try {
+      fd = fs.openSync(lock, 'wx')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+      const age = Date.now() - (fs.statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now())
+      if (attempt === 0 && age > LOCK_STALE_MS) {
+        fs.rmSync(lock, { force: true })
+        continue
+      }
+      throw new TaskRefused('Another call is recording a check right now; call again in a moment.')
+    }
+    try {
+      fs.writeSync(fd, `${process.pid}\n`)
+      return fn()
+    } finally {
+      fs.closeSync(fd)
+      fs.rmSync(lock, { force: true })
+    }
+  }
+  throw new TaskRefused('Another call is recording a check right now; call again in a moment.')
 }
 
 /** Records `cycle` as completed when it is the open check. Returns what the agent reads. */
 function completeCheck(io: CheckToolsIo, args: Record<string, unknown>): Record<string, unknown> {
   const cycle = cycleOf(args)
-  const completedFile = path.join(io.stateDir, COMPLETED_FILE)
-  const requested = readCounter(path.join(io.stateDir, REQUESTED_FILE))
-  const completed = readCounter(completedFile)
-  if (cycle === completed) return { recorded: false, cycle, message: `Check ${cycle} is already recorded as completed.` }
-  if (requested <= completed) throw new TaskRefused(`No check is open: the last check Mentat sent, ${requested}, is already recorded as completed. Nothing was recorded.`)
-  if (cycle !== requested) throw new TaskRefused(`Check ${cycle} is not the open check: Mentat sent check ${requested}. Nothing was recorded.`)
-  if (recipientOf(io.stateDir, cycle) !== io.terminalHandle()) {
-    throw new TaskRefused(`Check ${cycle} was sent to another session: only the supervisor session that received it records it. Nothing was recorded.`)
-  }
-  writeAtomically(completedFile, `${cycle}\n`)
-  return { recorded: true, cycle, message: `Check ${cycle} is recorded as completed.` }
+  if (!fs.existsSync(io.stateDir)) throw new TaskRefused('No check is open: Mentat has not sent one yet. Nothing was recorded.')
+  return withCounterLock(io.stateDir, () => {
+    const completedFile = path.join(io.stateDir, COMPLETED_FILE)
+    const requested = readCounter(path.join(io.stateDir, REQUESTED_FILE))
+    const completed = readCounter(completedFile)
+    if (cycle === completed) return { recorded: false, cycle, message: `Check ${cycle} is already recorded as completed.` }
+    if (requested <= completed) throw new TaskRefused(`No check is open: the last check Mentat sent, ${requested}, is already recorded as completed. Nothing was recorded.`)
+    if (cycle !== requested) throw new TaskRefused(`Check ${cycle} is not the open check: Mentat sent check ${requested}. Nothing was recorded.`)
+    if (!sameSession(recipientOf(io.stateDir, cycle), io.session())) {
+      throw new TaskRefused(`Check ${cycle} was sent to another session: only the supervisor session that received it records it. Nothing was recorded.`)
+    }
+    writeAtomically(completedFile, `${cycle}\n`)
+    return { recorded: true, cycle, message: `Check ${cycle} is recorded as completed.` }
+  })
 }
 
 export function createCheckTools(io: CheckToolsIo): ToolGroup {

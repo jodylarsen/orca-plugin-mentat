@@ -1296,7 +1296,7 @@ describe('ask policy in the supervisor check', () => {
   it('records which session a dispatched check went to, for the check_complete tool', async () => {
     const paths = askPaths()
     await checkBody(paths, EARLY)
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(paths.stateDir, CHECK_RECIPIENT_FILE), 'utf8')), { cycle: 1, handle: 'term_sup' })
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(paths.stateDir, CHECK_RECIPIENT_FILE), 'utf8')), { cycle: 1, handle: 'term_sup', pane: 't:l' })
   })
 
   it('points the supervisor at an earlier answer that names the same PR', async () => {

@@ -52,7 +52,7 @@ const knownSecrets = () => forgeTokenOf(configPath)
 // These tools are offered only inside an Orca session (docs/tasks.md); elsewhere they are not listed.
 const shared = { stateDir: path.dirname(configPath), scope, now: Date.now, git: runGit, gh: createGhRunner(), forge: { settings: () => forgeSettingsOf(configPath) }, knownSecrets, outwardProblem: () => outwardProblem(place, inspectRepo) }
 const groups = inOrca(process.env)
-  ? [createTaskTools({ stateDir: shared.stateDir, scope, now: Date.now, agent: agentName }), createTicketTools(shared), createPrTools(shared), createCheckTools({ stateDir: shared.stateDir, terminalHandle: () => process.env.ORCA_TERMINAL_HANDLE ?? '' })]
+  ? [createTaskTools({ stateDir: shared.stateDir, scope, now: Date.now, agent: agentName }), createTicketTools(shared), createPrTools(shared), createCheckTools({ stateDir: shared.stateDir, session: () => ({ handle: process.env.ORCA_TERMINAL_HANDLE ?? '', pane: process.env.ORCA_PANE_KEY ?? '' }) })]
   : []
 const server = createMcpServer({
   groups,

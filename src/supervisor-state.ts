@@ -2389,7 +2389,7 @@ async function performWake(
     const launchedHandle = String(launched?.outcome?.handle || launched?.terminalHandle || '')
     recorder.decision(decision, completed)
     // Before the counter: the check_complete tool reads the recipient for the check the counter names.
-    writeCheckRecipient(paths.stateDir, cycle, launchedHandle)
+    writeCheckRecipient(paths.stateDir, cycle, { handle: launchedHandle, pane: '' })
     writeCount(paths.requestedPath, cycle)
     markDigestSent(paths, digestCarried)
     const handedOut = await runAskHandoff(handoffPlan, {
@@ -2528,7 +2528,7 @@ async function performWake(
     { stdin: body }
   )
   recorder.decision(decision, completed)
-  writeCheckRecipient(paths.stateDir, cycle, activeHandle)
+  writeCheckRecipient(paths.stateDir, cycle, { handle: activeHandle, pane: pane })
   writeCount(paths.requestedPath, cycle)
   markDigestSent(paths, digestCarried)
   const handedOut = await runAskHandoff(handoffPlan, { cli, paths, supervisorHandle: activeHandle, supervisorWorktree, listedTerminals, logError: opts.logError })
