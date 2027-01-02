@@ -348,8 +348,21 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       retirementProblem: deps.retirementProblem,
       excluded: (project, repoNames) => isRepoExcluded(project, { repoNames, excludedProjects: deps.settings().excludedProjects })
     },
+    inputVersion: deps.prompts.version,
     chatNudgeProblem: NO_CHAT_TERMINAL,
-    sendNudge: (request) => sendDriverNudge({ prompts: deps.prompts, cli: deps.cli, supervisorHandle: supervisor.sender }, request),
+    sendNudge: request => sendDriverNudge({
+      prompts: deps.prompts, cli: deps.cli, supervisorHandle: supervisor.sender,
+      verifyRoles: async (lists, cli, expected) => {
+        const matching = lists.terminals.filter(t => (t as { handle?: unknown })?.handle === expected)
+        if (matching.length !== 1 || !(matching[0] as { connected?: boolean }).connected) return false
+        const supervisors = lists.agents.filter(a => terminalOf(a, lists.terminals) === matching[0])
+        if (supervisors.length !== 1 || lists.ambiguous?.has((supervisors[0] as { orcaSessionId: string }).orcaSessionId)) return false
+        let sender = ''
+        const roles = await readRoles({ ...deps, cli }, lists, handle => { sender = handle }, true)
+        const role = roleFact(request.identity, roles)
+        return expected === sender && !role.unknown && !role.supervisor && !role.question && !role.briefing
+      }
+    }, request),
     sendNews: (mail) => sendDriverNews({ cli: deps.cli, supervisorHandle: supervisor.sender }, mail),
     senderProblem: () => (supervisor.sender() ? null : supervisor.why() ? `${NO_SENDER} (${supervisor.why()})` : NO_SENDER),
     worktreeExists: (worktreePath) => !isFolderGone(worktreePath),

@@ -53,6 +53,7 @@ export interface DriverServiceDeps {
   uptime: () => number
   pid: number
   facts: Omit<FactDeps, 'memory'>
+  inputVersion?: DriverPassDeps['inputVersion']
   chatNudgeProblem?: string
   sendNudge: DriverPassDeps['sendNudge']
   sendNews?: DriverPassDeps['sendNews']
@@ -244,6 +245,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     takeLock: () => keeper.hold(),
     readPolicy: () => policyState({ paths, policyFile: settings.policyFile }),
     worktreeExists: deps.worktreeExists,
+    inputVersion: deps.inputVersion,
     chatNudgeProblem: deps.chatNudgeProblem,
     sendNudge: deps.sendNudge,
     ...(deps.sendNews ? { sendNews: deps.sendNews } : {}),

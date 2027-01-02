@@ -136,12 +136,13 @@ interface ConfirmedNudge {
   ptyId?: string
 }
 
-async function trySend(run: PassRun, { look, nudge, processIncarnation, ptyId }: ConfirmedNudge, requestKey: string): Promise<NudgeSendResult> {
+async function trySend(run: PassRun, { look, nudge, processIncarnation, ptyId }: ConfirmedNudge, requestKey: string, version: number | undefined): Promise<NudgeSendResult> {
   try {
     const { deps } = run
     const { identity } = look.target
     const settings = deps.settingsNow()
     const authorizationProblem = () => {
+      if (deps.inputVersion?.(identity) !== version) return 'a session changed during the second look'
       const stopped = deps.mayAct(identity.project)
       if (stopped) return stopped
       const current = deps.settingsNow()
@@ -152,7 +153,13 @@ async function trySend(run: PassRun, { look, nudge, processIncarnation, ptyId }:
       if ('error' in holds) return 'the current holds could not be read'
       return holdReason(holdFact(identity, holds.sources))
     }
-    return await deps.sendNudge({ identity, authorizationProblem, subject: nudge.subject, body: nudge.body, requestKey, ...(processIncarnation ? { processIncarnation, ptyId } : {}) })
+    // Keep the conversation in the pass. The transport receives a comparison, never a copy.
+    const { updatedAt, lastAssistantMessage } = (look.target.entry?.agent ?? {}) as Record<string, unknown>
+    const sameTurn = (fresh: unknown) => {
+      const row = fresh as Record<string, unknown>
+      return row.updatedAt === updatedAt && row.lastAssistantMessage === lastAssistantMessage
+    }
+    return await deps.sendNudge({ identity, authorizationProblem, subject: nudge.subject, body: nudge.body, requestKey, ...(processIncarnation ? { processIncarnation, ptyId, sameTurn } : {}) })
   } catch (err: unknown) {
     // It broke somewhere on the way: the message may have been delivered.
     return { result: 'unknown', detail: errorText(err) }
@@ -223,6 +230,7 @@ async function simulateSend(run: PassRun, plan: Plan): Promise<void> {
 async function sendOne(run: PassRun, plan: Plan): Promise<void> {
   const { o } = plan
   const planned = nudgeOf(plan.decision)!
+  const version = run.deps.inputVersion?.(o.target.identity)
   const requestKey = writeIntent(run, o, planned)
   if (!requestKey) return
   const confirmed = await confirmNudge(run, plan)
@@ -242,7 +250,8 @@ async function sendOne(run: PassRun, plan: Plan): Promise<void> {
   // Entered first: a message that is not in the ledger must not go out.
   const notEntered = inLedger(run, (ledger) => ledger.note({ id: requestKey, at, result: 'unknown' }))
   if (notEntered) return cancel(run, o, planned, notEntered)
-  const { result, requestId, detail, held } = await trySend(run, confirmed, requestKey)
+  const { result, requestId, detail, held, verificationTimeout } = await trySend(run, confirmed, requestKey, version)
+  if (verificationTimeout) run.verificationProblem = 'verification of worker input timed out'
   if (held && result === 'failed') {
     inLedger(run, ledger => ledger.settle(requestKey, result))
     o.inputHold = detail ?? 'input was held before writing'

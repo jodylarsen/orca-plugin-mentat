@@ -1,14 +1,13 @@
 /** Release a driver prompt only inside Orca's serialized agent input hook. */
 import { randomUUID } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { listSessions, ownStateOf, promptBinding, readOwnerDraft, readPermissionWaits, sessionIdentity, terminalOf } from './driver-facts'
+import { listSessions, ownStateOf, promptBinding, readOwnerDraft, readPermissionWaits, sessionIdentity, terminalOf, type SessionLists } from './driver-facts'
 import type { NudgeRequest } from './driver-pass-run'
 import { busyAgents } from './driver-pass-facts'
 import { canonicalPath, LOCAL_HOST } from './driver-place'
 import type { CliRunner } from './supervisor-state'
 
 const PREFIX = 'mentat-driver-input-'
-const isMarker = (text: string) => text.startsWith(PREFIX) && /^[a-f0-9-]{36}$/.test(text.slice(PREFIX.length))
 const denied = { deny: 'Mentat could not verify the idle worker for this prompt' }
 
 /** Recheck the Orca session ID as well as the PTY. A new conversation can use the old shell. */
@@ -25,6 +24,9 @@ async function inputProblem(cli: CliRunner, pending: Pending, now: () => number)
   if (matches.length !== 1) return 'the worker terminal changed or could not be verified'
   const agent = matches[0]
   const current = sessionIdentity(agent, terminal, LOCAL_HOST)
+  if (!pending.request.sameTurn?.(agent)) {
+    return 'the worker turn changed after it was judged'
+  }
   const place = canonicalPath(identity.worktreePath)
   // Only events positively matched to a different worktree are irrelevant. A new sibling
   // may start after the list returns, with a pane we have never seen before.
@@ -35,7 +37,11 @@ async function inputProblem(cli: CliRunner, pending: Pending, now: () => number)
     if (other.paneKey) elsewhere.add(other.paneKey)
     if (other.handle) elsewhere.add(other.handle)
   }
-  const waits = await readPermissionWaits(bounded, list.terminals)
+  const [waits, rolesSafe] = await Promise.all([
+    readPermissionWaits(bounded, list.terminals),
+    pending.verifyRoles(list, bounded, pending.supervisor)
+  ])
+  if (!rolesSafe) return 'the supervisor or protected roles changed'
   if (!waits || waits.get(identity.handle) !== false || busyAgents(list, waits).some(b => b.place === place)) return 'the worktree is busy or its permission waits are unknown'
   // Read the draft last. Orca also refuses a person's draft at paste time and checks for typing
   // since the paste just before Enter (agent-prompt-permission-guards and agent-prompt-submit-holds).
@@ -48,7 +54,11 @@ async function inputProblem(cli: CliRunner, pending: Pending, now: () => number)
     ['idle', 'done', 'error'].includes(ownStateOf(agent)) ? null : 'the worker conversation or process changed'
 }
 
+export type VerifyRoles = (list: SessionLists, cli: CliRunner, expectedSupervisor: string) => Promise<boolean>
+
 interface Pending {
+  supervisor: string
+  verifyRoles: VerifyRoles
   request: NudgeRequest
   prompt: string
   protectedHandle: () => string | null
@@ -68,6 +78,19 @@ export type TerminalPrompts = ReturnType<typeof createTerminalPrompts>
  */
 export function createTerminalPrompts(hooks: OrcaWorkerApi['hooks'], cli: CliRunner, now = () => performance.now()) {
   const pending = new Map<string, Pending>()
+  // Keep a bounded set of expired references for late host callbacks. Unrelated input,
+  // including text that happens to look like a reference, belongs to the user.
+  const recent = new Set<string>()
+  const isMarker = (text: string) => pending.has(text) || recent.has(text)
+  const close = (marker: string) => {
+    if (!pending.delete(marker)) return
+    recent.add(marker)
+    if (recent.size > 256) recent.delete(recent.values().next().value!)
+  }
+  // Cover the second look, including the interval before the reference exists.
+  let sequence = 0
+  let reset = 0
+  const versions = new Map<string, number>()
   hooks.on('terminal.send', (event, next) => isMarker(event.text) ? denied : next())
   hooks.on('agent.prompt.before', async (event, next) => {
     if (!isMarker(event.prompt)) return next()
@@ -80,7 +103,7 @@ export function createTerminalPrompts(hooks: OrcaWorkerApi['hooks'], cli: CliRun
     try {
       const problem = await inputProblem(cli, current, now)
       const supervisor = current.protectedHandle()
-      const reason = problem ?? (!supervisor || supervisor === event.terminalId ? 'the supervisor is protected' : current.request.authorizationProblem())
+      const reason = problem ?? (!supervisor || supervisor !== current.supervisor || supervisor === event.terminalId ? 'the supervisor is protected' : current.request.authorizationProblem())
       if (now() >= current.deadline) current.hold = 'terminal verification timed out'
       else if (reason !== null) current.hold = reason
       // No await between checking these events and handing the prompt to the host.
@@ -94,20 +117,29 @@ export function createTerminalPrompts(hooks: OrcaWorkerApi['hooks'], cli: CliRun
     return next({ ...event, prompt: current.prompt })
   })
   return {
+    version({ handle, paneKey }: NudgeRequest['identity']) {
+      return Math.max(reset, versions.get(handle ?? '') ?? 0, versions.get(paneKey ?? '') ?? 0)
+    },
     // An event can overtake the list response. Remember it until the worktree is known.
     onStatus(payload: unknown) {
       const { paneKey, terminalId } = (payload ?? {}) as { paneKey?: unknown; terminalId?: unknown }
       const keys = [paneKey, terminalId].filter((key): key is string => typeof key === 'string' && key.trim().length > 0)
+      sequence++
+      if (!keys.length || versions.size > 4096) {
+        reset = sequence
+        versions.clear()
+      }
+      for (const key of keys) versions.set(key, sequence)
       for (const entry of pending.values()) {
         if (!keys.length) entry.hold = 'an unidentified session changed during terminal verification'
         for (const key of keys) entry.changed.add(key)
       }
     },
-    stage(request: NudgeRequest, prompt: string, protectedHandle: () => string | null) {
+    stage(request: NudgeRequest, prompt: string, protectedHandle: () => string | null, supervisor: string, verifyRoles: VerifyRoles) {
       const marker = PREFIX + randomUUID()
-      const entry: Pending = { request, prompt, protectedHandle, deadline: now() + 1500, changed: new Set(), claimed: false, released: false }
+      const entry: Pending = { request, prompt, protectedHandle, supervisor, verifyRoles, deadline: now() + 1500, changed: new Set(), claimed: false, released: false }
       pending.set(marker, entry)
-      return { marker, hold: () => entry.hold, released: () => entry.released, close: () => pending.delete(marker) }
+      return { marker, hold: () => entry.hold, timedOut: () => entry.hold === 'terminal verification timed out', released: () => entry.released, close: () => close(marker) }
     }
   }
 }

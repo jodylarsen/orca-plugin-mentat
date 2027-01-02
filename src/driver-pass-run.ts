@@ -18,6 +18,7 @@ export interface NudgeRequest {
   /** Last synchronous check at the point of release, after all asynchronous reads. */
   authorizationProblem: () => string | null
   /** The live terminal process from both lists. Chats have no terminal. */
+  sameTurn?: (fresh: unknown) => boolean
   processIncarnation?: string
   ptyId?: string
   identity: SessionIdentity
@@ -30,6 +31,7 @@ export interface NudgeRequest {
 export interface NudgeSendResult {
   /** The host confirmed our own pre-write cancellation. No nudge was attempted. */
   held?: boolean
+  verificationTimeout?: boolean
   result: NudgeRecord['result']
   requestId?: string
   detail?: string
@@ -74,6 +76,7 @@ export interface DriverPassDeps extends FactDeps {
   readPolicy: () => PolicyState
   worktreeExists: (worktreePath: string) => boolean
   /** If the transport cannot submit to native chats, hold before recording an intent. */
+  inputVersion?: (identity: SessionIdentity) => number
   chatNudgeProblem?: string
   sendNudge: (request: NudgeRequest) => Promise<NudgeSendResult>
   /** Mails what the driver raised to the supervisor session. Absent: nothing is mailed. `failed` is tried again, `unknown` never. */
@@ -131,6 +134,7 @@ export interface PassRun {
   blocked: string | null
   /** No local terminal had a live process binding when a prompt was due. */
   missingBindings?: string
+  verificationProblem?: string
   readonly outcomes: Map<string, Outcome>
   /** The records the sessions were judged with. */
   readonly judgedWith: Map<string, DriverRecord | null>

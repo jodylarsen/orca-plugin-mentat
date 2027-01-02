@@ -448,6 +448,28 @@ describe('what a pass sends', () => {
     assert.equal(world.sent.length, 0)
   })
 
+  it('cancels on a status change during the second look even when the worker is idle again', async () => {
+    const { world, pass, dir } = setup([session('s1'), DIRTY])
+    let version = 0
+    world.onCli = args => { if (args[0] === 'agent' && args[1] === 'list') version++ }
+    const { view } = await pass({
+      inputVersion: () => version,
+      sendNudge: async request => ({ result: 'failed', held: true, detail: request.authorizationProblem() ?? 'unexpected' })
+    })
+    assert.match(view.sessions[0].held ?? '', /changed during the second look/)
+    assert.equal(recordOf(dir, 's1').intent, null)
+  })
+
+  it('reports repeated verification timeouts as a driver standstill', async () => {
+    const { world, pass, dir } = setup([session('s1'), DIRTY])
+    for (let i = 0; i < 4; i++) {
+      await pass({ sendNudge: async () => ({ result: 'failed', held: true, verificationTimeout: true, detail: 'terminal verification timed out' }) })
+      world.now += 2 * MINUTE
+    }
+    assert.equal(recordOf(dir, 's1').nudges.length, 0)
+    assert.equal(world.notes.filter(n => n.includes('verification of worker input timed out')).length, 1)
+  })
+
   it('records one hold without an intent or refusal while a terminal lacks a process binding', async () => {
     const { world, pass, journal, dir } = setup([session('s1'), DIRTY])
     const cli = async (args: string[], options?: { stdin?: string }) => {

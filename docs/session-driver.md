@@ -1374,6 +1374,9 @@ and from files in the state folder, and the worker runs as the same user as the 
   The hook checks sibling activity and permission waits and reads the draft last.
   An event on a new or unidentified pane holds the prompt. Before release, the hook
   checks for a stop, changes to settings or approved policy, and the owner's holds.
+  A fresh listing must still identify the protected supervisor, the worker's role
+  and the same last turn. Status changes since the second look cancel the step.
+  Repeated verification timeouts feed the driver's standstill warning.
   The time limit runs from staging the reference. Controls other than a line feed
   are refused before staging. A confirmed cancellation clears the intent without
   recording a refusal.

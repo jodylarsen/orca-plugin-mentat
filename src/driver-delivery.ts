@@ -1,7 +1,7 @@
 /** Direct local driver input. The pass checks the live process, waits and drafts before calling. */
 import { addressOf } from './driver-facts'
 import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
-import type { TerminalPrompts } from './driver-terminal'
+import type { TerminalPrompts, VerifyRoles } from './driver-terminal'
 import { LOCAL_HOST } from './driver-place'
 import { OrcaCliError, sendRefused, type CliRunner } from './supervisor-state'
 
@@ -33,6 +33,7 @@ function terminalResult(reply: unknown, { identity, processIncarnation }: NudgeR
 export const NO_CHAT_TERMINAL = 'native chats have no terminal for direct driver input'
 
 interface DeliveryDeps {
+  verifyRoles: VerifyRoles
   prompts: TerminalPrompts
   cli: CliRunner
   supervisorHandle: () => string | null
@@ -57,7 +58,7 @@ export async function sendDriverNudge(deps: DeliveryDeps, request: NudgeRequest)
   try {
     if (identity.kind === 'chat') return { result: 'failed', detail: NO_CHAT_TERMINAL }
     if (!request.processIncarnation || !request.ptyId || !identity.agent) return { result: 'failed', detail: 'the terminal process is unknown' }
-    const staged = deps.prompts.stage(request, text, deps.supervisorHandle)
+    const staged = deps.prompts.stage(request, text, deps.supervisorHandle, supervisor, deps.verifyRoles)
     try {
       const args = ['terminal', 'send', '--environment', 'local', '--terminal', to, '--text', staged.marker, '--enter', '--wait-submit', '5']
       const result = terminalResult(await deps.cli(args), request)
@@ -69,7 +70,7 @@ export async function sendDriverNudge(deps: DeliveryDeps, request: NudgeRequest)
     } catch (err: unknown) {
       const reason = staged.hold()
       if (reason && !staged.released() && err instanceof OrcaCliError && err.code === 'denied_by_plugin') {
-        return { result: 'failed', held: true, detail: reason }
+        return { result: 'failed', held: true, detail: reason, verificationTimeout: staged.timedOut() }
       }
       throw err
     } finally {
@@ -80,9 +81,9 @@ export async function sendDriverNudge(deps: DeliveryDeps, request: NudgeRequest)
     if (err instanceof OrcaCliError && err.code === 'incompatible_runtime' && err.message.includes('does not support --wait-submit. No input was sent')) {
       return { result: 'failed', detail: 'Orca cannot observe terminal prompts on this host' }
     }
-    if (err instanceof OrcaCliError && err.code === 'agent_prompt_blocked') return { result: 'failed', detail: 'Orca blocked input at a permission or trust prompt' }
+    if (err instanceof OrcaCliError && err.code === 'agent_prompt_blocked') return { result: 'failed', held: true, detail: 'Orca blocked input at a permission or trust prompt' }
     if (err instanceof OrcaCliError && err.code === 'denied_by_plugin') return { result: 'failed', detail: 'A plugin refused the prompt before writing' }
-    if (err instanceof OrcaCliError && err.code === 'agent_prompt_composer_not_empty') return { result: 'failed', detail: 'Orca found unsent text before pasting' }
+    if (err instanceof OrcaCliError && err.code === 'agent_prompt_composer_not_empty') return { result: 'failed', held: true, detail: 'Orca found unsent text before pasting' }
     if (sendRefused(err)) return { result: 'failed', detail: 'Orca refused the driver prompt' }
     const code = record(err).code
     const reason = typeof code === 'string' && /^[A-Za-z][A-Za-z0-9_]{1,48}$/.test(code) ? ` (${code})` : ''
