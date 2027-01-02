@@ -55,7 +55,12 @@ it('checks normalized parent states, legacy membership and nested lists for the 
 })
 
 it('keeps the aggregate when a working parent has no usable state or identifier', () => {
+  const missingBoth = [{ state: 'working', mainAgentState: 'working' }]
+  const advertised = { ...row, paneKey: undefined }
+  assert.equal(subagentsBySession(missingBoth, { worktrees: [{ agents: [advertised] }] }).incomplete, true)
+  assert.equal(subagentsBySession(missingBoth, { worktrees: [{ agents: [] }] }).incomplete, false)
   const unnamed = [{ state: 'working', paneKey: 't:l' }]
+  assert.equal(subagentsBySession(unnamed, { worktrees: [{ agents: [advertised] }] }).incomplete, true)
   assert.equal(subagentsBySession(unnamed, { worktrees: [{ agents: [] }] }).incomplete, false)
   for (const mainAgentState of [undefined, null, '', 'unknown', 5]) {
     for (const children of [[], [active]]) {

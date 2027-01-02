@@ -1964,10 +1964,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     const projNode = Object.values(snap.nodes).find((n) => n.kind === 'project' && slugProject(n.label) === project)
     const location = await locateMentat(project)
     // The map can group a worker under a coordinator from another project. The document
-    // uses its own project and the same parent state for every section.
+    // follows the owning project. A working child keeps an idle parent's workstream open.
     const projectAgents = projNode ? Object.values(snap.nodes)
       .filter(n => n.kind === 'agent' && (n.projectId ?? n.parentId) === projNode.id)
-      .map(n => ({ ...n, state: n.leadState ?? n.state })) : []
+      .map((n): MindMapNode => {
+        const lead = n.leadState ?? n.state
+        return { ...n, state: n.runningSubagents && (lead === 'idle' || lead === 'done') ? 'working' : lead }
+      }) : []
     const recentAgents = projectAgents.map(a => ({ label: a.label, state: a.state, branch: a.branch || null }))
     const termHandles = new Set(projectAgents.map(a => a.terminalHandle).filter(Boolean))
     const recentMessages = snap.messages
@@ -1980,7 +1983,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     const planLines = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8').split(/\r?\n/) : []
     const worktreeDir =
       projNode?.worktreePath ||
-      (projNode?.childrenIds || []).map((id) => snap.nodes[id]?.worktreePath).find(Boolean) ||
+      projectAgents.find(a => a.host === 'local' && a.worktreePath)?.worktreePath ||
       ''
     const repoDir = location.repoDir || worktreeDir || pathMod.join(paths.home, 'Developer', project)
 

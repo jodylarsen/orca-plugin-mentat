@@ -3727,7 +3727,7 @@ it('separates an empty roster, a waiting lead and missing subagent counts', asyn
 })
 
 it('keeps a grouped worker with a working child in the owning project’s alert, document and reconciliation', async () => {
-  for (const state of ['waiting', 'blocked']) {
+  for (const state of ['waiting', 'blocked', 'idle', 'done']) {
     const worker = { orcaSessionId: 's', terminalHandle: 'term_w', title: 'Worker', paneKey: 't:l', state: 'working', mainAgentState: state, worktreeId: 'r::/topic' }
     const coordinator = { orcaSessionId: 'c', terminalHandle: 'term_c', paneKey: 'u:l', state: 'working', worktreeId: 'other::/other' }
     const { w, host } = await mountWith(makeTempPaths(), worldCli({
@@ -3746,6 +3746,13 @@ it('keeps a grouped worker with a working child in the owning project’s alert,
       assert.equal(agent.leadState, state)
       if (state === 'blocked') assert.ok(host.callsOf('notifications.show').some((c: any) => c.body.includes('term_w')))
       const doc: any = await w.request('supervisor.openBlockerEditor', { project: 'alpha', open: false })
+      if (state === 'idle' || state === 'done') {
+        assert.deepEqual(doc.data.recentAgents.map((a: any) => a.state), ['working'])
+        assert.deepEqual(doc.data.roadmap.inFlight.map((a: any) => a.status), ['working'])
+        assert.match(doc.data.projectSummary[0], /1 active workstream, 0 waiting for input, and 0 completed/)
+        assert.equal(doc.data.blockers.length, 0)
+        continue
+      }
       assert.deepEqual(doc.data.recentAgents.map((a: any) => a.state), [state])
       assert.deepEqual(doc.data.roadmap.inFlight.map((a: any) => a.status), [state])
       assert.match(doc.data.projectSummary[0], /0 active workstreams, 1 waiting for input/)
