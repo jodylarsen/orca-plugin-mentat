@@ -481,6 +481,76 @@ describe('pr-review run', () => {
     assert.ok(!fs.existsSync(path.join(r.outDir!, 'codex.stderr.txt')))
   })
 
+  describe('a reviewer that is out of quota', () => {
+    const MIN = 60_000
+    const usageAt = (ms: number, left = '0%') => `Gemini Models\tFive Hour Limit Remaining\t${left}\t${new Date(ms).toISOString()}\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t`
+    const failing = { code: 3, stdout: '', stderr: '', timedOut: false }
+    function sequenced(agy: ProcessOutcome[]) {
+      const s = setup(allClean)
+      const calls: Record<string, number> = {}
+      const notes: unknown[] = []
+      let slept = 0
+      s.deps.sleep = async (ms) => { slept += ms }
+      s.deps.runReviewer = async (inv) => {
+        calls[inv.command] = (calls[inv.command] ?? 0) + 1
+        if (inv.command === 'agy') return agy[Math.min(calls.agy - 1, agy.length - 1)]
+        return (allClean as Record<string, ProcessOutcome>)[inv.command]
+      }
+      s.deps.onWaiting = (n) => notes.push(n)
+      return { s, calls, notes, slept: () => slept }
+    }
+
+    it('waits for the reset, finishes that reviewer alone and keeps the other answers', async () => {
+      const t = sequenced([failing, failing, allClean.agy])
+      t.s.deps.reviewerUsage = async () => usageAt(10 * MIN)
+      const r = await runPrReview(args, t.s.deps)
+      assert.equal(r.exitCode, EXIT.clean)
+      assert.deepEqual([t.calls.codex, t.calls.claude, t.calls.agy], [1, 1, 3])
+      assert.ok(t.slept() >= 10 * MIN)
+      assert.equal(t.notes.length, 2)
+      assert.equal((t.notes[0] as { reviewer: string }).reviewer, 'google')
+      assert.equal(t.notes[1], null)
+    })
+
+    it('does not wait past the bound: it ends as an error that names the reviewer and the time, with the other answers kept', async () => {
+      const t = sequenced([failing])
+      t.s.deps.reviewerUsage = async () => usageAt(3 * 60 * MIN)
+      const r = await runPrReview(args, t.s.deps)
+      assert.equal(r.exitCode, EXIT.reviewerError)
+      assert.equal(t.slept(), 0)
+      assert.match(r.detail ?? '', /waiting for reviewer google, expected back 1970-01-01T03:00:00\.000Z/)
+      assert.deepEqual((r.answers ?? []).map((a) => [a.reviewer, a.verdict]).sort(), [['claude', 'clean'], ['codex', 'clean'], ['google', 'error']])
+    })
+
+    it('does not wait for a failure the usage data does not explain', async () => {
+      const t = sequenced([failing])
+      t.s.deps.reviewerUsage = async () => usageAt(10 * MIN, '95%')
+      const r = await runPrReview(args, t.s.deps)
+      assert.equal(r.exitCode, EXIT.reviewerError)
+      assert.equal(t.slept(), 0)
+      assert.equal(t.calls.agy, 2)
+      assert.doesNotMatch(r.detail ?? '', /waiting for reviewer/)
+    })
+
+    it('gives up after a few rounds when the reviewer stays out', async () => {
+      const t = sequenced([failing])
+      let n = 0
+      t.s.deps.reviewerUsage = async () => usageAt(++n * 10 * MIN)
+      const r = await runPrReview(args, t.s.deps)
+      assert.equal(r.exitCode, EXIT.reviewerError)
+      assert.ok(t.calls.agy <= 8)
+      assert.equal(t.notes.at(-1), null)
+    })
+
+    it('waits for a quota refusal that names its own time, with no usage data', async () => {
+      const t = sequenced([{ code: 1, stdout: '', stderr: '429 RESOURCE_EXHAUSTED. Please try again in 20 minutes.', timedOut: false }, { code: 1, stdout: '', stderr: '429 RESOURCE_EXHAUSTED. Please try again in 20 minutes.', timedOut: false }, allClean.agy])
+      t.s.deps.reviewerUsage = async () => { throw new Error('agy usage failed') }
+      const r = await runPrReview(args, t.s.deps)
+      assert.equal(r.exitCode, EXIT.clean)
+      assert.ok(t.slept() >= 20 * MIN)
+    })
+  })
+
   it('returns no raw stderr, and leaves no old stderr file beside a later success', async () => {
     const out = fs.mkdtempSync(path.join(os.tmpdir(), 'stderr-out-'))
     const failing = { code: 3, stdout: '', stderr: `token ${TOKEN}`, timedOut: false }

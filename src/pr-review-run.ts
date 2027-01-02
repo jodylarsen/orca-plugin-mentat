@@ -65,6 +65,7 @@ import { applyTddFlag, buildTddDiff, collectTddChecked, finishTddFlags, newTddFl
 import { fastFindings, refusedWrite, fastPrKey, phaseTwo, publishMediums, screenChange } from './pr-review-fast.ts'
 import { buildPrompt } from './pr-review-prompt.ts'
 import { causeNote, failureRecord } from './pr-review-stderr.ts'
+import { exhaustedUntil, parseUsage, resetFromText, waitSentence, type WaitNote } from './pr-review-wait.ts'
 
 export { buildPrompt, buildWorkPrompt } from './pr-review-prompt.ts'
 
@@ -130,7 +131,21 @@ export interface RunDeps {
   git?: GitRunner
   /** Told the commit under review right before the reviewers start (work and pull request mode). When it throws, nothing is reviewed. */
   onReview?: (head: string) => void
+  /** The usage table of a reviewer's provider (`agy usage`), or a throw when it cannot be read. Default: run the reviewer's command with `usage`, for google only. */
+  reviewerUsage?: (spec: ReviewerSpec) => Promise<string>
+  /** Told when the run starts or stops waiting for one reviewer that is out of quota (null when it stops). */
+  onWaiting?: (note: WaitNote | null) => void
+  /** The longest the run waits for one reviewer, in ms. Default `QUOTA_WAIT_MAX_MS`. */
+  quotaWaitMaxMs?: number
 }
+
+/** The most a run waits, in all, for a reviewer that is out of quota. A reset further off ends the run as an error that says when the reviewer is back. */
+export const QUOTA_WAIT_MAX_MS = 60 * 60_000
+/** Rounds of waiting for one reviewer: a reviewer that fails again after its reset is not waited for for ever. */
+export const QUOTA_WAIT_ROUNDS = 3
+const USAGE_TIMEOUT_MS = 20_000
+const QUOTA_WORDS = /\b429\b|RESOURCE_EXHAUSTED|quota|rate.?limit|too many requests|usage limit/i
+const GROUP_OF: Partial<Record<string, RegExp>> = { google: /gemini/i }
 
 export interface RunResult {
   exitCode: number
@@ -381,6 +396,7 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
     fs.rmSync(workRoot, { recursive: true, force: true })
   }
 
+  results = await waitForReviewers(results, stanced, deps, runsDir, secrets)
   results.forEach((r) => saveFailure(r, outDir, secrets, print))
   results = results.map((r) => withCause(r, secrets))
   for (const r of results) {
@@ -390,6 +406,72 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
     fs.writeFileSync(file, r.verdict === 'error' ? `(review error: ${detail})\n${text}` : text, { mode: 0o600 })
     const label = r.verdict === 'clean' ? 'NO FINDINGS' : r.verdict === 'findings' ? 'FINDINGS' : `ERROR: ${detail}`
     print(`\n===== ${r.name}: ${label} (${file})\n${text}`)
+  }
+  return results
+}
+
+async function defaultUsage(spec: ReviewerSpec): Promise<string> {
+  const out = await runProcess(expandHome(spec.command), ['usage'], { cwd: os.tmpdir(), stdin: '', timeoutMs: USAGE_TIMEOUT_MS })
+  if (out.code !== 0) throw new Error(`usage exited ${out.code}`)
+  return out.stdout
+}
+
+/** When the reviewer is back, or null when it failed for another reason. The provider's own table decides first; a quota refusal that names its own time is the fallback. */
+async function backAt(spec: ReviewerSpec, r: ReviewerResult, deps: RunDeps): Promise<{ at: number; reason: string } | null> {
+  const group = GROUP_OF[spec.name]
+  if (group && r.failure) {
+    try {
+      const until = exhaustedUntil(parseUsage(await (deps.reviewerUsage ?? defaultUsage)(spec)), group)
+      if (until !== null) return { at: until, reason: 'its usage limit is used up' }
+    } catch {
+      // the table cannot be read: the reviewer's own words are next
+    }
+  }
+  if (r.errorKind !== 'quota' && !(r.failure && QUOTA_WORDS.test(r.failure.stderr.slice(-4096)))) return null
+  const words = r.failure?.stderr ?? ''
+  // The clock is read only for a reviewer that names a time, so a run with none reads it as often as before.
+  const said = /(?:try again|retry|resets?)\s+(?:in|after|at)\s/i.test(words) ? resetFromText(words, deps.now()) : null
+  return said === null ? null : { at: said, reason: 'it refused for quota' }
+}
+
+/**
+ * A reviewer that failed because its quota is used up is waited for: the slot is given back, the
+ * run says so in a note `review_result` reads, and that reviewer alone is run again once it is back,
+ * for at most `quotaWaitMaxMs` in all. The other answers are kept as they are. A reset further off, or
+ * a reviewer that stays out, ends as the error it was, with the time it is expected back in its detail.
+ */
+async function waitForReviewers(first: ReviewerResult[], prompt: string, deps: RunDeps, runsDir: string, secrets: readonly string[]): Promise<ReviewerResult[]> {
+  const results = [...first]
+  const limit = deps.quotaWaitMaxMs ?? QUOTA_WAIT_MAX_MS
+  let started: number | null = null
+  for (let round = 0; round < QUOTA_WAIT_ROUNDS; round++) {
+    const waiting = await Promise.all(results.map(async (r, i) => {
+      const spec = deps.config.reviewers.find((x) => x.name === r.name)
+      const back = r.verdict === 'error' && spec ? await backAt(spec, r, deps) : null
+      return back && spec ? { i, spec, ...back } : null
+    }))
+    const due = waiting.filter((w): w is { i: number; spec: ReviewerSpec; at: number; reason: string } => w !== null)
+    if (!due.length) return results
+    started ??= deps.now()
+    const until = Math.max(...due.map((w) => w.at))
+    if (until - started > limit) return due.reduce((all, w) => all.map((r, i) => (i === w.i ? { ...r, detail: `${r.detail ?? ''}; ${waitSentence(r.name, new Date(w.at).toISOString())} (${w.reason})` } : r)), results)
+    const note = { reviewer: due.map((w) => w.spec.name).join(', '), expectedBack: new Date(until).toISOString(), since: new Date(started).toISOString(), reason: due[0].reason }
+    deps.onWaiting?.(note)
+    deps.print(`${waitSentence(note.reviewer, note.expectedBack)}; the other answers are kept`)
+    try {
+      await deps.sleep(Math.max(0, until - deps.now()) + 1000)
+      const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
+      const release = await (deps.acquireSlot ?? ((d, s) => acquireSlot(d, s, deps.sleep, () => deps.print('waiting for a free review slot'))))(runsDir, deps.config.slots)
+      try {
+        const again = await Promise.all(due.map((w) => runOneReviewer(w.spec, prompt, deps, workRoot, secrets)))
+        due.forEach((w, k) => { results[w.i] = again[k] })
+      } finally {
+        release()
+        fs.rmSync(workRoot, { recursive: true, force: true })
+      }
+    } finally {
+      deps.onWaiting?.(null)
+    }
   }
   return results
 }
