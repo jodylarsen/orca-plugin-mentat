@@ -398,7 +398,7 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
 function withCause(r: ReviewerResult, secrets: readonly string[]): ReviewerResult {
   const { failure, ...rest } = r
   // A reviewer that never started, timed out, or exited 0 without saying anything has a detail that says so already.
-  if (r.verdict !== 'error' || !failure || (!failure.exitCode && !failure.stderr.trim())) return rest
+  if (r.verdict !== 'error' || !failure || !failure.exitCode) return rest
   return { ...rest, detail: `${r.detail ?? `${r.name} failed`} (${causeNote(failure, secrets)})` }
 }
 

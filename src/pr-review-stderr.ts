@@ -10,18 +10,40 @@ export interface ProcessFailure {
   stderr: string
 }
 
-const escapeRe = (c: string): string => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-
-/** Each known secret replaced, also when whitespace was put between its characters. */
+/** Each known secret replaced, also when whitespace was put between its characters. Linear: the text is scanned once for each secret, never by a pattern that can backtrack. */
 function redacted(text: string, secrets: readonly string[]): string {
-  return secrets.reduce((t, s) => {
-    if (s.length < MIN_SECRET_CHARS) return t
-    const spread = new RegExp([...s].map(escapeRe).join('[ \\t\\n]*'), 'g')
-    return t.replace(spread, '[redacted]')
-  }, text)
+  return secrets.reduce((t, s) => (s.length < MIN_SECRET_CHARS ? t : redactOne(t, s)), text)
 }
 
-const OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
+const isBlank = (c: string): boolean => c === ' ' || c === '\t' || c === '\n'
+
+function redactOne(text: string, secret: string): string {
+  const want = [...secret].filter((c) => !isBlank(c))
+  if (!want.length) return text
+  let out = ''
+  for (let i = 0; i < text.length;) {
+    // Only a character that starts the secret can start a match, so a long run of blanks is read once, not once per position.
+    if (text[i] !== want[0]) {
+      out += text[i++]
+      continue
+    }
+    let j = i
+    let k = 0
+    while (j < text.length && k < want.length && (text[j] === want[k] || isBlank(text[j]))) {
+      if (text[j] === want[k]) k++
+      j++
+    }
+    if (k === want.length) {
+      out += '[redacted]'
+      i = j
+    } else {
+      out += text[i++]
+    }
+  }
+  return out
+}
+
+const OSC_RE = /(?:\x1b\]|\u009d)[^\x07\x1b\u009c]*(?:\x07|\x1b\\|\u009c)/g
 const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[@-_]|\u009b[0-?]*[ -/]*[@-~]/g
 const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g
 

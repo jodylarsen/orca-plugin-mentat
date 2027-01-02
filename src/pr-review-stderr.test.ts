@@ -60,6 +60,16 @@ describe('reviewer failure record', () => {
     assert.match(causeNote({ exitCode: 1, stderr: 'Error: authentication failed\nSee docs about rate limits\n' }, []), /authentication failed/)
   })
 
+  it('redacts a token split by an 8-bit OSC, matches in linear time, and keeps text near a token', () => {
+    const osc = `Error: ${TOKEN.slice(0, 9)}\u009dtitle\u009c${TOKEN.slice(9)}`
+    assert.doesNotMatch(causeNote({ exitCode: 1, stderr: osc }, [TOKEN]), /forge-tok|n-0123/)
+    assert.doesNotMatch(failureRecord({ exitCode: 1, stderr: osc }, [TOKEN]), /forge-tok|n-0123/)
+    const started = Date.now()
+    failureRecord({ exitCode: 1, stderr: TOKEN.slice(0, 20) + ' '.repeat(200000) + 'x' }, [TOKEN])
+    assert.ok(Date.now() - started < 2000)
+    assert.match(causeNote({ exitCode: 1, stderr: `Error: a ${TOKEN} b` }, [TOKEN]), /a \[redacted\] b/)
+  })
+
   it('does not take a word that only contains "rate" for a reason', () => {
     assert.match(causeNote({ exitCode: 1, stderr: 'Error: unauthorized\nRun codex login to generate a new session\n' }, []), /unauthorized/)
   })
