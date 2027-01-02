@@ -332,7 +332,8 @@ export function targetsOtherBase(pr: PrFact, work: WorkItem, git?: Pick<GitFact,
  * (`contentInBase`), because the work went in through another pull request. Read by content, never by a pull request's number.
  */
 export function landedElsewhere({ pr, git }: SessionFacts, work: WorkItem): PrFact | null {
-  if (!pr || pr === 'none' || pr.merged || !pr.closed || !git || targetsOtherBase(pr, work, git)) return null
+  // The pull request is the one at the tip: a branch that was reset to the base says nothing about what a closed pull request proposed.
+  if (!pr || pr === 'none' || pr.merged || !pr.closed || !git || pr.head !== git.tip || targetsOtherBase(pr, work, git)) return null
   const { known, merged } = tipInBase(git, work.base)
   return merged === true || (known && git.contentInBase === true) ? pr : null
 }
@@ -555,13 +556,13 @@ function gatesPass(facts: SessionFacts, work: WorkItem, runGates: boolean): Find
 
 /** A branch with no pull request whose work is already in the branch the repository integrates on: there is nothing to open a pull request for. */
 export function isInIntegration({ pr, git }: SessionFacts): boolean {
-  return pr === 'none' && git?.contentInBase === true && git.integrationBranch !== undefined
+  return pr === 'none' && git?.contentInIntegration === true
 }
 
 /** The finding every pull-request criterion shares when no pull request into the base can meet it. */
 function noPr(facts: SessionFacts, work: WorkItem): Finding | null {
   const { pr } = facts
-  if (pr === 'none') return isInIntegration(facts) ? ['met', `the work is already in ${quoteName(facts.git?.integrationBranch ?? '')}, the branch this repository integrates on`] : ['unmet', 'the branch has no pull request']
+  if (pr === 'none') return ['unmet', 'the branch has no pull request']
   if (!pr) return ['unknown', facts.prSource === 'unconfigured' ? 'no forge is set up for this repository' : forgeSilence(facts)]
   if (targetsOtherBase(pr, work, facts.git)) return ['unmet', `PR #${pr.number} targets ${quoteName(pr.base)}, not ${quoteName(work.base)}`]
   return pr.merged && !facts.git ? NO_GIT : leftBehind(facts, work)
@@ -679,6 +680,8 @@ function ownerAccepted({ git }: SessionFacts, { acceptedAt, acceptedTip }: WorkI
 
 /** The criteria about a pull request, once there is one that can meet them. */
 function pullRequestFinding(kind: CriterionKind, work: WorkItem, facts: SessionFacts): Finding {
+  // Work already on the branch the repository integrates on needs no pull request; what no pull request was read for stays unmet.
+  if (facts.pr === 'none' && isInIntegration(facts) && (kind === 'pr-open' || kind === 'pr-merged')) return ['met', `the work is already in ${quoteName(facts.git?.integrationBranch ?? '')}, the branch this repository integrates on`]
   const missing = noPr(facts, work)
   const { pr, git } = facts
   if (missing || !pr || pr === 'none') return missing ?? NO_GIT

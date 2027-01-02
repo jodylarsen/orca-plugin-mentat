@@ -421,20 +421,23 @@ nothing. Those of the gates belong to the work. Defaults: gates 3, CI 2,
 review 3. At the review cap the owner's round rule needs judgement, so the work goes to the list.
 
 **Finished work is reported as done** (Jody, 2027-01-01). Three facts that a merge through the work's own pull
-request did not cover, all read by content and never by a pull request's number. (1) A pull request closed
-without a merge is no `pr-closed` block when the work is on the base anyway: the tip is in it
-(`mergedIntoBase`), or `GitFact.contentInBase` says its changes are (every commit has an equal patch there per
-`git cherry`, or the base has the tip's version of every file the branch changed since the merge base, at most
-300 files; `src/driver-git-landed.ts`, commit objects only, no filter runs). The pull request kinds are then met
-for `pr-open` and `pr-merged`; `ci-green` and `review-clean` keep their own finding, so the driver never says
-checks passed that it did not read. (2) A session still listed whose worktree folder is gone
-(`SessionFacts.folderGone`, from `worktreeExists` when git cannot be read) goes through `goneForGood`, so
-work that was finished before the folder went is `done` and anything else stays `facts-unknown`. (3) A pull
-request into the branch the repository integrates on is no `pr-base-mismatch`: `GitFact.integrationBranch`
-(`develop`, `development`) is set only when `origin/<name>` exists, has the base in its history, and the tip
-shares a strictly more recent commit with it than with the base (`targetsOtherBase` takes the fact). Not
-covered: a PR closed without a merge whose content was changed afterwards on the base, and a branch of more than
-300 files, stay blocked (fail closed).
+request did not cover, all read by content from the trees as they are now, never by a pull request's number and
+never from patch ids (`git cherry` would call a change that was cherry-picked and then reverted landed). (1) A pull
+request closed without a merge, and still at the tip, is no `pr-closed` block when the work is on the base anyway:
+the tip is in it (`mergedIntoBase`), or `GitFact.contentInBase` says the base has the tip's version of every file the
+branch changed since the merge base (at most 300 files, submodules and names that did not decode refused;
+`src/driver-git-landed.ts`, commit objects only, no filter runs). `pr-open` and `pr-merged` are then met; `ci-green`
+and `review-clean` keep their own finding, so the driver never says checks passed that it did not read, and a closed
+pull request with a failed check is not done and gets no fix nudge. (2) A session still listed whose worktree folder
+is gone (`SessionFacts.folderGone`, from `worktreeExists` when git cannot be read) goes through `goneForGood`, so
+work that was finished before the folder went is `done` and anything else stays `facts-unknown`. (3) A pull request
+into the branch the repository integrates on is no `pr-base-mismatch`: `GitFact.integrationBranch` (`develop`,
+`development`) is set when `origin/<name>` exists and the tip is in it or shares a more recent commit with it than
+with the base, whether or not the base has moved on since (a release, a hotfix) and whether or not the tip is in the
+base already. `GitFact.contentInIntegration` says the tip is in that branch or it has the tip's version of every
+changed file; a branch with no pull request and that fact is not asked to open one into the base, and a session on
+the integration branch itself has no work item. Not covered, and blocked (fail closed): work whose files the base
+changed again since, a branch of more than 300 files, and a merge of the integration branch that no longer shows.
 
 **The owner's merge rules in the review rules** (`~/AGENTS.md`; the definition is the review process,
 `docs/review-process.md`, read at every pass). A verdict with findings is not a fault when the rules say

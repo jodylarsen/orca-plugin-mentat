@@ -222,12 +222,14 @@ export interface GitFact {
   /** HEAD is contained in the base branch; null when not known. */
   mergedIntoBase: boolean | null
   /**
-   * The tip is not in the base but its changes are: every commit has an equal patch there, or the base has the
-   * tip's version of every file the branch changed (a squash, a cherry-pick, a rebase). Present only when shown.
+   * The tip is not in the base but its changes are: the base has the tip's version of every file the branch changed
+   * since the merge base (a squash, a cherry-pick, a rebase), as the trees are now. Present only when shown.
    */
   contentInBase?: true
-  /** The branch the repository integrates on (`develop`) when the work was cut from it and it has the base in its history. Present only when shown. */
+  /** The branch the repository integrates on (`develop`) when the work is on its history. Present only when shown. */
   integrationBranch?: string
+  /** The tip is in `integrationBranch`, or it has the tip's version of every file the branch changed. Present only when shown. */
+  contentInIntegration?: true
   /** The worktree is the repository's main checkout. */
   mainCheckout: boolean
   /** `owner/repo` (or a longer group path) parsed from the `origin` URL; null when there is none. */

@@ -48,17 +48,44 @@ describe('work that landed on the base by content', { skip: hasGit ? false : 'gi
     assert.deepEqual([got?.mergedIntoBase, got?.contentInBase], [false, true])
   })
 
-  it('sees commits that were cherry-picked when the base changed the same file since', async () => {
+  it('sees commits that were cherry-picked when the base changed other files since', async () => {
     const { dir, git, write } = repo()
     git('checkout', '-q', '-b', 'fix-x')
     write('b.txt', 'b\n')
     git('checkout', '-q', 'main')
     write('other.txt', 'other\n')
     git('cherry-pick', 'fix-x')
-    write('b.txt', 'b\nlater\n')
+    write('z.txt', 'z\n')
     git('checkout', '-q', 'fix-x')
     const got = await fact(dir)
     assert.deepEqual([got?.mergedIntoBase, got?.contentInBase], [false, true])
+  })
+
+  it('shows nothing for changes that were cherry-picked and then reverted on the base', async () => {
+    const { dir, git, write } = repo()
+    git('checkout', '-q', '-b', 'fix-x')
+    write('b.txt', 'b\n')
+    git('checkout', '-q', 'main')
+    write('other.txt', 'other\n')
+    git('cherry-pick', 'fix-x')
+    git('revert', '--no-edit', 'HEAD')
+    git('checkout', '-q', 'fix-x')
+    assert.equal((await fact(dir))?.contentInBase, undefined)
+  })
+
+  it('shows nothing when the base lacks a change made only by a merge on the branch', async () => {
+    const { dir, git, write } = repo()
+    git('checkout', '-q', '-b', 'side')
+    write('c.txt', 'side\n')
+    git('checkout', '-q', 'main')
+    write('c.txt', 'main\n')
+    git('checkout', '-q', '-b', 'fix-x')
+    git('merge', '-q', 'side', '-X', 'theirs')
+    write('d.txt', 'd\n')
+    git('checkout', '-q', 'main')
+    git('cherry-pick', 'fix-x')
+    git('checkout', '-q', 'fix-x')
+    assert.equal((await fact(dir))?.contentInBase, undefined)
   })
 
   it('shows nothing for a branch whose changes the base lacks, or has differently', async () => {
@@ -107,11 +134,30 @@ describe('work that landed on the base by content', { skip: hasGit ? false : 'gi
       const { dir } = gitflow('develop')
       assert.equal((await fact(dir))?.integrationBranch, 'develop')
     })
-    it('says the work is landed when it is already in develop', async () => {
+    it('says the work is in develop, and not in the base, when it is already in develop', async () => {
       const { dir, git } = gitflow('develop')
       git('update-ref', 'refs/remotes/origin/develop', 'fix-x')
       const got = await fact(dir)
-      assert.deepEqual([got?.integrationBranch, got?.contentInBase], ['develop', true])
+      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration, got?.contentInBase], ['develop', true, undefined])
+    })
+    it('says the work is in develop after a squash there', async () => {
+      const { dir, git, write } = gitflow('develop')
+      git('checkout', '-q', 'develop')
+      git('merge', '--squash', 'fix-x')
+      git('commit', '-q', '-m', 'squash')
+      write('later.txt', 'later\n')
+      git('update-ref', 'refs/remotes/origin/develop', 'develop')
+      git('checkout', '-q', 'fix-x')
+      const got = await fact(dir)
+      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration], ['develop', true])
+    })
+    it('still names develop when the base moved on by itself, and after a release', async () => {
+      const { dir, git, write } = gitflow('develop')
+      git('checkout', '-q', 'main')
+      write('hotfix.txt', 'h\n')
+      git('update-ref', 'refs/remotes/origin/main', 'main')
+      git('checkout', '-q', 'fix-x')
+      assert.equal((await fact(dir))?.integrationBranch, 'develop')
     })
     it('names nothing for work cut from the base', async () => {
       const { dir } = gitflow('main')

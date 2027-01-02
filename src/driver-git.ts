@@ -550,7 +550,7 @@ async function readFact(git: Git, cwd: string, baseHint: string, { status, uncer
     required(git, 'log', '-1', '--no-show-signature', '--format=%ct', tip)
   ])
   if (!/^\d+$/.test(commitSeconds)) throw new GitReadError('git log gave no commit time')
-  const landed = compared.mergedIntoBase === false && base?.ref ? await landedFacts(git, base.ref, tip, compared.mergeBase) : {}
+  const landed = compared.mergedIntoBase !== null && base?.ref ? await landedFacts(git, base.ref, tip, compared.mergeBase, compared.mergedIntoBase) : {}
   const remote = remoteUrl ? parseRemoteUrl(remoteUrl) : null
   const other = otherRemote(config, status.branch)
   const pushRemote = other === null ? otherPushRemote(config, status.branch) : null

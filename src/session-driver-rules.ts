@@ -201,7 +201,7 @@ function goneForGood({ input: { record, facts }, unacknowledged }: Context): Ver
   // The folder is gone, with the session or after it: a worktree retired once its work merged. A session still listed has nothing to read either.
   if (!facts.folderGone && (!facts.worktreeGone || facts.session.present)) return null
   // Work that was not driven for want of usable criteria is nothing left behind when it was finished before that.
-  if (record?.state === 'unmanaged' && (!record.work || record.previous === 'merged' || record.previous === 'done')) return { state: 'unmanaged', rule: 'no-work', reason: 'The session and its worktree are gone.' }
+  if (record?.state === 'unmanaged' && (!record.work || record.previous === 'merged' || record.previous === 'done')) return { state: 'unmanaged', rule: 'no-work', reason: facts.session.present ? 'The worktree is gone.' : 'The session and its worktree are gone.' }
   if (!finishedBefore(record, record?.lastTip)) return null
   const missing = unacknowledged.length > 0 ? `, and ${mergesText(unacknowledged)}` : ''
   return { state: 'done', rule: 'done', reason: `${facts.session.present ? 'The worktree is gone' : 'The session and its worktree are gone'}${missing}.` }

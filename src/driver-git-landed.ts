@@ -1,9 +1,10 @@
 /**
- * Whether the work of a branch is on the integration branch although its tip is not (docs/session-driver.md
- * section 3): it went in through another pull request, as a squash, a cherry-pick or a rebase, or the repository
- * integrates on `develop` and not on the base the driver resolved. Read by content, never by a pull request's number.
- * Read-only git between commits only (no worktree file is read, so no filter program runs); every failure or bound
- * leaves the answer out, which reads as "not shown".
+ * Whether the work of a branch is on the base or on the integration branch although its tip is not
+ * (docs/session-driver.md section 3): it went in through another pull request, as a squash, a cherry-pick or a
+ * rebase, or the repository integrates on `develop` and not on the base the driver resolved. Read by content, never
+ * by a pull request's number, and only from the trees as they are now: a patch that was once applied and then
+ * reverted is not landed, so `git cherry` is not used. Read-only git between commits (no worktree file is read, so
+ * no filter program runs); every failure or bound leaves the answer out, which reads as "not shown".
  */
 
 /** The part of a git runner this needs. */
@@ -16,26 +17,23 @@ const INTEGRATION_BRANCHES: readonly string[] = ['develop', 'development']
 const REMOTE_PREFIX = 'refs/remotes/origin/'
 
 export interface LandedFacts {
-  /** The branch's changes are in the base: every commit has an equal patch there, or the base has the tip's version of every file the branch changed. Absent when not shown. */
+  /** The base has the tip's version of every file the branch changed: the changes are in it. Absent when not shown. */
   contentInBase?: true
-  /** The branch the repository integrates on instead of the base, when the work came from it. */
+  /** The branch the repository integrates on, when the work is on its history. Absent when none. */
   integrationBranch?: string
+  /** The tip is in that branch, or it has the tip's version of every file the branch changed. Absent when not shown. */
+  contentInIntegration?: true
 }
 
-async function sameFiles(git: GitCall, baseRef: string, tip: string, mergeBase: string): Promise<boolean> {
-  const names = await git('diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', mergeBase, tip)
+/** Whether `target` has, for every file the branch changed since `mergeBase`, the version the tip has. */
+async function sameFiles(git: GitCall, target: string, tip: string, mergeBase: string): Promise<boolean> {
+  const names = await git('diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', mergeBase, tip)
   if (names.code !== 0) return false
   const files = names.stdout.split('\0').filter(Boolean)
-  if (files.length === 0 || files.length > MAX_COMPARED_FILES) return false
-  const same = await git('diff', '--quiet', '--no-ext-diff', '--no-textconv', baseRef, tip, '--', ...files.map((f) => `:(literal)${f}`))
+  // A name that did not survive decoding would match no path, and a diff of no path is equal.
+  if (files.length === 0 || files.length > MAX_COMPARED_FILES || files.some((f) => f.includes('\uFFFD'))) return false
+  const same = await git('diff', '--quiet', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', target, tip, '--', ...files.map((f) => `:(top,literal)${f}`))
   return same.code === 0
-}
-
-/** `git cherry` marks a commit whose patch the base has with `-` and one it lacks with `+`. */
-async function allPatchesThere(git: GitCall, baseRef: string, tip: string): Promise<boolean> {
-  const res = await git('cherry', baseRef, tip)
-  const lines = res.stdout.split(/\r?\n/).filter(Boolean)
-  return res.code === 0 && lines.length > 0 && lines.every((l) => l.startsWith('- '))
 }
 
 async function isAncestor(git: GitCall, older: string, newer: string): Promise<boolean> {
@@ -48,32 +46,35 @@ async function mergeBaseOf(git: GitCall, a: string, b: string): Promise<string |
 }
 
 /**
- * The branch the repository integrates on, when the work was cut from it: `origin/<name>` exists, has the base in
- * its history, and the tip shares a strictly more recent commit with it than with the base.
+ * The branch the repository integrates on, when the work is on its history: `origin/<name>` exists and differs from
+ * the base, and the tip is in it or shares a more recent commit with it than with the base. The base's own tip may
+ * have moved on since (a release, a hotfix), so it is not required to be in that branch.
  */
-async function integrationOf(git: GitCall, baseRef: string, tip: string): Promise<string | undefined> {
+async function integrationOf(git: GitCall, baseRef: string, tip: string): Promise<{ name: string; mergeBase: string } | undefined> {
   const listed = await git('for-each-ref', '--format=%(refname)', ...INTEGRATION_BRANCHES.map((name) => `${REMOTE_PREFIX}${name}`))
   const there = listed.code === 0 ? new Set(listed.stdout.split(/\r?\n/).filter(Boolean)) : new Set<string>()
   for (const name of INTEGRATION_BRANCHES) {
     const ref = `${REMOTE_PREFIX}${name}`
     if (baseRef === ref || !there.has(ref)) continue
-    if (!(await isAncestor(git, baseRef, ref))) continue
     const [fromBase, fromIntegration] = await Promise.all([mergeBaseOf(git, tip, baseRef), mergeBaseOf(git, tip, ref)])
-    if (fromBase && fromIntegration && fromBase !== fromIntegration && (await isAncestor(git, fromBase, fromIntegration))) return name
+    if (!fromIntegration) continue
+    const isCutFromIt = fromIntegration === tip || (fromBase !== null && fromBase !== fromIntegration && (await isAncestor(git, fromBase, fromIntegration)))
+    if (isCutFromIt) return { name, mergeBase: fromIntegration }
   }
   return undefined
 }
 
-/** For a tip that is not in the base: whether its content is, and which branch the work was cut from. Never throws. */
-export async function landedFacts(git: GitCall, baseRef: string, tip: string, mergeBase: string | null): Promise<LandedFacts> {
+/**
+ * What is known of where the work of a tip went, read now. `mergedIntoBase` says whether the tip is in the base
+ * already, in which case only the integration branch is looked for. Never throws.
+ */
+export async function landedFacts(git: GitCall, baseRef: string, tip: string, mergeBase: string | null, mergedIntoBase: boolean): Promise<LandedFacts> {
   try {
-    const [content, integrationBranch] = await Promise.all([
-      mergeBase ? sameFiles(git, baseRef, tip, mergeBase).then((same) => same || allPatchesThere(git, baseRef, tip)) : allPatchesThere(git, baseRef, tip),
-      integrationOf(git, baseRef, tip)
-    ])
-    // Work that is already in the branch the repository integrates on is landed too, whatever the base the driver resolved.
-    const inIntegration = integrationBranch !== undefined && (await isAncestor(git, tip, `${REMOTE_PREFIX}${integrationBranch}`))
-    return { ...(content || inIntegration ? { contentInBase: true as const } : {}), ...(integrationBranch ? { integrationBranch } : {}) }
+    const integration = await integrationOf(git, baseRef, tip)
+    const contentInBase = !mergedIntoBase && mergeBase !== null && (await sameFiles(git, baseRef, tip, mergeBase))
+    const integrationRef = integration ? `${REMOTE_PREFIX}${integration.name}` : null
+    const contentInIntegration = integration !== undefined && integrationRef !== null && ((await isAncestor(git, tip, integrationRef)) || (await sameFiles(git, integrationRef, tip, integration.mergeBase)))
+    return { ...(contentInBase ? { contentInBase: true as const } : {}), ...(integration ? { integrationBranch: integration.name } : {}), ...(contentInIntegration ? { contentInIntegration: true as const } : {}) }
   } catch {
     return {}
   }

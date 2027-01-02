@@ -34,6 +34,15 @@ describe('a pull request closed without a merge whose work is on the base', () =
       assert.deepEqual(shape(d), ['blocked', 'pr-closed'], JSON.stringify(over))
     }
   })
+  it('is still blocked when the closed pull request is not at the tip (the branch was reset to the base)', () => {
+    const d = run({ pr: pr({ closed: true, head: 'f'.repeat(40) }), git: git({ mergedIntoBase: true, aheadOfBase: 0 }) })
+    assert.notEqual(d.decision.state, 'done')
+  })
+  it('is not done, and no fix is asked for a closed pull request, while its CI failed', () => {
+    const d = run({ pr: pr({ closed: true, ci: 'failure' }), git: git({ mergedIntoBase: false, contentInBase: true }) })
+    assert.notEqual(d.decision.state, 'done')
+    assert.ok(!d.decision.actions.some((a) => a.kind === 'nudge'))
+  })
   it('is still blocked when the closed pull request went into another branch than the base', () => {
     const d = run({ pr: pr({ closed: true, base: 'parent' }), git: git({ mergedIntoBase: true, aheadOfBase: 0 }) })
     assert.notEqual(d.decision.state, 'done')
@@ -73,12 +82,12 @@ describe('a pull request into the branch the repository integrates on', () => {
 
 describe('a branch with no pull request whose work is in the branch the repository integrates on', () => {
   it('is not asked to open a pull request into the base', () => {
-    const d = run({ pr: 'none', git: git({ mergedIntoBase: false, contentInBase: true, integrationBranch: 'develop' }) })
+    const d = run({ pr: 'none', git: git({ mergedIntoBase: false, contentInIntegration: true, integrationBranch: 'develop' }) })
     assert.notEqual(d.decision.rule, 'open-pr')
     assert.notEqual(d.decision.state, 'needs_pr')
   })
   it('is still asked when the work is not there', () => {
     assert.equal(run({ pr: 'none', git: git({ mergedIntoBase: false, integrationBranch: 'develop' }) }).decision.rule, 'open-pr')
-    assert.equal(run({ pr: 'none', git: git({ mergedIntoBase: false, contentInBase: true }) }).decision.rule, 'open-pr')
+    assert.equal(run({ pr: 'none', git: git({ mergedIntoBase: false, contentInBase: true, integrationBranch: 'develop' }) }).decision.rule, 'open-pr')
   })
 })
