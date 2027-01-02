@@ -51,7 +51,7 @@ import {
 } from './session-driver-nudges'
 import { newsAbout, type Verdict } from './session-driver-verdict'
 import { chatReading, wordRules } from './session-driver-words'
-import { blockedMerge, checkUnread, couldNotRun, findingsStand, restsOnWholeReview, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, undecidedMerge, oneLine, unreadRemote } from './work-item'
+import { blockedMerge, checkUnread, couldNotRun, findingsStand, isInIntegration, landedElsewhere, restsOnWholeReview, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, undecidedMerge, oneLine, unreadRemote } from './work-item'
 
 export { newsAbout } from './session-driver-verdict'
 export type { Verdict } from './session-driver-verdict'
@@ -198,12 +198,13 @@ function finishedBefore(record: DriverRecord | null, tip: string | undefined): '
 
 /** Rule 3a. The session and its worktree are gone: what was finished then stays as it was, and there is nothing left to read. */
 function goneForGood({ input: { record, facts }, unacknowledged }: Context): Verdict | null {
-  if (!facts.worktreeGone || facts.session.present) return null
+  // The folder is gone, with the session or after it: a worktree retired once its work merged. A session still listed has nothing to read either.
+  if (!facts.folderGone && (!facts.worktreeGone || facts.session.present)) return null
   // Work that was not driven for want of usable criteria is nothing left behind when it was finished before that.
-  if (record?.state === 'unmanaged' && (!record.work || record.previous === 'merged' || record.previous === 'done')) return { state: 'unmanaged', rule: 'no-work', reason: 'The session and its worktree are gone.' }
+  if (record?.state === 'unmanaged' && (!record.work || record.previous === 'merged' || record.previous === 'done')) return { state: 'unmanaged', rule: 'no-work', reason: facts.session.present ? 'The worktree is gone.' : 'The session and its worktree are gone.' }
   if (!finishedBefore(record, record?.lastTip)) return null
   const missing = unacknowledged.length > 0 ? `, and ${mergesText(unacknowledged)}` : ''
-  return { state: 'done', rule: 'done', reason: `The session and its worktree are gone${missing}.` }
+  return { state: 'done', rule: 'done', reason: `${facts.session.present ? 'The worktree is gone' : 'The session and its worktree are gone'}${missing}.` }
 }
 
 /** What no pull request can account for once the worktree is on another branch. */
@@ -484,7 +485,7 @@ function baseMismatch(pr: PrFact, { work, git }: WorkContext): Verdict {
 function mergedElsewhere(ctx: WorkContext): Verdict | null {
   const { pr } = ctx.input.facts
   if (!pr || pr === 'none' || !pr.merged || !PR_KINDS.some((kind) => wants(ctx, kind))) return null
-  return targetsOtherBase(pr, ctx.work) ? baseMismatch(pr, ctx) : null
+  return targetsOtherBase(pr, ctx.work, ctx.input.facts.git) ? baseMismatch(pr, ctx) : null
 }
 
 /** Rule 20. */
@@ -581,8 +582,11 @@ function pullRules(ctx: WorkContext): Verdict | null {
     if (prSource === 'unconfigured') return unverifiable(newsAbout('no-forge', ctx.work, ctx.git), 'No forge is set up for this repository, so its pull request cannot be checked.', 'set up the forge or drop the criteria')
     return pullNotKnown(ctx.input.facts)
   }
+  if (pr === 'none' && isInIntegration(ctx.input.facts)) return null
   if (pr === 'none') return nudge('needs_pr', 'open-pr', 'The branch has no pull request.', openPrStep(ctx.work.base))
-  if (targetsOtherBase(pr, ctx.work) && (pr.merged || !pr.closed)) return baseMismatch(pr, ctx)
+  if (targetsOtherBase(pr, ctx.work, ctx.input.facts.git) && (pr.merged || !pr.closed)) return baseMismatch(pr, ctx)
+  // Closed, and the work is on the base through another pull request: nothing is left to do on this one.
+  if (landedElsewhere(ctx.input.facts, ctx.work)) return null
   const merge = mergeCoverage(ctx.input.facts, ctx.work)?.state
   // Merged work can no longer be reviewed, fixed or marked ready on this pull request.
   if (merge === 'covered') return null
@@ -605,6 +609,8 @@ function headRules(ctx: WorkContext): Verdict | null {
   const { pr } = ctx.input.facts
   if (!pr || pr === 'none' || !PR_KINDS.some((kind) => wants(ctx, kind))) return null
   const checks = ciRules(ctx, pr) ?? reviewRules(ctx, pr)
+  // A pull request closed with its work on the base is fixed, reviewed and waited for no more; only a check nobody could read is still said.
+  if (landedElsewhere(ctx.input.facts, ctx.work)) return checks && (checks.rule === 'facts-unknown' || checks.rule === 'unverifiable') ? checks : null
   if (checks) return checks
   return pr.draft && !pr.merged ? nudge('pr_draft', 'undraft', `PR #${pr.number} is a draft.`, undraftStep(pr)) : null
 }

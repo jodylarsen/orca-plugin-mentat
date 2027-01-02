@@ -420,6 +420,25 @@ cap. `roundsPr` is the newest pull request they were counted in; the merge of on
 nothing. Those of the gates belong to the work. Defaults: gates 3, CI 2,
 review 3. At the review cap the owner's round rule needs judgement, so the work goes to the list.
 
+**Finished work is reported as done** (Jody, 2027-01-01). Three facts that a merge through the work's own pull
+request did not cover, all read by content from the trees as they are now, never by a pull request's number and
+never from patch ids (`git cherry` would call a change that was cherry-picked and then reverted landed). (1) A pull
+request closed without a merge, and still at the tip, is no `pr-closed` block when the work is on the base anyway:
+the tip is in it (`mergedIntoBase`), or `GitFact.contentInBase` says the base has the tip's version of every file the
+branch changed since the merge base (at most 300 files, a submodule pointer compared like a file, names that did not decode refused;
+`src/driver-git-landed.ts`, commit objects only, no filter runs). `pr-open` and `pr-merged` are then met; `ci-green`
+and `review-clean` keep their own finding, so the driver never says checks passed that it did not read, and a closed
+pull request with a failed check is not done and gets no fix nudge. (2) A session still listed whose worktree folder
+is gone (`SessionFacts.folderGone`, from `worktreeExists` when git cannot be read) goes through `goneForGood`, so
+work that was finished before the folder went is `done` and anything else stays `facts-unknown`. (3) A pull request
+into the branch the repository integrates on is no `pr-base-mismatch`: `GitFact.integrationBranch` (`develop`,
+`development`) is set when `origin/<name>` exists, is not the base, and shares history with the tip: a repository that keeps such a branch apart from its base integrates on it, so a pull request into it is no mismatch, whether the work was cut from it or from the base (a release or hotfix on the base changes nothing; a stale leftover branch is excused the same way, a known cost). A tip that is an ancestor of the base counts as landed by ancestry, as `mergedToBase` always did, so a merge that was later reverted on the base is not seen there (only a revert in the integration branch is, by trees). A pull request into it is judged against it: a merge into it covers the work
+and is named as such, and a closed one whose work is there (`GitFact.contentInIntegration`: it has, as it is now, the tip's version of every file the branch changed since it was cut from it, so a merge that was reverted is not landed) is done. A branch with no pull request and that fact
+is not asked to open one into the base, and a session on the integration branch itself has no work item. Known
+limit: a branch cut from an older commit of the integration branch with no commit of its own reads as in it. Not
+covered, and blocked (fail closed): work whose files the base changed again since, a branch of more than 300 files,
+and a closed pull request whose check failed (not done, no nudge, its criterion stays unmet).
+
 **The owner's merge rules in the review rules** (`~/AGENTS.md`; the definition is the review process,
 `docs/review-process.md`, read at every pass). A verdict with findings is not a fault when the rules say
 the findings no longer block: the whole review is round `wholeRoundCap` or later and has none of the
