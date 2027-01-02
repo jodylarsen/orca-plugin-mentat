@@ -106,15 +106,30 @@ describe('turns that change nothing', () => {
     assert.equal(step.record.idleTurns?.turns ?? 0, 0)
   })
 
-  it('takes a step of the driver\'s own checks for progress, such as a gate that ran', () => {
+  it('does not take the driver\'s own gate run for progress', () => {
     const first = decide({ facts: turnAt(NOW), now: NOW })
     const withReceipt = { ...nudged(first.record, NOW + MIN), receipts: [{ gateId: 'lint', tip: facts().git!.tip, passed: true, exit: 0, timedOut: false, at: NOW + 2 * MIN, command: 'lint', logTail: '' }] as never }
-    assert.equal(decide({ record: withReceipt, facts: turnAt(NOW + 5 * MIN), now: NOW + 6 * MIN }).record.idleTurns?.turns, 0)
+    assert.equal(decide({ record: withReceipt, facts: turnAt(NOW + 5 * MIN), now: NOW + 6 * MIN }).record.idleTurns?.turns, 1)
+  })
+
+  it('passes over a turn that ended in error, so its message is not charged to the next turn', () => {
+    const first = decide({ facts: turnAt(NOW), now: NOW })
+    const failed = facts({ session: session({ status: 'error', lastTurnEndedAt: NOW + 5 * MIN, lastTurnOutcome: 'failure' }) })
+    const afterFailure = decide({ record: nudged(first.record, NOW + 2 * MIN), facts: failed, now: NOW + 6 * MIN })
+    assert.equal(afterFailure.record.idleTurns?.turns, 0)
+    const resumed = decide({ record: afterFailure.record, facts: turnAt(NOW + 10 * MIN), now: NOW + 11 * MIN })
+    assert.equal(resumed.record.idleTurns?.turns, 0)
+  })
+
+  it('counts only a nudge recorded as sent: one that may not have arrived proves nothing', () => {
+    const first = decide({ facts: turnAt(NOW), now: NOW })
+    const unknown = { ...first.record, nudges: [{ at: NOW + MIN, rule: 'commit' as const, factsKey: 'k', result: 'unknown' as const }] }
+    assert.equal(decide({ record: unknown, facts: turnAt(NOW + 5 * MIN), now: NOW + 6 * MIN }).record.idleTurns?.turns, 0)
   })
 
   it('ignores a damaged nudge and never goes back over a turn end it has seen', () => {
     const first = decide({ facts: turnAt(NOW), now: NOW })
-    const record = { ...first.record, nudges: [{ at: NOW + MIN }, null, { at: NOW + 2 * MIN, result: 'sent' }] as never }
+    const record = { ...first.record, nudges: [{ at: NOW + MIN }, null, { at: NOW + 2 * MIN, rule: 'commit', factsKey: 'k', result: 'sent' }, { at: NOW + 3 * MIN, result: 'sent' }] as never }
     assert.equal(decide({ record, facts: turnAt(NOW + 5 * MIN), now: NOW + 6 * MIN }).record.idleTurns?.turns, 1)
     const back = decide({ record: decide({ record, facts: turnAt(NOW + 5 * MIN), now: NOW + 6 * MIN }).record, facts: turnAt(NOW + MIN), now: NOW + 7 * MIN })
     assert.equal(back.record.idleTurns?.turns, 1)

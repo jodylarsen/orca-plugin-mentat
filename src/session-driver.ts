@@ -467,8 +467,8 @@ function trackLeftBranch({ leftBranchAt }: DriverRecord, kept: WorkItem | null, 
   return leftBranchAt ?? (worktreeOn ? now : undefined)
 }
 
-/** Statuses in which the turn of a session is over, so that its last reported end is its own. */
-const TURN_OVER: ReadonlySet<string> = new Set(['done', 'idle'])
+/** Statuses in which the turn of a session is over, so that its last reported end is its own. A turn that ended in `error` is over, and is passed over without being counted. */
+const TURN_OVER: ReadonlySet<string> = new Set(['done', 'idle', 'error'])
 
 /** Turns after a message that changed nothing. A session Orca does not list, or one without a turn reported, keeps its count. */
 function idleTurnsOf({ facts, record }: Pick<DecideInput, 'facts' | 'record'>, base: DriverRecord, { otherWork, criteria, interrupted }: { otherWork: boolean; criteria: readonly CriterionResult[]; interrupted: boolean }): IdleTurns | undefined {
@@ -487,16 +487,17 @@ function idleTurnsOf({ facts, record }: Pick<DecideInput, 'facts' | 'record'>, b
     ...(pr && pr !== 'none' ? { prHead: pr.head, prMerged: pr.merged } : {}),
     ...(review && review !== 'none' ? { reviewHead: review.head } : {}),
     ownerQuestionOpen: holds.ownerQuestionOpen,
-    checks: `${criteria.map((c) => `${c.id}:${c.status}`).join(',')}|${facts.gates?.due.join(',') ?? ''}|${record?.receipts.length ?? 0}`
+    // What the driver itself does (it runs the gates) is left out: only the criteria a session moves count, and the gate criterion is the driver's.
+    checks: criteria.filter((c) => c.kind !== 'gates-pass').map((c) => `${c.id}:${c.status}`).join(',')
   })
   // The newest message before the turn ended: one sent after it belongs to the next turn.
   const ended = facts.session.lastTurnEndedAt ?? before?.countedEnd ?? 0
-  // A nudge counts when it went out, or may have, and is well formed; the newest is found without spreading the list.
+  // A nudge counts when it is well formed and is recorded as sent: one that may not have arrived is no proof of a message that was read; the newest is found without spreading the list.
   const lastMessageAt = objectsIn(record?.nudges).reduce<number | undefined>(
-    (newest, n) => (Number.isFinite(n.at) && (n.result === 'sent' || n.result === 'unknown') && n.clearedAt === undefined && n.at < ended && (newest === undefined || n.at > newest) ? n.at : newest),
+    (newest, n) => (Number.isFinite(n.at) && n.result === 'sent' && typeof n.rule === 'string' && typeof n.factsKey === 'string' && n.clearedAt === undefined && n.at < ended && (newest === undefined || n.at > newest) ? n.at : newest),
     undefined
   )
-  return trackIdleTurns({ ...(before ? { before } : {}), progressKey, lastTurnEndedAt: ended, interrupted, ...(lastMessageAt !== undefined ? { lastMessageAt } : {}) })
+  return trackIdleTurns({ ...(before ? { before } : {}), progressKey, lastTurnEndedAt: ended, interrupted: interrupted || facts.session.status === 'error', ...(lastMessageAt !== undefined ? { lastMessageAt } : {}) })
 }
 
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
