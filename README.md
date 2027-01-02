@@ -378,8 +378,8 @@ It starts in **observe** mode: it shows every session's work on the **Driver**
 tab, records what it would do, and sends nothing. With `driverMode` set to
 `act`, it submits the next step directly in the idle local worker's terminal
 for projects in `driverActProjects`. If Orca cannot confirm the turn started,
-the driver holds the same step to avoid a duplicate. Native chats receive
-direct input only with `driverDriveChats` enabled. The driver must identify
+the driver holds the same step to avoid a duplicate. Native chats have no terminal.
+They remain visible and can run approved gates with `driverDriveChats` enabled. The driver must identify
 the supervisor to keep it protected. It never merges, pushes, answers a
 permission prompt, or starts or closes a session.
 

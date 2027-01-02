@@ -52,6 +52,7 @@ function realWorktree(): string {
 }
 
 const releasedPrompts: TerminalPrompts = {
+  onStatus: () => {},
   stage: () => ({ marker: 'mentat-driver-input-reference', released: () => true, close: () => true })
 }
 
@@ -79,7 +80,6 @@ const nudge = (identity: SessionIdentity): NudgeRequest => ({ identity, ...(iden
 describe('direct prompts to a session', () => {
   const receipt = { requestId: 'req_1', processIncarnation: 'inc-s1', provider: 'claude', observation: 'supported', stages: ['input_accepted', 'turn_started'] }
   const started = { send: { handle: 'term_s1', accepted: true, prompt: receipt } }
-  const accepted = { status: 'accepted', receipt: { kind: 'chat', orcaSessionId: 's2', requestId: 'req_2', delivery: 'admitted_submitted' } }
   const sendTo = async (identity: SessionIdentity, answer: () => unknown = () => started, supervisor: string | null = 'term_sup') => {
     const calls: Array<{ args: string[]; stdin?: string }> = []
     const cli = async (args: string[], options?: { stdin?: string }) => {
@@ -107,11 +107,13 @@ describe('direct prompts to a session', () => {
     const original = session('s1')
     world.add([original, tree()])
     const identity = sessionIdentity(agentRow(original), terminalRow(original), 'local')!
+    let changed = false
     let swapped = false
     const read: DriverWiringDeps['cli'] = async (args, options) => {
       const result = await world.cli(args, options)
       // Only the conversation changes. The original pane, PTY, provider and incarnation all remain.
       if (swapped && args[0] === 'agent' && args[1] === 'list') result.agents[0].orcaSessionId = 'another-session'
+      if (args[0] === 'agent' && args[1] === 'list') gate.onStatus({ paneKey: changed ? identity.paneKey : 'unrelated' })
       return result
     }
     let gate!: TerminalPrompts
@@ -119,7 +121,8 @@ describe('direct prompts to a session', () => {
       { host: mockHost(), hooks: ['terminal.send', 'agent.prompt.before'] })
     const body = 'Fix the CI failure.\n> "quoted data" is evidence.'
     try {
-      for (const change of ['swapped', 'busy', 'draft', 'supervisor', 'raw', 'unchanged', 'missed']) {
+      for (const change of ['status-event', 'swapped', 'busy', 'draft', 'supervisor', 'raw', 'unchanged', 'missed']) {
+        changed = change === 'status-event'
         swapped = false
         world.sessions = [session('s1')]
         let supervisor = 'term_sup'
@@ -174,24 +177,14 @@ describe('direct prompts to a session', () => {
     }
   })
 
-  it('submits directly to an enabled chat and checks its admission receipt without steering', async () => {
-    const { calls, res } = await sendTo(CHAT, () => accepted)
-    assert.deepEqual(res, { result: 'sent', requestId: 'req_2' })
-    assert.equal(calls.length, 1)
-    assert.deepEqual(calls[0].args.slice(0, 5), ['agent', 'send', '--environment', 'local', 'orca_session_id:s2'])
-    assert.equal(calls[0].args.length, 6)
-    assert.match(calls[0].args[5], /^Automated Mentat driver.*\nNext step\n\nCommit your work\.$/)
-    for (const receipt of [undefined, { ...accepted.receipt, orcaSessionId: 'other' }, { ...accepted.receipt, delivery: 'unknown' }]) {
-      assert.equal((await sendTo(CHAT, () => ({ ...accepted, receipt }))).res.result, 'unknown')
-    }
+  it('holds a native chat without queuing a prompt or falling back to mail', async () => {
+    const { calls, res } = await sendTo(CHAT)
+    assert.equal(calls.length, 0)
+    assert.equal(res.result, 'failed')
+    assert.match(res.detail ?? '', /no terminal/)
   })
 
   it('only treats an explicit pre-admission refusal as safely undelivered', async () => {
-    for (const code of ['agent_unknown', 'agent_unavailable', 'agent_terminal_unsupported']) {
-      assert.equal((await sendTo(CHAT, fail(new OrcaCliError('Nothing was sent.', code)))).res.result, 'failed')
-      assert.equal((await sendTo(CHAT, fail(new OrcaCliError('Delivery unknown', code)))).res.result, 'unknown')
-    }
-    assert.equal((await sendTo(CHAT, () => ({ status: 'refused' }))).res.result, 'failed')
     assert.equal((await sendTo(TERMINAL, fail(new OrcaCliError('This host does not support --wait-submit. No input was sent', 'incompatible_runtime')))).res.result, 'failed')
     assert.equal((await sendTo(TERMINAL, fail(new OrcaCliError('Accepted without a receipt', 'incompatible_runtime')))).res.result, 'unknown')
   })

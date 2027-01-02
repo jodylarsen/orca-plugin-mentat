@@ -53,6 +53,7 @@ export interface DriverServiceDeps {
   uptime: () => number
   pid: number
   facts: Omit<FactDeps, 'memory'>
+  chatNudgeProblem?: string
   sendNudge: DriverPassDeps['sendNudge']
   sendNews?: DriverPassDeps['sendNews']
   senderProblem: DriverPassDeps['senderProblem']
@@ -243,6 +244,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     takeLock: () => keeper.hold(),
     readPolicy: () => policyState({ paths, policyFile: settings.policyFile }),
     worktreeExists: deps.worktreeExists,
+    chatNudgeProblem: deps.chatNudgeProblem,
     sendNudge: deps.sendNudge,
     ...(deps.sendNews ? { sendNews: deps.sendNews } : {}),
     senderProblem: deps.senderProblem,
@@ -524,7 +526,7 @@ function drivesLine(settings: DriverRuntimeSettings, stuck: boolean): string {
   const { driveChats, disabledRules } = settings
   const driven = drivenNames(settings)
   if (driven.length === 0) return ''
-  const chats = driveChats ? ' It sends nothing to a chat whose whole last message it could not read.' : ' It sends nothing to chats.'
+  const chats = driveChats ? ' It can run approved gates for chats whose last message it read in full. Chats receive no terminal prompts.' : ' It sends nothing to chats.'
   const off = disabledRules?.size ? ` It does not send these kinds of next step: ${[...disabledRules].join(', ')}.` : ''
   return `The driver sends the next step to the local sessions of these projects itself, so you need not: ${projectNames(driven)}.${chats}${off} ${stuck ? 'The sessions it could not move are listed below.' : 'None is stuck now.'}`
 }

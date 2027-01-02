@@ -85,7 +85,7 @@ function chatsHtml(driveChats) {
   if (driveChats === undefined) return ''
   const text = driveChats === false
     ? 'observed only, nothing is sent to them (driverDriveChats is off)'
-    : 'driven, though unsent text in a chat cannot be seen (driverDriveChats is on)'
+    : 'eligible for approved gates only, no terminal prompts (driverDriveChats is on)'
   return `<span class="ins-k">Chats</span><span class="ins-v">${esc(text)}</span>`
 }
 

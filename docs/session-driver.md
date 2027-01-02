@@ -1214,7 +1214,7 @@ driver's folder: the owner is told of that at once and by itself (§6), and the 
 | `driverAnswerNextStep` | true | Send the next-step nudge to a session that asked about or offered that same step |
 | `driverVerifyRetirement` | false | Verify removal of merged worktrees, allow one guarded retry and escalate outstanding cleanup (§4.2) |
 | `driverPairedHosts` | false | With `includePairedHosts` on, show idle paired worktrees and flag enabled projects for on-host verification (§10) |
-| `driverDriveChats` | false | Send to chats too, although their unsent text cannot be seen (§10); not to one whose whole last message could not be read (§4.2, guard 14) |
+| `driverDriveChats` | false | Allow approved gates for native chats whose last message was read in full. Chats have no terminal and receive no driver prompts (§10) |
 | `driverDisabledRules` | empty | Comma-separated kinds of nudge that are not sent: `interrupted`, `continue`, `commit`, `fix-gates`, `push`, `open-pr`, `resolve-conflict`, `fix-ci`, `run-review`, `fix-review`, `undraft`, `merge`, `exit-routine` (§4.2) |
 | `driverNudgeMerge` | false | Ask a session to merge once every criterion before the merge is met, and say yes to its offer to. Off, because the default criteria do not check a review (§4.2) |
 
@@ -1369,23 +1369,22 @@ and from files in the state folder, and the worker runs as the same user as the 
   input. The CLI receives a one-use reference. Orca's `terminal.send` hook refuses it
   on a raw terminal. Only `agent.prompt.before` can replace it with the original multiline
   text. That hook rechecks the session ID, process, provider, worktree, idle state, draft and
-  protected supervisor before releasing the text. Other prompts pass through unchanged.
+  protected supervisor before releasing the text. A status change for the same pane cancels
+  a pending reference. Other prompts pass through unchanged.
   Only a matching receipt with `turn_started` confirms delivery. After release, input
   acceptance alone is an unknown delivery (§4.2).
-- An enabled native chat gets `orca agent send` by session ID. A matching receipt confirms
-  admission to that chat. Neither route uses orchestration mail, retries an uncertain send,
-  steers a running turn or answers a permission prompt. The driver can also run approved gates.
+- Native chats have no terminal and receive no driver prompts. No worker nudge uses
+  orchestration mail, retries an uncertain send, steers a running turn or answers a permission
+  prompt. The driver can also run approved gates.
   It never launches or closes sessions, merges, approves, pushes or edits worktree files.
 - It never nudges the supervisor, a question session or a briefing session, and does nothing
   while it cannot tell which sessions those are.
 - In every mode but `off` the driver reads the newest entries of the conversation of each session it judges by its words,
   terminal or chat, and keeps only the ends of at most four messages of the agent, in memory (§4.3). Nothing of them is in a
   record, the journal, the view or a message but the words of a blocker. Excluding or pausing the project stops it.
-- A chat's unsent text cannot be read. What is not read is unknown, and unknown never leads to a
-  message, so chats are judged and never sent to unless `driverDriveChats` is on. With it on, a chat
-  whose whole last message is not proven to be known still gets none (§4.3), and a message can arrive while the owner is
-  typing there. In a terminal the text is looked for before each message, and nothing is sent when the
-  screen cannot be read.
+- A chat's unsent text cannot be read. Even with `driverDriveChats` on, only approved gates are
+  eligible for a chat whose whole last message was read (§4.3). The driver checks each terminal
+  for unsent text before submitting a prompt and holds input when it cannot read the screen.
 - A session is not sent to, and no gate runs in its worktree, while another session there is in a turn
   or waits for input.
 - Paused and excluded projects are never acted on.
@@ -1421,9 +1420,8 @@ reviews are read only when the forge is set up (`prReview*` settings, or `GH_TOK
    off with `driverDisabledRules`, for example `undraft,exit-routine`; take one out of the list at a time.
    Merges are not asked for until `driverNudgeMerge` is on. Before that, add `review-clean` to the criteria
    of each project that wants a review before a merge.
-   Chats get no message until `driverDriveChats` is on; look at how many `stop` lines name the guard
-   `chat` before deciding, and how many also name `chat-cut`: those chats get no message with it on either, and
-   `held` says why their last message could not be read whole.
+   Native chat nudges stay on hold. The `driverDriveChats` setting can enable approved gates
+   for chats. A `chat-cut` hold explains why the driver could not read the whole last message.
 3. **Advisory gates in that project.** Write the project rules with every gate `"required": false` and
    no `gates-pass`, approve them in the panel, and set `driverRunGates` = on. The gates run on each tip and
    are shown, and no work waits for them. Watch how long they take, whether they fail on work that is

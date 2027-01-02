@@ -813,6 +813,16 @@ describe('which sessions are driven', () => {
     assert.match(journal('nudge').at(-1)?.detail ?? '', /called off: .*Session s2/)
   })
 
+  it('holds enabled chats before recording a delivery intent when the transport needs a terminal', async () => {
+    const { dir, world, pass, journal } = setup([session('s1', { kind: 'chat' }), DIRTY])
+    const { view } = await pass({ settings: actSettings({ driverDriveChats: true }), chatNudgeProblem: 'no terminal' })
+    assert.equal(view.sessions[0].held, 'no terminal')
+    assert.equal(world.sent.length, 0)
+    assert.equal(recordOf(dir, 's1').intent, null)
+    assert.equal(journal('nudge').at(-1)?.held, true)
+    assert.match(journal('nudge').at(-1)?.detail ?? '', /no terminal/)
+  })
+
   it('observes chats and sends to them only when the owner said so', async () => {
     const { dir, world, pass, journal } = setup([session('s1', { kind: 'chat' }), DIRTY])
     for (const driverMode of ['observe', 'act'] as const) {

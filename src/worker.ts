@@ -694,8 +694,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
   })
 
   /** The session driver. It reads the worker's own state at each pass and starts after the first snapshot. */
+  const prompts = createTerminalPrompts(orca.hooks, cli)
   const driver = setupDriver({
-    prompts: createTerminalPrompts(orca.hooks, cli),
+    prompts,
     retirementProblem: retireWorktrees.retirementProblem,
     ...sessionSources,
     notify: (title, body) => void showNotification(title, body),
@@ -2506,6 +2507,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     eventDebounce.unref?.()
   }
   orca.events.on('agent.status.changed', (payload: unknown) => {
+    prompts.onStatus(payload)
     driver.onAgentStatusEvent(payload)
     onOrcaEvent()
   })

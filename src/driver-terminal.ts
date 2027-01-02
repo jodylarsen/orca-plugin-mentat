@@ -60,6 +60,14 @@ export function createTerminalPrompts(hooks: OrcaWorkerApi['hooks'], cli: CliRun
     return next({ ...event, prompt: current.prompt })
   })
   return {
+    // A status event can overtake the list response. Invalidate only that pane's outstanding references.
+    onStatus(payload: unknown) {
+      if (!payload || typeof payload !== 'object') return
+      const { paneKey, terminalId } = payload as { paneKey?: unknown; terminalId?: unknown }
+      for (const [marker, { request: { identity } }] of pending) {
+        if ((paneKey && paneKey === identity.paneKey) || (terminalId && terminalId === identity.handle)) pending.delete(marker)
+      }
+    },
     stage(request: NudgeRequest, prompt: string, protectedHandle: () => string | null) {
       const marker = PREFIX + randomUUID()
       const entry: Pending = { request, prompt, protectedHandle, claimed: false, released: false }

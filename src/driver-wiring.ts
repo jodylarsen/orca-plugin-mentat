@@ -21,7 +21,7 @@ import { collectHoldSources } from './driver-hold-sources'
 import type { FactDeps } from './driver-pass-facts'
 import type { NudgeSendResult } from './driver-pass-run'
 import type { TerminalPrompts } from './driver-terminal'
-import { NO_SENDER, sendDriverNudge } from './driver-delivery'
+import { NO_CHAT_TERMINAL, NO_SENDER, sendDriverNudge } from './driver-delivery'
 import { canonicalPath, LOCAL_HOST } from './driver-place'
 import { isRepoExcluded, readRepoNames } from './driver-project-names'
 import { splitExclusions } from './driver-shared-names'
@@ -348,6 +348,7 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       retirementProblem: deps.retirementProblem,
       excluded: (project, repoNames) => isRepoExcluded(project, { repoNames, excludedProjects: deps.settings().excludedProjects })
     },
+    chatNudgeProblem: NO_CHAT_TERMINAL,
     sendNudge: (request) => sendDriverNudge({ prompts: deps.prompts, cli: deps.cli, supervisorHandle: supervisor.sender }, request),
     sendNews: (mail) => sendDriverNews({ cli: deps.cli, supervisorHandle: supervisor.sender }, mail),
     senderProblem: () => (supervisor.sender() ? null : supervisor.why() ? `${NO_SENDER} (${supervisor.why()})` : NO_SENDER),

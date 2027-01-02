@@ -249,8 +249,14 @@ async function sendNudges(run: PassRun, plans: readonly Plan[]): Promise<void> {
     // Old hosts and panes that have returned to a shell can stay listed indefinitely.
     // Hold once before writing an intent. confirmNudge repeats the check on the fresh listing.
     const { entry, identity } = plan.o.target
+    if (identity.kind === 'chat' && run.deps.chatNudgeProblem) {
+      plan.o.inputHold = run.deps.chatNudgeProblem
+      noteHold(run, plan, 'nudge', run.deps.chatNudgeProblem)
+      continue
+    }
     if (identity.kind === 'terminal' && (!entry || !promptBinding(entry.agent, entry.terminal))) {
-      noteHold(run, plan, 'nudge', 'could not verify a live worker process in the terminal')
+      plan.o.inputHold = 'could not verify a live worker process in the terminal'
+      noteHold(run, plan, 'nudge', plan.o.inputHold)
       continue
     }
     // The draft is looked for first: while there is one, the longer look is not worth its reads.

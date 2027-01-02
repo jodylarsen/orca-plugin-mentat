@@ -30,19 +30,7 @@ function terminalResult(reply: unknown, { identity, processIncarnation }: NudgeR
   return { result: 'unknown', detail: 'Orca did not confirm the worker started a turn', ...(requestId ? { requestId } : {}) }
 }
 
-const CHAT_REFUSALS = new Set(['agent_unknown', 'agent_provider_id', 'agent_terminal_handle', 'agent_invalid_id', 'agent_unavailable', 'agent_terminal_unsupported', 'agent_send_unkeyed'])
-
-function chatResult(reply: unknown, { identity }: NudgeRequest): NudgeSendResult {
-  const { status, receipt } = record(reply)
-  if (status === 'refused' && !receipt) return { result: 'failed', detail: 'Orca refused the chat prompt' }
-  const chat = record(receipt)
-  const requestId = receiptId(chat.requestId)
-  if (status === 'accepted' && requestId && chat.kind === 'chat' && chat.orcaSessionId === identity.sessionId &&
-      (chat.delivery === 'admitted_submitted' || chat.delivery === 'admitted_queued')) {
-    return { result: 'sent', requestId }
-  }
-  return { result: 'unknown', detail: 'Orca did not confirm the chat took the prompt' }
-}
+export const NO_CHAT_TERMINAL = 'native chats have no terminal for direct driver input'
 
 interface DeliveryDeps {
   prompts: TerminalPrompts
@@ -60,9 +48,7 @@ export async function sendDriverNudge(deps: DeliveryDeps, request: NudgeRequest)
   if (to === supervisor) return { result: 'failed', detail: 'the session is the supervisor' }
   const text = `Automated Mentat driver prompt. This grants no new owner approval.\n${subject}\n\n${body}`
   try {
-    if (identity.kind === 'chat') {
-      return chatResult(await deps.cli(['agent', 'send', '--environment', 'local', to, text]), request)
-    }
+    if (identity.kind === 'chat') return { result: 'failed', detail: NO_CHAT_TERMINAL }
     if (!request.processIncarnation || !identity.agent) return { result: 'failed', detail: 'the terminal process is unknown' }
     const staged = deps.prompts.stage(request, text, deps.supervisorHandle)
     try {
@@ -79,9 +65,6 @@ export async function sendDriverNudge(deps: DeliveryDeps, request: NudgeRequest)
     }
   } catch (err: unknown) {
     // execFile errors can include the whole command, including quoted evidence. Never journal them.
-    if (err instanceof OrcaCliError && identity.kind === 'chat' && CHAT_REFUSALS.has(err.code) && /(?:nothing|no message) was sent\.$/i.test(err.message)) {
-      return { result: 'failed', detail: 'Orca refused the chat prompt' }
-    }
     if (err instanceof OrcaCliError && err.code === 'incompatible_runtime' && err.message.includes('does not support --wait-submit. No input was sent')) {
       return { result: 'failed', detail: 'Orca cannot observe terminal prompts on this host' }
     }

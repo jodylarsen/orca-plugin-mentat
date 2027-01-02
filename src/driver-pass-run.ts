@@ -68,6 +68,8 @@ export interface DriverPassDeps extends FactDeps {
   takeLock: () => { ok: true; release: () => void } | { ok: false; reason: string }
   readPolicy: () => PolicyState
   worktreeExists: (worktreePath: string) => boolean
+  /** If the transport cannot submit to native chats, hold before recording an intent. */
+  chatNudgeProblem?: string
   sendNudge: (request: NudgeRequest) => Promise<NudgeSendResult>
   /** Mails what the driver raised to the supervisor session. Absent: nothing is mailed. `failed` is tried again, `unknown` never. */
   sendNews?: (mail: { subject: string; body: string }) => Promise<NudgeSendResult>
@@ -105,6 +107,7 @@ export interface Outcome {
   recovered: boolean
   /** A runner check that may hold the exit routine after the decision. */
   retirementHold?: string
+  inputHold?: string
   /** Merges other sessions made in this worktree that wait for the owner. */
   worktreeMerges: WorktreeMerge[]
 }
