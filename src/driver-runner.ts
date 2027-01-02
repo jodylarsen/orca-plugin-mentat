@@ -11,7 +11,7 @@ import { chatReadsText, earlierReadsText } from './driver-chat-message'
 import type { ChatReadCounts } from './driver-chat-types'
 import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
-import { MAX_MAIL_LINES, newsMail } from './driver-news-mail'
+import { MAX_MAIL_LINES, causeLines, datedLine, newsMail } from './driver-news-mail'
 import { cleanText } from './driver-scrub'
 import { storedSender, storedStretch, trackSender, trackStandstill, type SenderHealth, type Stretch } from './driver-sender'
 import { shownClosing, trackFolder, type FolderHealth, type FolderState } from './driver-folder-health'
@@ -392,10 +392,7 @@ function tell(run: Pick<PassRun, 'deps' | 'errors'>, body: string): void {
 const newsLine = ({ target, decision }: Outcome): string => `${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}. ${decision.alarms[0]?.detail ?? decision.reason}`
 
 /** One line for each cause the decision carries, so that a second alarm of a session is mailed too. */
-const newsLinesOf = ({ target, decision }: Outcome): string[] => {
-  const head = `${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}.`
-  return decision.alarms.length > 0 ? decision.alarms.map((a) => `${head} ${a.detail}`) : [`${head} ${decision.reason}`]
-}
+const newsLinesOf = ({ target, decision }: Outcome): string[] => causeLines(`${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}.`, decision.alarms, decision.reason)
 
 function notifyNews(run: PassRun): void {
   const lines = sessionsWithNews(run, { observed: false }).map(newsLine)
@@ -427,7 +424,7 @@ async function mailNews(run: PassRun): Promise<void> {
   if (deps.senderProblem()) return
   for (let sent = 0; sent < MAX_MAILS_PER_PASS; sent++) {
     const due = [...unmailed].filter(([, item]) => deps.mayAct(item.project) === null).slice(0, MAX_MAIL_LINES)
-    const mail = newsMail(due.map(([, item]) => item.line))
+    const mail = newsMail(due.map(([, item]) => datedLine(item.line, item.at)))
     if (!mail) return
     try {
       const res = await deps.sendNews(mail)
