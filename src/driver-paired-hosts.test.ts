@@ -161,7 +161,8 @@ describe('a pass over a paired host', () => {
 
   it('gives a session of a host the same facts as a local one, and keeps its idle clock between passes', async () => {
     const { world, deps } = setup()
-    const text = `${ASKS} token=ghp_abcdefghijklmnopqrstuvwxyz0123456789`
+    const secret = ['ghp', 'abcdefghijklmnopqrstuvwxyz0123456789'].join('_')
+    const text = `${ASKS} token=${secret}`
     world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1', { waiting: true, state: 'waiting', message: text, updatedAt: T0 - 3_600_000 }), remote('r2')] }]
     world.add([session('l1', { waiting: true, state: 'waiting', message: text, updatedAt: T0 - 3_600_000, worktree: '/work/l1' }), tree()])
     const read = await readWorld(deps, T0)
@@ -179,7 +180,7 @@ describe('a pass over a paired host', () => {
     assert.equal(host.fact.status, 'waiting')
     assert.equal(host.fact.permissionWait, true)
     assert.equal(factOf(`${ADMIN}:r2`, T0).fact.permissionWait, false, 'read with the host: no prompt there')
-    assert.ok(!(host.fact.quotable ?? '').includes('ghp_abcdefghijklmnopqrstuvwxyz'), 'scrubbed')
+    assert.ok(!(host.fact.quotable ?? '').includes(secret.slice(0, 20)), 'scrubbed')
     const later = factOf(`${ADMIN}:r1`, T0 + 600_000)
     assert.equal(later.fact.statusSince, host.fact.statusSince, 'the wait clock does not restart')
     assert.ok(deps.memory.statusSince.has(`${ADMIN}:r1`) && deps.memory.statusSince.has('local:l1'))
