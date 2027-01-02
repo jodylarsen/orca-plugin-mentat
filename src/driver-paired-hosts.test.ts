@@ -144,7 +144,7 @@ describe('a pass over a paired host', () => {
     const look = await readWorld(deps, T0, new Set())
     assert.ok(look.ok)
     assert.equal(deps.memory.hostLabels.get(ADMIN), 'admin-01', 'a look that reads no host does not forget their names')
-    deps.memory.turnOutcomes.set('gone-pane', { outcome: 'ended', at: T0 })
+    deps.memory.turnOutcomes.set('gone-pane', { outcome: 'success', at: T0 })
     world.hosts[0].failing = ['agent list']
     await pass()
     assert.equal(deps.memory.turnOutcomes.has('gone-pane'), false, 'a host that cannot be read does not keep local memory that nothing lists')
@@ -179,7 +179,7 @@ describe('a pass over a paired host', () => {
     assert.equal(host.fact.status, 'waiting')
     assert.equal(host.fact.permissionWait, true)
     assert.equal(factOf(`${ADMIN}:r2`, T0).fact.permissionWait, false, 'read with the host: no prompt there')
-    assert.ok(!host.fact.quotable.includes('ghp_abcdefghijklmnopqrstuvwxyz'), 'scrubbed')
+    assert.ok(!(host.fact.quotable ?? '').includes('ghp_abcdefghijklmnopqrstuvwxyz'), 'scrubbed')
     const later = factOf(`${ADMIN}:r1`, T0 + 600_000)
     assert.equal(later.fact.statusSince, host.fact.statusSince, 'the wait clock does not restart')
     assert.ok(deps.memory.statusSince.has(`${ADMIN}:r1`) && deps.memory.statusSince.has('local:l1'))
