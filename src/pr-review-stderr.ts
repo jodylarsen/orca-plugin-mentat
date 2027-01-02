@@ -28,10 +28,18 @@ export function failureRecord(failure: ProcessFailure, secrets: readonly string[
   return `exit code: ${failure.exitCode ?? 'none'}\n--- stderr ---\n${kept}\n`
 }
 
-/** One short sentence for the result detail: the exit code and the first line of stderr. */
+const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]/g
+const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g
+const CAUSE_WORDS_RE = /error|fail|limit|quota|exceed|exhaust|denied|refus|unavailable|timeout|rate/i
+
+/** A line with terminal escapes and control characters (a carriage return included) taken out. */
+const plainLine = (line: string): string => line.replace(ANSI_RE, '').replace(CONTROL_RE, ' ').trim()
+
+/** One short sentence for the result detail: the exit code and the line of stderr that most likely gives the reason (the last one that names an error, else the last one). */
 export function causeNote(failure: ProcessFailure, secrets: readonly string[]): string {
   const code = failure.exitCode === null ? 'no exit code' : `exit code ${failure.exitCode}`
-  const first = safeStderr(failure.stderr, secrets).split(/\r?\n/).find((l) => l.trim())?.trim()
-  if (!first) return `${code}, no stderr`
-  return `${code}, stderr: ${first.length > STDERR_DETAIL_CHARS ? `${first.slice(0, STDERR_DETAIL_CHARS)}...` : first}`
+  const lines = safeStderr(failure.stderr, secrets).split(/\r?\n/).map(plainLine).filter(Boolean)
+  const line = [...lines].reverse().find((l) => CAUSE_WORDS_RE.test(l)) ?? lines.at(-1)
+  if (!line) return `${code}, no stderr`
+  return `${code}, stderr: ${line.length > STDERR_DETAIL_CHARS ? `${line.slice(0, STDERR_DETAIL_CHARS)}...` : line}`
 }

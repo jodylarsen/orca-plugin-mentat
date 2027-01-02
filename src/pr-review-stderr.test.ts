@@ -5,11 +5,22 @@ import { causeNote, failureRecord, STDERR_DETAIL_CHARS, STDERR_SAVE_CHARS } from
 const TOKEN = 'forge-token-0123456789'
 
 describe('reviewer failure record', () => {
-  it('names the exit code and the first line of stderr as the cause', () => {
+  it('names the exit code and the error line of stderr as the cause', () => {
     const note = causeNote({ exitCode: 3, stderr: 'Error: daily limit reached\nmore lines\n' }, [])
     assert.match(note, /exit code 3/)
     assert.match(note, /Error: daily limit reached/)
     assert.doesNotMatch(note, /more lines/)
+  })
+
+  it('names the line that gives the reason, not a leading banner', () => {
+    assert.match(causeNote({ exitCode: 1, stderr: 'Reading prompt from stdin...\nError: usage limit reached\n' }, []), /usage limit reached/)
+    assert.match(causeNote({ exitCode: 1, stderr: 'first\nlast plain line\n' }, []), /last plain line/)
+  })
+
+  it('takes terminal escapes and carriage returns out of the detail', () => {
+    const note = causeNote({ exitCode: 1, stderr: '\x1b[2J\x1b[31mError\x1b[0m: bad\rOVERWRITE' }, [])
+    assert.ok(!/[\x00-\x08\x0b-\x1f\x7f]/.test(note))
+    assert.match(note, /Error: bad/)
   })
 
   it('says so when stderr is empty and when the process has no exit code', () => {

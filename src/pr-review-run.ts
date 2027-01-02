@@ -381,9 +381,8 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
     fs.rmSync(workRoot, { recursive: true, force: true })
   }
 
-  const noted = results.map((r) => withCause(r, secrets))
-  for (const r of noted) saveFailure(r, outDir, secrets, print)
-  results = noted
+  results.forEach((r) => saveFailure(r, outDir, secrets, print))
+  results = results.map((r) => withCause(r, secrets))
   for (const r of results) {
     const file = path.join(outDir, `${r.name}.md`)
     const text = withoutSecrets(r.text, secrets)
@@ -395,18 +394,21 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
   return results
 }
 
-/** An error result whose detail also names the exit code and the first line of stderr (redacted). */
+/** An error result whose detail also names the exit code and the error line of stderr (redacted). The raw `failure` never goes on: only the redacted file and detail do. */
 function withCause(r: ReviewerResult, secrets: readonly string[]): ReviewerResult {
+  const { failure, ...rest } = r
   // A reviewer that never started, timed out, or exited 0 without saying anything has a detail that says so already.
-  if (r.verdict !== 'error' || !r.failure || (!r.failure.exitCode && !r.failure.stderr.trim())) return r
-  return { ...r, detail: `${r.detail ?? `${r.name} failed`} (${causeNote(r.failure, secrets)})` }
+  if (r.verdict !== 'error' || !failure || (!failure.exitCode && !failure.stderr.trim())) return rest
+  return { ...rest, detail: `${r.detail ?? `${r.name} failed`} (${causeNote(failure, secrets)})` }
 }
 
 /** Keep `<reviewer>.stderr.txt` in the run folder so the cause of a failure is on record. A write failure is reported, never fatal. */
 function saveFailure(r: ReviewerResult, outDir: string, secrets: readonly string[], print: (line: string) => void): void {
-  if (r.verdict !== 'error' || !r.failure) return
+  const file = path.join(outDir, `${r.name}.stderr.txt`)
   try {
-    fs.writeFileSync(path.join(outDir, `${r.name}.stderr.txt`), failureRecord(r.failure, secrets), { mode: 0o600 })
+    // An earlier run's file (another mode, or a link) is never written through or kept beside a later success.
+    fs.rmSync(file, { force: true })
+    if (r.verdict === 'error' && r.failure) fs.writeFileSync(file, failureRecord(r.failure, secrets), { mode: 0o600, flag: 'wx' })
   } catch (err: any) {
     print(`warning: could not save ${r.name}'s stderr: ${describeError(err)}`)
   }
