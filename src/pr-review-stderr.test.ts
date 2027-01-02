@@ -146,4 +146,10 @@ describe('reviewer failure record', () => {
     assert.ok(!note.includes('s3cr3t'))
     assert.ok(!failureRecord({ exitCode: 1, stderr: 'Error: password s3cr3t' }, ['s3cr3t']).includes('s3cr3t'))
   })
+
+  it('withholds a secret split by a long stretch of text, such as an oversized escape sequence', () => {
+    const stderr = 'Error: ' + TOKEN.slice(0, 9) + '\x1b]0;' + 'x'.repeat(513) + '\x07' + TOKEN.slice(9)
+    assert.match(failureRecord({ exitCode: 1, stderr }, [TOKEN]), /withheld/)
+    assert.match(causeNote({ exitCode: 1, stderr }, [TOKEN]), /withheld/)
+  })
 })

@@ -25,35 +25,47 @@ const SPLIT_GAP = 8
 
 /** Longer secrets are only replaced where they stand whole: that keeps the search small. */
 const SPLIT_MAX_SECRET_CHARS = 128
+/** The start and the end of a secret that are looked for apart, with anything between them. */
+const ANCHOR_CHARS = 5
 /** What a cut of a long stderr drops at its start at least: a key or token that the cut fell inside is gone whole, whether or not a secret is configured. */
 const CUT_MARGIN_CHARS = 1024
 
 /** Do the characters of a known secret follow each other in the text, each within `SPLIT_GAP` characters of the last? That catches a secret split by inserted text, inserted characters of its own alphabet included. Every place a character can be reached from is kept, so a repeated character cannot lead the search astray. The whole text is searched, which is the text a cause is chosen from. */
 function hidesSecret(text: string, secrets: readonly string[]): boolean {
-  return secrets.some((secret) => {
-    if (secret.length < MIN_SECRET_CHARS || secret.length > SPLIT_MAX_SECRET_CHARS) return false
-    let at = new Uint8Array(text.length)
-    let any = false
-    for (let i = text.indexOf(secret[0]); i !== -1; i = text.indexOf(secret[0], i + 1)) {
-      at[i] = 1
-      any = true
-    }
-    for (let k = 1; k < secret.length && any; k++) {
-      const next = new Uint8Array(text.length)
-      any = false
-      for (let p = 0; p < text.length; p++) {
-        if (!at[p]) continue
-        for (let q = p + 1; q <= p + 1 + SPLIT_GAP && q < text.length; q++) {
-          if (text[q] === secret[k]) {
-            next[q] = 1
-            any = true
-          }
+  return secrets.some((secret) => endsShow(text, secret) || splitShows(text, secret))
+}
+
+/** Does the start of a known secret show, and after it the end, however much text lies between? That catches a secret split by text of any length. */
+function endsShow(text: string, secret: string): boolean {
+  if (secret.length < 2 * ANCHOR_CHARS) return false
+  const start = text.indexOf(secret.slice(0, ANCHOR_CHARS))
+  return start !== -1 && text.indexOf(secret.slice(-ANCHOR_CHARS), start + ANCHOR_CHARS) !== -1
+}
+
+/** The characters of the secret follow each other, each within `SPLIT_GAP` of the last. */
+function splitShows(text: string, secret: string): boolean {
+  if (secret.length < MIN_SECRET_CHARS || secret.length > SPLIT_MAX_SECRET_CHARS) return false
+  let at = new Uint8Array(text.length)
+  let any = false
+  for (let i = text.indexOf(secret[0]); i !== -1; i = text.indexOf(secret[0], i + 1)) {
+    at[i] = 1
+    any = true
+  }
+  for (let k = 1; k < secret.length && any; k++) {
+    const next = new Uint8Array(text.length)
+    any = false
+    for (let p = 0; p < text.length; p++) {
+      if (!at[p]) continue
+      for (let q = p + 1; q <= p + 1 + SPLIT_GAP && q < text.length; q++) {
+        if (text[q] === secret[k]) {
+          next[q] = 1
+          any = true
         }
       }
-      at = next
     }
-    return any
-  })
+    at = next
+  }
+  return any
 }
 
 // The payload is bounded, so an introducer with no end costs a fixed amount, not a scan to the end of the text.
