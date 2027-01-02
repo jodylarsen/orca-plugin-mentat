@@ -432,12 +432,14 @@ pull request with a failed check is not done and gets no fix nudge. (2) A sessio
 is gone (`SessionFacts.folderGone`, from `worktreeExists` when git cannot be read) goes through `goneForGood`, so
 work that was finished before the folder went is `done` and anything else stays `facts-unknown`. (3) A pull request
 into the branch the repository integrates on is no `pr-base-mismatch`: `GitFact.integrationBranch` (`develop`,
-`development`) is set when `origin/<name>` exists and the tip is in it or shares a more recent commit with it than
-with the base, whether or not the base has moved on since (a release, a hotfix) and whether or not the tip is in the
-base already. `GitFact.contentInIntegration` says the tip is in that branch or it has the tip's version of every
-changed file; a branch with no pull request and that fact is not asked to open one into the base, and a session on
-the integration branch itself has no work item. Not covered, and blocked (fail closed): work whose files the base
-changed again since, a branch of more than 300 files, and a merge of the integration branch that no longer shows.
+`development`) is set when `origin/<name>` exists, is not the base, and shares history with the tip, whatever the base
+has done since (a release, a hotfix). A pull request into it is judged against it: a merge into it covers the work
+and is named as such, and a closed one whose work is there (`GitFact.contentInIntegration`: the tip is in it, behind
+its own tip, or it has the tip's version of every changed file) is done. A branch with no pull request and that fact
+is not asked to open one into the base, and a session on the integration branch itself has no work item. Known
+limit: a branch cut from an older commit of the integration branch with no commit of its own reads as in it. Not
+covered, and blocked (fail closed): work whose files the base changed again since, a branch of more than 300 files,
+and a closed pull request whose check failed (not done, no nudge, its criterion stays unmet).
 
 **The owner's merge rules in the review rules** (`~/AGENTS.md`; the definition is the review process,
 `docs/review-process.md`, read at every pass). A verdict with findings is not a fault when the rules say

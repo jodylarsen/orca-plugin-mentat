@@ -112,11 +112,11 @@ describe('work that landed on the base by content', { skip: hasGit ? false : 'gi
 
   it('never throws, and shows nothing when git fails', async () => {
     const failing = async () => ({ code: 128, stdout: '' })
-    assert.deepEqual(await landedFacts(failing, 'refs/heads/main', 'a'.repeat(40), 'b'.repeat(40)), {})
+    assert.deepEqual(await landedFacts(failing, 'refs/heads/main', 'a'.repeat(40), 'b'.repeat(40), false), {})
     const throwing = async (): Promise<never> => {
       throw new Error('boom')
     }
-    assert.deepEqual(await landedFacts(throwing, 'refs/heads/main', 'a'.repeat(40), null), {})
+    assert.deepEqual(await landedFacts(throwing, 'refs/heads/main', 'a'.repeat(40), null, false), {})
   })
 
   describe('the branch a repository integrates on', () => {
@@ -135,8 +135,12 @@ describe('work that landed on the base by content', { skip: hasGit ? false : 'gi
       assert.equal((await fact(dir))?.integrationBranch, 'develop')
     })
     it('says the work is in develop, and not in the base, when it is already in develop', async () => {
-      const { dir, git } = gitflow('develop')
-      git('update-ref', 'refs/remotes/origin/develop', 'fix-x')
+      const { dir, git, write } = gitflow('develop')
+      git('checkout', '-q', 'develop')
+      git('merge', '-q', '--ff-only', 'fix-x')
+      write('later.txt', 'later\n')
+      git('update-ref', 'refs/remotes/origin/develop', 'develop')
+      git('checkout', '-q', 'fix-x')
       const got = await fact(dir)
       assert.deepEqual([got?.integrationBranch, got?.contentInIntegration, got?.contentInBase], ['develop', true, undefined])
     })
@@ -159,9 +163,24 @@ describe('work that landed on the base by content', { skip: hasGit ? false : 'gi
       git('checkout', '-q', 'fix-x')
       assert.equal((await fact(dir))?.integrationBranch, 'develop')
     })
-    it('names nothing for work cut from the base', async () => {
+    it('names develop for work cut from the base too, since its history is shared, and says nothing is in it', async () => {
       const { dir } = gitflow('main')
-      assert.equal((await fact(dir))?.integrationBranch, undefined)
+      const got = await fact(dir)
+      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration], ['develop', undefined])
+    })
+    it('names develop after a release merged it into the base', async () => {
+      const { dir, git } = gitflow('develop')
+      git('checkout', '-q', 'main')
+      git('merge', '-q', '--no-ff', '-m', 'release', 'develop')
+      git('update-ref', 'refs/remotes/origin/main', 'main')
+      git('checkout', '-q', 'fix-x')
+      assert.equal((await fact(dir))?.integrationBranch, 'develop')
+    })
+    it('says nothing is in develop for a branch that was only cut at its tip', async () => {
+      const { dir, git } = gitflow('develop')
+      git('checkout', '-q', '-B', 'fix-x', 'develop')
+      const got = await fact(dir)
+      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration], ['develop', undefined])
     })
     it('names nothing when there is no develop, and when the base is develop itself', async () => {
       const { dir, git, write } = repo()

@@ -46,20 +46,19 @@ async function mergeBaseOf(git: GitCall, a: string, b: string): Promise<string |
 }
 
 /**
- * The branch the repository integrates on, when the work is on its history: `origin/<name>` exists and differs from
- * the base, and the tip is in it or shares a more recent commit with it than with the base. The base's own tip may
- * have moved on since (a release, a hotfix), so it is not required to be in that branch.
+ * The branch the repository integrates on, when the work is on its history: `origin/<name>` exists, differs from the
+ * base, and shares history with the tip. Nothing about the base's own tip is asked, so that a release or a hotfix on
+ * the base changes nothing; the branch is only ever used to excuse a pull request that goes into it, or to say the
+ * work is in it.
  */
-async function integrationOf(git: GitCall, baseRef: string, tip: string): Promise<{ name: string; mergeBase: string } | undefined> {
+async function integrationOf(git: GitCall, baseRef: string, tip: string): Promise<{ name: string; mergeBase: string; tip: string } | undefined> {
   const listed = await git('for-each-ref', '--format=%(refname)', ...INTEGRATION_BRANCHES.map((name) => `${REMOTE_PREFIX}${name}`))
   const there = listed.code === 0 ? new Set(listed.stdout.split(/\r?\n/).filter(Boolean)) : new Set<string>()
   for (const name of INTEGRATION_BRANCHES) {
     const ref = `${REMOTE_PREFIX}${name}`
     if (baseRef === ref || !there.has(ref)) continue
-    const [fromBase, fromIntegration] = await Promise.all([mergeBaseOf(git, tip, baseRef), mergeBaseOf(git, tip, ref)])
-    if (!fromIntegration) continue
-    const isCutFromIt = fromIntegration === tip || (fromBase !== null && fromBase !== fromIntegration && (await isAncestor(git, fromBase, fromIntegration)))
-    if (isCutFromIt) return { name, mergeBase: fromIntegration }
+    const [fromIntegration, head] = await Promise.all([mergeBaseOf(git, tip, ref), git('rev-parse', '--verify', '--quiet', `${ref}^{commit}`)])
+    if (fromIntegration && head.code === 0) return { name, mergeBase: fromIntegration, tip: head.stdout.trim() }
   }
   return undefined
 }
@@ -73,7 +72,8 @@ export async function landedFacts(git: GitCall, baseRef: string, tip: string, me
     const integration = await integrationOf(git, baseRef, tip)
     const contentInBase = !mergedIntoBase && mergeBase !== null && (await sameFiles(git, baseRef, tip, mergeBase))
     const integrationRef = integration ? `${REMOTE_PREFIX}${integration.name}` : null
-    const contentInIntegration = integration !== undefined && integrationRef !== null && ((await isAncestor(git, tip, integrationRef)) || (await sameFiles(git, integrationRef, tip, integration.mergeBase)))
+    // A branch at the very tip of the integration branch has no work of its own in it: it was only cut there.
+    const contentInIntegration = integration !== undefined && integrationRef !== null && tip !== integration.tip && ((await isAncestor(git, tip, integrationRef)) || (await sameFiles(git, integrationRef, tip, integration.mergeBase)))
     return { ...(contentInBase ? { contentInBase: true as const } : {}), ...(integration ? { integrationBranch: integration.name } : {}), ...(contentInIntegration ? { contentInIntegration: true as const } : {}) }
   } catch {
     return {}
