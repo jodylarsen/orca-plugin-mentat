@@ -284,6 +284,15 @@ one leads to the other, else the whole pull request. The MCP tool `review_work` 
 its `pr` argument, because an agent calling a tool cannot add a flag. Without `--auto-delta`
 the pull-request flow is as described above.
 
+## How many reviews run at once, and what a caller should expect
+
+**At most `prReviewSlots` reviews run at once on a machine, 3 by default** (setting "PR review: concurrent reviews", 1 to 8). The limit is across all agents, every run of the review tool, for a pull request or for work. A slot is a lock file under `<stateDir>/pr-review/`; the older tools under `~/reports/mentat-tool/` and `~/reports/orca-review-queue/` keep lock files of their own, so they do not count against this one. Raising the number spends the owner's provider quotas faster, so it is the owner's word, never a session's.
+
+- **The line.** A run over the limit waits for a slot and keeps its place. The place is taken when the run starts and kept for phase 1 and phase 2 both, so a run that has started is never sent behind a run that started later. Order is by run start. A run that is gone, or has said nothing for 10 minutes, is dropped from the line.
+- **What `review_result` says while it waits.** `{ "status": "running", "queue": { "position": N, "waited_seconds": S } }`; 1 is next in line. With 16 runs and 3 slots the last one waits for about five rounds of reviews, so expect the wait to be as long as the reviews ahead of it, and keep polling.
+- **A reviewer out of quota.** The run does not end as an error. It keeps the other reviewers' answers, gives its slot back, and waits for that reviewer, which it finds from the provider's usage table (`agy usage`) or from the time the reviewer names itself. `review_result` says `{ "status": "waiting-for-reviewer", "reviewer": "google", "expected_back": "<time>", "since": "<time>", "reason": "..." }`. The wait is bounded: 60 minutes in all and 3 rounds. The reviewer is then run alone on the same input. A reset further off than that ends the run as `error` with "waiting for reviewer google, expected back <time>" in its detail, and `pr_body` and `pr_open` repeat those words. A review with a reviewer missing is never clean.
+- **Why a reviewer failed.** Each failed reviewer leaves `<reviewer>.stderr.txt` (exit code and the end of stderr, secrets and terminal codes out, mode 0600) in the run folder, and the result detail names the exit code and the error line.
+
 ## The session driver
 
 The driver lets a clean delta review stand for a whole one only after enough whole-PR
