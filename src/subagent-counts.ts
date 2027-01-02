@@ -134,6 +134,11 @@ export function agentCountsByHost(nodes: readonly MindMapNode[]): HostAgentCount
   return hosts.map((host) => ({ host, ...agentCounts(groups.get(host) ?? []) }))
 }
 
+/** What the summary carries for each host: nothing unless an agent of a paired host is listed, so a machine with no paired host shows the totals only. */
+export function hostCountsForSummary(nodes: readonly MindMapNode[]): HostAgentCounts[] {
+  return nodes.some((n) => n.host && n.host !== LOCAL_HOST_NAME) ? agentCountsByHost(nodes) : []
+}
+
 /** Project nodes are counted before the map groups workers under coordinators in other projects. */
 export function includeSubagents(project: MindMapNode, nodes: Record<string, MindMapNode>, prefix: string): void {
   const sessions = project.childrenIds.map((id) => nodes[id])

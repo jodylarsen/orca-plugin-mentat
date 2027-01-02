@@ -11,7 +11,8 @@ it('shows nothing without a paired host', () => {
 
 it('shows the numbers in order, a zero as 0, for each host in the order given', () => {
   const html = hostCountsHtml([row('local'), row('admin-01', { working: 0, idle: 27 })])
-  assert.ok(html.indexOf('local') < html.indexOf('admin-01'))
+  assert.match(html, /local <b>4<\/b>\/<b>3<\/b>\/<b>2<\/b>\/<b>0<\/b>/)
+  assert.ok(html.includes('admin-01') && html.indexOf('local') < html.indexOf('admin-01'))
   assert.match(html, /admin-01 <b>0<\/b>\/<b>3<\/b>\/<b>27<\/b>\/<b>0<\/b>/)
 })
 

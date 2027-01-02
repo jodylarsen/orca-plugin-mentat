@@ -49,7 +49,7 @@ import {
   resolveActivePrompt,
   sha256Hex
 } from './prompt-approval'
-import { agentCounts, agentCountsByHost } from './subagent-counts'
+import { agentCounts, hostCountsForSummary } from './subagent-counts'
 import { collectOrcaMindMap } from './orca-collector'
 import { HANDLE_RE, isSupervisorTargetValue, parseSupervisorTarget, supervisorTargetForPicker } from './supervisor-target'
 import { resolvePromptDirSetting, type PromptDirResolution } from './prompt-dir'
@@ -874,7 +874,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
 
     const agentNodes = Object.values(collected.nodes).filter((n) => n.kind === 'agent')
     const counts = agentCounts(agentNodes)
-    const byHost = agentNodes.some((n) => n.host && n.host !== 'local') ? agentCountsByHost(agentNodes) : []
+    const byHost = hostCountsForSummary(agentNodes)
     const projectsCovered = activeCoverage.filter((c) => c.working > 0).length
     // A draft with an active blocker's id is that blocker's brief, already counted as a blocker.
     const pendingDecisions = separateDecisionCount(briefings)

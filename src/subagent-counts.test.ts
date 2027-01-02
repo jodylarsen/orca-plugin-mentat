@@ -87,3 +87,12 @@ it('counts agents for each host, this machine first whatever the order, with the
   assert.equal(rows.reduce((n, r) => n + r.working, 0), whole.working)
   assert.deepEqual(agentCountsByHost([]), [])
 })
+
+it('gives the summary per-host counts only when an agent of a paired host is listed', async () => {
+  const { hostCountsForSummary } = await import('./subagent-counts')
+  const node = (host: string | undefined) => ({ id: String(host), kind: 'agent', host, state: 'idle' }) as never
+  assert.deepEqual(hostCountsForSummary([]), [])
+  assert.deepEqual(hostCountsForSummary([node('local'), node(undefined)]), [])
+  assert.deepEqual(hostCountsForSummary([node('admin-01')]).map((r) => r.host), ['admin-01'])
+  assert.deepEqual(hostCountsForSummary([node('local'), node('admin-01')]).map((r) => r.host), ['local', 'admin-01'])
+})
