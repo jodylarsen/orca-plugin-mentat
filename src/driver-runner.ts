@@ -416,7 +416,8 @@ function writeNewsFile(run: PassRun): void {
       const causes = causeLines('', decision.alarms, decision.actions.some((a) => a.kind === 'escalate') ? decision.reason : '').map((c) => c.slice(1))
       return newsEntries({ at: run.now, host: identity.host, session: identity.key, label: sessionLabel(identity), rule: decision.rule, causes, step: decision.next })
     })
-    appendNewsWithBacklog(run.deps.memory, run.deps.paths.dir, entries)
+    const { warning } = appendNewsWithBacklog(run.deps.memory, run.deps.paths.dir, entries)
+    if (warning) run.errors.push(`the news file: ${warning}`)
   } catch (err: unknown) {
     run.errors.push(`the news file: ${errorText(err)}`)
   }

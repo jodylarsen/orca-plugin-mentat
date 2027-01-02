@@ -5,11 +5,13 @@
  * could not go out. The text is data from sessions and forges, cleaned and cut like every other line the driver
  * passes on.
  *
- * Nothing unread is ever dropped by size. A file that reaches `NEWS_MAX_BYTES` is copied whole to an archive of
- * its own name (`news.jsonl.<ms>`), and the new `news.jsonl` starts with its last `NEWS_KEEP_LINES` lines, so
- * `tail -n 200 news.jsonl` always reaches the newest 200 entries across a rotation. The new file is written beside
- * the old one and moved into place, so a failed write leaves the old file as it was. At most `NEWS_KEEP_ARCHIVES`
- * archives are kept.
+ * A file that reaches `NEWS_MAX_BYTES` is copied whole to an archive of its own name (`news.jsonl.<ms>`), and the
+ * new `news.jsonl` starts with its last `NEWS_KEEP_LINES` lines. The new file is prepared beside the old one and
+ * moved into place in one rename, which is the point where the news counts as written; a step before it that fails
+ * leaves the old file as it was and removes what the attempt made. The newest `NEWS_KEEP_ARCHIVES` archives are
+ * kept and older ones are deleted whether or not they were read: the limit is about
+ * `NEWS_KEEP_ARCHIVES * NEWS_MAX_BYTES` of news, and a reader that keeps the time of the last entry it handled
+ * (see the doc) loses nothing inside it.
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -65,53 +67,116 @@ function readIfPresent(file: string): string | null {
   }
 }
 
-/** Archives older than the newest `NEWS_KEEP_ARCHIVES` go. Their names sort by time. */
-function pruneArchives(dir: string): void {
-  const archives = fs.readdirSync(dir).filter((name) => /^news\.jsonl\.\d+$/.test(name)).sort()
-  for (const name of archives.slice(0, Math.max(0, archives.length - NEWS_KEEP_ARCHIVES))) fs.unlinkSync(path.join(dir, name))
+/** Remove a file that this attempt made; a failure to do so is the caller's to hear of, after the first error. */
+function unlinkQuietly(file: string): void {
+  try {
+    fs.unlinkSync(file)
+  } catch {
+    // It may not exist: the attempt failed before it was made.
+  }
 }
 
-/** The full file moves to an archive, and the new one is the tail of the old plus the entries, put in place in one rename. */
-function rotate(dir: string, file: string, old: string, entries: readonly NewsEntry[], now: number): void {
-  const tail = old.split('\n').filter((l) => l !== '').slice(-NEWS_KEEP_LINES).map((l) => `${l}\n`).join('')
-  fs.writeFileSync(path.join(dir, `${NEWS_FILE}.${String(now).padStart(15, '0')}`), old, { mode: 0o600, flag: 'wx' })
-  const next = `${file}.next`
-  fs.writeFileSync(next, tail + entries.map(lineOf).join(''), { mode: 0o600 })
-  fs.renameSync(next, file)
-  pruneArchives(dir)
+/** What happened after the news was written, for the caller to report: the news itself is in place. */
+export interface AppendResult {
+  warning?: string
+}
+
+/** Archives older than the newest `NEWS_KEEP_ARCHIVES` go. Their names sort by time. Returns what could not be removed. */
+function pruneArchives(dir: string): string | undefined {
+  const archives = fs.readdirSync(dir).filter((name) => /^news\.jsonl\.\d+$/.test(name)).sort()
+  const failed: string[] = []
+  for (const name of archives.slice(0, Math.max(0, archives.length - NEWS_KEEP_ARCHIVES))) {
+    try {
+      fs.unlinkSync(path.join(dir, name))
+    } catch {
+      failed.push(name)
+    }
+  }
+  return failed.length > 0 ? `old news archives could not be removed: ${failed.join(', ')}` : undefined
 }
 
 /**
- * Append the entries, one line each. A file that does not end in a newline (a write that was cut short) gets one
- * first, so that the fragment cannot take the new entry with it. Throws when it cannot be written: the caller
- * keeps the entries and tries again.
+ * The full file moves to an archive, and the new one is the tail of the old plus the entries. Everything is
+ * prepared under temporary names first; the rename of the new file is the commit point, and a failure before it
+ * removes what this attempt made.
  */
-export function appendNews(dir: string, entries: readonly NewsEntry[], maxBytes: number = NEWS_MAX_BYTES, now: number = Date.now()): void {
-  if (entries.length === 0) return
+function rotate(dir: string, file: string, old: string, entries: readonly NewsEntry[], now: number): AppendResult {
+  const tail = old.split('\n').filter((l) => l !== '').slice(-NEWS_KEEP_LINES).map((l) => `${l}\n`).join('')
+  const archive = path.join(dir, `${NEWS_FILE}.${String(now).padStart(15, '0')}`)
+  const next = `${file}.next`
+  const archiveTmp = `${archive}.tmp`
+  try {
+    fs.writeFileSync(next, tail + entries.map(lineOf).join(''), { mode: 0o600 })
+    fs.writeFileSync(archiveTmp, old, { mode: 0o600 })
+    fs.renameSync(archiveTmp, archive)
+    fs.renameSync(next, file)
+  } catch (err: unknown) {
+    for (const made of [next, archiveTmp, archive]) unlinkQuietly(made)
+    throw err
+  }
+  const warning = pruneArchives(dir)
+  return warning ? { warning } : {}
+}
+
+/** Append the lines in one write; a write that fails part way is cut back to the size the file had, so that no entry is half there. */
+export function appendLines(file: string, text: string, write: (fd: number, data: string) => unknown = fs.writeSync): void {
+  const fd = fs.openSync(file, 'a', 0o600)
+  try {
+    const before = fs.fstatSync(fd).size
+    try {
+      write(fd, text)
+    } catch (err: unknown) {
+      fs.ftruncateSync(fd, before)
+      throw err
+    }
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+/**
+ * Append the entries, one line each. A file that does not end in a newline (a write that was cut short by a
+ * crash) gets one first, so that the fragment cannot take the new entry with it. Throws when the entries could not
+ * be written, and then none of them is in the file: the caller keeps them and tries again.
+ */
+export function appendNews(dir: string, entries: readonly NewsEntry[], maxBytes: number = NEWS_MAX_BYTES, now: number = Date.now()): AppendResult {
+  if (entries.length === 0) return {}
   const file = path.join(dir, NEWS_FILE)
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   const old = readIfPresent(file)
   if (old !== null && Buffer.byteLength(old) >= maxBytes) return rotate(dir, file, old, entries, now)
   const lead = old !== null && old !== '' && !old.endsWith('\n') ? '\n' : ''
-  fs.appendFileSync(file, lead + entries.map(lineOf).join(''), { mode: 0o600 })
+  appendLines(file, lead + entries.map(lineOf).join(''))
+  return {}
 }
 
 /** Entries that could not be written, per owner of the news (the driver's memory), tried again at the next write. */
-const BACKLOG_KEPT = 500
-const backlogs = new WeakMap<object, NewsEntry[]>()
+export const BACKLOG_KEPT = 5000
+interface Backlog {
+  entries: NewsEntry[]
+  /** Entries pushed out of a full backlog: said in the file as an entry of its own once it can be written. */
+  dropped: number
+}
+const backlogs = new WeakMap<object, Backlog>()
+
+const droppedEntry = (dropped: number, at: number): NewsEntry => ({ at, host: 'local', session: 'driver', label: 'driver', rule: 'news-file', text: `${dropped} news lines could not be written to this file and were dropped; the Driver tab and the journal have them`, step: '' })
 
 /**
  * Write the entries with those an earlier write could not. On a failure they all wait, the newest `BACKLOG_KEPT`
- * of them, and the error is thrown for the caller to report. `owner` is any object that lives as long as the
- * driver's memory does.
+ * of them (the count of those pushed out is written as an entry when the file can be written again), and the
+ * error is thrown for the caller to report. `owner` is any object that lives as long as the driver's memory does.
  */
-export function appendNewsWithBacklog(owner: object, dir: string, entries: readonly NewsEntry[], maxBytes?: number): void {
-  const all = [...(backlogs.get(owner) ?? []), ...entries]
+export function appendNewsWithBacklog(owner: object, dir: string, entries: readonly NewsEntry[], maxBytes?: number): AppendResult {
+  const before = backlogs.get(owner)
+  const pending = [...(before?.entries ?? []), ...entries]
+  const marker = before?.dropped ? [droppedEntry(before.dropped, Date.now())] : []
   try {
-    appendNews(dir, all, maxBytes)
+    const result = appendNews(dir, [...marker, ...pending], maxBytes)
     backlogs.delete(owner)
+    return result
   } catch (err: unknown) {
-    backlogs.set(owner, all.slice(-BACKLOG_KEPT))
+    const over = Math.max(0, pending.length - BACKLOG_KEPT)
+    backlogs.set(owner, { entries: pending.slice(over), dropped: (before?.dropped ?? 0) + over })
     throw err
   }
 }

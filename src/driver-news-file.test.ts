@@ -7,7 +7,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { NEWS_FILE, NEWS_KEEP_ARCHIVES, NEWS_KEEP_LINES, appendNews, appendNewsWithBacklog, newsEntries } from './driver-news-file'
+import { NEWS_FILE, BACKLOG_KEPT, NEWS_KEEP_ARCHIVES, NEWS_KEEP_LINES, appendLines, appendNews, appendNewsWithBacklog, newsEntries } from './driver-news-file'
 import { runDriverPass } from './driver-runner'
 import type { PluginSettings } from './protocol'
 import { FakeWorld, HOUR, MINUTE, actSettings, passDeps, session, tree } from './fixtures/driver-fakes'
@@ -87,6 +87,58 @@ describe('appendNews', () => {
     fs.mkdirSync(path.join(dir, `${NEWS_FILE}.next`))
     assert.throws(() => appendNews(dir, newsEntries({ ...base, causes: ['lost?'] }), 10, 1000))
     assert.match(fs.readFileSync(path.join(dir, NEWS_FILE), 'utf8'), /kept/)
+  })
+  it('leaves no archive behind when rotation fails, however often it is tried', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    appendNews(dir, newsEntries({ ...base, causes: ['kept'] }))
+    fs.mkdirSync(path.join(dir, `${NEWS_FILE}.next`))
+    const before = names(dir)
+    for (let i = 1; i <= 4; i++) assert.throws(() => appendNews(dir, newsEntries({ ...base, causes: ['x'] }), 10, i * 1000))
+    assert.deepEqual(names(dir), before)
+  })
+  it('counts the news as written once the file is in place, and reports an archive that could not be removed', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    appendNews(dir, newsEntries({ ...base, causes: ['first'] }))
+    fs.mkdirSync(path.join(dir, `${NEWS_FILE}.000000000000001`))
+    fs.writeFileSync(path.join(dir, `${NEWS_FILE}.000000000000001`, 'x'), 'x')
+    for (let i = 2; i <= NEWS_KEEP_ARCHIVES + 1; i++) fs.writeFileSync(path.join(dir, `${NEWS_FILE}.${String(i).padStart(15, '0')}`), '')
+    const owner = {}
+    const result = appendNewsWithBacklog(owner, dir, newsEntries({ ...base, causes: ['second'] }), 10)
+    assert.match(result.warning ?? '', /could not be removed/)
+    assert.match(fs.readFileSync(path.join(dir, NEWS_FILE), 'utf8'), /second/)
+    appendNewsWithBacklog(owner, dir, [])
+    assert.equal(fs.readFileSync(path.join(dir, NEWS_FILE), 'utf8').match(/second/g)?.length, 1, 'not written twice')
+  })
+  it('cuts a write that failed part way back, so no entry is half there or written twice', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    appendNews(dir, newsEntries({ ...base, causes: ['before'] }))
+    const file = path.join(dir, NEWS_FILE)
+    assert.throws(
+      () =>
+        appendLines(file, 'a\nb\n', (fd, data) => {
+          fs.writeSync(fd, data.slice(0, 3))
+          throw new Error('ENOSPC')
+        }),
+      /ENOSPC/
+    )
+    assert.deepEqual(lines(file).map((l) => JSON.parse(l).text), ['before'])
+  })
+  it('says how many lines a full backlog dropped, once the file can be written', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    const owner = {}
+    fs.mkdirSync(path.join(dir, NEWS_FILE))
+    const many = Array.from({ length: BACKLOG_KEPT + 3 }, (_, i) => newsEntries({ ...base, at: i, causes: [`n${i}`] })[0])
+    assert.throws(() => appendNewsWithBacklog(owner, dir, many))
+    fs.rmSync(path.join(dir, NEWS_FILE), { recursive: true })
+    appendNewsWithBacklog(owner, dir, [])
+    const texts = lines(path.join(dir, NEWS_FILE)).map((l) => JSON.parse(l).text)
+    assert.match(texts[0], /^3 news lines could not be written/)
+    assert.equal(texts.length, BACKLOG_KEPT + 1)
+    assert.equal(texts[1], 'n3')
   })
   it('starts a new line after a fragment that a cut-short write left', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
