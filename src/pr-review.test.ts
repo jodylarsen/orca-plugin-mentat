@@ -698,8 +698,37 @@ describe('pr-review run', () => {
       assert.equal(r.verdict, 'findings', s.printed.join('\n'))
       assert.ok(r.answers.length > 0)
       assert.match(r.detail ?? '', /PR head changed/)
-      assert.match(r.next ?? '', /newer head than the one reviewed/)
+      assert.match(r.next ?? '', /newer head than the one reviewed.*when phase 1 rounds remain/)
     })
+
+    for (const [name, expected] of [['rejects', /PR head could not be read/], ['has no head', /PR head could not be read \(the forge answer has no head\)/], ['origin', /local origin does not match the PR forge/]] as const) {
+      it(`keeps the answers, and writes nothing, when a check before publication fails: ${name}`, async () => {
+        const s = setup({ ...allClean, claude: claudeOut('No findings.') })
+        const deps = withProcess(s, { fastRounds: 10 })
+        const inner = deps.fetch
+        let reviewers = 0
+        const posts: string[] = []
+        deps.runReviewer = async (inv, cwd, timeout) => {
+          reviewers++
+          return inv.command === 'claude' && inv.args.includes('sonnet') ? claudeOut('[Medium] edge case') : s.deps.runReviewer!(inv, cwd, timeout)
+        }
+        deps.followUpApi = (base, token) => createForgeApi(base, token, async (url) => { posts.push(url); return Response.json({ login: 'bot' }) })
+        deps.fetch = async (url, init) => {
+          const late = reviewers >= 3 && new URL(url).pathname.endsWith('/pulls/7')
+          if (late && name === 'rejects') throw new Error('network down')
+          const out = await inner(url, init)
+          if (late && name === 'has no head') return { ...out, json: async () => ({}), text: async () => '{}' } as typeof out
+          return out
+        }
+        const run = name === 'origin' ? { ...args, repoDir: '/work/tree' } : args
+        if (name === 'origin') deps.git = async () => { if (reviewers >= 3) throw new Error('git failed'); return { code: 1, stdout: '', stderr: '' } }
+        const r = await runPrReview(run, deps)
+        assert.equal(r.verdict, 'findings', s.printed.join('\n'))
+        assert.ok(r.answers.length > 0)
+        assert.match(r.detail ?? '', expected)
+        assert.deepEqual(posts, [])
+      })
+    }
 
     const earlier = (s: ReturnType<typeof setup>, head: string, finishedAt: string) =>
       prReview.writeVerdictFile(path.join(s.stateDir, 'pr-review', `o__r-7-${head.slice(0, 12)}`), {

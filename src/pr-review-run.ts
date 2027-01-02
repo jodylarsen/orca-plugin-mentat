@@ -638,6 +638,7 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
         if (config.prOpen.problems.length) throw new PublishRefused('check the forge publication settings before filing Medium findings')
         // Reads: nothing is written yet, so a failure keeps the answers.
         const readNow = await headNow().catch((err: unknown) => { throw new PublishRefused('the PR head could not be read (' + describeError(err) + ')') })
+        if (!readNow) throw new PublishRefused('the PR head could not be read (the forge answer has no head)')
         if (readNow !== head) throw new PublishRefused('the PR head changed during phase 1', 'The PR has a newer head than the one reviewed. Run the review again: it screens the new head first when phase 1 rounds remain, and then files the pending Mediums.')
         const originNow = args.repoDir ? await originRepository(deps.git ?? runGit, args.repoDir, () => config.forgeApiUrl).catch((err: unknown) => { throw new PublishRefused('the local origin could not be read (' + describeError(err) + ')') }) : repository
         if (originNow !== repository) {
