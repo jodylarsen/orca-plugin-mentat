@@ -1,0 +1,112 @@
+/**
+ * Paired Orca hosts in the driver's pass (docs/session-driver.md §10). A paired host is another machine's Orca,
+ * reached from here with `--environment <id>`. Inside the lists it gives, its own sessions say `hostId: "local"`,
+ * so every row is marked with the host it came from before anything else sees it: the driver never takes one
+ * host's session for another's, and a terminal handle or worktree path is only ever used together with its host.
+ *
+ * Pure apart from the CLI calls, which go through the runner the pass is given.
+ */
+import { pairedHost } from './agent-pause'
+import { readList, readPermissionWaits } from './driver-facts'
+import { isHostOff } from './driver-host-names'
+import { LOCAL_HOST } from './driver-place'
+import { TERMINAL_LIST_LIMIT, type CliRunner } from './supervisor-state'
+
+/** A paired Orca environment: `host` is what `--environment` and the keys of sessions use, `label` what the owner calls it. */
+export interface PairedHost {
+  host: string
+  label: string
+}
+
+export { actsOnHost, hostList, hostNamesOf, isHostOff } from './driver-host-names'
+
+type Json = Readonly<Record<string, unknown>>
+
+const rec = (v: unknown): Json => (v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : {})
+
+const USABLE_LABEL = /^[A-Za-z0-9][A-Za-z0-9_. -]{0,99}$/
+
+/** The paired environments Orca knows. Not ok when the list cannot be read: then no host is read, and this machine still is. */
+export async function readPairedHosts(cli: CliRunner): Promise<{ ok: true; hosts: PairedHost[]; skipped: number } | { ok: false; reason: string }> {
+  const read = await readList(cli, ['environment', 'list'], 'environments')
+  if (!read.ok) return read
+  const seen = new Set<string>()
+  const hosts: PairedHost[] = []
+  let skipped = 0
+  for (const item of read.items) {
+    const env = rec(item)
+    const host = pairedHost(env)
+    if (host === LOCAL_HOST) continue
+    if (!host || seen.has(host)) {
+      skipped++
+      continue
+    }
+    seen.add(host)
+    hosts.push({ host, label: typeof env.name === 'string' && USABLE_LABEL.test(env.name) ? env.name : host })
+  }
+  return { ok: true, hosts, skipped }
+}
+
+export interface HostListing {
+  ok: true
+  host: PairedHost
+  /** `agent list` rows, each with `hostId` set to the host. */
+  agents: unknown[]
+  terminals: unknown[]
+  /** How many sessions the host lists twice. They are left out: which row is the session's is not known. */
+  listedTwice: number
+}
+
+/**
+ * The agents and terminals of one paired host, whole or not at all: a failed or truncated list leaves the host
+ * out of the pass, so nothing of it is judged from part of a list and nothing is sent to it.
+ */
+export async function readHostListing(cli: CliRunner, host: PairedHost): Promise<HostListing | { ok: false; host: PairedHost; reason: string }> {
+  const [agents, terminals] = await Promise.all([
+    readList(cli, ['agent', 'list', '--environment', host.host], 'agents'),
+    readList(cli, ['terminal', 'list', '--environment', host.host, '--limit', String(TERMINAL_LIST_LIMIT)], 'terminals')
+  ])
+  const failed = [agents, terminals].find((r) => !r.ok)
+  if (failed && !failed.ok) return { ok: false, host, reason: `${host.label}: ${failed.reason}` }
+  if (!agents.ok || !terminals.ok) return { ok: false, host, reason: `${host.label}: the lists could not be read` }
+  // A row of a host that this host has paired itself is not this host's: its handles belong to that host.
+  const own = (row: unknown): boolean => {
+    const id = rec(row).hostId
+    return id === undefined || id === null || id === LOCAL_HOST
+  }
+  const mark = (row: unknown): unknown => ({ ...rec(row), hostId: host.host })
+  const rows = agents.items.filter(own)
+  const count = new Map<unknown, number>()
+  for (const row of rows) count.set(rec(row).orcaSessionId, (count.get(rec(row).orcaSessionId) ?? 0) + 1)
+  const twice = (row: unknown): boolean => typeof rec(row).orcaSessionId === 'string' && (count.get(rec(row).orcaSessionId) ?? 0) > 1
+  return { ok: true, host, agents: rows.filter((row) => !twice(row)).map(mark), terminals: terminals.items.filter(own).map(mark), listedTwice: new Set(rows.filter(twice).map((row) => rec(row).orcaSessionId)).size }
+}
+
+/** One paired host as a pass reads it: its lists, and which of its agents wait on a prompt, by terminal handle. */
+export interface HostWorld extends HostListing {
+  waits: Map<string, boolean>
+}
+
+/**
+ * The paired hosts a pass judges. A host whose lists or permission prompts could not be read whole is left out with
+ * a warning, and so nothing is judged of it or sent to it; a host the owner switched off is left out without one.
+ * A list of hosts that cannot be read leaves this machine's sessions as they are.
+ */
+export async function readHostWorlds(cli: CliRunner, off: ReadonlySet<string> | undefined): Promise<{ worlds: HostWorld[]; warnings: string[] }> {
+  const paired = await readPairedHosts(cli)
+  if (!paired.ok) return { worlds: [], warnings: [`the paired hosts could not be read, so their sessions are not judged: ${paired.reason}`] }
+  const asked = paired.hosts.filter((host) => !isHostOff(off, host))
+  const reads = await Promise.all(asked.map(async (host): Promise<{ world: HostWorld } | { warning: string }> => {
+    const listing = await readHostListing(cli, host)
+    if (!listing.ok) return { warning: `${listing.reason}; its sessions are not judged` }
+    const waits = await readPermissionWaits(cli, listing.terminals, host.host)
+    return waits ? { world: { ...listing, waits } } : { warning: `${host.label}: permission prompts could not be looked for; its sessions are not judged` }
+  }))
+  return {
+    worlds: reads.flatMap((r) => ('world' in r ? [r.world] : [])),
+    warnings: [
+      ...(paired.skipped > 0 ? [`${paired.skipped} paired host(s) have no usable name or ID and are not read`] : []),
+      ...reads.flatMap((r) => ('warning' in r ? [r.warning] : 'world' in r && r.world.listedTwice > 0 ? [`${r.world.host.label} lists ${r.world.listedTwice} session(s) twice; they are not judged`] : []))
+    ]
+  }
+}

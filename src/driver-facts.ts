@@ -497,8 +497,8 @@ function waitVerdict(row: Json): boolean | undefined {
  * the call failed or its list is incomplete. A handle missing from the map was not looked at. Rows carry their handle in
  * `address`; pass the terminals of the same pass to join by pane as well.
  */
-export async function readPermissionWaits(cli: CliRunner, terminals: readonly unknown[] = []): Promise<Map<string, boolean> | null> {
-  const read = await readList(cli, ['worktree', 'ps', '--environment', 'local', '--agent-wait', '--limit', WORKTREE_PS_LIMIT], 'worktrees')
+export async function readPermissionWaits(cli: CliRunner, terminals: readonly unknown[] = [], environment = 'local'): Promise<Map<string, boolean> | null> {
+  const read = await readList(cli, ['worktree', 'ps', '--environment', environment, '--agent-wait', '--limit', WORKTREE_PS_LIMIT], 'worktrees')
   // Not looked at everywhere, which is what null says.
   if (!read.ok) return null
   const waits = new Map<string, boolean>()
@@ -516,10 +516,10 @@ export async function readPermissionWaits(cli: CliRunner, terminals: readonly un
  * text, and only to a read of the rendered screen, so "no" needs `source: 'screen'`. Null when the
  * call failed, the screen could not be rendered, or there is no handle (a chat).
  */
-export async function readOwnerDraft(cli: CliRunner, handle: string): Promise<boolean | null> {
+export async function readOwnerDraft(cli: CliRunner, handle: string, environment = 'local'): Promise<boolean | null> {
   if (!handle) return null
   try {
-    const terminal = rec(rec(await cli(['terminal', 'read', '--environment', 'local', '--terminal', handle, '--screen', '--limit', '1'])).terminal)
+    const terminal = rec(rec(await cli(['terminal', 'read', '--environment', environment, '--terminal', handle, '--screen', '--limit', '1'])).terminal)
     if (str(terminal.draft)) return true
     return terminal.source === 'screen' ? false : null
   } catch {

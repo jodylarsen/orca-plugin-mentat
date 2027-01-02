@@ -184,6 +184,9 @@ export class FakeWorld {
   /** Called with each CLI call before it is answered: a test can change the world half way. */
   onCli: (args: readonly string[]) => void = () => {}
 
+  /** The paired hosts: what `environment list` gives, and what the Orca of each lists of its own sessions (it calls them `local`). `failing`: a call it cannot answer. */
+  hosts: Array<{ id: string; name: string; sessions: FakeSession[]; failing?: string[] }> = []
+
   readonly sent: NudgeRequest[] = []
   readonly started: GateRunRequest[] = []
   readonly notes: string[] = []
@@ -212,10 +215,23 @@ export class FakeWorld {
   /** What an `orchestration` command answers. */
   orchestration: (args: readonly string[]) => unknown = () => ({ runs: [], workers: [] })
 
+  /** A paired host's own Orca: its sessions are its `local` ones. */
+  private hostCli(host: { sessions: FakeSession[]; failing?: string[] }, call: string): unknown {
+    if (host.failing?.includes(call)) throw new Error('the tunnel is down')
+    if (call === 'agent list') return { agents: host.sessions.map((s) => ({ ...agentRow(s), hostId: 'local' })), truncated: false, hostScope: { hostIds: ['local'], omittedHostIds: [] } }
+    if (call === 'terminal list') return { terminals: host.sessions.filter((s) => s.kind === 'terminal').map(terminalRow) }
+    if (call === 'worktree ps') return { worktrees: [{ agents: host.sessions.map((s) => ({ paneKey: paneKey(s), address: s.kind === 'chat' ? `orca_session_id:${s.id}` : s.handle, agentWait: s.waiting ? { source: 'prompt' } : null })) }] }
+    throw new Error(`unexpected call on a paired host: ${call}`)
+  }
+
   readonly cli: CliRunner = async (args) => {
     this.onCli(args)
     if (args[0] === 'orchestration') return this.orchestration(args) ?? {}
     const call = args.slice(0, 2).join(' ')
+    const where = args[args.indexOf('--environment') + 1]
+    const paired = this.hosts.find((h) => h.id === where || h.name === where)
+    if (paired) return this.hostCli(paired, call)
+    if (call === 'environment list') return { environments: [{ id: 'local', name: 'local' }, ...this.hosts.map(({ id, name }) => ({ id, name }))] }
     if (call === 'agent list') return { agents: [...this.sessions.map((s) => agentRow(s)), ...this.extraAgents], truncated: this.truncated }
     if (call === 'agent read') {
       const id = String(args[2]).replace(/^orca_session_id:/, '')
