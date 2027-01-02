@@ -152,29 +152,81 @@ function freeArchive(dir: string, now: number, list: (dir: string) => string[]):
   return path.join(dir, `${NEWS_FILE}.${String(Math.max(now, newest + 1)).padStart(15, '0')}`)
 }
 
-function rotate(dir: string, file: string, old: string, entries: readonly NewsEntry[], now: number, maxBytes: number, list: (dir: string) => string[]): AppendResult {
+/** Steps of a rotation that a test may replace to make one fail. */
+export interface RotateIo {
+  rename: (from: string, to: string) => void
+}
+const REAL_ROTATE_IO: RotateIo = { rename: (from, to) => fs.renameSync(from, to) }
+
+/** Staging files of a rotation that a crash left behind, older than this, are removed at the next rotation. */
+const STALE_STAGING_MS = 60 * 60 * 1000
+const STAGING_NAME = /^news\.jsonl\.(?:next|stage)\.\d+\.[0-9a-f]{12}$/
+
+function removeStaleStaging(dir: string, list: (dir: string) => string[], now: number): void {
+  try {
+    for (const name of list(dir)) {
+      if (!STAGING_NAME.test(name)) continue
+      try {
+        const file = path.join(dir, name)
+        if (now - fs.statSync(file).mtimeMs > STALE_STAGING_MS) fs.unlinkSync(file)
+      } catch {
+        // Gone already, or not removable: it is only a leftover.
+      }
+    }
+  } catch {
+    // A folder that cannot be listed is reported by the rotation itself.
+  }
+}
+
+/** Errors of `link` that mean the file system has no hard links. */
+const NO_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EMLINK'])
+
+/**
+ * The archive is published whole: its content is written under a staging name first and then linked to the archive
+ * name, which fails when the name is taken. Only where the file system has no hard links is it made by an exclusive
+ * create and written in place (a crash then leaves an incomplete archive, which the doc states). Returns whether the
+ * archive name is this attempt's own.
+ */
+function publishArchive(stage: string, archive: string, old: string, own: () => void): void {
+  try {
+    fs.linkSync(stage, archive)
+    own()
+    return
+  } catch (err: unknown) {
+    const code = err instanceof Error && 'code' in err ? String(err.code) : ''
+    if (!NO_LINKS.has(code)) throw err
+  }
+  const fd = fs.openSync(archive, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600)
+  own()
+  try {
+    fs.writeFileSync(fd, old)
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+function rotate(dir: string, file: string, old: string, entries: readonly NewsEntry[], now: number, maxBytes: number, list: (dir: string) => string[], io: RotateIo): AppendResult {
   const tail = tailOf(old, maxBytes)
+  removeStaleStaging(dir, list, now)
   const archive = freeArchive(dir, now, list)
-  // A staging name of this attempt alone: another rotation never writes to it or removes it.
-  const next = `${file}.next.${process.pid}.${randomBytes(6).toString('hex')}`
+  // Staging names of this attempt alone: another rotation never writes to them or removes them.
+  const id = `${process.pid}.${randomBytes(6).toString('hex')}`
+  const next = `${file}.next.${id}`
+  const stage = `${file}.stage.${id}`
   let archived = false
   try {
     fs.writeFileSync(next, tail + entries.map(lineOf).join(''), { mode: 0o600 })
-    // The archive is made by an exclusive create: a name that is taken fails here, before anything is made, and the
-    // file is this attempt's own from the moment the create has succeeded.
-    const fd = fs.openSync(archive, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600)
-    archived = true
-    try {
-      fs.writeFileSync(fd, old)
-    } finally {
-      fs.closeSync(fd)
-    }
-    fs.renameSync(next, file)
+    fs.writeFileSync(stage, old, { mode: 0o600 })
+    publishArchive(stage, archive, old, () => {
+      archived = true
+    })
+    io.rename(next, file)
   } catch (err: unknown) {
-    const failures = [next, ...(archived ? [archive] : [])].map(unlinkQuietly).filter((f): f is string => f !== undefined)
+    const failures = [next, stage, ...(archived ? [archive] : [])].map(unlinkQuietly).filter((f): f is string => f !== undefined)
     if (failures.length > 0 && err instanceof Error) err.message += ` (and could not remove: ${failures.join('; ')})`
     throw err
   }
+  unlinkQuietly(stage)
   const warning = pruneArchives(dir, list)
   return warning ? { warning } : {}
 }
@@ -206,11 +258,13 @@ export function appendLines(file: string, text: string, write: (fd: number, data
 }
 
 /**
- * Append the entries, one line each. A file that does not end in a newline (a write that was cut short by a
+ * Append the entries, one line each. There is one writer: the driver's pass, which holds the driver lock, so no
+ * other process rotates the file at the same time (two would lose the news of one of them).
+ * A file that does not end in a newline (a write that was cut short by a
  * crash) gets one first, so that the fragment cannot take the new entry with it. Throws when the entries could not
  * be written, and then none of them is in the file: the caller keeps them and tries again.
  */
-export function appendNews(dir: string, entries: readonly NewsEntry[], maxBytes: number = NEWS_MAX_BYTES, now: number = Date.now(), list: (dir: string) => string[] = (d) => fs.readdirSync(d)): AppendResult {
+export function appendNews(dir: string, entries: readonly NewsEntry[], maxBytes: number = NEWS_MAX_BYTES, now: number = Date.now(), list: (dir: string) => string[] = (d) => fs.readdirSync(d), io: RotateIo = REAL_ROTATE_IO): AppendResult {
   if (entries.length === 0) return {}
   const file = path.join(dir, NEWS_FILE)
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -221,7 +275,7 @@ export function appendNews(dir: string, entries: readonly NewsEntry[], maxBytes:
     previous = Math.max(e.at, previous + 1)
     return previous === e.at ? e : { ...e, at: previous }
   })
-  if (old !== null && Buffer.byteLength(old) >= maxBytes) return rotate(dir, file, old, ordered, now, maxBytes, list)
+  if (old !== null && Buffer.byteLength(old) >= maxBytes) return rotate(dir, file, old, ordered, now, maxBytes, list, io)
   const lead = old !== null && old !== '' && !old.endsWith('\n') ? '\n' : ''
   appendLines(file, lead + ordered.map(lineOf).join(''))
   return {}

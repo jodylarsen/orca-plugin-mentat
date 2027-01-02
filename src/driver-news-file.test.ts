@@ -194,6 +194,38 @@ describe('appendNews', () => {
     assert.deepEqual(names(dir), before)
     assert.ok(!/second/.test(fs.readFileSync(path.join(dir, NEWS_FILE), 'utf8')))
   })
+  it('removes the archive and the staging files when the last step fails, and leaves the file as it was', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    appendNews(dir, newsEntries({ ...base, causes: ['first'] }))
+    const before = names(dir)
+    const beforeText = fs.readFileSync(path.join(dir, NEWS_FILE), 'utf8')
+    assert.throws(
+      () =>
+        appendNews(dir, newsEntries({ ...base, causes: ['second'] }), 10, 7000, undefined, {
+          rename: () => {
+            throw new Error('EIO')
+          }
+        }),
+      /EIO/
+    )
+    assert.deepEqual(names(dir), before)
+    assert.equal(fs.readFileSync(path.join(dir, NEWS_FILE), 'utf8'), beforeText)
+  })
+  it('removes staging files that a crash left behind, and only old ones', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    appendNews(dir, newsEntries({ ...base, causes: ['first'] }))
+    const old = path.join(dir, `${NEWS_FILE}.next.123.aaaaaaaaaaaa`)
+    const fresh = path.join(dir, `${NEWS_FILE}.stage.124.bbbbbbbbbbbb`)
+    fs.writeFileSync(old, 'x')
+    fs.writeFileSync(fresh, 'x')
+    const day = Date.now() / 1000 - 86400
+    fs.utimesSync(old, day, day)
+    appendNews(dir, newsEntries({ ...base, causes: ['second'] }), 10, Date.now())
+    assert.ok(!fs.existsSync(old))
+    assert.ok(fs.existsSync(fresh))
+  })
   it('never replaces an archive, when two rotations share a time', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
     dirs.push(dir)
@@ -218,7 +250,7 @@ describe('appendNews', () => {
     appendNews(dir, newsEntries({ ...base, causes: ['first'] }))
     let calls = 0
     const result = appendNews(dir, newsEntries({ ...base, causes: ['second'] }), 10, 1000, () => {
-      if (calls++ === 0) return []
+      if (calls++ < 2) return []
       throw new Error('EIO')
     })
     assert.match(result.warning ?? '', /could not be listed/)
