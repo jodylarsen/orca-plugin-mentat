@@ -202,6 +202,8 @@ function goneForGood({ input: { record, facts }, unacknowledged }: Context): Ver
   if (!facts.folderGone && (!facts.worktreeGone || facts.session.present)) return null
   // Work that was not driven for want of usable criteria is nothing left behind when it was finished before that.
   if (record?.state === 'unmanaged' && (!record.work || record.previous === 'merged' || record.previous === 'done')) return { state: 'unmanaged', rule: 'no-work', reason: facts.session.present ? 'The worktree is gone.' : 'The session and its worktree are gone.' }
+  // Removed from the disk and from Orca: there is nothing to read and nobody to ask. What was not finished is not called unknown.
+  if (facts.folderGone && facts.worktreeUnlisted && !finishedBefore(record, record?.lastTip)) return { state: 'unmanaged', rule: 'no-work', reason: 'The worktree was removed in Orca and nothing is left to read.' }
   if (!finishedBefore(record, record?.lastTip)) return null
   const missing = unacknowledged.length > 0 ? `, and ${mergesText(unacknowledged)}` : ''
   return { state: 'done', rule: 'done', reason: `${facts.session.present ? 'The worktree is gone' : 'The session and its worktree are gone'}${missing}.` }

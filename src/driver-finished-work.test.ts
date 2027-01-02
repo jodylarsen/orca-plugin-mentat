@@ -33,10 +33,25 @@ it('is done, not unknown, once the folder is gone although the session is still 
   assert.deepEqual([recordOf(dir, 's1').state, recordOf(dir, 's1').rule], ['done', 'done'])
 })
 
-it('stays unknown when the work was not finished before the folder went', async () => {
+it('stays unknown when the work was not finished and Orca still lists the worktree whose folder cannot be read', async () => {
   const { dir, world, deps } = await start(false)
+  world.worktrees = [{ hostId: 'local', path: '/work/s1' }]
   world.trees.clear()
   world.now += 2 * HOUR
   await runDriverPass(deps)
   assert.equal(recordOf(dir, 's1').rule, 'facts-unknown')
+})
+
+it('is no news when the folder is gone and Orca no longer lists the worktree, and stays unknown when the list was not read whole', async () => {
+  const { dir, world, deps } = await start(false)
+  world.trees.clear()
+  world.now += 2 * HOUR
+  await runDriverPass(deps)
+  assert.deepEqual([recordOf(dir, 's1').state, recordOf(dir, 's1').rule], ['unmanaged', 'no-work'])
+  const second = await start(false)
+  second.world.worktrees = [{ hostId: 'local' }]
+  second.world.trees.clear()
+  second.world.now += 2 * HOUR
+  await runDriverPass(second.deps)
+  assert.equal(recordOf(second.dir, 's1').rule, 'facts-unknown')
 })

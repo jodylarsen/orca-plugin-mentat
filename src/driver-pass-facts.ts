@@ -14,6 +14,7 @@ import {
   holdFact,
   listSessions,
   readFileFacts,
+  readList,
   pruneSessionTimes,
   readPermissionWaits,
   roleFact,
@@ -411,6 +412,8 @@ export interface RemoteFacts {
   gitConfigChanged?: true
   /** As in `SessionFacts`. */
   folderGone?: true
+  /** The folder is gone and Orca's list of worktrees, read whole, no longer has it. */
+  worktreeUnlisted?: true
   worktreeOn?: string
   /** The rules are for another repository; `git` is null then too. */
   pinProblem?: string
@@ -525,6 +528,28 @@ async function movedAway(ctx: FactContext, identity: SessionIdentity, record: Dr
 }
 
 /** `fresh`: the forge is asked now, past the memory of its answers, as before an action. */
+/** The folders of the worktrees Orca lists on this machine, as paths; null when the list was not read whole. One read for a pass (its context). */
+const listedFolders = new WeakMap<FactContext, Promise<ReadonlySet<string> | null>>()
+function orcaListsFolders(ctx: FactContext): Promise<ReadonlySet<string> | null> {
+  const { deps } = ctx
+  const known = listedFolders.get(ctx)
+  if (known) return known
+  const read = (async (): Promise<ReadonlySet<string> | null> => {
+    const result = await readList(deps.cli, ['worktree', 'list', '--environment', 'local', '--limit', '2000'], 'worktrees')
+    if (!result.ok || result.items.length >= 2000) return null
+    const folders = new Set<string>()
+    for (const entry of result.items) {
+      if (!entry || typeof entry !== 'object' || !('hostId' in entry) || typeof entry.hostId !== 'string' || !entry.hostId) return null
+      if (entry.hostId !== LOCAL_HOST) continue
+      if (!('path' in entry) || typeof entry.path !== 'string' || !entry.path) return null
+      folders.add(canonicalPath(entry.path))
+    }
+    return folders
+  })().catch(() => null)
+  listedFolders.set(ctx, read)
+  return read
+}
+
 export async function collectRemoteFacts(ctx: FactContext, target: Target, record: DriverRecord | null, fresh = false): Promise<RemoteFacts> {
   const { identity } = target
   if (target.noRepository) return { git: null, mergeBase: null, policy: null, ...NOT_READ }
@@ -535,7 +560,10 @@ export async function collectRemoteFacts(ctx: FactContext, target: Target, recor
   if (!read) {
     const gitProblem = await gitFactProblem(ctx.deps.git, identity.worktreePath).catch(() => null)
     const folderGone = !ctx.deps.worktreeExists(identity.worktreePath)
-    return { git: null, ...(gitProblem ? { gitProblem: cleanText(gitProblem) } : {}), ...(folderGone ? { folderGone: true as const } : {}), mergeBase: null, policy, ...NOT_READ }
+    // Gone from the disk and from Orca's list too (a list that was read whole): removed on purpose, nothing is left to read.
+    const listed = folderGone ? await orcaListsFolders(ctx) : null
+    const unlisted = folderGone && listed !== null && !listed.has(canonicalPath(identity.worktreePath))
+    return { git: null, ...(gitProblem ? { gitProblem: cleanText(gitProblem) } : {}), ...(folderGone ? { folderGone: true as const } : {}), ...(unlisted ? { worktreeUnlisted: true as const } : {}), mergeBase: null, policy, ...NOT_READ }
   }
   const { fact: git, mergeBase } = read
   // What somebody does in its worktree later is not the work of a session that is gone.
@@ -705,6 +733,7 @@ export function completeFacts(input: FactInput): SessionFacts & PinFact {
     git,
     ...(remote.gitProblem ? { gitProblem: remote.gitProblem } : {}),
     ...(remote.folderGone ? { folderGone: true as const } : {}),
+    ...(remote.worktreeUnlisted ? { worktreeUnlisted: true as const } : {}),
     ...(remote.pinProblem ? { pinProblem: remote.pinProblem } : {}),
     ...(gitConfigChanged.has(identity.key) ? { gitConfigChanged: true } : {}),
     pr,
