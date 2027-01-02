@@ -615,7 +615,7 @@ function reviewClean(pr: PrFact, { review, reviewSource }: SessionFacts): Findin
   const missing: CriterionStatus = pr.merged ? 'unknown' : 'unmet'
   if (review === 'none' || review.head !== pr.head) return [missing, `no review verdict for ${head}`]
   if (review.verdict === 'error') return [missing, `the last review of ${head} did not finish`]
-  if (findingsStand(review)) return ['met', `the review of ${head} has no finding that blocks at this stage (${review.standing?.stage === 'delta' ? `delta review ${review.standing.deltaNumber ?? '?'}` : `whole round ${review.round}`}); the rest is filed as follow-ups`]
+  if (findingsStand(review)) return ['met', `the review of ${head} has no finding that blocks at this stage (${review.standing?.stage === 'delta' ? `delta review ${review.standing.deltaNumber ?? '?'}` : `whole round ${review.round}`}); the rest is for follow-up issues, which the driver cannot check`]
   if (review.verdict === 'findings') return ['unmet', `the review of ${head} has findings (round ${review.round})`]
   if (!restsOnWholeReview(review)) return ['unmet', `the clean review of ${head} covers only a delta that no whole-PR review leads up to`]
   return ['met', `the review of ${head} is clean`]

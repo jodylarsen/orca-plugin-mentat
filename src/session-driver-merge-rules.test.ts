@@ -2,11 +2,13 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { ReviewFact, ReviewStanding } from './driver-types'
-import { MERGED, REVIEWED, decide, facts, review, withKinds } from './session-driver-fixtures'
+import { MERGED, MIN, NOW, REVIEWED, decide, facts, gates, git, pr, review, withKinds } from './session-driver-fixtures'
 
-const findings = (standing: ReviewStanding | undefined, over: Partial<ReviewFact> = {}): ReviewFact => review({ verdict: 'findings', round: 3, ...(standing ? { standing } : {}), ...over })
+const HOUR = 60 * MIN
+const CAPS = { wholeCap: 3, deltaCap: 5 }
+const findings = (standing: Omit<ReviewStanding, 'wholeCap' | 'deltaCap'> | undefined, over: Partial<ReviewFact> = {}): ReviewFact => review({ verdict: 'findings', round: 3, ...(standing ? { standing: { ...standing, ...CAPS } } : {}), ...over })
 const delta = (blocks: boolean, deltaNumber: number): ReviewFact =>
-  findings({ stage: 'delta', blocks, deltaNumber, deltaCap: 5 }, { scope: 'delta', basis: 'delta-chain' })
+  findings({ stage: 'delta', blocks, deltaNumber }, { scope: 'delta', basis: 'delta-chain' })
 const run = (r: ReviewFact, over = {}) => decide({ ...withKinds(REVIEWED), facts: facts({ review: r }), ...over })
 const shape = (d: ReturnType<typeof decide>) => [d.decision.state, d.decision.rule, d.decision.actions.map((a) => a.kind)]
 
@@ -21,7 +23,7 @@ describe('findings that no longer block', () => {
     assert.equal(run(delta(false, 2)).decision.state, 'merge_ready')
   })
   it('does not take a delta that no whole rounds lead up to', () => {
-    const r = findings({ stage: 'delta', blocks: false, deltaNumber: 1, deltaCap: 5 }, { scope: 'delta', basis: 'delta-unanchored' })
+    const r = findings({ stage: 'delta', blocks: false, deltaNumber: 1 }, { scope: 'delta', basis: 'delta-unanchored' })
     assert.notEqual(run(r).decision.state, 'merge_ready')
   })
   it('still asks for a fix of a round before the cap, and of findings whose severity was not read', () => {
@@ -47,6 +49,21 @@ describe('findings that no longer block', () => {
     assert.deepEqual([merged(findings({ stage: 'at-cap', blocks: false })).decision.rule, kinds(findings({ stage: 'at-cap', blocks: false }))], ['exit-routine', []])
     assert.deepEqual(kinds(findings(undefined)), ['merged-unverified'])
     assert.deepEqual(kinds(delta(true, 5)), ['merged-unverified'])
+  })
+  it('does not put an unanchored delta at the cap to the owner', () => {
+    const r = findings({ stage: 'delta', blocks: true, deltaNumber: 5 }, { scope: 'delta', basis: 'delta-unanchored' })
+    assert.notEqual(run(r).decision.rule, 'delta-cap')
+  })
+  it('bounds the whole rounds after the last one, so that fix after fix does not go on for ever', () => {
+    const heads = Array.from({ length: 8 }, (_, i) => String(i + 1).repeat(40))
+    let record = null as ReturnType<typeof decide>['record'] | null
+    const rules = heads.map((head, i) => {
+      const r = findings({ stage: 'at-cap', blocks: true }, { head, round: 3 + i })
+      const d = decide({ ...withKinds(REVIEWED), record, now: NOW + i * 4 * HOUR, facts: facts({ review: r, git: git({ tip: head }), pr: pr({ head }), gates: gates({ tip: head }) }) })
+      record = d.record
+      return d.decision.rule
+    })
+    assert.deepEqual(rules, ['fix-review', 'fix-review', 'fix-review', 'fix-review', 'fix-review', 'fix-review', 'fix-review', 'round-cap'])
   })
   it('counts no head whose findings stand as a failed round', () => {
     const d = run(findings({ stage: 'at-cap', blocks: false }))

@@ -427,11 +427,13 @@ severities of `blocking.atCap` (Critical and High by default), or it is a delta 
 rounds (`basis` `delta-chain`) and has none of `blocking.delta` in a changed file. `verdict.json` holds no
 severity, so `standingOf` (`src/driver-review-standing.ts`) reads the `[Severity]` tags of the answers of the
 reviewers who found something (`<name>.md` in the run folder); an answer it cannot read, or a finding with no
-tag, gives no `standing` and the findings are taken as blocking. In a delta review a finding names a file, and
-one on a file the delta did not change is filed, not fixed. `reviewClean` is then `met` (`findingsStand`), so the
+tag, gives no `standing` and the findings are taken as blocking: so does a line with a severity word near its
+start in any shape but the tag, a reviewer that gave no answer, and a run with an error. In a delta review a
+finding that names a file (a path in a code span, with an extension or a folder) the delta did not change is
+filed, not fixed; the grain is the file, and a symbol, an unquoted name or any other form blocks. `reviewClean` is then `met` (`findingsStand`), so the
 session is `merge_ready`, no fix is asked, no round cap is reported, a head with such findings is no failed round,
 and a merge of it raises no `merged-unverified`. A blocking finding from the last whole round on asks for a fix
-(`fix-review`) until the delta reviews of the process are used up; the driver's own `maxReviewRounds` cap is
+(`fix-review`) until the whole rounds and delta reviews of the process are used up (`round-cap` after that many failed heads); the driver's own `maxReviewRounds` cap is
 then only for a verdict whose severities were not read. Delta review `deltaReviewCap` with a blocking finding in
 the changed lines is `needs_owner` (`delta-cap`, escalated): merge and file it, fix it and review once more, or
 hold the pull request. That the remaining findings are filed as follow-up issues is the session's duty, as

@@ -51,7 +51,7 @@ import {
 } from './session-driver-nudges'
 import { newsAbout, type Verdict } from './session-driver-verdict'
 import { chatReading, wordRules } from './session-driver-words'
-import { blockedMerge, checkUnread, couldNotRun, findingsStand, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, undecidedMerge, oneLine, unreadRemote } from './work-item'
+import { blockedMerge, checkUnread, couldNotRun, findingsStand, restsOnWholeReview, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, undecidedMerge, oneLine, unreadRemote } from './work-item'
 
 export { newsAbout } from './session-driver-verdict'
 export type { Verdict } from './session-driver-verdict'
@@ -531,6 +531,9 @@ function blockingAfterCap(ctx: WorkContext, pr: PrFact, review: ReviewFact, stan
     const reason = `Delta review ${deltaNumber} of ${deltaCap} on PR #${pr.number} still has a blocking finding in the changed lines. The owner decides: merge and file it as a follow-up, fix it and review once more, or hold the pull request.`
     return { state: 'needs_owner', rule: 'delta-cap', reason, next: 'decide whether to merge, fix and review once more, or hold', alarm: 'delta-cap', escalate: true, newsKey: newsAbout('delta-cap', ctx.work, ctx.git, pr.number, review.head) }
   }
+  // Whole rounds past the cap are not the process's own (the tool reviews deltas then), so the heads that failed are bounded too.
+  const heads = ctx.failedReviewHeads.length
+  if (heads >= standing.wholeCap + standing.deltaCap) return roundCap(ctx, 'fix-review', `The reviews of ${heads} heads had findings (limit ${standing.wholeCap + standing.deltaCap}), the last in PR #${pr.number}.`)
   return nudge('review_findings', 'fix-review', `The review of PR #${pr.number} at ${shortSha(pr.head)} has a finding that blocks at this stage.`, fixReviewStep(pr, review))
 }
 
@@ -551,7 +554,7 @@ function reviewRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   }
   // The owner's merge rules (docs/review-process.md) cap the whole rounds and the delta reviews themselves; the cap below is for a verdict whose severities were not read.
   const { standing } = review
-  if (standing && standing.stage !== 'before-cap' && standing.blocks) return blockingAfterCap(ctx, pr, review, standing)
+  if (standing && standing.stage !== 'before-cap' && standing.blocks && restsOnWholeReview(review)) return blockingAfterCap(ctx, pr, review, standing)
   const { maxReviewRounds } = settings
   if (review.round >= maxReviewRounds) return roundCap(ctx, 'fix-review', `Review round ${review.round} of ${maxReviewRounds} on PR #${pr.number} still has findings.`)
   // The review tool counts whole reviews only.

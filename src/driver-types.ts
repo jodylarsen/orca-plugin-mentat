@@ -294,9 +294,11 @@ export interface ReviewFact {
 export interface ReviewStanding {
   stage: 'before-cap' | 'at-cap' | 'delta'
   blocks: boolean
-  /** Delta: the place of this review among the delta reviews of the pull request (1 for the first), and the cap of the process. */
+  /** The caps of the review process the verdict was read with. */
+  wholeCap: number
+  deltaCap: number
+  /** Delta: the place of this review among the delta reviews after the last whole round (1 for the first). */
   deltaNumber?: number
-  deltaCap?: number
 }
 
 export interface GateFailure {

@@ -17,20 +17,34 @@ export type StandingRules = Pick<ReviewProcess, 'wholeRoundCap' | 'deltaReviewCa
 /** An answer larger than this is not read: a review has no need for it. */
 const MAX_ANSWER_BYTES = 512 * 1024
 const PROVIDER_NAME_RE = /^[A-Za-z0-9_-]{1,40}$/
-const FINDING_RE = /^\s*(?:[-*+]\s+)?(?:\*\*|__)?\[(critical|high|medium|low)\](?:\*\*|__)?\s*(.*)$/i
+/** A finding as the reviewers write it: a severity tag at the start of a line, behind at most a quote, list, number or heading mark. */
+const FINDING_RE = /^[\s>#*_+-]*(?:\d+[.)]\s*)?[\s>#*_-]*\[(critical|high|medium|low)\][\s*_]*(.*)$/i
+/** A line that may start a finding in another shape: a severity word near its start, behind the same marks. */
+const LOOSE_RE = /^[\s>#*_+\-[(]*(?:\d+[.)]\s*)?.{0,60}?\b(?:critical|high|medium|low|severity)\b/i
+/** What the reviewers name first in a finding: a path, in a code span, with an optional line and column. */
+const SPAN_RE = /^\s*`([^`\s]+)`/
+const LOCATION_RE = /^(.+?)(?::\d+(?::\d+)?(?:-\d+)?)?$/
+/** A name with a dot is a file only with an extension that is one, or with a folder in front of it: `Class.method` is a symbol. */
+const FILE_EXTENSIONS = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'json', 'md', 'py', 'rs', 'go', 'java', 'kt', 'c', 'h', 'cc', 'cpp', 'css', 'html', 'yml', 'yaml', 'toml', 'sh', 'sql', 'txt', 'lock', 'cfg', 'ini'])
 
 interface Finding {
   severity: string
-  /** The file it names, or null when it names none. */
+  /** The repository path it names, or null when it names none that can be told from a symbol. */
   file: string | null
 }
 
-/** The file a finding names: the first code span, or a first word that looks like a path, without its line. */
+const norm = (p: string): string => p.replace(/^\.\//, '')
+
+function asPath(span: string): string | null {
+  const name = norm(LOCATION_RE.exec(span)?.[1] ?? '')
+  if (!/^[A-Za-z0-9_@+./-]+$/.test(name) || name.startsWith('/') || name.includes('..')) return null
+  const extension = /\.([A-Za-z0-9]+)$/.exec(name)?.[1]?.toLowerCase()
+  return name.includes('/') || (extension !== undefined && FILE_EXTENSIONS.has(extension)) ? name : null
+}
+
 function fileOf(rest: string): string | null {
-  const span = /`([^`]+)`/.exec(rest)?.[1] ?? /^(\S*[/.]\S*)/.exec(rest)?.[1]
-  if (!span) return null
-  const file = span.replace(/:\d+(?:-\d+)?$/, '').replace(/^\.\//, '')
-  return file || null
+  const span = SPAN_RE.exec(rest)?.[1]
+  return span ? asPath(span) : null
 }
 
 function readAnswer(file: string): string | null {
@@ -49,40 +63,55 @@ function readAnswer(file: string): string | null {
   }
 }
 
-/** The findings of every reviewer who found something, or null when one of those answers cannot be read or holds no tag. */
+/**
+ * The findings of an answer, or null when a line may be a finding that was not read as one: a severity
+ * word near the start of a line in any shape but the tag. Text that is no finding is skipped.
+ */
+function parseAnswer(text: string): Finding[] | null {
+  const found: Finding[] = []
+  for (const line of text.split(/\r?\n/)) {
+    const m = FINDING_RE.exec(line)
+    if (m) found.push({ severity: m[1].toLowerCase(), file: fileOf(m[2]) })
+    else if (LOOSE_RE.test(line)) return null
+  }
+  return found.length > 0 ? found : null
+}
+
+/** Every reviewer must have given an answer: one that errored or stopped is no answer. The findings of those who found something, or null when one cannot be read. */
 function findingsOf(runDir: string, verdict: VerdictFile): Finding[] | null {
+  if (verdict.errorKind !== null || verdict.providers.some((p) => p.verdict !== 'clean' && p.verdict !== 'findings')) return null
+  if (verdict.kind === 'delta' && verdict.coverage?.ok !== true) return null
   const all: Finding[] = []
   for (const provider of verdict.providers.filter((p) => p.verdict === 'findings')) {
     if (!PROVIDER_NAME_RE.test(provider.name)) return null
     const text = readAnswer(path.join(runDir, `${provider.name}.md`))
-    if (text === null) return null
-    const found = text.split(/\r?\n/).flatMap((line) => {
-      const m = FINDING_RE.exec(line)
-      return m ? [{ severity: m[1].toLowerCase(), file: fileOf(m[2]) }] : []
-    })
-    if (found.length === 0) return null
+    const found = text === null ? null : parseAnswer(text)
+    if (!found) return null
     all.push(...found)
   }
   return all.length > 0 ? all : null
 }
 
-const norm = (p: string): string => p.replace(/^\.\//, '')
+/** Whether a finding's file is one of the changed ones; a name that is the tail of another counts, so that a path given from another root is never taken for unchanged. */
+function touches(file: string, changed: readonly string[]): boolean {
+  return changed.some((c) => c === file || c.endsWith(`/${file}`) || file.endsWith(`/${c}`))
+}
 
 /**
  * The standing of a run that has findings, or undefined when it cannot be told. `deltaNumber` is the
  * place of a delta run among the delta reviews of the pull request. In a delta review a finding counts
- * only when it names a changed file or no file at all: one on unchanged code is filed, not fixed.
+ * only when it names a changed file, or no file that can be told from a symbol: one on a file the delta did not touch is filed, not fixed. The grain is the file, not the line. Whatever is not plainly such a finding blocks.
  */
 export function standingOf(runDir: string, verdict: VerdictFile, round: number, deltaNumber: number, rules: StandingRules): ReviewStanding | undefined {
   const found = findingsOf(runDir, verdict)
   if (!found) return undefined
   if (verdict.kind === 'delta') {
-    const changed = new Set(verdict.files.flatMap((f) => [norm(f.path), ...(f.oldPath ? [norm(f.oldPath)] : [])]))
+    const changed = verdict.files.flatMap((f) => [norm(f.path), ...(f.oldPath ? [norm(f.oldPath)] : [])])
     const blocking = rules.blocking.delta as readonly string[]
-    const blocks = found.some((f) => blocking.includes(f.severity) && (f.file === null || changed.has(norm(f.file))))
-    return { stage: 'delta', blocks, deltaNumber, deltaCap: rules.deltaReviewCap }
+    const blocks = found.some((f) => blocking.includes(f.severity) && (f.file === null || touches(f.file, changed)))
+    return { stage: 'delta', blocks, deltaNumber, deltaCap: rules.deltaReviewCap, wholeCap: rules.wholeRoundCap }
   }
   const atCap = round >= rules.wholeRoundCap
   const blocking = (atCap ? rules.blocking.atCap : rules.blocking.beforeCap) as readonly string[]
-  return { stage: atCap ? 'at-cap' : 'before-cap', blocks: found.some((f) => blocking.includes(f.severity)) }
+  return { stage: atCap ? 'at-cap' : 'before-cap', blocks: found.some((f) => blocking.includes(f.severity)), deltaCap: rules.deltaReviewCap, wholeCap: rules.wholeRoundCap }
 }

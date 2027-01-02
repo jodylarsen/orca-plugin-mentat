@@ -579,11 +579,19 @@ function wholeRound(verdict: VerdictFile, all: readonly VerdictFile[]): number {
   return new Set([...earlier.map((v) => v.head), ...(verdict.kind === 'whole' ? [verdict.head] : [])]).size
 }
 
-/** The place of a delta run among the delta reviews of the pull request: the distinct heads with a delta run that reached the reviewers and finished no later than it. */
-function deltaNumber(run: FoundVerdict, all: readonly FoundVerdict[]): number {
+/**
+ * The place of a delta run among the delta reviews that came after the last whole round: the distinct heads
+ * with a delta run that got an answer from the reviewers and finished after the `wholeCap`-th whole-PR head
+ * and no later than it. Delta reviews before that round are not the cap's.
+ */
+function deltaNumber(run: FoundVerdict, all: readonly FoundVerdict[], wholeCap: number): number {
+  const answered = (r: FoundVerdict): boolean => r.verdict.providers.some((p) => p.verdict !== 'error')
+  const wholeEnds = new Map<string, number>()
+  for (const r of all.filter((x) => x.verdict.kind === 'whole' && answered(x))) wholeEnds.set(r.verdict.head, Math.min(finishedMs(r), wholeEnds.get(r.verdict.head) ?? Infinity))
+  const last = [...wholeEnds.values()].sort((a, b) => a - b)[wholeCap - 1] ?? -Infinity
   const end = finishedMs(run)
-  const earlier = all.filter((r) => r.verdict.kind === 'delta' && r.verdict.providers.length > 0 && finishedMs(r) <= end)
-  return new Set([...earlier.map((r) => r.verdict.head), run.verdict.head]).size
+  const counted = all.filter((r) => r.verdict.kind === 'delta' && answered(r) && finishedMs(r) > last && finishedMs(r) <= end)
+  return new Set([...counted.map((r) => r.verdict.head), run.verdict.head]).size
 }
 
 /**
@@ -619,7 +627,7 @@ export function reviewFactFor(runsDir: string | null, repo: string, number: numb
   if (!last) return { review: 'none', source: 'ok' }
   const run = strongestRun(last, onHead, all, minWhole)
   const wholeRounds = wholeRound(run.verdict, all.map((f) => f.verdict))
-  const standing = run.verdict.verdict === 'findings' ? standingOf(run.runDir, run.verdict, wholeRounds, deltaNumber(run, all), rules) : undefined
+  const standing = run.verdict.verdict === 'findings' ? standingOf(run.runDir, run.verdict, wholeRounds, deltaNumber(run, all, rules.wholeRoundCap), rules) : undefined
   const review: ReviewFact = {
     head,
     verdict: run.verdict.verdict,
