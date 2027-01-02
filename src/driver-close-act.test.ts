@@ -72,7 +72,7 @@ describe('closeFinishedSession', () => {
   })
   it('stops when the terminal now has unsent text', async () => {
     const f = fake({ screen: { source: 'screen', draft: 'half a sentence' } })
-    assert.deepEqual(await closeFinishedSession(f.deps, TARGET), { closed: false, why: 'unsent text appeared in the terminal' })
+    assert.deepEqual(await closeFinishedSession(f.deps, TARGET), { closed: false, why: 'unsent text appeared in the terminal', held: true })
     assert.ok(!f.calls.includes('terminal close'))
   })
   it('stops when the draft cannot be read', async () => {
@@ -143,6 +143,13 @@ describe('closeFinishedSession', () => {
     assert.equal(res.closed, false)
     assert.ok(!f.calls.includes('terminal close'))
     assert.deepEqual(fs.readdirSync(path.join(f.dir, 'closed-sessions')), [])
+  })
+  it('keeps the record when Orca answers with a code that does not say it refused', async () => {
+    const f = fake()
+    const inner = f.deps.cli
+    const res = await closeFinishedSession({ ...f.deps, cli: async (args: string[]) => { if (args[1] === 'close') throw new OrcaCliError('runtime timeout', 'runtime_timeout'); return inner(args) } }, TARGET)
+    assert.equal((res as { unknown?: true }).unknown, true)
+    assert.equal(fs.readdirSync(path.join(f.dir, 'closed-sessions')).length, 1)
   })
   it('reports a refused close and leaves no record that says it closed', async () => {
     const f = fake({ closeFails: true })

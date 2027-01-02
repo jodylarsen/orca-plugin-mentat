@@ -37,14 +37,19 @@ export interface CloseTarget {
 }
 
 /** `unknown`: the close was sent and may have happened; its record stays. */
-export type CloseResult = { closed: true } | { closed: false; why: string; unknown?: true }
+/** `held`: a state of the session stopped it (text typed, activity, permission withdrawn); nothing went wrong. */
+export type CloseResult = { closed: true } | { closed: false; why: string; unknown?: true; held?: true }
 
 const fail = (why: string): CloseResult => ({ closed: false, why })
+const held = (why: string): CloseResult => ({ closed: false, why, held: true })
+
+/** The codes of an answer that says Orca did not close the terminal. Any other failure may have got through. */
+const REFUSED_CODES: ReadonlySet<string> = new Set(['action_failed', 'terminal_not_found', 'permission_denied'])
 
 /** Nothing was closed: the record that says it would is removed. */
-function dropRecord(file: string, why: string): CloseResult {
+function dropRecord(file: string, why: string, isHeld = false): CloseResult {
   fs.rmSync(file, { force: true })
-  return fail(why)
+  return isHeld ? held(why) : fail(why)
 }
 
 function row(answer: unknown, sessionId: string): Record<string, unknown> | undefined {
@@ -106,9 +111,9 @@ function writeRecord(deps: CloseActDeps, t: CloseTarget, found: Record<string, u
 export async function closeFinishedSession(deps: CloseActDeps, t: CloseTarget): Promise<CloseResult> {
   try {
     const found = await freshRow(deps, t)
-    if (typeof found === 'string') return fail(found)
+    if (typeof found === 'string') return held(found)
     const draft = await readOwnerDraft(deps.cli, t.handle)
-    if (draft === true) return fail('unsent text appeared in the terminal')
+    if (draft === true) return held('unsent text appeared in the terminal')
     if (draft === null) return fail('unsent text could not be looked for')
     if (!isPlainName(t.sessionId)) return fail('the session ID is not a plain name')
     const written = writeRecord(deps, t, found)
@@ -118,10 +123,10 @@ export async function closeFinishedSession(deps: CloseActDeps, t: CloseTarget): 
     let closeSent = false
     try {
       const last = await freshRow(deps, t)
-      if (typeof last === 'string') return dropRecord(written.file, last)
+      if (typeof last === 'string') return dropRecord(written.file, last, true)
       const draftAgain = await readOwnerDraft(deps.cli, t.handle)
-      if (draftAgain !== false) return dropRecord(written.file, draftAgain === true ? 'unsent text appeared in the terminal' : 'unsent text could not be looked for')
-      if (deps.stillAllowed && !deps.stillAllowed()) return dropRecord(written.file, 'the driver may not close this session any more')
+      if (draftAgain !== false) return dropRecord(written.file, draftAgain === true ? 'unsent text appeared in the terminal' : 'unsent text could not be looked for', draftAgain === true)
+      if (deps.stillAllowed && !deps.stillAllowed()) return dropRecord(written.file, 'the driver may not close this session any more', true)
       closeSent = true
       await deps.cli(['terminal', 'close', '--environment', 'local', '--terminal', t.handle])
       return { closed: true }
@@ -129,7 +134,7 @@ export async function closeFinishedSession(deps: CloseActDeps, t: CloseTarget): 
       // Before the close was sent nothing closed, so the record would say otherwise.
       if (!closeSent) return dropRecord(written.file, errorText(err))
       // After it, the call may have got through (a timeout, a lost answer, a queued close): the record stays, unless Orca itself refused it.
-      if (err instanceof OrcaCliError) return dropRecord(written.file, errorText(err))
+      if (err instanceof OrcaCliError && REFUSED_CODES.has(err.code)) return dropRecord(written.file, errorText(err))
       return { closed: false, why: `it is not known whether the terminal closed: ${errorText(err)}`, unknown: true }
     }
   } catch (err: unknown) {

@@ -8,6 +8,7 @@ const ROWS = [
   { id: 'r::/w/main', path: '/w/main', isMainWorktree: true, lineage: null },
   { id: 'r::/w/cli', path: '/w/cli', isMainWorktree: false, lineage: { origin: 'cli', capture: { source: 'env-workspace', confidence: 'inferred' }, createdByTerminalHandle: 'term_x' } },
   { id: 'r::/w/orch', path: '/w/orch', lineage: { origin: 'orchestration', taskId: 't1' } },
+  { id: 'r::/w/mixed', path: '/w/mixed', isMainWorktree: true, lineage: { origin: 'cli' } },
   { id: 'r::/w/manual', path: '/w/manual', lineage: { origin: 'manual' } },
   { id: 'r::/w/odd', path: '/w/odd', lineage: { origin: 'something-new' } }
 ]
@@ -19,7 +20,7 @@ describe('provenanceOfWorktree', () => {
     assert.equal(provenanceOfWorktree(origins, '/w/orch'), 'agent')
   })
   it('a manual worktree, a main checkout, an unknown origin and an unlisted path are hand-started', () => {
-    for (const place of ['/w/manual', '/w/main', '/w/odd', '/w/unlisted']) assert.equal(provenanceOfWorktree(origins, place), 'hand', place)
+    for (const place of ['/w/mixed', '/w/manual', '/w/main', '/w/odd', '/w/unlisted']) assert.equal(provenanceOfWorktree(origins, place), 'hand', place)
   })
   it('an unreadable list is hand-started for every path', () => {
     assert.equal(provenanceOfWorktree(null, '/w/cli'), 'hand')

@@ -89,6 +89,32 @@ describe('a pass closes finished sessions', () => {
     await t.pass()
     assert.equal(attempts(), 1, 'the second pass did not try again')
   })
+  it('closes nothing when the owner switches to observe mode while the pass runs', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-closepass-'))
+    dirs.push(dir)
+    const world = new FakeWorld()
+    world.add([session('a'), MAIN])
+    world.worktrees = [{ path: '/work/a', lineage: { origin: 'cli' } }]
+    const closed: string[] = []
+    const settings = actSettings()
+    const base = passDeps(world, dir)
+    await runDriverPass({
+      ...base,
+      settings,
+      // The owner switches to observe as soon as the pass has read the tree for the close.
+      settingsNow: () => (world.gitCwds.length > 0 ? actSettings({ driverMode: 'observe' }) : settings),
+      coordinators: async () => new Map<string, string>(),
+      cli: async (args, options) => {
+        if (args[0] === 'terminal' && args[1] === 'close') {
+          closed.push('closed')
+          return {}
+        }
+        return world.cli(args, options)
+      },
+      git: async (cwd, args, opts) => (args[0] === 'stash' ? { code: 0, stdout: '', stderr: '' } : world.git(cwd, args, opts))
+    })
+    assert.deepEqual(closed, [])
+  })
   it('closes nothing in observe mode', async () => {
     const t = setup([[session('a'), MAIN]], 'cli')
     await t.pass(actSettings({ driverMode: 'observe' }))

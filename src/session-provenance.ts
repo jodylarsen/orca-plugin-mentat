@@ -20,7 +20,9 @@ export function readWorktreeOrigins(rows: readonly unknown[]): WorktreeOrigins {
   if (!Array.isArray(rows)) return origins
   for (const row of rows) {
     if (row === null || typeof row !== 'object') continue
-    const { path, lineage } = row as { path?: unknown; lineage?: unknown }
+    const { path, lineage, isMainWorktree } = row as { path?: unknown; lineage?: unknown; isMainWorktree?: unknown }
+    // A main checkout is nobody's launch, whatever its record says.
+    if (isMainWorktree === true) continue
     const origin = lineage !== null && typeof lineage === 'object' ? (lineage as { origin?: unknown }).origin : undefined
     if (typeof path === 'string' && path && typeof origin === 'string') origins.set(canonicalPath(path), origin)
   }
