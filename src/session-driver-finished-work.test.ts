@@ -57,6 +57,13 @@ describe('a session whose worktree was removed after its pull request merged', (
     const d = decide({ ...withKinds(REVIEWED), record: before.record, facts: facts(after), now: NOW + 10 * MIN })
     assert.deepEqual(shape(d), ['done', 'done'])
   })
+  it('is quiet, not unknown, for work that was not finished when Orca no longer lists the worktree either', () => {
+    const open = decide({ ...withKinds(REVIEWED), facts: facts({}) })
+    const d = decide({ ...withKinds(REVIEWED), record: open.record, facts: facts({ ...after, worktreeUnlisted: true as const }), now: NOW + 10 * MIN })
+    assert.deepEqual(shape(d), ['unmanaged', 'no-work'])
+    assert.deepEqual(d.decision.alarms, [])
+    assert.equal(d.decision.actions.length, 0)
+  })
   it('stays unknown when the folder is there and git could not be read, and when the work was not finished', () => {
     const before = decide({ ...withKinds(REVIEWED), facts: MERGED })
     const { folderGone: _gone, ...there } = after
