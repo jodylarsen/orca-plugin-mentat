@@ -37,14 +37,16 @@ const KIND_TEXT: Readonly<Record<WaitKind, string>> = {
 }
 
 /**
- * The first line with text in it, ended at its first question mark when it has one (options that follow on the
- * same line are not passed on), cut, as a JSON string so that it is data and never reads as an instruction.
+ * The first line with text in it, ended at its first question mark that ends a sentence (options that follow it on
+ * the same line are not passed on; a question that names its options inside the sentence is quoted whole, and a line
+ * with no question mark is quoted whole), cut, as a JSON string so that it is data and never reads as an instruction.
  * Empty when there is none.
  */
 export function firstLineQuoted(text: string | undefined): string {
   const line = (text ?? '').split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).find((l) => l !== '')
   if (!line) return ''
-  const mark = line.indexOf('?')
+  // A question mark that ends a sentence, not one inside a URL or a path.
+  const mark = line.search(/\?(\s|$)/)
   const question = mark >= 0 ? line.slice(0, mark + 1) : line
   return JSON.stringify(question.slice(0, MAX_QUOTE_CHARS).replace(/[\uD800-\uDBFF]$/, ''))
 }
