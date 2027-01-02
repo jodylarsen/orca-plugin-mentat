@@ -125,6 +125,14 @@ describe('expandIgnored', () => {
     assert.equal(expandIgnored(root, ['twin/']).opaque.length, 1)
   })
 
+  it('looks a few levels into a build folder that git lists by itself, and reads a huge one only so far', () => {
+    fs.mkdirSync(path.join(root, 'build', 'repo'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'build', 'repo', '.git'), 'gitdir: /elsewhere')
+    assert.deepEqual(expandIgnored(root, ['build/']).opaque.map((o) => o.entry), ['build/'])
+    assert.deepEqual(expandIgnored(root, ['target/']), { entries: ['target/'], opaque: [] })
+    assert.deepEqual(expandIgnored(root, ['okscratch/node_modules/']), { entries: ['okscratch/node_modules/'], opaque: [] })
+  })
+
   it('charges every path looked at to one budget, empty folders and failed walks included', () => {
     assert.deepEqual(expandIgnored(root, ['empties/'], { maxEntries: 2 }).opaque.map((o) => o.entry), ['empties/'])
     const two = expandIgnored(root, ['.claude/', 'scripts/'], { maxEntries: 3 })

@@ -89,6 +89,21 @@ function scanBuild(root: string, rel: string, budget: { left: number }): string 
   })
 }
 
+/** How deep, and through how many paths, a build folder listed by git is searched for another checkout. Past the limit it counts as build output. */
+const SHALLOW_DEPTH = 3
+const SHALLOW_BUDGET = 2000
+
+/** Why a build folder holds another checkout within the first levels; null when none was seen within the limit. */
+function shallowCheckout(root: string, rel: string): string | null {
+  const budget = { left: SHALLOW_BUDGET }
+  const look = (at: string, depth: number): string | null => {
+    const why = eachEntry(path.join(root, ...at.split('/').filter(Boolean)), budget, (d) => (d.isDirectory() && depth < SHALLOW_DEPTH ? look(`${at}${d.name}/`, depth + 1) : null))
+    // Running out of budget or an unreadable folder is no proof of a checkout: the folder is build output, as it always was.
+    return why === 'it holds another checkout' || (why !== null && why.includes('checkout')) ? why : null
+  }
+  return look(rel, 0)
+}
+
 /** The files of a folder, build-output folders as entries of their own. Returns why it cannot be judged, or null. */
 function walk(root: string, rel: string, into: string[], budget: { left: number }): string | null {
   const before = into.length
@@ -146,7 +161,10 @@ export function expandIgnored(root: string, entries: readonly string[], limits: 
       continue
     }
     if (isBuildOutput(e)) {
-      out.add(e)
+      // Git lists a build folder without opening it. A checkout a few levels down is looked for; a huge folder (`target/`) is not read to its end.
+      const nested = shallowCheckout(root, e)
+      if (nested === null) out.add(e)
+      else opaque.push({ entry: e, why: nested })
       continue
     }
     if (!e.endsWith('/')) {
