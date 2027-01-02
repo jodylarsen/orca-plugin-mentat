@@ -43,11 +43,11 @@ const KIND_TEXT: Readonly<Record<WaitKind, string>> = {
  * Empty when there is none.
  */
 export function firstLineQuoted(text: string | undefined): string {
-  const line = (text ?? '').split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).find((l) => l !== '')
+  const line = (text ?? '').split(/\r\n|\r|\n/).map((l) => l.replace(/\s+/g, ' ').trim()).find((l) => l !== '')
   if (!line) return ''
   // A question mark that ends a sentence, not one inside a URL or a path.
-  const mark = line.search(/\?(\s|$)/)
-  const question = mark >= 0 ? line.slice(0, mark + 1) : line
+  const end = /\?[*_`"'\u201D\u2019)\]]*(?=\s|$)/.exec(line)
+  const question = end ? line.slice(0, end.index + end[0].length) : line
   return JSON.stringify(question.slice(0, MAX_QUOTE_CHARS).replace(/[\uD800-\uDBFF]$/, ''))
 }
 
