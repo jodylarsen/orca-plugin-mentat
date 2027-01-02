@@ -482,6 +482,14 @@ interruption, leads to no resume nudge and ends an earlier interruption. A reloa
 is not a restart. Work that is to be escalated is escalated, cut off or not, and the nudge cap of the
 step that comes next holds for the resume nudge too.
 
+### 4.1a Turns that change nothing
+
+Written 2027-01-01 from the agentic-dev #63 session, which was mailed a task three times and each time ran the mailbox check, wrote that it had changed nothing and stopped. Each turn counted as activity.
+
+`src/driver-idle-turns.ts` counts a turn as idle when a message of the driver (a recorded nudge that was sent or may have been) went out after the last counted turn and before this one ended, and the progress key did not change over it. The key is the tip, the pull request's head and whether it is merged, the review's head, and whether an owner question is open. Any change of the key starts the count again. At `IDLE_TURNS_AT` (2) the decision raises the `idle-turns` alarm once per stretch (the key carries the end of the turn): the session reads mail but does not act, and the next step is a direct terminal prompt or replacing the session. The count is in the record (`idleTurns`), so a reload keeps it.
+
+Known limit: only the driver's own nudges are messages here. Mail that another session or the supervisor sends to the terminal is not in the driver's facts, so a session that is only ever mailed by them is not counted until the driver has a fact for it.
+
 ### 4.2 Guards on a nudge
 
 A due nudge is sent only when every guard passes. Otherwise the decision carries `held` with the
