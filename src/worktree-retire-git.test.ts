@@ -105,7 +105,7 @@ describe('readGitView on real repositories', () => {
     fs.symlinkSync('/etc/hostname', path.join(w, 'odd.local'))
     const bad = await readGitView(nodeGitRunner, w)
     assert.ok(!('error' in bad))
-    assert.match(bad.moveProblem ?? '', /symbolic link/)
+    assert.match((bad.ignoredOpaque ?? []).join(), /odd.local: it is a link/)
   })
 
   it('cannot look through an ignored folder that holds another checkout, and reads no declaration for a detached review', async () => {

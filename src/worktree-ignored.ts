@@ -17,17 +17,19 @@ export const AGENT_FILES: ReadonlySet<string> = new Set(['.claude/settings.local
 /** The tracked file, at the top of a repository, in which it declares regenerable ignored paths: one relative path a line, a folder with a trailing slash. */
 export const REGENERABLE_FILE = '.mentat-regenerable'
 
-const MAX_REGENERABLE_CHARS = 8192
+const MAX_REGENERABLE_BYTES = 8192
 const MAX_REGENERABLE_PATHS = 200
-/** How many paths one worktree's ignored folders may expand to before the folders are kept whole . */
+/** How many paths one worktree's ignored folders may hold before they cannot be judged (`ignored-unread`). */
 export const MAX_EXPANDED = 5000
+/** How many paths a build-output folder inside a walked folder is searched for another checkout. */
+const MAX_BUILD_SCAN = 20000
 
 const lastSegment = (entry: string): string => entry.split('/').filter(Boolean).pop() ?? ''
 const isBuildOutput = (entry: string): boolean => entry.endsWith('/') && BUILD_OUTPUT_NAMES.has(lastSegment(entry))
 
 /** The declared paths a repository's regenerable file holds; every line that could reach further than it says is dropped. */
 export function parseRegenerable(text: string): string[] {
-  if (text.length > MAX_REGENERABLE_CHARS || text.includes('\0')) return []
+  if (Buffer.byteLength(text, 'utf8') > MAX_REGENERABLE_BYTES || text.includes('\0')) return []
   const out: string[] = []
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim()
@@ -51,30 +53,60 @@ export const keptNotBuildOutput = (entries: readonly string[]): string[] => entr
 export const keptIgnoredEntries = (entries: readonly string[], declared: readonly string[] = []): string[] =>
   entries.filter((e) => !(isBuildOutput(e) || AGENT_FILES.has(e) || declaredCovers(declared, e)))
 
+/** Reads a folder one entry at a time, charging each to the budget; `visit` returns a reason to stop. Returns why it cannot be judged, or null. */
+function eachEntry(dir: string, budget: { left: number }, visit: (d: fs.Dirent) => string | null): string | null {
+  let handle: fs.Dir
+  try {
+    handle = fs.opendirSync(dir)
+  } catch {
+    return 'it could not be read'
+  }
+  try {
+    for (let d = handle.readSync(); d !== null; d = handle.readSync()) {
+      budget.left -= 1
+      if (budget.left < 0) return 'it holds too many paths to look at'
+      // Another checkout inside an ignored folder is someone's work in progress: never moved or discarded unseen.
+      if (d.name === '.git') return 'it holds another checkout'
+      const why = visit(d)
+      if (why !== null) return why
+    }
+    return null
+  } catch {
+    return 'it could not be read'
+  } finally {
+    handle.closeSync()
+  }
+}
+
+/** A build-output folder inside a walked folder is discarded, so it is searched for another checkout first (links there are normal: they go with it). */
+function scanBuild(root: string, rel: string, budget: { left: number }): string | null {
+  return eachEntry(path.join(root, ...rel.split('/').filter(Boolean)), budget, (d) => (d.isDirectory() ? scanBuild(root, `${rel}${d.name}/`, budget) : null))
+}
+
 /** The files of a folder, build-output folders as entries of their own. Returns why it cannot be judged, or null. */
 function walk(root: string, rel: string, into: string[], budget: { left: number }): string | null {
-  let names: fs.Dirent[]
-  try {
-    names = fs.readdirSync(path.join(root, ...rel.split('/').filter(Boolean)), { withFileTypes: true })
-  } catch {
-    return `${rel} could not be read`
-  }
-  // Another checkout inside an ignored folder is someone's work in progress: never moved or discarded unseen.
-  if (names.some((d) => d.name === '.git')) return `${rel} holds another checkout`
-  for (const d of names) {
-    budget.left -= 1
-    if (budget.left < 0) return 'it holds too many paths to look at'
+  const why = eachEntry(path.join(root, ...rel.split('/').filter(Boolean)), budget, (d) => {
     const child = `${rel}${d.name}`
     if (d.isDirectory()) {
-      if (BUILD_OUTPUT_NAMES.has(d.name)) into.push(`${child}/`)
-      else {
-        const why = walk(root, `${child}/`, into, budget)
-        if (why !== null) return why
-      }
-    } else if (d.isFile()) into.push(child)
-    else return `${child} is a link or a special file`
+      if (!BUILD_OUTPUT_NAMES.has(d.name)) return walk(root, `${child}/`, into, budget)
+      const inside = scanBuild(root, `${child}/`, { left: MAX_BUILD_SCAN })
+      if (inside !== null) return `${child}/ ${inside}`
+      into.push(`${child}/`)
+      return null
+    }
+    if (!d.isFile()) return `${child} is a link or a special file`
+    into.push(child)
+    return null
+  })
+  return why
+}
+
+const isRegularFile = (root: string, entry: string): boolean => {
+  try {
+    return fs.lstatSync(path.join(root, ...entry.split('/'))).isFile()
+  } catch {
+    return false
   }
-  return null
 }
 
 /** What `expandIgnored` made of git's listing: the paths to judge one by one, and the folders that could not be judged (with why). */
@@ -97,8 +129,14 @@ export function expandIgnored(root: string, entries: readonly string[], limits: 
   const opaque: Array<{ entry: string; why: string }> = []
   for (const e of entries) {
     if (under(e)) continue
-    if (!e.endsWith('/') || isBuildOutput(e)) {
+    if (isBuildOutput(e)) {
       out.add(e)
+      continue
+    }
+    if (!e.endsWith('/')) {
+      // Git lists a link as a plain entry; only a regular file may be judged by its name.
+      if (isRegularFile(root, e)) out.add(e)
+      else opaque.push({ entry: e, why: 'it is a link, a special file or cannot be read' })
       continue
     }
     const found: string[] = []

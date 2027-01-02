@@ -39,6 +39,11 @@ describe('parseRegenerable', () => {
     assert.deepEqual(parseRegenerable(text), ['ok/'])
   })
 
+  it('counts the size of the declaration in bytes, not characters', () => {
+    assert.deepEqual(parseRegenerable(`gen/\n# ${'\u20ac'.repeat(3000)}\n`), [])
+    assert.deepEqual(parseRegenerable(`gen/\n# ${'a'.repeat(3000)}\n`), ['gen/'])
+  })
+
   it('reads nothing from a file that is too large or holds a NUL', () => {
     assert.deepEqual(parseRegenerable('a/\n'.repeat(5000)), [])
     assert.deepEqual(parseRegenerable('a/\n\0b/\n'), [])
@@ -62,6 +67,13 @@ describe('expandIgnored', () => {
     fs.mkdirSync(path.join(root, '.worktrees', 'x'), { recursive: true })
     fs.writeFileSync(path.join(root, '.worktrees', 'x', '.git'), 'gitdir: /elsewhere')
     fs.mkdirSync(path.join(root, 'empties', 'a', 'b', 'c'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'x.log'), 'l')
+    fs.mkdirSync(path.join(root, 'scratch', 'build', 'repo'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'scratch', 'build', 'repo', '.git'), 'gitdir: /elsewhere')
+    fs.mkdirSync(path.join(root, 'okscratch', 'node_modules', '.bin'), { recursive: true })
+    fs.symlinkSync('/etc/hostname', path.join(root, 'okscratch', 'node_modules', '.bin', 'tool'))
+    fs.writeFileSync(path.join(root, 'linked.json'), '{}')
+    fs.symlinkSync('/etc/hostname', path.join(root, 'link.json'))
   })
   after(() => fs.rmSync(root, { recursive: true, force: true }))
 
@@ -84,6 +96,18 @@ describe('expandIgnored', () => {
     assert.deepEqual(opaque('.claude/', { maxEntries: 1 }), ['.claude/'])
     assert.deepEqual(opaque('missing/'), ['missing/'])
     assert.deepEqual(expandIgnored(root, ['loop/']).entries, [])
+  })
+
+  it('searches a build-output folder inside a walked folder for another checkout before it counts as discardable', () => {
+    assert.deepEqual(expandIgnored(root, ['scratch/']).opaque.map((o) => o.entry), ['scratch/'])
+    assert.match(expandIgnored(root, ['scratch/']).opaque[0].why, /another checkout/)
+    // links inside build output are normal and go with it
+    assert.deepEqual(expandIgnored(root, ['okscratch/']), { entries: ['okscratch/node_modules/'], opaque: [] })
+  })
+
+  it('judges a plain entry by its name only when it is a regular file: a link is opaque', () => {
+    assert.deepEqual(expandIgnored(root, ['link.json']).opaque.map((o) => o.entry), ['link.json'])
+    assert.deepEqual(expandIgnored(root, ['linked.json']).entries, ['linked.json'])
   })
 
   it('charges every path looked at to one budget, empty folders and failed walks included', () => {
