@@ -4,7 +4,7 @@
  */
 import { createHash } from 'node:crypto'
 import type { DriverRecord, DueStep, DriverSettings, GuardId, HoldFact, NudgeRecord, RuleId, SessionFact, SessionFacts, SessionIdentity, WorkState } from './driver-types'
-import type { AgentState } from './protocol'
+import type { AgentState } from './agent-state'
 import { CHAT_PROBLEMS, type ChatProblem } from './driver-chat-types'
 import { siblingReason } from './driver-listed-twice'
 import type { NudgeStep } from './session-driver-nudges'

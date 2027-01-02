@@ -2,7 +2,8 @@ import type { AgentPluginsView } from './agent-plugins-view'
 import type { DriverMode, DriverView } from './driver-types'
 import type { LiveCommitView } from './live-commit'
 import type { SupervisorTargetProject } from './supervisor-target'
-export type AgentState = 'working' | 'waiting' | 'blocked' | 'done' | 'idle' | 'error' | 'unknown'
+import type { AgentState } from './agent-state'
+export type { AgentState }
 
 export type MindMapNodeKind = 'root' | 'supervisor' | 'project' | 'run' | 'agent'
 

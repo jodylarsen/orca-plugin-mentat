@@ -3,7 +3,7 @@
  * disk. Types only; import them from `driver-types.ts`, which exports them too.
  */
 import type { IdleTurns } from './driver-idle-turns'
-import type { AgentState } from './protocol'
+import type { AgentState } from './agent-state'
 import type { MergeRead, UnreadStretch } from './driver-forge-types'
 import type { CriterionKind, CriterionResult, DriverAction, GateReceipt, RuleId, WorkItem, WorkState } from './driver-types'
 

@@ -8,7 +8,7 @@
  *
  * Only types live here, so every driver module can import this file without a cycle.
  */
-import type { AgentState } from './protocol'
+import type { AgentState } from './agent-state'
 import type { FactSource, ForgeFailure, ForgePart, RequiredRefusal } from './driver-forge-types'
 import type { MergeHistory } from './driver-record-types'
 export type { PairedWorktree } from './driver-view-types'

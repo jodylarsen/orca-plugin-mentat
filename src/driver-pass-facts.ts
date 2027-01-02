@@ -58,7 +58,7 @@ import type {
 import { cleanPr, cleanText } from './driver-scrub'
 import type { Stretch } from './driver-sender'
 import { lastMergeBase, lastSeenFiles, lastSeenGit } from './driver-moved-worktree'
-import type { AgentState } from './protocol'
+import type { AgentState } from './agent-state'
 import { planGates, projectPolicy, runnableAdvisoryGates } from './quality-gates'
 import type { CliRunner } from './supervisor-state'
 import { mergeReadAt, openMerges, openMergesIn, workByKey, type WorktreeMerge } from './session-driver-merge'

@@ -4,7 +4,7 @@
  * work item gets a line with the reason it has none. It is what the waits, the guards and the owner's own
  * coordination can be counted from. Pure; it changes no decision and quotes no message.
  */
-import type { AgentState } from './protocol'
+import type { AgentState } from './agent-state'
 import type { DriverDecision, DriverRecord, DriverSettings, NoWorkCode, ProjectPolicy, SessionFacts, SessionIdentity, StopNote } from './driver-types'
 import { MAX_NO_WORK_STOPS } from './driver-limits'
 import { idleSince, type CutMessage } from './session-driver-guards'
