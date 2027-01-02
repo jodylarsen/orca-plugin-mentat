@@ -33,6 +33,7 @@ interface FakeOrca {
   environmentListFails?: boolean
   /** Rows of `orca orchestration worker-list`. */
   workers?: Row[]
+  rosters?: Record<string, Row[]>
   agents?: Row[]
   terminals?: Row[]
   messages?: Row[]
@@ -64,6 +65,7 @@ function fakeCli(data: FakeOrca) {
       const rows = Array.isArray(data.repos) ? (host === 'local' ? data.repos : []) : data.repos?.[host] || []
       return { repos: rows, repoIconIds: {} }
     }
+    if (a === 'worktree' && b === 'ps') return { worktrees: [{ agents: data.rosters?.[host] ?? [] }] }
     if (a === 'agent') return { agents: data.agents || [], truncated: false, hostScope: 'local' }
     if (a === 'terminal') {
       const all = data.terminals || []
@@ -842,6 +844,70 @@ describe('projects hidden in the Orca sidebar', () => {
         assert.equal(container.innerHTML.includes('Beta Site'), !showActive, `${layoutMode} showActive=${showActive}`)
         assert.equal(container.innerHTML.includes('>hidden in Orca</span>'), !showActive, `${layoutMode} showActive=${showActive}`)
       }
+    }
+  })
+})
+
+describe('running subagents in the Agents tab', () => {
+  const roster = (count: number) => ({
+    orcaSessionId: 's1', paneKey: 'tab1:leaf1', subagentObservation: 'live',
+    subagents: Array.from({ length: count }, (_, i) => ({ id: String(i), state: 'working' }))
+  })
+  it('shows the parent in the inspector and hides an idle lead only after its last child finishes', async () => {
+    for (const count of [1, 0]) {
+      const { cli } = fakeCli({ projects: [PROJECT], agents: [agentRow(1, { mainAgentState: 'done' })], rosters: { local: [roster(count)] } })
+      const result = await collectOrcaMindMap(SETTINGS, [], 1, cli)
+      const [agent] = agentNodes(result)
+      assert.equal(agent.leadState, 'done')
+      for (const layoutMode of ['graph', 'outline']) {
+        const container = { clientWidth: 1200, innerHTML: '', querySelector: () => null }
+        const draw = (showActive: boolean) => renderMindMap(container as unknown as HTMLElement, result as unknown as SupervisorSnapshot, {
+          expanded: new Set(Object.keys(result.nodes)), selectedId: agent.id, search: '', showActive, showRelationships: false, layoutMode
+        } as any)
+        draw(false)
+        assert.match(container.innerHTML, new RegExp(count + ' · parent idle'))
+        assert.match(container.innerHTML, /mm-state-pill">idle</)
+        draw(true)
+        assert.equal(container.innerHTML.includes('data-node-id="' + agent.id + '"'), count > 0)
+        assert.equal(agent.state, 'working')
+      }
+    }
+  })
+
+  it('includes working children of folder sessions and applies the session rules to a finished parent', async () => {
+    for (const [lastAssistantMessage, expected] of [['Which option?', 'done'], ['Blocked on approval', 'blocked']]) {
+      const { cli } = fakeCli({
+        agents: [agentRow(1, { worktreeId: 'folder:notes', mainAgentState: 'done', lastAssistantMessage })],
+        rosters: { local: [roster(1)] }
+      })
+      const result = await collectOrcaMindMap(SETTINGS, [], 1, cli)
+      assert.equal(result.nodes['project:folder-agents'].metrics?.totalChildren, 2)
+      assert.equal(result.nodes['project:folder-agents'].metrics?.workingChildren, 1)
+      assert.equal(agentNodes(result)[0].leadState, expected)
+    }
+  })
+
+  it('joins rosters within each host and combines the project copies', async () => {
+    const { cli } = fakeCli({
+      projects: [{ ...PROJECT, gitRemoteIdentity: { canonicalKey: 'host/owner/alpha' } }],
+      environments: [{ id: 'remote1', name: 'desk' }],
+      agents: [agentRow(1, { mainAgentState: 'working' })],
+      rosters: { local: [roster(1)], desk: [roster(3)] }
+    })
+    const result = await collectOrcaMindMap({ ...SETTINGS, includePairedHosts: true }, [], 1, cli)
+    assert.deepEqual(agentNodes(result).map(n => [n.host, n.runningSubagents]).sort(), [['desk', 3], ['local', 1]])
+    const project = Object.values(result.nodes).find(n => n.kind === 'project')!
+    assert.equal(project.metrics?.totalChildren, 6)
+    assert.equal(project.metrics?.workingChildren, 6)
+    for (const layoutMode of ['graph', 'outline'] as const) {
+      const container = { clientWidth: 1200, innerHTML: '', querySelector: () => null }
+      renderMindMap(container as unknown as HTMLElement, result as unknown as SupervisorSnapshot, {
+        expanded: new Set(Object.keys(result.nodes)), selectedId: project.id, search: '', showActive: false,
+        showRelationships: false, layoutMode
+      } as any)
+      assert.match(container.innerHTML, /4 subagents/)
+      assert.match(container.innerHTML, /3 subagents/)
+      assert.match(container.innerHTML, /Running subagents/)
     }
   })
 })
