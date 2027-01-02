@@ -30,6 +30,39 @@ describe('turns that change nothing', () => {
     assert.ok(!kinds(again).includes('idle-turns'))
   })
 
+  const twoTurns = (): ReturnType<typeof decide> => {
+    let step = decide({ facts: turnAt(NOW), now: NOW })
+    for (const at of [5, 15]) step = decide({ record: nudged(step.record, NOW + (at - 4) * MIN), facts: turnAt(NOW + at * MIN), now: NOW + (at + 1) * MIN })
+    return step
+  }
+
+  it('does not tell again after a third turn of the same stretch', () => {
+    const step = twoTurns()
+    const third = decide({ record: nudged(step.record, NOW + 21 * MIN), facts: turnAt(NOW + 25 * MIN), now: NOW + 26 * MIN })
+    assert.equal(third.record.idleTurns?.turns, 3)
+    assert.ok(!kinds(third).includes('idle-turns'))
+  })
+
+  it('counts a nudge sent after the turn for the next turn, not for the one that ended before it', () => {
+    const first = decide({ facts: turnAt(NOW), now: NOW })
+    const sent = (at: number): DriverRecord['nudges'][number] => ({ at, rule: 'commit', factsKey: 'k', result: 'sent' })
+    const record = { ...first.record, nudges: [sent(NOW + 2 * MIN), sent(NOW + 9 * MIN)] }
+    assert.equal(decide({ record, facts: turnAt(NOW + 5 * MIN), now: NOW + 10 * MIN }).record.idleTurns?.turns, 1)
+  })
+
+  it('keeps the count while the forge was not read', () => {
+    const first = decide({ facts: turnAt(NOW), now: NOW })
+    const one = decide({ record: nudged(first.record, NOW + MIN), facts: turnAt(NOW + 5 * MIN), now: NOW + 6 * MIN })
+    const unread = facts({ session: session({ status: 'idle', lastTurnEndedAt: NOW + 9 * MIN }), pr: null, prSource: 'error' })
+    assert.equal(decide({ record: nudged(one.record, NOW + 7 * MIN), facts: unread, now: NOW + 10 * MIN }).record.idleTurns?.turns, 1)
+  })
+
+  it('takes uncommitted changes for progress', () => {
+    const first = decide({ facts: turnAt(NOW), now: NOW })
+    const edited = facts({ session: session({ status: 'idle', lastTurnEndedAt: NOW + 5 * MIN }), git: { ...facts().git!, dirty: 3 } })
+    assert.equal(decide({ record: nudged(first.record, NOW + MIN), facts: edited, now: NOW + 6 * MIN }).record.idleTurns?.turns, 0)
+  })
+
   it('starts again when the commit moves', () => {
     let step = decide({ facts: turnAt(NOW), now: NOW })
     for (const at of [5, 15]) step = decide({ record: nudged(step.record, NOW + (at - 4) * MIN), facts: turnAt(NOW + at * MIN), now: NOW + (at + 1) * MIN })

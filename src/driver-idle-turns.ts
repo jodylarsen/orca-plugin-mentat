@@ -21,11 +21,13 @@ export interface ProgressParts {
   prMerged?: boolean
   reviewHead?: string
   ownerQuestionOpen: boolean
+  /** Files changed or not tracked in the worktree: work that is not committed yet is still work. */
+  dirty?: number
 }
 
 /** Everything a turn may change that counts as acting. */
 export const progressKeyOf = (p: ProgressParts): string =>
-  JSON.stringify([p.tip ?? '', p.prHead ?? '', p.prMerged === true, p.reviewHead ?? '', p.ownerQuestionOpen])
+  JSON.stringify([p.tip ?? '', p.prHead ?? '', p.prMerged === true, p.reviewHead ?? '', p.ownerQuestionOpen, p.dirty ?? -1])
 
 export interface IdleTurnInput {
   before?: IdleTurns
@@ -47,4 +49,4 @@ export function trackIdleTurns({ before, progressKey, lastTurnEndedAt, lastMessa
 
 /** The alarm's text: what happened and the step to take. Fixed words; it quotes only the count. */
 export const idleTurnsDetail = ({ turns }: IdleTurns): string =>
-  `${turns} turns after a message changed nothing: the session reads mail but does not act. Next step: send a direct terminal prompt, or replace the session`
+  `${turns} turns after a message changed nothing: the session reads mail but does not act. Next step: send a direct terminal prompt, or replace the session once the worktree is checked for work that is not committed`

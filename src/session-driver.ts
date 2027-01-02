@@ -352,7 +352,7 @@ function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, raised: r
     news.push({ alarm: { kind: 'gate-slot', detail }, key: `gate-slot:${slotWait.tip}:${slotWait.since}` })
   }
   const idle = timing.idleTurns
-  if (idle && idle.turns >= IDLE_TURNS_AT) news.push({ alarm: { kind: 'idle-turns', detail: idleTurnsDetail(idle) }, key: `idle-turns:${idle.key}:${idle.countedEnd}` })
+  if (idle && idle.turns >= IDLE_TURNS_AT) news.push({ alarm: { kind: 'idle-turns', detail: idleTurnsDetail(idle) }, key: `idle-turns:${idle.key}` })
   if (transitionKind(timing.from, verdict.state) === 'reopen') tell('reopened', `the work was finished and has a step to do again: ${verdict.reason}`, newsAbout('reopened', work, facts.git, verdict.rule))
   return news
 }
@@ -472,14 +472,19 @@ function idleTurnsOf({ facts, record }: Pick<DecideInput, 'facts' | 'record'>, b
   const before = otherWork ? undefined : base.idleTurns
   if (!facts.session.present || facts.session.lastTurnEndedAt === undefined) return before
   const { git, pr, review, holds } = facts
+  // A part that was not read (the forge failed) is no sign of progress or of none: the count stays as it was.
+  if (!git || facts.prSource === 'error' || facts.reviewSource === 'error') return before
   const progressKey = progressKeyOf({
-    ...(git ? { tip: git.tip } : {}),
+    tip: git.tip,
+    dirty: git.dirty + git.untracked,
     ...(pr && pr !== 'none' ? { prHead: pr.head, prMerged: pr.merged } : {}),
     ...(review && review !== 'none' ? { reviewHead: review.head } : {}),
     ownerQuestionOpen: holds.ownerQuestionOpen
   })
-  const sent = (record?.nudges ?? []).filter((n) => n.result !== 'failed' && n.clearedAt === undefined).map((n) => n.at)
-  return trackIdleTurns({ ...(before ? { before } : {}), progressKey, lastTurnEndedAt: facts.session.lastTurnEndedAt, ...(sent.length > 0 ? { lastMessageAt: Math.max(...sent) } : {}) })
+  // The newest message before the turn ended: one sent after it belongs to the next turn.
+  const ended = facts.session.lastTurnEndedAt
+  const sent = (record?.nudges ?? []).filter((n) => n.result !== 'failed' && n.clearedAt === undefined && n.at < ended).map((n) => n.at)
+  return trackIdleTurns({ ...(before ? { before } : {}), progressKey, lastTurnEndedAt: ended, ...(sent.length > 0 ? { lastMessageAt: Math.max(...sent) } : {}) })
 }
 
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
