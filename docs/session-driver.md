@@ -501,6 +501,16 @@ interruption, leads to no resume nudge and ends an earlier interruption. A reloa
 is not a restart. Work that is to be escalated is escalated, cut off or not, and the nudge cap of the
 step that comes next holds for the resume nudge too.
 
+### 4.1a Turns that change nothing
+
+Written 2027-01-01 from the agentic-dev #63 session, which was mailed a task three times and each time ran the mailbox check, wrote that it had changed nothing and stopped. Each turn counted as activity.
+
+`src/driver-idle-turns.ts` counts a turn as idle when a message of the driver (a well formed nudge recorded as `sent`; one that may not have arrived and one the owner cleared do not count) went out at or after the end of the last turn looked at and before this turn ended, and the progress key did not change over it. The key is the tip, the pull request's head and whether it is merged, the review's head, whether an owner question is open, the numbers of changed and untracked files, the commits `origin` lacks, whether the branch has an upstream, and the status of the criteria other than the gate criterion (the driver runs the gates, so a run of them is no act of the session). Only a turn that is over is compared (status `idle`, `done` or `error`, not `working` or at a prompt), and a turn that ended in `error` or was cut off is passed over and never counted. Any change of the key starts the count and a new stretch again (`since`). Nothing is compared while the session is working, since the turn end Orca reports is then the one before it, and a pass that could not read the forge or git leaves the count as it was. At `IDLE_TURNS_AT` (2) the decision raises the `idle-turns` alarm once per stretch (key: progress key and `since`): the session reads mail but does not act, and the next step is a direct terminal prompt or replacing the session once the worktree is checked for uncommitted work. The count is in the record (`idleTurns`), so a reload keeps it.
+
+Known limit: the key holds counts, not contents, so a session that edits files that were already changed, turn after turn, without committing, looks idle. That is why the alarm text sends the owner to look at the worktree before replacing anything.
+
+Second limit: only the driver's own nudges are messages here. Mail that another session or the supervisor sends to the terminal is not in the driver's facts, so a session that is only ever mailed by them is not counted until the driver has a fact for it.
+
 ### 4.2 Guards on a nudge
 
 A due nudge is sent only when every guard passes. Otherwise the decision carries `held` with the
