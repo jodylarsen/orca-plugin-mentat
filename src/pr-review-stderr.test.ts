@@ -152,4 +152,10 @@ describe('reviewer failure record', () => {
     assert.match(failureRecord({ exitCode: 1, stderr }, [TOKEN]), /withheld/)
     assert.match(causeNote({ exitCode: 1, stderr }, [TOKEN]), /withheld/)
   })
+
+  it('leaves no tail of a whole secret that a cut of a long stderr would have fallen inside', () => {
+    const stderr = 'a'.repeat(1020) + TOKEN + 'b'.repeat(65536 - 1020 - TOKEN.length + 10) + '\nError: x'
+    const rec = failureRecord({ exitCode: 1, stderr }, [TOKEN])
+    assert.ok(!rec.includes('-token-0123456789') && !rec.includes('n-0123456789'))
+  })
 })

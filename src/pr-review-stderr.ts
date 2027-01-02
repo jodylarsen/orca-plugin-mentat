@@ -79,10 +79,12 @@ const sanitized = (text: string): string => text.replace(OSC_RE, '').replace(ANS
 /** Stderr safe to write: plain text, known secrets replaced, and the whole text withheld when it still looks like a credential. */
 function safeStderr(stderr: string, secrets: readonly string[]): string {
   // A cut can fall inside a secret, and what is left of it would match nothing: the start of a cut text is dropped, as far as a secret split by inserted text could reach.
-  const cut = stderr.length > STDERR_SCAN_CHARS
   const reach = Math.min(STDERR_SCAN_CHARS / 4, Math.max(CUT_MARGIN_CHARS, ...secrets.map((s) => s.length * (SPLIT_GAP + 1))))
   // The drop is made on the raw text, so a stretch of escape codes that sanitizing removes cannot eat the reason at the end.
-  const plain = sanitized(cut ? stderr.slice(-STDERR_SCAN_CHARS).slice(reach) : stderr)
+  // A secret that stands whole is replaced in the raw text before anything is cut, so a cut can never leave the tail of one.
+  const whole = redacted(stderr, secrets)
+  const cut = whole.length > STDERR_SCAN_CHARS
+  const plain = sanitized(cut ? whole.slice(-STDERR_SCAN_CHARS).slice(reach) : whole)
   const clean = redacted(plain, secrets)
   if (hidesSecret(clean, secrets)) return '[stderr withheld: it may hold a configured secret]'
   const why = secretReason(clean, secrets)
