@@ -1963,14 +1963,13 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
 
     const projNode = Object.values(snap.nodes).find((n) => n.kind === 'project' && slugProject(n.label) === project)
     const location = await locateMentat(project)
-    const recentAgents = (projNode?.childrenIds || [])
-      .map((id) => snap.nodes[id])
-      .filter(Boolean)
-      .map((a) => ({ label: a.label, state: a.state, branch: a.branch || null }))
-
-    const termHandles = new Set(
-      (projNode?.childrenIds || []).map((id) => snap.nodes[id]?.terminalHandle).filter(Boolean)
-    )
+    // The map can group a worker under a coordinator from another project. The document
+    // uses its own project and the same parent state for every section.
+    const projectAgents = projNode ? Object.values(snap.nodes)
+      .filter(n => n.kind === 'agent' && (n.projectId ?? n.parentId) === projNode.id)
+      .map(n => ({ ...n, state: n.leadState ?? n.state })) : []
+    const recentAgents = projectAgents.map(a => ({ label: a.label, state: a.state, branch: a.branch || null }))
+    const termHandles = new Set(projectAgents.map(a => a.terminalHandle).filter(Boolean))
     const recentMessages = snap.messages
       .filter((m) => termHandles.has(m.from) || termHandles.has(m.to) || m.subject.toLowerCase().includes(project))
       .slice(0, 8)
@@ -2130,16 +2129,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     const draftById = new Map(allDrafts.map((d) => [String(d.id), d]))
 
     // Agents the mind-map shows as blocked or waiting: owner items even without a ledger entry.
-    const attentionNodes = (projNode?.childrenIds || [])
-      .map((id) => snap.nodes[id])
-      .filter((n) => n && n.kind === 'agent' && ['blocked', 'waiting'].includes(n.leadState ?? n.state) && n.terminalHandle)
+    const attentionNodes = projectAgents.filter(n => (n.state === 'blocked' || n.state === 'waiting') && n.terminalHandle)
     const agentMessages = await loadAgentMessages(attentionNodes, cli)
     const agentInputs = attentionNodes.map((n) => {
       const agent: AgentRef = {
         handle: String(n.terminalHandle),
         host: n.host || 'local',
         label: n.label,
-        state: (n.leadState ?? n.state) === 'waiting' ? 'waiting' : 'blocked',
+        state: n.state === 'waiting' ? 'waiting' : 'blocked',
         message: agentMessages.get(n.id) ?? n.lastMessage ?? ''
       }
       const draft = draftForAgent(allDrafts, agent.handle)
@@ -2195,7 +2192,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     const roadmapInFlight: Array<{ id: string; title: string; status: string; owner: string }> = []
     const roadmapBacklog: Array<{ id: string; title: string; status: string; owner: string }> = []
 
-    for (const a of (projNode?.childrenIds || []).map((id) => snap.nodes[id]).filter(Boolean)) {
+    for (const a of projectAgents) {
       if (a.state === 'working' || a.state === 'waiting' || a.state === 'blocked') {
         roadmapInFlight.push({
           id: a.branch || a.agentType || 'agent',

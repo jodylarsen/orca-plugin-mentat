@@ -37,11 +37,15 @@ export function subagentsBySession(agents: readonly unknown[], report: unknown) 
   // advertised observation does require a verifiable match, including zero.
   const expected = new Set<unknown>()
   const unknownLead = new Set<string>()
+  const unidentifiedPanes = new Set<unknown>()
   let incomplete = false
   for (const { orcaSessionId: id, paneKey, state, mainAgentState } of rows(agents)) {
     const working = named(state) && normalizeAgentState(state) === 'working'
     if (!named(id)) {
-      if (working) incomplete = true
+      if (working) {
+        if (mainAgentState !== undefined && (!named(mainAgentState) || normalizeAgentState(mainAgentState) !== 'working')) incomplete = true
+        if (named(paneKey)) unidentifiedPanes.add(paneKey)
+      }
       continue
     }
     if (working) {
@@ -69,7 +73,10 @@ export function subagentsBySession(agents: readonly unknown[], report: unknown) 
         continue
       }
       // The roster can include sessions that closed between the two reads.
-      if (!panes.has(id)) continue
+      if (!panes.has(id)) {
+        if (advertised && unidentifiedPanes.has(row.paneKey)) incomplete = true
+        continue
+      }
       if (advertised) expected.add(id)
       if (seen.has(id)) {
         counts.delete(id)

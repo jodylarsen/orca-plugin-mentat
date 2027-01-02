@@ -3725,3 +3725,35 @@ it('separates an empty roster, a waiting lead and missing subagent counts', asyn
     }
   }
 })
+
+it('keeps a grouped worker with a working child in the owning project’s alert, document and reconciliation', async () => {
+  for (const state of ['waiting', 'blocked']) {
+    const worker = { orcaSessionId: 's', terminalHandle: 'term_w', title: 'Worker', paneKey: 't:l', state: 'working', mainAgentState: state, worktreeId: 'r::/topic' }
+    const coordinator = { orcaSessionId: 'c', terminalHandle: 'term_c', paneKey: 'u:l', state: 'working', worktreeId: 'other::/other' }
+    const { w, host } = await mountWith(makeTempPaths(), worldCli({
+      projects: [{ id: 'p', displayName: 'Alpha', kind: 'git', sourceRepoIds: ['r'] }, { id: 'q', displayName: 'Other', kind: 'git', sourceRepoIds: ['other'] }],
+      agents: [worker, coordinator],
+      override: ([a,b]) => {
+        if (a === 'orchestration' && b === 'worker-list') return { workers: [{ terminal: 'term_w', projection: { parent: 'term_c' } }] }
+        if (a === 'worktree' && b === 'ps') return { worktrees: [{ agents: [{ ...worker, subagentObservation: 'live', subagents: [{ id: 'kid', state: 'working' }] }] }] }
+      }
+    }, []))
+    try {
+      const snap: any = await w.request('supervisor.snapshot')
+      const agent = Object.values(snap.nodes).find((n: any) => n.terminalHandle === 'term_w') as any
+      assert.equal(snap.nodes[agent.parentId].terminalHandle, 'term_c')
+      assert.equal(agent.state, 'working')
+      assert.equal(agent.leadState, state)
+      if (state === 'blocked') assert.ok(host.callsOf('notifications.show').some((c: any) => c.body.includes('term_w')))
+      const doc: any = await w.request('supervisor.openBlockerEditor', { project: 'alpha', open: false })
+      assert.deepEqual(doc.data.recentAgents.map((a: any) => a.state), [state])
+      assert.deepEqual(doc.data.roadmap.inFlight.map((a: any) => a.status), [state])
+      assert.match(doc.data.projectSummary[0], /0 active workstreams, 1 waiting for input/)
+      assert.ok(doc.data.blockers.some((b: any) => b.id === 'agent-term_w'))
+      const after: any = await w.request('supervisor.reconcileBriefing', { project: 'alpha', payload: doc.data })
+      assert.ok(after.data.blockers.some((b: any) => b.id === 'agent-term_w'))
+    } finally {
+      await w.deactivate()
+    }
+  }
+})

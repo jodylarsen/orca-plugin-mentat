@@ -55,6 +55,8 @@ it('checks normalized parent states, legacy membership and nested lists for the 
 })
 
 it('keeps the aggregate when a working parent has no usable state or identifier', () => {
+  const unnamed = [{ state: 'working', paneKey: 't:l' }]
+  assert.equal(subagentsBySession(unnamed, { worktrees: [{ agents: [] }] }).incomplete, false)
   for (const mainAgentState of [undefined, null, '', 'unknown', 5]) {
     for (const children of [[], [active]]) {
       const parent = { ...session, state: 'working', mainAgentState }
