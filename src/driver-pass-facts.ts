@@ -91,6 +91,8 @@ export interface DriverMemory {
   folder: FolderTold
   /** Per session key: takes the marks of news that was withheld out of its record, while that could not be done in the store. */
   untold: Map<string, (record: DriverRecord) => DriverRecord>
+  /** By session key and line: news that no mail carried yet, with the project it is about. In memory only: a line still queued at a restart is not mailed (a scheduled check's block may still carry it). */
+  unmailed: Map<string, { line: string; project: string; at: number; batch?: number }>
   /** The ends of the messages that were read from the conversations: the chats' whole last ones, and those before the last one. */
   chats: ChatMemory
 }
@@ -103,13 +105,13 @@ export interface SimulatedNudges {
 }
 
 export function createDriverMemory(): DriverMemory {
-  return { statusSince: new Map(), turnOutcomes: new Map(), wouldSeen: new Set(), simulated: new Map(), simulatedTimes: [], gitConfigChanged: new Set(), repoNames: null, folder: {}, untold: new Map(), chats: createChatMemory() }
+  return { statusSince: new Map(), turnOutcomes: new Map(), wouldSeen: new Set(), simulated: new Map(), simulatedTimes: [], gitConfigChanged: new Set(), repoNames: null, folder: {}, untold: new Map(), unmailed: new Map(), chats: createChatMemory() }
 }
 
 /** A copy that can be written to with no effect on the memory the passes and the events of the sessions share. */
 export function copyOfMemory(memory: DriverMemory): DriverMemory {
   const { statusSince, turnOutcomes, wouldSeen, simulated, simulatedTimes, gitConfigChanged } = memory
-  return { ...memory, statusSince: new Map(statusSince), turnOutcomes: new Map(turnOutcomes), wouldSeen: new Set(wouldSeen), simulated: new Map(simulated), simulatedTimes: [...simulatedTimes], gitConfigChanged: new Set(gitConfigChanged), untold: new Map(memory.untold) }
+  return { ...memory, statusSince: new Map(statusSince), turnOutcomes: new Map(turnOutcomes), wouldSeen: new Set(wouldSeen), simulated: new Map(simulated), simulatedTimes: [...simulatedTimes], gitConfigChanged: new Set(gitConfigChanged), untold: new Map(memory.untold), unmailed: new Map(memory.unmailed) }
 }
 
 export interface FactDeps {
