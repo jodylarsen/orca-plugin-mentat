@@ -597,6 +597,10 @@ export interface DriverSettings {
   verifyRetirement?: boolean
   /** Kinds of nudge the owner switched off, by the rule that sends them. Their states, alarms and escalations stay. */
   disabledRules?: ReadonlySet<RuleId>
+  /** Paired hosts (by environment name or ID) whose sessions the driver does not read. Empty: every paired host is read. */
+  hostsOff?: ReadonlySet<string>
+  /** Paired hosts it may act on, by environment name or ID. Empty: a paired host's sessions are only observed. */
+  actHosts?: ReadonlySet<string>
 }
 
 /** What can keep a due action back, by name, so that the journal can be counted. In the order they are asked, the budgets last. */

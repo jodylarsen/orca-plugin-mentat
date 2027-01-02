@@ -8,6 +8,7 @@ import type { RepoNames } from './driver-shared-names'
 import type { CriterionKind, DriverMode, DriverSettings, RuleId } from './driver-types'
 import { clashingNames, isWritableName, writableName } from './project-name'
 import type { PluginSettings } from './protocol'
+import { hostList } from './driver-host-names'
 import { DEFAULT_DRIVER_SETTINGS, NUDGE_RULES } from './session-driver'
 import { nameList, oneLine, parseCriteriaList, prerequisiteProblems, withPrerequisites } from './work-item'
 
@@ -28,7 +29,9 @@ export const DRIVER_SETTING_DEFAULTS: Readonly<Pick<PluginSettings, DriverSettin
   driverPairedHosts: false,
   driverVerifyRetirement: false,
   driverDisabledRules: '',
-  driverNudgeMerge: false
+  driverNudgeMerge: false,
+  driverHostsOff: '',
+  driverActHosts: ''
 }
 
 /** Smallest and largest value of the number settings, as in orca-plugin.json. */
@@ -86,7 +89,7 @@ function readNumber(settings: PluginSettings, key: keyof typeof DRIVER_SETTING_R
   return { value: fallback, problems: [`${key}: not a whole number from ${min} to ${max}; using ${fallback}`] }
 }
 
-type TextKey = 'driverActProjects' | 'driverDefaultCriteria' | 'driverPolicyFile' | 'driverDisabledRules'
+type TextKey = 'driverActProjects' | 'driverDefaultCriteria' | 'driverPolicyFile' | 'driverDisabledRules' | 'driverHostsOff' | 'driverActHosts'
 type FlagKey = 'driverRunGates' | 'driverAnswerNextStep' | 'driverDriveChats' | 'driverPairedHosts' | 'driverVerifyRetirement' | 'driverNudgeMerge'
 
 /** The text of a setting, read further by `read`; another type is the default and a problem. */
@@ -195,6 +198,8 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
   const paired = readFlag(settings, 'driverPairedHosts')
   const disabled = readText(settings, 'driverDisabledRules', readDisabledRules)
   const nudgeMerge = readFlag(settings, 'driverNudgeMerge')
+  const hostsOff = readText(settings, 'driverHostsOff', (text) => ({ value: hostList(text), problems: [] }))
+  const actHosts = readText(settings, 'driverActHosts', (text) => ({ value: hostList(text), problems: [] }))
   return {
     ...DEFAULT_DRIVER_SETTINGS,
     mode: mode.value,
@@ -208,9 +213,11 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
     verifyRetirement: retirement.value,
     pairedHosts: settings.includePairedHosts === true && paired.value,
     disabledRules: switchedOffRules(disabled.value, nudgeMerge.value),
+    hostsOff: hostsOff.value,
+    actHosts: actHosts.value,
     intervalSeconds: interval.value,
     policyFile: policy.value,
     excludedProjects: settings.excludedProjects,
-    problems: [mode, interval, projects, criteria, idle, perDay, policy, runGates, answerNextStep, driveChats, paired, retirement, disabled, nudgeMerge].flatMap((r) => r.problems)
+    problems: [mode, interval, projects, criteria, idle, perDay, policy, runGates, answerNextStep, driveChats, paired, retirement, disabled, nudgeMerge, hostsOff, actHosts].flatMap((r) => r.problems)
   }
 }

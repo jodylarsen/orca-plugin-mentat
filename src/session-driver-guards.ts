@@ -8,6 +8,7 @@ import type { AgentState } from './protocol'
 import { CHAT_PROBLEMS, type ChatProblem } from './driver-chat-types'
 import { siblingReason } from './driver-listed-twice'
 import type { NudgeStep } from './session-driver-nudges'
+import { actsOnHost, hostNamesOf } from './driver-host-names'
 import { entryMeaning, type ActSettings } from './driver-shared-names'
 import { findProjectName } from './project-name'
 import { quoteName } from './work-item'
@@ -71,15 +72,20 @@ function notOneToActIn(settings: ActSettings, project: string): string | false {
  * of an observed session nothing leaves the driver, that is no message, gate run or notification and
  * nothing in the supervisor's check. It is judged, journalled and listed like any other.
  */
-export const observedBecause = (settings: ActSettings, project: string): Held[] => {
+export const observedBecause = (settings: ActSettings, project: string, hostNames?: readonly string[]): Held[] => {
   const { mode } = settings
   return findings([
     ['mode', mode !== 'act' && (mode === 'off' ? 'the driver is off' : 'observe mode')],
-    ['project', notOneToActIn(settings, project)]
+    ['project', notOneToActIn(settings, project) || notOnHost(settings, hostNames)]
   ])
 }
 
-export const isObserved = (settings: ActSettings, project: string): boolean => observedBecause(settings, project).length > 0
+/** `hostNames`: what the session's paired host goes by; undefined for a session of this machine. A paired host is observed until a setting names it. */
+export const isObserved = (settings: ActSettings, project: string, hostNames?: readonly string[]): boolean => observedBecause(settings, project, hostNames).length > 0
+
+function notOnHost({ actHosts }: ActSettings, hostNames: readonly string[] | undefined): string | false {
+  return !actsOnHost(actHosts, hostNames) && `the driver may not act on the paired host ${quoteName(hostNames?.at(-1) ?? '', 80)}`
+}
 
 /** The owner paused the session or its project. Such a session is also left out of the supervisor's check, whatever else is true of it. */
 export const isPaused = ({ projectPaused, agentPaused }: HoldFact): boolean => projectPaused || agentPaused
@@ -110,7 +116,7 @@ export function heldGuards({ settings, identity, facts, record, now }: GuardInpu
     ['chat-cut', session.messageMayBeCut === true && cutReason(session)],
     ['dirty', due.kind === 'run-gates' && git !== null && git.dirty + git.untracked > 0 && 'the worktree is not clean']
   ]
-  return [...observedBecause(settings, identity.project), ...findings(list)]
+  return [...observedBecause(settings, identity.project, hostNamesOf(identity)), ...findings(list)]
 }
 
 /** Steps after which work that is not committed can be lost: an exit routine may remove the worktree. */

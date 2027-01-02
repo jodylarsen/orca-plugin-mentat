@@ -445,6 +445,10 @@ export interface PluginSettings {
   driverDisabledRules: string
   /** Send the message that asks a session to merge. Off by default: a merge has rules the driver does not check. */
   driverNudgeMerge: boolean
+  /** Paired hosts (environment names or IDs, separated by commas) whose sessions the driver does not read; empty: all of them are read. */
+  driverHostsOff: string
+  /** Paired hosts the driver may act on, separated by commas; empty: their sessions are only observed. */
+  driverActHosts: string
 }
 
 export type BriefingRunStatus = 'running' | 'completed' | 'failed' | 'timed-out'
