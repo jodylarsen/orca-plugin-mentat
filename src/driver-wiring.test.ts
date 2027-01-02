@@ -640,12 +640,13 @@ describe('the driver as wired', () => {
     assert.equal(driver.view()?.noSender, undefined)
   })
 
-  it('checks the live supervisor and worker on the hook listing in a complete pass', async () => {
+  it('checks the live supervisor and worker on the hook listing in a complete pass', async t => {
     for (const change of ['unchanged', 'absent', 'ambiguous', 'another-turn', 'role', 'timeout', 'stalled-storage']) {
       const world = new FakeWorld()
       world.add([session('s1', { worktree: realWorktree() }), tree()], [session('sup'), tree()])
       let gate!: TerminalPrompts
       let now = 0
+      const deadlines: string[] = []
       const observed: string[] = []
       const cli: DriverWiringDeps['cli'] = async (args, options) => {
         if (args[0] !== 'terminal' || args[1] !== 'send') return world.cli(args, options)
@@ -656,11 +657,32 @@ describe('the driver as wired', () => {
         if (change === 'timeout') now += 1600
         if (change === 'stalled-storage') {
           now += 1490
-          deps.readStored = key => key === BRIEFING_LEDGER_KEY ? new Promise<never>(() => {}) : Promise.resolve(undefined)
+          t.mock.timers.enable({ apis: ['setTimeout'] })
+          deps.readStored = async key => {
+            if (key !== BRIEFING_LEDGER_KEY) return undefined
+            deadlines.push('reading storage')
+            return new Promise<never>(() => {})
+          }
         }
-        const result = await w.hooks.fire('agent.prompt.before', {
+        const hook = w.hooks.fire('agent.prompt.before', {
           terminalId: 'term_s1', agent: 'claude', inputKind: 'driving', prompt: args[args.indexOf('--text') + 1]
         })
+        if (change === 'stalled-storage') {
+          // The first 1490 ms elapsed in dispatch. Leave the injected clock frozen so
+          // only the hook's own timer can deny the prompt while storage is stalled.
+          const state = () => Promise.race([hook.then(r => r.kind), new Promise<string>(resolve => setImmediate(() => resolve('pending')))])
+          try {
+            await state()
+            t.mock.timers.tick(9)
+            deadlines.push(await state())
+            t.mock.timers.tick(1)
+            deadlines.push(await state())
+            if (deadlines.at(-1) === 'pending') throw new Error('still waiting at the verification deadline')
+          } finally {
+            t.mock.timers.reset()
+          }
+        }
+        const result = await hook
         observed.push(result.kind)
         if (result.kind === 'deny') throw new OrcaCliError('No input', 'denied_by_plugin')
         return { send: { handle: 'term_s1', accepted: true, prompt: { requestId: 'req_3', processIncarnation: 'inc-s1',
@@ -672,6 +694,7 @@ describe('the driver as wired', () => {
       const driver = setupDriver(deps)
       try {
         await driver.passNow()
+        if (change === 'stalled-storage') assert.deepEqual(deadlines, ['reading storage', 'pending', 'deny'])
         assert.deepEqual(observed, [change === 'unchanged' ? 'continue' : 'deny'], change)
         if (change === 'timeout' || change === 'stalled-storage') assert.ok(driver.view()?.sessions.some(s => s.held?.includes('timed out')))
       } finally {
