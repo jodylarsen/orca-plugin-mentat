@@ -1,6 +1,7 @@
 import { esc, pauseToast, renderMindMap, subagentText } from './mindmap.js'
 import { reportError } from './report-error.js'
 import { reloadLaunchCard } from './launch.js'
+import { hostCountsHtml } from './host-counts.js'
 import { confirmStep, createConfirmGate, describeConfirm, CONFIRM_TTL_MS } from './confirm.js'
 import {
   buildBriefingRequest,
@@ -280,13 +281,6 @@ function renderTabs(snap) {
     .join('')
 }
 
-/** Per-host numbers next to the totals, only when a paired host has agents. */
-function hostCountsHtml(byHost) {
-  if (!byHost?.length) return ''
-  const chips = byHost.map((h) => `<span class="tab-n" title="${esc(`${h.host}: ${h.totalAgents} agents, ${h.working} working, ${h.waiting} waiting, ${h.idle} idle, ${h.errors} errors`)}">${esc(h.host)} <b>${esc(h.working)}</b>/<b>${esc(h.waiting)}</b>/<b>${esc(h.idle)}</b>/<b>${esc(h.errors)}</b></span>`)
-  return `<span class="tab-sep">|</span>${chips.join('<span class="tab-sep">·</span>')} <span class="tab-n" title="working / waiting / idle / errors">(w/wt/i/e)</span>`
-}
-
 function renderGlance(snap) {
   const s = snap.summary
   $('glance').innerHTML = `
@@ -298,7 +292,7 @@ function renderGlance(snap) {
     <span class="tab-n c-done"><b>${s.idle}</b> idle</span>
     <span class="tab-sep">·</span>
     <span class="tab-n c-error"><b>${s.errors}</b> err</span>
-    ${hostCountsHtml(s.byHost)}
+    ${hostCountsHtml(s.byHost, s.missingSubagentHosts)}
     <span class="tab-sep">|</span>
     <span class="tab-n"><b>${s.projectsCovered}/${s.projectsTotal}</b> projects</span>
     <span class="tab-sep">|</span>

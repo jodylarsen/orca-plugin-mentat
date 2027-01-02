@@ -126,7 +126,9 @@ export function agentCountsByHost(nodes: readonly MindMapNode[]): HostAgentCount
   const groups = new Map<string, MindMapNode[]>()
   for (const n of nodes) {
     const host = n.host || LOCAL_HOST_NAME
-    groups.set(host, [...(groups.get(host) ?? []), n])
+    const group = groups.get(host)
+    if (group) group.push(n)
+    else groups.set(host, [n])
   }
   const hosts = [...groups.keys()].sort((a, b) => Number(b === LOCAL_HOST_NAME) - Number(a === LOCAL_HOST_NAME))
   return hosts.map((host) => ({ host, ...agentCounts(groups.get(host) ?? []) }))

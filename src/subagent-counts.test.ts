@@ -73,3 +73,17 @@ it('keeps the aggregate when a working parent has no usable state or identifier'
     }
   }
 })
+
+it('counts agents for each host, this machine first whatever the order, with the rules of the whole', async () => {
+  const { agentCounts, agentCountsByHost } = await import('./subagent-counts')
+  const node = (id: string, host: string | undefined, state: string, extra = {}) => ({ id, kind: 'agent', host, state, ...extra })
+  const nodes = [node('a', 'admin-01', 'done'), node('b', 'admin-01', 'done'), node('c', 'admin-01', 'waiting'), node('d', 'admin-01', 'working', { runningSubagents: 2 }), node('e', 'local', 'working'), node('f', undefined, 'error')]
+  const rows = agentCountsByHost(nodes as never)
+  assert.deepEqual(rows.map((r) => r.host), ['local', 'admin-01'])
+  assert.deepEqual(rows[0], { host: 'local', totalAgents: 2, working: 1, waiting: 0, idle: 0, errors: 1, runningSubagents: 0 })
+  assert.deepEqual(rows[1], { host: 'admin-01', totalAgents: 6, working: 3, waiting: 1, idle: 2, errors: 0, runningSubagents: 2 })
+  const whole = agentCounts(nodes as never)
+  assert.equal(rows.reduce((n, r) => n + r.totalAgents, 0), whole.totalAgents)
+  assert.equal(rows.reduce((n, r) => n + r.working, 0), whole.working)
+  assert.deepEqual(agentCountsByHost([]), [])
+})
