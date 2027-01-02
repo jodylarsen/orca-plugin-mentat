@@ -308,7 +308,7 @@ export async function sendDriverNudge(deps: Pick<DriverWiringDeps, 'cli' | 'supe
   const from = deps.supervisorHandle()
   if (!from) return { result: 'failed', detail: NO_SENDER }
   // Never to the supervisor itself, whatever was read about the session before.
-  if (to === from) return { result: 'failed', detail: 'the session is the supervisor' }
+  if (request.identity.host === LOCAL_HOST && to === from) return { result: 'failed', detail: 'the session is the supervisor' }
   // A session of a paired host is mailed by this machine's Orca with `--on`; the handle is that host's own.
   const where = request.identity.host === LOCAL_HOST ? [] : ['--on', request.identity.host]
   const args = ['orchestration', 'send', '--environment', 'local', ...where, '--from', from, '--to', to, '--type', 'question', '--subject', request.subject, '--body-file', '-']

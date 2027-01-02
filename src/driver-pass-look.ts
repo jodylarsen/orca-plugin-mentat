@@ -31,9 +31,9 @@ export interface Plan {
 }
 
 /** The settings with the driver switched on for this project, and nothing else changed. */
-function asIfAllowed(settings: DriverRuntimeSettings, project: string): DriverRuntimeSettings {
+function asIfAllowed(settings: DriverRuntimeSettings, project: string, hostNames?: readonly string[]): DriverRuntimeSettings {
   const { repoNames: _names, ...rest } = settings
-  return { ...rest, mode: 'act', actProjects: new Set([...settings.actProjects, project]) }
+  return { ...rest, mode: 'act', actProjects: new Set([...settings.actProjects, project]), actHosts: new Set([...(settings.actHosts ?? []), ...(hostNames ?? [])]) }
 }
 
 /** The record as it would be, had the messages gone out. */
@@ -62,7 +62,7 @@ export function planFor(run: PassRun, o: Outcome): Plan {
   const real = !isObserved(settings, identity.project, hostNamesOf(identity))
   if (real) return { o, real, decision: o.decision, record: o.record }
   const record = withSimulated(run, o.record)
-  const { decision } = decideSession({ record, identity, facts: o.facts, policy: o.remote.policy, settings: asIfAllowed(settings, identity.project), now: run.now, worktreeMerges: o.worktreeMerges, ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
+  const { decision } = decideSession({ record, identity, facts: o.facts, policy: o.remote.policy, settings: asIfAllowed(settings, identity.project, hostNamesOf(identity)), now: run.now, worktreeMerges: o.worktreeMerges, ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
   return { o, real, decision, record }
 }
 
@@ -167,7 +167,7 @@ async function lookAgain(run: PassRun, { o, real, decision: planned }: Plan): Pr
   const movedNow = movedProblem(judged, entry?.identity)
   if (movedNow || !entry) return movedNow ?? 'Orca no longer lists the session'
   if (planned.rule === 'exit-routine' && entry.identity.paneKey !== judged.paneKey) return 'the cleanup session moved to another pane'
-  const settings = real ? deps.settingsNow() : asIfAllowed(deps.settingsNow(), judged.project)
+  const settings = real ? deps.settingsNow() : asIfAllowed(deps.settingsNow(), judged.project, hostNamesOf(judged))
   if (deps.readPolicy().approvedSha256 !== context.policySha256) return 'the approved project rules changed'
   // The facts were read by the rules that the names before this look gave.
   const { rules, settings: before } = context.ctx

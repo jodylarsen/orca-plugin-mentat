@@ -30,7 +30,7 @@ import { RECENT_ENTRIES, buildDriverView, checkRows, freshForMs, observedLately,
 import { judgeAgain, type LastLook } from './driver-judge'
 import { LONG_PASS_MS, createPassWatchdog } from './driver-watchdog'
 import { MAX_NOTE_CHARS, applyOwnerAction, driverNote, type OwnerAction } from './session-driver'
-import { actsOnHost, hostNamesOf } from './driver-host-names'
+import { actsOnHost, hostNamesOf, isHostOff } from './driver-host-names'
 import { isObserved, observedBecause } from './session-driver-guards'
 import { oneLine, shortSha } from './work-item'
 
@@ -103,6 +103,7 @@ const refuse = (error: string): OwnerResult => ({ ok: false, error })
 
 /** What the owner switched since the driver began to act for a project, when it now only observes there. */
 function switchedToObserving(settings: DriverRuntimeSettings, project: string, hostNames?: readonly string[]): string | null {
+  if (hostNames && isHostOff(settings.hostsOff, { host: hostNames[0], label: hostNames.at(-1) ?? hostNames[0] })) return 'the paired host is switched off now'
   const [first] = observedBecause(settings, project, hostNames)
   if (!first) return null
   if (first.guard === 'mode') return `the mode is now ${settings.mode}`

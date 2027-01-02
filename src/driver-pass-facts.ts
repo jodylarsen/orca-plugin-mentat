@@ -268,11 +268,18 @@ function busyAgents({ agents, terminals, doubles = [] }: SessionLists, waits: Re
 
 /** The agents of the paired hosts that hold their worktree, by `host:path`. */
 function hostBusy(worlds: readonly HostWorld[]): World['busy'] {
-  return worlds.flatMap((w) => w.agents.flatMap((agent) => {
-    const terminal = terminalOf(agent, w.terminals)
-    const worktree = agentWorktree(agent, terminal)
-    return worktree && isBusy(agent, terminal, w.waits) ? [{ place: `${w.host.host}:${worktree}`, agent }] : []
-  }))
+  return worlds.flatMap((w) => [
+    ...w.agents.flatMap((agent) => {
+      const terminal = terminalOf(agent, w.terminals)
+      const worktree = agentWorktree(agent, terminal)
+      return worktree && isBusy(agent, terminal, w.waits) ? [{ place: `${w.host.host}:${worktree}`, agent }] : []
+    }),
+    // A session listed twice may be in a turn: it holds every worktree a row names.
+    ...w.doubled.flatMap((agent) => {
+      const worktree = agentWorktree(agent, terminalOf(agent, w.terminals))
+      return worktree ? [{ place: `${w.host.host}:${worktree}`, agent, listedTwice: true as const }] : []
+    })
+  ])
 }
 
 function unreadRoles(roles: RoleSources): string[] {
@@ -310,8 +317,11 @@ export async function readWorld(deps: FactDeps & { settings?: { hostsOff?: Reado
   // The paired hosts, whole or left out: what goes wrong there never stops this machine's sessions.
   const hosts = await readHostWorlds(deps.cli, deps.settings?.hostsOff)
   deps.memory.hostLabels = new Map(hosts.worlds.map((w) => [w.host.host, w.host.label]))
-  pruneMemory(deps.memory, [...listing.agents, ...hosts.worlds.flatMap((w) => w.agents)], known)
+  // Not while a host could not be read: what is remembered of its sessions is not forgotten for one failed call.
+  if (hosts.unread === 0) pruneMemory(deps.memory, [...listing.agents, ...hosts.worlds.flatMap((w) => w.agents)], known)
   const [roles, waits, links] = await Promise.all([deps.roles(listing), readPermissionWaits(deps.cli, listing.terminals), deps.coordinators?.()])
+  // Handles are unique over the hosts, so one map serves the sessions of all of them.
+  const allWaits = waits && new Map([...waits, ...hosts.worlds.flatMap((w) => [...w.waits])])
   const unread = unreadRoles(roles)
   if (unread.length > 0) {
     const why = roles.supervisorHandles === null && roles.supervisorProblem ? `: ${cleanText(roles.supervisorProblem)}` : ''
@@ -334,7 +344,7 @@ export async function readWorld(deps: FactDeps & { settings?: { hostsOff?: Reado
     ...(repos.ok ? [] : [`the repositories could not be read, so which one a name means is not known (${repos.reason})`]),
     ...(waits ? [] : ['permission prompts could not be looked for'])
   ]
-  return { ok: true, world: { at: now, entries, repos, homeless: read(folderSessionIdentity), busy: [...busyAgents(listing, waits), ...hostBusy(hosts.worlds)], doubles: doubleSessions(listing.doubles ?? [], listing.terminals), listed, waits, roles, ...('error' in holds ? { holds: null, ...(holds.remembered ? { rememberedHolds: holds.remembered } : {}), ...(holds.partly ? { holdsPartly: true as const } : {}) } : { holds: holds.sources }), problems, warnings: [...doubleListingProblems(listing.doubles?.length ?? 0), ...hosts.warnings] } }
+  return { ok: true, world: { at: now, entries, repos, homeless: read(folderSessionIdentity), busy: [...busyAgents(listing, waits), ...hostBusy(hosts.worlds)], doubles: doubleSessions(listing.doubles ?? [], listing.terminals), listed, waits: allWaits, roles, ...('error' in holds ? { holds: null, ...(holds.remembered ? { rememberedHolds: holds.remembered } : {}), ...(holds.partly ? { holdsPartly: true as const } : {}) } : { holds: holds.sources }), problems, warnings: [...doubleListingProblems(listing.doubles?.length ?? 0), ...hosts.warnings] } }
 }
 
 // ---------------------------------------------------------------------------

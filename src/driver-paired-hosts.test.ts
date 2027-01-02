@@ -3,6 +3,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
+import { readWorld } from './driver-pass-facts'
 import { runDriverPass } from './driver-runner'
 import { driverPaths, readJournalTail } from './driver-store'
 import { FakeWorld, T0, actSettings, passDeps, session, tree, type FakeSession } from './fixtures/driver-fakes'
@@ -24,7 +25,7 @@ function setup(over: Parameters<typeof actSettings>[0] = {}) {
   const deps = passDeps(world, dir, { settings: actSettings({ driverActProjects: 'example,infra', ...over }) })
   const pass = () => runDriverPass(deps)
   const journal = () => readJournalTail(driverPaths(dir), 500).reverse()
-  return { world, pass, journal }
+  return { world, pass, journal, deps }
 }
 
 /** A session of admin-01: the same folder name a local session may have, on another machine. */
@@ -33,13 +34,13 @@ const remote = (id: string, over: Partial<FakeSession> = {}): FakeSession => ses
 describe('a pass over a paired host', () => {
   it('judges its sessions by the same rules, keyed by host, and reads no git for them', async () => {
     const { world, pass, journal } = setup()
-    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1', { message: ASKS, updatedAt: T0 - 5 * 3_600_000 })] }]
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1', { message: ASKS, updatedAt: T0 - 5 * 3_600_000, worktree: '/home/u/only-on-the-host' })] }]
     world.add([session('l1', { worktree: FOLDER, project: 'infra' }), tree()])
     const { view } = await pass()
     const stop = journal().find((e) => e.key === `${ADMIN}:r1` && e.event === 'stop')
     assert.match(stop?.detail ?? '', /last messages were read as: question/, 'the words are read by the same rules')
     assert.match(journal().find((e) => e.key === `${ADMIN}:r1` && e.event === 'state')?.detail ?? '', /paired host admin-01/, 'and the journal says why git says nothing')
-    assert.deepEqual([...new Set(world.gitCwds)], [FOLDER], 'only the local worktree is read: the path of the host is not a path here')
+    assert.ok(world.gitCwds.length > 0 && world.gitCwds.every((cwd) => cwd === FOLDER), 'only the local worktree is read: the path of the host is not a path here')
     assert.equal(view.counts.unknown, 1, 'the session of the host is counted as unknown, not guessed')
     assert.ok(view.sessions.some((s) => s.key === 'local:l1'), 'the local session of the same folder name is judged on its own')
   })
@@ -91,5 +92,25 @@ describe('a pass over a paired host', () => {
     const result = await pass()
     assert.equal(result.error, undefined)
     assert.ok(journal().some((e) => e.key === 'local:l1'))
+  })
+
+  it('sees that a session of a host waits on a prompt, and that a host session listed twice holds its worktree', async () => {
+    const { world, deps } = setup()
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1', { waiting: true }), remote('d1', { state: 'working' }), remote('d1', { state: 'done' })] }]
+    const read = await readWorld(deps, T0)
+    assert.ok(read.ok)
+    assert.equal(read.world.waits?.get('term_r1'), true, 'the prompt of a session of the host is not lost')
+    assert.ok(read.world.busy.some((b) => b.place === `${ADMIN}:${FOLDER}` && b.listedTwice), 'a session listed twice may be in a turn')
+    assert.ok(read.world.entries.every((e) => e.identity.sessionId !== 'd1'), 'and is not judged')
+  })
+
+  it('keeps what it knows of a host for a pass in which the host cannot be read', async () => {
+    const { world, pass, deps } = setup()
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1')] }]
+    await pass()
+    assert.ok(deps.memory.statusSince.has(`${ADMIN}:r1`))
+    world.hosts[0].failing = ['agent list']
+    await pass()
+    assert.ok(deps.memory.statusSince.has(`${ADMIN}:r1`), 'one failed call does not start its idle time again')
   })
 })

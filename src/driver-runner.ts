@@ -43,7 +43,7 @@ import type { DriverRuntimeSettings } from './driver-settings'
 import { appendJournal, archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord, writeHeartbeat, writeRecord, type DriverHeartbeat } from './driver-store'
 import type { DriverRecord, DriverSessionView, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
 import { RECENT_ENTRIES, buildDriverView, checkRows } from './driver-view'
-import { hostNamesOf } from './driver-host-names'
+import { hostNamesOf, isHostOff } from './driver-host-names'
 import { isObserved } from './session-driver-guards'
 import { mergeReadAt, openMerges } from './session-driver-merge'
 import { initialRecord, recordNudge, transferWork, withAdvisoryRun, withIntent } from './session-driver'
@@ -440,7 +440,7 @@ async function mailQueued(run: PassRun, sendNews: NonNullable<DriverPassDeps['se
   }
   let expired = 0
   for (const [key, item] of unmailed) {
-    if (isObserved(deps.settings, item.project, item.hostNames)) unmailed.delete(key)
+    if (isObserved(deps.settings, item.project, item.hostNames) || (item.hostNames && isHostOff(deps.settings.hostsOff, { host: item.hostNames[0], label: item.hostNames.at(-1) ?? item.hostNames[0] }))) unmailed.delete(key)
     else if (now - item.at > MAIL_KEPT_MS) {
       unmailed.delete(key)
       expired++

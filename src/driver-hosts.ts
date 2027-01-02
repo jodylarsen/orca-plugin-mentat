@@ -24,7 +24,8 @@ type Json = Readonly<Record<string, unknown>>
 
 const rec = (v: unknown): Json => (v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : {})
 
-const USABLE_LABEL = /^[A-Za-z0-9][A-Za-z0-9_. -]{0,99}$/
+/** A name is shown as the owner's own words, so any printable text of reasonable length will do; no control, format or private-use character. */
+const USABLE_LABEL = /^[^\p{C}]{1,100}$/u
 
 /** The paired environments Orca knows. Not ok when the list cannot be read: then no host is read, and this machine still is. */
 export async function readPairedHosts(cli: CliRunner): Promise<{ ok: true; hosts: PairedHost[]; skipped: number } | { ok: false; reason: string }> {
@@ -53,8 +54,10 @@ export interface HostListing {
   /** `agent list` rows, each with `hostId` set to the host. */
   agents: unknown[]
   terminals: unknown[]
-  /** How many sessions the host lists twice. They are left out: which row is the session's is not known. */
+  /** How many sessions the host lists twice. They are left out of the judging: which row is the session's is not known. */
   listedTwice: number
+  /** The rows of those sessions: each still holds its worktree, as a session of this machine that is listed twice does. */
+  doubled: unknown[]
 }
 
 /**
@@ -79,7 +82,7 @@ export async function readHostListing(cli: CliRunner, host: PairedHost): Promise
   const count = new Map<unknown, number>()
   for (const row of rows) count.set(rec(row).orcaSessionId, (count.get(rec(row).orcaSessionId) ?? 0) + 1)
   const twice = (row: unknown): boolean => typeof rec(row).orcaSessionId === 'string' && (count.get(rec(row).orcaSessionId) ?? 0) > 1
-  return { ok: true, host, agents: rows.filter((row) => !twice(row)).map(mark), terminals: terminals.items.filter(own).map(mark), listedTwice: new Set(rows.filter(twice).map((row) => rec(row).orcaSessionId)).size }
+  return { ok: true, host, agents: rows.filter((row) => !twice(row)).map(mark), terminals: terminals.items.filter(own).map(mark), listedTwice: new Set(rows.filter(twice).map((row) => rec(row).orcaSessionId)).size, doubled: rows.filter(twice).map(mark) }
 }
 
 /** One paired host as a pass reads it: its lists, and which of its agents wait on a prompt, by terminal handle. */
@@ -92,9 +95,9 @@ export interface HostWorld extends HostListing {
  * a warning, and so nothing is judged of it or sent to it; a host the owner switched off is left out without one.
  * A list of hosts that cannot be read leaves this machine's sessions as they are.
  */
-export async function readHostWorlds(cli: CliRunner, off: ReadonlySet<string> | undefined): Promise<{ worlds: HostWorld[]; warnings: string[] }> {
+export async function readHostWorlds(cli: CliRunner, off: ReadonlySet<string> | undefined): Promise<{ worlds: HostWorld[]; warnings: string[]; unread: number }> {
   const paired = await readPairedHosts(cli)
-  if (!paired.ok) return { worlds: [], warnings: [`the paired hosts could not be read, so their sessions are not judged: ${paired.reason}`] }
+  if (!paired.ok) return { worlds: [], warnings: [`the paired hosts could not be read, so their sessions are not judged: ${paired.reason}`], unread: 1 }
   const asked = paired.hosts.filter((host) => !isHostOff(off, host))
   const reads = await Promise.all(asked.map(async (host): Promise<{ world: HostWorld } | { warning: string }> => {
     const listing = await readHostListing(cli, host)
@@ -104,6 +107,8 @@ export async function readHostWorlds(cli: CliRunner, off: ReadonlySet<string> | 
   }))
   return {
     worlds: reads.flatMap((r) => ('world' in r ? [r.world] : [])),
+    // What the pass remembers of a host it could not read is kept: the next pass should find the idle times it had.
+    unread: reads.filter((r) => 'warning' in r).length + paired.skipped,
     warnings: [
       ...(paired.skipped > 0 ? [`${paired.skipped} paired host(s) have no usable name or ID and are not read`] : []),
       ...reads.flatMap((r) => ('warning' in r ? [r.warning] : 'world' in r && r.world.listedTwice > 0 ? [`${r.world.host.label} lists ${r.world.listedTwice} session(s) twice; they are not judged`] : []))

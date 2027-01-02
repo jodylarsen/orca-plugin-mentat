@@ -107,6 +107,12 @@ describe('a message to a session', () => {
     assert.ok(calls[0].stdin?.includes('cannot arrive'))
   })
 
+  it('does not take a terminal of a paired host for the supervisor because the handles are alike', async () => {
+    const admin = { ...TERMINAL, key: 'd1bd0bf4:s1', host: 'd1bd0bf4' } as SessionIdentity
+    const { calls, res } = await sendTo(admin, undefined, 'term_s1')
+    assert.deepEqual([calls.length, res.result], [1, 'sent'])
+  })
+
   it('carries no reply text and no --on to a local session', async () => {
     const { calls } = await sendTo({ ...TERMINAL, host: 'local' } as SessionIdentity)
     assert.ok(!calls[0].args.includes('--on'))

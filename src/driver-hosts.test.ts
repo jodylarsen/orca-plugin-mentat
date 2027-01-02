@@ -55,6 +55,12 @@ describe('readPairedHosts', () => {
     const got = await readPairedHosts(cliWith({ 'environment list': new Error('down') }))
     assert.ok(!got.ok && got.reason.length > 0)
   })
+  it('keeps the name as the owner sees it, so that a setting can name it', async () => {
+    const got = await readPairedHosts(cliWith({ 'environment list': { environments: [{ id: 'e1', name: 'Mac (work)' }, { id: 'e2', name: 'Büro' }] } }))
+    assert.ok(got.ok)
+    assert.deepEqual(got.hosts.map((h) => h.label), ['Mac (work)', 'Büro'])
+    assert.equal(isHostOff(hostList('Mac (work)'), got.hosts[0]), true)
+  })
   it('leaves out an environment with no usable name or ID and says so', async () => {
     const got = await readPairedHosts(cliWith({ 'environment list': { environments: [{ id: 'bad id!', name: 'x y' }, ENVIRONMENTS.environments[0]] } }))
     assert.ok(got.ok)
