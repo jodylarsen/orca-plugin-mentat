@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { it } from 'node:test'
 import { applyReviewProcess, defaultReviewProcess, parseReviewProcess } from './pr-review-process'
-import { fastFindings, fastFolder, fastPrKey, publishMediums, screenChange, type FastRequest } from './pr-review-fast'
+import { fastFindings, fastFolder, fastPrKey, publishMediums, PublishRefused, screenChange, type FastRequest } from './pr-review-fast'
 import { parsePrReviewSettings, type ReviewerResult } from './pr-review'
 
 const result = (text: string, verdict: ReviewerResult['verdict'] = 'findings'): ReviewerResult => ({ name: 'claude', verdict, text })
@@ -285,4 +285,29 @@ it('preserves spaces in quoted inputs when identifying a new blocker', async t =
   await run(3, { claude: '[High] parser accepts "ab"' })
   await run(4, {})
   assert.deepEqual(calls[3], ['claude', 'google'])
+})
+
+it('keeps the answers of a round when publication is refused, and files the Mediums on the next call', async t => {
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fast-refused-'))
+  t.after(() => fs.rmSync(runsDir, { recursive: true, force: true }))
+  let reviews = 0
+  const req: FastRequest = {
+    config: applyReviewProcess(parsePrReviewSettings({ prReviewClaudeCommand: 'claude' }).config, defaultReviewProcess()),
+    runsDir, key: fastPrKey('forge/a/b', 9), head: 'a'.repeat(40), secrets: [], print: () => {},
+    review: async () => { reviews++; return [result('[Medium] keep this')] },
+    publish: async () => { throw new PublishRefused('repo_dir is not the session worktree') }
+  }
+  const stop = await screenChange(req)
+  assert.equal(stop?.verdict, 'findings')
+  assert.equal(stop?.results.length, 1)
+  assert.match(stop!.results[0].text, /keep this/)
+  assert.match(stop!.detail!, /Mediums not filed: repo_dir is not the session worktree/)
+  assert.equal(reviews, 1)
+  let filed = ''
+  req.publish = async dir => {
+    await publishMediums(dir, 9, [], { create: async (_, body) => { filed = body; return 5 }, link: async () => 'linked' })
+  }
+  assert.equal(await screenChange(req), null)
+  assert.match(filed, /keep this/)
+  assert.equal(reviews, 1, 'the retry spends no second round')
 })

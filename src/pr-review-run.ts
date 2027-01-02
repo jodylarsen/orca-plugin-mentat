@@ -62,7 +62,7 @@ import {
 } from './pr-review-delta.ts'
 import { duplicateArtifact, MAX_ARTIFACTS, parseArtifactSpec, runBranchReview, type ArtifactSpec } from './pr-review-branch.ts'
 import { applyTddFlag, buildTddDiff, collectTddChecked, finishTddFlags, newTddFlags, renderTdd, type TddArgs, type TddChecked, type TddFlags } from './pr-review-tdd.ts'
-import { fastFindings, refusedWrite, fastPrKey, phaseTwo, publishMediums, screenChange } from './pr-review-fast.ts'
+import { fastFindings, refusedWrite, fastPrKey, phaseTwo, publishMediums, PublishRefused, screenChange } from './pr-review-fast.ts'
 import { buildPrompt } from './pr-review-prompt.ts'
 
 export { buildPrompt, buildWorkPrompt } from './pr-review-prompt.ts'
@@ -116,6 +116,8 @@ export interface RunDeps {
   fetch: FetchFn
   /** Only the CLI or a server that checked the session can enable outward writes. */
   followUpApi?: (url: string, token: string) => { call: (method: 'GET' | 'POST', path: string, timeout?: number, body?: unknown) => Promise<{ json: unknown; problem: string; status: number | null; sent: boolean }> }
+  /** Why `followUpApi` is missing, in words that name the condition that was false. */
+  publishRefusal?: string
   now: () => number
   sleep: (ms: number) => Promise<void>
   print: (line: string) => void
@@ -638,7 +640,7 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
         if (args.repoDir && await originRepository(deps.git ?? runGit, args.repoDir, () => config.forgeApiUrl) !== repository) {
           throw new CannotRun('The local origin does not match the PR forge and repository. No follow-ups were sent.')
         }
-        if (!deps.followUpApi) throw new CannotRun('Phase 1 Mediums are queued. Review from the matching Orca worktree or explicitly enable publication with MENTAT_REVIEW_PUBLISH=yes in the CLI')
+        if (!deps.followUpApi) throw new PublishRefused(deps.publishRefusal ?? 'publication is not enabled for this run')
         const api = deps.followUpApi(config.forgeApiUrl, token)
         const account = await api.call('GET', 'user')
         const login = (account.json as { login?: unknown } | null)?.login

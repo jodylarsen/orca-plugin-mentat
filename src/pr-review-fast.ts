@@ -114,6 +114,9 @@ export function fastFindings(results: ReviewerResult[], secrets: readonly string
   return { blocked: reports.length > 0, medium: [...medium], blockers, reports }
 }
 
+/** Publication of the Mediums was refused for a reason that is known. The round's answers are kept and returned, never thrown away. */
+export class PublishRefused extends Error {}
+
 export interface FastStop {
   verdict: 'findings' | 'error'
   results: ReviewerResult[]
@@ -214,8 +217,19 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
     }
     if (current.blocked || current.head !== head) remember({ ...current, blocked: false, head, answers: undefined })
     if (current.medium.length) {
-      if (req.publish) await req.publish(dir)
-      else print('Medium findings queued for repository issues when pr_open opens the pull request.')
+      if (req.publish) {
+        try {
+          await req.publish(dir)
+        } catch (err) {
+          if (!(err instanceof PublishRefused)) throw err
+          // The round is remembered above, so a retry after the cause is gone files the Mediums and spends no round.
+          const detail = 'Mediums not filed: ' + err.message
+          print(detail)
+          const next = 'Fix the cause named in the detail, then run the review again on this head: it files the Mediums and starts phase 2 without another phase 1 round. The findings above are this round\'s answers.'
+          print('NEXT: ' + next)
+          return { verdict: 'findings', results, next, outDir, round: current.rounds, detail }
+        }
+      } else print('Medium findings queued for repository issues when pr_open opens the pull request.')
     }
     print('Phase 2 · full review process')
     return null

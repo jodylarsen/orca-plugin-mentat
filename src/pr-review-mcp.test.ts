@@ -397,23 +397,40 @@ describe('mentat MCP server: review_work', () => {
     assert.equal(h.started[0].args.includes('--delta-after-cap'), false)
   })
 
-  it('only enables issue publication for a PR in the session worktree after outward checks', async () => {
+  it('only enables issue publication for a PR in the session worktree after outward checks, and says which condition failed', async () => {
     const f = fake()
     const own = tempDir()
-    const allowed: boolean[] = []
+    const nested = path.join(own, '.worktrees', 'inner')
+    fs.mkdirSync(nested, { recursive: true })
+    const problems: Array<string | null> = []
     const start = f.io.startReview
-    f.io.startReview = (args, log, publish) => {
-      allowed.push(publish)
-      return start(args, log, publish)
+    f.io.startReview = (args, log, problem) => {
+      problems.push(problem)
+      return start(args, log, problem)
     }
-    f.io.mayPublish = async root => root === fs.realpathSync(own)
+    const ownReal = fs.realpathSync(own)
+    f.io.publishProblem = async root => root === ownReal ? null : `repo_dir ${root} is not the session's own Orca worktree ${ownReal}`
     f.repo.origin = 'Owner/Repo'
     const server = createMcpServer(f.io)
     const pr = { repo: f.repo.origin, number: 7 }
     await startWork(f, server, { pr }, own)
     await startWork(f, server, { pr }, tempDir())
+    await startWork(f, server, { pr }, nested)
     await startWork(f, server)
-    assert.deepEqual(allowed, [true, false, false])
+    assert.equal(problems[0], null)
+    assert.match(problems[1]!, /is not the session's own Orca worktree/)
+    assert.match(problems[2]!, new RegExp('inner.*is not the session.s own Orca worktree ' + ownReal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+    assert.match(problems[3]!, /no pull request/)
+  })
+
+  it('a server that cannot check publication says so instead of allowing it', async () => {
+    const f = fake()
+    f.repo.origin = 'Owner/Repo'
+    const problems: Array<string | null> = []
+    const start = f.io.startReview
+    f.io.startReview = (args, log, problem) => { problems.push(problem); return start(args, log, problem) }
+    await startWork(f, createMcpServer(f.io), { pr: { repo: 'Owner/Repo', number: 7 } })
+    assert.match(problems[0]!, /no way to check/)
   })
 
   it('reviews a pull request only of the repository that origin of the folder names', async () => {

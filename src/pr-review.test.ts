@@ -654,6 +654,26 @@ describe('pr-review run', () => {
       assert.equal(s.invoked.length, 5)
     })
 
+    it('returns the reviewers’ findings when publication is refused, and names why', async () => {
+      const mediums = (s: ReturnType<typeof setup>, deps: RunDeps): RunDeps => ({
+        ...deps,
+        runReviewer: async (inv, cwd, timeout) => inv.command === 'claude' && inv.args.includes('sonnet')
+          ? claudeOut('[Medium] edge case') : s.deps.runReviewer!(inv, cwd, timeout)
+      })
+      for (const [refusal, expected] of [[undefined, /publication is not enabled for this run/], ['repo_dir /a/b is not the session worktree /a', /repo_dir \/a\/b is not the session worktree \/a/]] as const) {
+        const s = setup({ ...allClean, claude: claudeOut('No findings.') })
+        const deps = mediums(s, withProcess(s, { fastRounds: 10 }))
+        if (refusal) deps.publishRefusal = refusal
+        const r = await runPrReview(args, deps)
+        assert.equal(r.exitCode, EXIT.findings, s.printed.join('\n'))
+        assert.equal(r.verdict, 'findings')
+        assert.ok(r.answers.length > 0, 'the answers are not thrown away')
+        assert.match(r.detail ?? '', /Mediums not filed/)
+        assert.match(r.detail ?? '', expected)
+        assert.equal(s.invoked.length, 2, 'only the other two phase 1 reviewers ran (the Medium one is wrapped): no phase 2')
+      }
+    })
+
     const earlier = (s: ReturnType<typeof setup>, head: string, finishedAt: string) =>
       prReview.writeVerdictFile(path.join(s.stateDir, 'pr-review', `o__r-7-${head.slice(0, 12)}`), {
         schema: prReview.VERDICT_SCHEMA, kind: 'whole', repo: 'o/r', number: 7, head, base: BASE, diffHash: 'd'.repeat(64), round: 1, ci: 'success',

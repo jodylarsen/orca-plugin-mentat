@@ -66,9 +66,14 @@ base restarts all fast counts.
 Phase 1 collects distinct Medium reports across rounds. Low reports stay out of the
 backlog. For an open PR, Mentat creates repository issues with checklists and links them
 in a PR comment before starting phase 2. The forge token needs issue and comment write
-access. The review server enables writes only in the matching Orca worktree. To
-publish from the standalone CLI, explicitly set `MENTAT_REVIEW_PUBLISH=yes`. Without
-permission a PR review with pending Mediums stops before phase 2. Local review contacts no forge. It queues the reports until `pr_open` verifies
+access. The review server enables writes only from the session's own Orca worktree (not a
+plain git worktree inside it), and only after it was restarted since the last update: the
+server starts each review with `MENTAT_REVIEW_PUBLISH=yes|no` (and `MENTAT_REVIEW_PUBLISH_WHY`
+naming the false condition), and a CLI that finds the variable missing reports an older server.
+To publish from the standalone CLI, explicitly set `MENTAT_REVIEW_PUBLISH=yes`. Without
+permission a PR review with pending Mediums still returns the reviewers' findings, says
+`Mediums not filed: <reason>` and stops before phase 2; rerun on the same head once fixed
+(no new phase 1 round is spent). Local review contacts no forge. It queues the reports until `pr_open` verifies
 the open PR and posts them on GitHub or Forgejo. Call `pr_open` also for a PR opened by
 other means to publish that queue. The two kinds of review have separate histories.
 

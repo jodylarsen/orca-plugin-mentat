@@ -25,6 +25,7 @@ import path from 'node:path'
 import { renameWithRetry, repoPath, workBaseProblem } from './pr-review.ts'
 import { runGit, toplevel } from './pr-review-git.ts'
 import { HEARTBEAT_MS, isReviewMode, lastHeartbeat, readResultFile, secretReason, type ResultAnswer, type ResultVerdict, type ReviewMode, type ReviewScopeKind } from './pr-review-result.ts'
+import { publishEnvFor } from './pr-review-publish.ts'
 import { originUrl, ownerRepoOf, repositoryIdOf } from './pr-review-work-git.ts'
 import { TaskRefused } from './task-store.ts'
 import type { ToolDefinition, ToolGroup } from './tool-group.ts'
@@ -82,8 +83,10 @@ export interface McpIo {
   /** 128 random bits in lowercase hex. */
   newRunId: () => string
   /** Start the review tool with these arguments, detached, its output appended to `logFile`. Returns its process id; throws when it cannot start. */
-  startReview: (args: string[], logFile: string, mayPublish: boolean) => number
-  mayPublish?: (root: string) => Promise<boolean>
+  /** `publishProblem` is null when the run may file issues, else the condition that was false (handed to the review CLI). */
+  startReview: (args: string[], logFile: string, publishProblem: string | null) => number
+  /** Null when a PR review from `root` may publish, else what is false. Absent: the server cannot say. */
+  publishProblem?: (root: string) => Promise<string | null>
   isProcessAlive: (pid: number) => boolean
   /**
    * The top folder of the work tree `dir` lies in, and `OWNER/REPO` of its `origin` (null when the
@@ -361,7 +364,8 @@ async function startRun(io: McpIo, started: Set<string>, request: ReviewWorkRequ
   }
   // From here to the written run record nothing is awaited, so two calls on one server cannot both pass the check.
   const repoDir = realPath(seen.top)
-  const mayPublish = !!request.pr && !!io.mayPublish && await io.mayPublish(repoDir)
+  const publishProblem = !request.pr ? 'this is a review of committed work with no pull request, which files nothing'
+    : io.publishProblem ? await io.publishProblem(repoDir) : 'this server has no way to check that it may publish'
   const busy = runningFor(io, repoDir)
   if (busy) throw new Refused(`a review of this work tree is already running (run_id ${busy}). Call review_result with that run_id; start no second one.`)
   const root = runsRoot(io.stateDir)
@@ -388,7 +392,7 @@ async function startRun(io: McpIo, started: Set<string>, request: ReviewWorkRequ
   args.push('--config', io.configPath, '--result-file', resultFile)
   let pid: number
   try {
-    pid = io.startReview(args, path.join(runDir, LOG_FILE), mayPublish)
+    pid = io.startReview(args, path.join(runDir, LOG_FILE), publishProblem)
   } catch (err) {
     fs.rmSync(runDir, { recursive: true, force: true })
     throw new Refused(`the review could not be started: ${(err as Error).message}`)
@@ -703,10 +707,10 @@ export function isProcessAlive(pid: number): boolean {
  * argument list, standard input closed and its output appended to the log file. It runs from the
  * temp folder, never from the folder under review.
  */
-export function startDetachedReview(cliPath: string, args: readonly string[], logFile: string, mayPublish = false): number {
+export function startDetachedReview(cliPath: string, args: readonly string[], logFile: string, publishProblem: string | null = 'not checked'): number {
   const log = fs.openSync(logFile, 'a', 0o600)
   try {
-    const child = spawn(process.execPath, ['--use-system-ca', cliPath, ...args], { env: { ...process.env, MENTAT_REVIEW_PUBLISH: mayPublish ? 'yes' : 'no' }, cwd: os.tmpdir(), detached: true, stdio: ['ignore', log, log], windowsHide: true })
+    const child = spawn(process.execPath, ['--use-system-ca', cliPath, ...args], { env: { ...process.env, ...publishEnvFor(publishProblem) }, cwd: os.tmpdir(), detached: true, stdio: ['ignore', log, log], windowsHide: true })
     child.on('error', () => {}) // a start that fails has no pid and is reported below; a later error is the child's own
     child.unref()
     if (!child.pid) throw new Error('the review process did not start')

@@ -10,6 +10,7 @@ import path from 'node:path'
 import { readPrReviewConfig, readTokenFile, PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
 import { applyReviewProcess, readReviewProcessFile } from './pr-review-process.ts'
 import { clearResultFile, finishResult, resultFileArg, resultOf, startHeartbeat, writeReviewedHead, type FinishedRun } from './pr-review-result.ts'
+import { publishStance } from './pr-review-publish.ts'
 import { EXIT, USAGE, describeError, parseRunArgs, runPrReview } from './pr-review-run.ts'
 
 /** How a run ended, for the exit code and the result file. */
@@ -42,9 +43,11 @@ async function run(argv: string[], resultFile: string | undefined): Promise<Outc
     return stop('the stored review process has problems (the lines above name them). Open the Review tab in Mentat, check it and save it.')
   }
   const config = applyReviewProcess(loaded.config, stored.process)
+  const publish = publishStance(process.env)
   return runPrReview(args, {
     config,
-    followUpApi: process.env.MENTAT_REVIEW_PUBLISH === 'yes' ? createForgeApi : undefined,
+    followUpApi: publish.enabled ? createForgeApi : undefined,
+    ...(publish.enabled ? {} : { publishRefusal: publish.reason }),
     readToken: () => readTokenFile(config.tokenFile),
     fetch: (url, init) => fetch(url, init),
     now: Date.now,
