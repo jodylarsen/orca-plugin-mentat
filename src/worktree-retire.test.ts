@@ -213,6 +213,13 @@ describe('judgeWorktree', () => {
       assert.ok(judged({ untracked: 1, ignoredEntries: ['.claude/settings.local.json'] }).reasons.some((r) => r.code === 'untracked'))
     })
 
+    it('keeps it when the review queue lies inside it or its git folder, with nothing to move', () => {
+      const codes = (over: Partial<RetireFacts>, view: Partial<GitView> = {}): string[] => judged({ ignoredEntries: ['target/'], gitDir: '/repo/.git/worktrees/done-one', ...view }, over).reasons.map((r) => r.code)
+      assert.ok(codes({ queueRoot: `${PATH}/target/queue` }).includes('unmovable'))
+      assert.ok(codes({ queueRoot: '/repo/.git/worktrees/done-one/queue' }).includes('unmovable'))
+      assert.deepEqual(codes({ queueRoot: '/home/u/q' }), [])
+    })
+
     it('binds the moved files to the plan, so a new ignored file after the plan is a change', () => {
       const base = { ...movable, ignoredEntries: ['a.local'] }
       const one = planFingerprint({ verdicts: [judged(base)], orphans: [] }, new Map())

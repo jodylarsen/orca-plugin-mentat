@@ -135,6 +135,17 @@ describe('readGitView on real repositories', () => {
     assert.deepEqual(after.ignoredEntries, [])
   })
 
+  it('does not take a folder for build output only because of its name: git lists it when an ignored file is all that is in it', async () => {
+    const w = wt('collapsed')
+    g(main, 'worktree', 'add', '-b', 'collapsed', w, 'main')
+    fs.mkdirSync(path.join(w, 'build'))
+    fs.writeFileSync(path.join(w, 'build', 'notes.local'), 'n')
+    const v = await readGitView(nodeGitRunner, w)
+    assert.ok(!('error' in v))
+    assert.ok(v.ignoredEntries.includes('build/notes.local'), JSON.stringify(v.ignoredEntries))
+    assert.ok(!v.ignoredEntries.includes('build/'), 'kept for judgement as the file')
+  })
+
   it('cannot look through an ignored folder that holds another checkout, and reads no declaration for a detached review', async () => {
     const w = wt('nested')
     g(main, 'worktree', 'add', '-b', 'nested', w, 'main')

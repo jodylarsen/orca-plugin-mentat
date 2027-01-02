@@ -285,9 +285,9 @@ async function readDeclaration(git: GitRunner, worktreePath: string, tip: string
 
 /** A branch worktree that holds ignored files to move aside: where its private git folder is, and whether they can be moved safely. */
 async function branchMoveFacts(git: GitRunner, worktreePath: string, kept: readonly string[]): Promise<Pick<GitView, 'gitDir' | 'moveProblem'>> {
-  if (kept.length === 0) return {}
+  // The private git folder is always read: a review queue inside it is lost with the removal, with files to move or without.
   const gitDir = ((await out(git, worktreePath, ['rev-parse', '--absolute-git-dir'])) ?? '').trim()
-  return { gitDir: gitDir === '' ? null : gitDir, moveProblem: moveProblem(worktreePath, outermost(kept)) }
+  return { gitDir: gitDir === '' ? null : gitDir, ...(kept.length > 0 ? { moveProblem: moveProblem(worktreePath, outermost(kept)) } : {}) }
 }
 
 interface Target {

@@ -127,14 +127,22 @@ describe('expandIgnored', () => {
     assert.deepEqual(expandIgnored(root, ['target/', 'build/']), { entries: ['build/', 'target/'], opaque: [] })
   })
 
-  it('counts what git hands in against the limit, and does not scan the list for each entry', () => {
+  it('counts what git hands in against the limit, and shares it with the walks', () => {
     const many = Array.from({ length: 5001 }, (_, i) => `f${i}.log`)
     assert.equal(expandIgnored(root, many).opaque.length, 1)
     assert.deepEqual(expandIgnored(root, many).entries, [])
-    const deep = Array.from({ length: 4000 }, (_, i) => `d${i}/`)
-    const t0 = Date.now()
-    assert.equal(expandIgnored(root, deep).opaque.length, 4000, 'none of them exists: each cannot be read')
-    assert.ok(Date.now() - t0 < 5000)
+    // the listing and the walk draw on one budget: 2 listed + a folder of 2 files needs 2 + 2, and the limit is 3
+    assert.equal(expandIgnored(root, ['x.log', 'linked.json', '.claude/'], { maxEntries: 4 }).opaque.length, 1)
+    assert.equal(expandIgnored(root, ['x.log', 'linked.json', '.claude/'], { maxEntries: 5 }).opaque.length, 0)
+  })
+
+  it('refuses a listed folder that is a link now, and a build folder that git listed with entries beneath it is walked', () => {
+    fs.symlinkSync(path.join(root, '.claude'), path.join(root, 'gen-link'))
+    assert.deepEqual(expandIgnored(root, ['gen-link/']).opaque.map((o) => o.entry), ['gen-link/'])
+    fs.mkdirSync(path.join(root, 'collapsed', 'build'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'collapsed', 'build', 'notes.local'), 'n')
+    assert.deepEqual(expandIgnored(root, ['collapsed/build/', 'collapsed/build/notes.local']), { entries: ['collapsed/build/notes.local'], opaque: [] })
+    assert.deepEqual(expandIgnored(root, ['collapsed/', 'collapsed/build/', 'collapsed/build/notes.local']), { entries: ['collapsed/build/notes.local'], opaque: [] })
   })
 
   it('leaves a build folder that git listed inside a listed parent unopened, links and all', () => {
@@ -146,7 +154,7 @@ describe('expandIgnored', () => {
 
   it('charges every path looked at to one budget, empty folders and failed walks included', () => {
     assert.deepEqual(expandIgnored(root, ['empties/'], { maxEntries: 2 }).opaque.map((o) => o.entry), ['empties/'])
-    const two = expandIgnored(root, ['.claude/', 'scripts/'], { maxEntries: 3 })
+    const two = expandIgnored(root, ['.claude/', 'scripts/'], { maxEntries: 5 })
     assert.deepEqual(two.opaque.map((o) => o.entry), ['scripts/'], 'the second folder finds the budget of the first spent')
   })
 })

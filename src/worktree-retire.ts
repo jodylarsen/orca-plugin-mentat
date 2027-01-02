@@ -252,6 +252,17 @@ export function outermost(entries: readonly string[]): string[] {
   return out
 }
 
+/** A queue inside the worktree or its private git folder is lost with the removal, whether or not there are files to move now. */
+function queueInsideReasons(facts: RetireFacts, w: WorktreeRow, g: GitView): Reason[] {
+  if (facts.queueRoot === undefined) return []
+  const queue = path.resolve(facts.queueRoot)
+  const within = (outer: string): boolean => queue === path.resolve(outer) || queue.startsWith(path.resolve(outer) + path.sep)
+  const out: Reason[] = []
+  if (within(w.path)) out.push({ code: 'unmovable', text: 'the review queue lies inside this worktree' })
+  if (typeof g.gitDir === 'string' && g.gitDir !== '' && within(g.gitDir)) out.push({ code: 'unmovable', text: 'the review queue lies inside the private git folder of this worktree' })
+  return out
+}
+
 /** Why the files to move aside cannot go to the review queue: no queue, a queue inside the worktree or its private git folder, or a path that is unsafe to move. */
 function queueReasons(facts: RetireFacts, w: WorktreeRow, g: GitView): Reason[] {
   const out: Reason[] = []
@@ -304,6 +315,7 @@ function gitReasons(facts: RetireFacts, w: WorktreeRow, g: GitView, finished: bo
   // Ignored files are no reason to keep a merged worktree: regenerable ones go with it, the rest are moved aside first.
   if (g.ignoredOpaque !== undefined && g.ignoredOpaque.length > 0) out.push({ code: 'ignored-unread', text: `ignored folders that could not be looked through: ${g.ignoredOpaque.slice(0, 3).join('; ')}` })
   if (keptIgnored(g).length > 0) out.push(...queueReasons(facts, w, g))
+  else out.push(...queueInsideReasons(facts, w, g))
   return out
 }
 

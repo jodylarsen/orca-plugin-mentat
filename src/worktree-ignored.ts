@@ -101,6 +101,14 @@ function walk(root: string, rel: string, into: string[], budget: { left: number 
   return why
 }
 
+const isRealFolder = (root: string, entry: string): boolean => {
+  try {
+    return fs.lstatSync(path.join(root, ...entry.split('/').filter(Boolean))).isDirectory()
+  } catch {
+    return false
+  }
+}
+
 const isRegularFile = (root: string, entry: string): boolean => {
   try {
     return fs.lstatSync(path.join(root, ...entry.split('/'))).isFile()
@@ -123,11 +131,18 @@ export interface ExpandedIgnored {
  */
 export function expandIgnored(root: string, entries: readonly string[], limits: { maxEntries?: number } = {}): ExpandedIgnored {
   const limit = limits.maxEntries ?? MAX_EXPANDED
-  // What git hands in counts too: a listing past the limit cannot be looked through.
+  // What git hands in counts too: a listing past the limit cannot be looked through, and the rest of the budget is what the walks may use.
   if (entries.length > limit) return { entries: [], opaque: [{ entry: '(the ignored files)', why: 'git lists too many ignored paths to look at' }] }
-  const budget = { left: limit }
+  const budget = { left: limit - entries.length }
   const listed = new Set(entries)
-  const listedBuild = new Set(entries.filter(isBuildOutput))
+  // The folders that have something listed beneath them: git listed such a folder only as a collapsed parent, so it is not itself ignored.
+  const collapsed = new Set<string>()
+  for (const e of entries) {
+    const bare = e.replace(/\/$/, '')
+    for (let at = bare.lastIndexOf('/'); at > 0; at = bare.lastIndexOf('/', at - 1)) collapsed.add(bare.slice(0, at + 1))
+  }
+  // Only a build folder that git listed alone is build output; one with entries beneath it is walked like any other folder.
+  const listedBuild = new Set(entries.filter((e) => isBuildOutput(e) && !collapsed.has(e)))
   // An entry lies under another listed folder when one of its ancestors is listed: a lookup for each ancestor, not a scan of the list.
   const under = (e: string): boolean => {
     const bare = e.replace(/\/$/, '')
@@ -142,7 +157,7 @@ export function expandIgnored(root: string, entries: readonly string[], limits: 
       opaque.push({ entry: e, why: 'its name is not valid text' })
       continue
     }
-    if (isBuildOutput(e)) {
+    if (listedBuild.has(e)) {
       // A build folder that git lists by itself is build output, as it always was; it is not opened.
       out.add(e)
       continue
@@ -151,6 +166,11 @@ export function expandIgnored(root: string, entries: readonly string[], limits: 
       // Git lists a link as a plain entry; only a regular file may be judged by its name.
       if (isRegularFile(root, e)) out.add(e)
       else opaque.push({ entry: e, why: 'it is a link, a special file or cannot be read' })
+      continue
+    }
+    // A folder that became a link after git listed it would be followed by the walk.
+    if (!isRealFolder(root, e)) {
+      opaque.push({ entry: e, why: 'it is not a folder any more, or is a link' })
       continue
     }
     const found: string[] = []
