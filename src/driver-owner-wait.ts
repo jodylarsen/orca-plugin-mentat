@@ -36,21 +36,29 @@ const KIND_TEXT: Readonly<Record<WaitKind, string>> = {
   input: 'waits for input from a person'
 }
 
-/** The first line with text in it, cut, as a JSON string so that it is data and never reads as an instruction. Empty when there is none. */
+/**
+ * The first line with text in it, ended at its first question mark when it has one (options that follow on the
+ * same line are not passed on), cut, as a JSON string so that it is data and never reads as an instruction.
+ * Empty when there is none.
+ */
 export function firstLineQuoted(text: string | undefined): string {
   const line = (text ?? '').split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).find((l) => l !== '')
-  return line ? JSON.stringify(line.slice(0, MAX_QUOTE_CHARS).replace(/[\uD800-\uDBFF]$/, '')) : ''
+  if (!line) return ''
+  const mark = line.indexOf('?')
+  const question = mark >= 0 ? line.slice(0, mark + 1) : line
+  return JSON.stringify(question.slice(0, MAX_QUOTE_CHARS).replace(/[\uD800-\uDBFF]$/, ''))
 }
 
 /**
  * The news for a session that has waited for a person longer than one idle window, or null. The wait is the
- * session's own state (a prompt Orca found, or status `waiting`, which a question tool and a prompt both give), so
+ * session's own state (status `waiting`, which a question tool and a prompt both give; `statusSince` is then when
+ * the wait began, for its length and for the key, and a prompt flag without that status is not timed), so
  * a session with no work item is told of too. A supervisor, question or briefing session (`role`) and a paused
  * one are not: they have their own owners. `statusSince` is when the session entered the wait.
  */
 export function ownerWaitNews(input: { rule: string; session: SessionFact; idleMinutes: number; now: number }): OwnerWaitNews | null {
   const { rule, session, idleMinutes, now } = input
-  if (NOT_TOLD.has(rule) || !session.present || !(session.permissionWait === true || session.status === 'waiting')) return null
+  if (NOT_TOLD.has(rule) || !session.present || session.status !== 'waiting') return null
   const waited = now - session.statusSince
   if (waited < idleMinutes * MINUTE_MS) return null
   const kind = waitKindOf(session)

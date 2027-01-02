@@ -338,7 +338,7 @@ function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, raised: r
   if (facts.gitConfigChanged && verdict.rule !== 'role' && shadowedBy === undefined) news.push({ alarm: { kind: 'git-config-changed', detail: GIT_CONFIG_CHANGED }, key: 'git-config-changed' })
   if (verdict.alarm) tell(verdict.alarm, verdict.reason, verdict.newsKey)
   // A wait for a person is news after one idle window, once for each wait (`since` tells one from the next).
-  const waiting = ownerWaitNews({ rule: verdict.rule, session: facts.session, idleMinutes: settings.idleMinutes, now })
+  const waiting = shadowedBy === undefined ? ownerWaitNews({ rule: verdict.rule, session: facts.session, idleMinutes: settings.idleMinutes, now }) : null
   if (waiting) tell('owner-wait', waiting.detail, String(facts.session.statusSince))
   if (work) for (const { key, detail } of mergeNews(work, facts, criteria, raised)) news.push({ alarm: { kind: 'merged-unverified', detail }, key })
   if (verdict.state === 'working') {
