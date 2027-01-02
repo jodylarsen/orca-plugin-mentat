@@ -307,7 +307,7 @@ export async function retirementProblem(deps: RetireDeps, who: SessionIdentity, 
 }
 
 /**
- * The driver retires the worktree of a session that no longer acts (its agent is done, or there is none), with all
+ * The driver retires the worktree of a session that no longer acts (its agent is listed and done), with all
  * the checks of a retirement and no cleanup handed to the session. The target is the one the driver judged: a
  * different branch, tip or worktree is refused. Returns why nothing was removed, or null when it was.
  */
@@ -321,10 +321,10 @@ export async function retireDirectly(deps: RetireDeps, who: SessionIdentity, bra
   const view = facts.git.get(folder)
   if (!row || row.repo.toLowerCase() !== who.project || row.branch !== branch || tipOf(view) !== tip) return 'the retirement worktree, branch or tip differs'
   // The one session Orca lists there is this one, or none is listed.
-  if (row.agents.length > 1 || (row.agents.length === 1 && (address === undefined || row.agents[0].address !== address))) return 'another session is in the worktree'
+  if (address === undefined || row.agents.length !== 1 || row.agents[0].address !== address) return 'the session is not the one listed in the worktree'
   const verdict = judgeWorktree(facts, row, address, true)
   if (verdict.verdict !== 'retire') return `retirement held: ${verdict.reasons.map((r) => r.code).join(', ')}`
-  const done = await retireOne(deps, request, { ...verdict, row, tip, direct: { ...(address !== undefined ? { address } : {}) } })
+  const done = await retireOne(deps, request, { ...verdict, row, tip, direct: { address } })
   return done.ok && done.removed === true ? null : `not removed: ${done.error ?? 'Orca did not confirm'}`
 }
 
@@ -332,7 +332,7 @@ interface Planned extends Pick<Verdict, 'cleanup' | 'disconnectedOwner' | 'conne
   row: WorktreeRow
   tip: string
   /** The driver retires this worktree itself: the address of its finished session, or none when no session is left. */
-  direct?: { address?: string }
+  direct?: { address: string }
 }
 
 /** Reads the worktree again and returns its verdict, or why it is no longer what was planned. */
@@ -342,6 +342,8 @@ async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned
   const view = facts.git.get(planned.row.path)
   if (!row || !view || 'error' in view) return { ok: false, error: 'changed since the plan: the worktree or its git state could not be read again' }
   if (row.id !== planned.row.id || row.instanceId !== planned.row.instanceId || row.branch !== planned.row.branch) return { ok: false, error: 'changed since the plan: not the same worktree or branch' }
+  // A direct retirement is for one listed session only: one more, or this one gone, since the plan is a change.
+  if (planned.direct && (row.agents.length !== 1 || row.agents[0].address !== planned.direct.address)) return { ok: false, error: 'changed since the plan: the sessions of the worktree differ' }
   const verdict = judgeWorktree(facts, row, planned.direct?.address, planned.direct !== undefined)
   if (verdict.verdict !== 'retire') return { ok: false, error: `changed since the plan: ${verdict.reasons.map((r) => r.code).join(', ')}` }
   if (view.tip !== planned.tip) return { ok: false, error: 'changed since the plan: the tip moved' }

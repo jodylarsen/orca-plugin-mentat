@@ -5,7 +5,7 @@
  * the retirement tool, with every check that tool makes. Pure: the decision only; the call is made in the runner.
  */
 import type { ActSettings } from './driver-shared-names'
-import { isObserved } from './session-driver-guards'
+import { isObserved, isPaused } from './session-driver-guards'
 import type { DriverDecision, DriverSettings, GitFact, SessionFacts } from './driver-types'
 import type { DriverRecord } from './driver-record-types'
 
@@ -28,11 +28,12 @@ export function retireDueTarget({ settings, project, decision, record, facts, no
   if (!work || !git || !git.branch || !git.tip || git.treeUnknown !== undefined) return null
   // Only finished work whose cleanup was asked of the session for this tip.
   if (!(decision.state === 'merged' || decision.rule === 'exit-routine') || work.exitAskedTip !== git.tip) return null
-  const asked = [...record.nudges].reverse().find((n) => n.rule === 'exit-routine' && n.result !== 'failed')
-  if (!asked || now - asked.at < settings.idleMinutes * MINUTE_MS) return null
+  // The newest cleanup nudge decides: a later one that was refused means the session was not asked.
+  const asked = [...record.nudges].reverse().find((n) => n.rule === 'exit-routine')
+  if (!asked || asked.result === 'failed' || now - asked.at < settings.idleMinutes * MINUTE_MS) return null
   // The session was listed, is done, and has said or held nothing since: only then did the nudge bring nothing.
   if (!session.present || session.status !== 'done' || session.permissionWait !== false || session.ownerDraft !== false) return null
-  if (session.siblingBusy === true || holds.ownerQuestionOpen) return null
+  if (session.siblingBusy === true || holds.ownerQuestionOpen || isPaused(holds)) return null
   if (now - Math.max(session.statusSince, session.lastTurnEndedAt ?? 0) < settings.idleMinutes * MINUTE_MS) return null
   return { branch: git.branch, tip: git.tip }
 }

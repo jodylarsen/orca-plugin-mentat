@@ -800,10 +800,23 @@ describe('the driver retires a finished session\'s worktree itself', () => {
     assert.ok(rm[0].includes('--delete-branch'))
     assert.equal(calls.backlog.length, 1)
   })
-  it('removes the worktree of a session that is gone', async () => {
+  it('does not remove the worktree of a session that is no longer listed, or when another one is there', async () => {
     const { d, calls } = deps({ ps: ps([WT_A]) })
-    assert.equal(await retireDirectly(d, who, 'a', TIP), null)
-    assert.equal(rmCalls(calls).length, 1)
+    assert.match(String(await retireDirectly(d, who, 'a', TIP)), /not the one listed/)
+    const two = deps({ ps: ps([{ ...owned, agents: [OWNER, { ...OWNER, address: 'term_other', orcaSessionId: 'o2' }] }]), terminals: [LIVE_A] })
+    assert.match(String(await retireDirectly(two.d, who, 'a', TIP)), /not the one listed/)
+    assert.equal(rmCalls(calls).length + rmCalls(two.calls).length, 0)
+  })
+  it('stops when the sessions of the worktree change between the check and the removal', async () => {
+    let listings = 0
+    const { d, calls } = deps({ ps: ps([owned]), terminals: [LIVE_A] })
+    const inner = d.cli
+    d.cli = async (args, options) => {
+      if (args[0] === 'worktree' && args[1] === 'ps' && ++listings > 1) return ps([{ ...owned, agents: [OWNER, { ...OWNER, address: 'term_new', orcaSessionId: 'o3', state: 'done' }] }])
+      return inner(args, options)
+    }
+    assert.match(String(await retireDirectly(d, who, 'a', TIP)), /sessions of the worktree differ/)
+    assert.equal(rmCalls(calls).length, 0)
   })
   it('removes nothing when any check of the retirement fails, and names the reason', async () => {
     const cases: Array<[string, Parameters<typeof deps>[0], RegExp]> = [
@@ -811,7 +824,6 @@ describe('the driver retires a finished session\'s worktree itself', () => {
       ['a live agent', { ps: ps([{ ...owned, agents: [{ ...OWNER, state: 'working' }] }]), terminals: [LIVE_A] }, /live-agent/],
       ['another repository', { ps: ps([{ ...owned, repo: 'ITMC' }]), terminals: [LIVE_A] }, /differs/],
       ['open asks not readable', { ps: ps([owned]), terminals: [LIVE_A], inbox: new Error('unavailable') }, /ask/],
-      ['another session there', { ps: ps([{ ...owned, agents: [OWNER, { ...OWNER, address: 'term_other', orcaSessionId: 'o2' }] }]), terminals: [LIVE_A] }, /another session/]
     ]
     for (const [name, over, pattern] of cases) {
       const { d, calls } = deps(over)
@@ -819,9 +831,9 @@ describe('the driver retires a finished session\'s worktree itself', () => {
       assert.equal(rmCalls(calls).length, 0, name)
     }
     const { d, calls } = deps({ ps: ps([owned]), terminals: [LIVE_A] })
+    for (const [branch, tip] of [['b', TIP], ['a', MAIN]]) assert.match(String(await retireDirectly(d, who, branch, tip)), /differs/)
     d.readHolds = () => ['p/a']
     assert.match(String(await retireDirectly(d, who, 'a', TIP)), /hold/)
-    for (const [branch, tip] of [['b', TIP], ['a', MAIN]]) assert.ok(await retireDirectly(d, who, branch, tip))
     assert.equal(rmCalls(calls).length, 0)
   })
   it('does not take a worktree another tip or host names', async () => {

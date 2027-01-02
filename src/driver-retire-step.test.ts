@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { describe, it } from 'node:test'
+import { after, describe, it } from 'node:test'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -19,9 +19,13 @@ function outcome(n: number) {
     recovered: false
   }
 }
+const dirs: string[] = []
+after(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }) })
 function world(count: number, over: { retireNow?: (...a: unknown[]) => Promise<string | null>; on?: boolean; mayAct?: () => string | null } = {}) {
   const calls: unknown[][] = []
-  const paths = driverPaths(fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-retire-')))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-retire-'))
+  dirs.push(dir)
+  const paths = driverPaths(dir)
   const run = {
     now: NOW,
     changed: false,
@@ -30,7 +34,7 @@ function world(count: number, over: { retireNow?: (...a: unknown[]) => Promise<s
     deps: {
       now: () => NOW, settings: { ...settings({ idleMinutes: 10 }), retireWhenDue: over.on ?? true }, mayAct: over.mayAct ?? (() => null),
       retireNow: over.retireNow ?? (async (...a: unknown[]) => { calls.push(a); return null }),
-      paths
+      paths, memory: { retireTried: new Map() }
     }
   }
   return { run, calls, journal: (): JournalEntry[] => readJournalTail(paths, 20) }
@@ -58,6 +62,15 @@ describe('the retirement step of a pass', () => {
     const journal = failing.journal()
     assert.equal(journal[0].result, 'failed')
     assert.match(journal[0].detail ?? '', /dirty/)
+  })
+  it('does not try the same tip again within an hour after it failed, and lets the others go first', async () => {
+    const failing = world(4, { retireNow: async (...a: unknown[]) => { failing.calls.push(a); return String((a[0] as { key: string }).key) === 'local:s0' ? 'retirement held: dirty' : null } })
+    await retireDue(failing.run as never)
+    assert.deepEqual(failing.calls.map((c) => (c[0] as { key: string }).key), ['local:s0', 'local:s1', 'local:s2'])
+    await retireDue(failing.run as never)
+    // s0 waits; s3 was never tried and s1, s2 are done (retired: forgotten), so they are tried again with s3 after s0 is skipped.
+    assert.ok(!failing.calls.slice(3).some((c) => (c[0] as { key: string }).key === 'local:s0'))
+    assert.ok(failing.calls.slice(3).some((c) => (c[0] as { key: string }).key === 'local:s3'))
   })
   it('never throws when the retirement does', async () => {
     const thrown = world(1, { retireNow: async () => { throw new Error('boom') } })

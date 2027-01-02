@@ -8,6 +8,8 @@ import { entryFor, errorText, journal, type Outcome, type PassRun } from './driv
 import { retireDueTarget } from './driver-retire-due'
 
 export const MAX_RETIREMENTS_PER_PASS = 3
+/** A try that did not remove the worktree is not repeated for the same tip for this long. */
+export const RETRY_AFTER_MS = 60 * 60_000
 
 export async function retireDue(run: PassRun): Promise<void> {
   const { deps, now } = run
@@ -18,6 +20,8 @@ export async function retireDue(run: PassRun): Promise<void> {
     if (done >= MAX_RETIREMENTS_PER_PASS) return
     const target = dueTarget(run, o, now)
     if (!target || deps.mayAct(o.target.identity.project) !== null) continue
+    const tried = deps.memory.retireTried.get(o.target.identity.key)
+    if (tried && tried.tip === target.tip && now - tried.at < RETRY_AFTER_MS) continue
     done++
     let problem: string | null
     try {
@@ -25,6 +29,8 @@ export async function retireDue(run: PassRun): Promise<void> {
     } catch (err: unknown) {
       problem = `the retirement failed: ${errorText(err)}`
     }
+    if (problem === null) deps.memory.retireTried.delete(o.target.identity.key)
+    else deps.memory.retireTried.set(o.target.identity.key, { tip: target.tip, at: now })
     const line = problem === null ? `retired the worktree of the finished work at ${target.tip.slice(0, 8)}` : `did not retire the worktree: ${cleanText(problem)}`
     journal(run, [entryFor(run, o, { event: 'retire', result: problem === null ? 'done' : 'failed', detail: line.slice(0, 400) })])
     run.changed = true

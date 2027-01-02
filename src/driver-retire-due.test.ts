@@ -35,6 +35,9 @@ describe('when the driver retires a worktree itself', () => {
     assert.equal(retireDueTarget(input({ record: record({ work: { key: 'w', exitAskedTip: 'f'.repeat(40) } as never }) })), null)
     assert.equal(retireDueTarget(input({ record: record({ nudges: [{ at: NOW - 30 * MIN, rule: 'exit-routine', factsKey: 'k', result: 'failed' }] }) })), null)
     assert.equal(retireDueTarget(input({ record: record({ nudges: [{ at: NOW - 3 * MIN, rule: 'exit-routine', factsKey: 'k', result: 'sent' }] }) })), null)
+    // An old nudge that went out does not stand for a newer one that was refused.
+    const newer = [{ at: NOW - 30 * MIN, rule: 'exit-routine' as const, factsKey: 'k', result: 'sent' as const }, { at: NOW - 20 * MIN, rule: 'exit-routine' as const, factsKey: 'k', result: 'failed' as const }]
+    assert.equal(retireDueTarget(input({ record: record({ nudges: newer }) })), null)
   })
   it('never retires a session that may still act or the owner may be using', () => {
     const base = facts({ session: session({ statusSince: NOW - 30 * MIN }) })
@@ -45,6 +48,8 @@ describe('when the driver retires a worktree itself', () => {
       assert.equal(retireDueTarget(input({ facts: { ...base, session: session({ statusSince: NOW - 30 * MIN, ...over }), git: git() } })), null, JSON.stringify(over))
     }
     assert.equal(retireDueTarget(input({ facts: { ...base, holds: holds({ ownerQuestionOpen: true }), git: git() } })), null)
+    assert.equal(retireDueTarget(input({ facts: { ...base, holds: holds({ agentPaused: true }), git: git() } })), null)
+    assert.equal(retireDueTarget(input({ facts: { ...base, holds: holds({ projectPaused: true }), git: git() } })), null)
   })
   it('needs work that is finished, a branch and a tip, and a tree that could be read', () => {
     assert.equal(retireDueTarget(input({ decision: { state: 'ci_pending', rule: 'wait' as never } })), null)
