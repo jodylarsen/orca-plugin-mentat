@@ -491,7 +491,7 @@
       {
         "key": "driverCloseHandStarted",
         "title": "Session driver: also close finished sessions I started by hand",
-        "description": "The driver closes a finished session that has no work item (idle past the idle time, nothing typed and unsent, no open question, a clean tree with nothing unpushed and no saved stash) when an agent launched it. Off: a session you started by hand is never closed, not even as a duplicate. On: those close too. A session in a worktree the CLI or orchestration did not create, or whose origin Orca did not record, counts as started by hand. Every close is recorded first, with the session ID and last message, under closed-sessions in the driver's folder.",
+        "description": "The driver closes a finished session that has no work item (idle past the idle time, nothing typed and unsent, no open question, a clean tree with nothing unpushed and no saved stash) when an agent launched it. Off: a session you started by hand is never closed, not even as a duplicate. On: those close too. Orca records who made a worktree, not who started a session, so a session counts as agent-launched only in a worktree the CLI or orchestration created. Sessions in main checkouts, and any without that record, count as started by hand: with this off, most of them stay open. Every close is recorded first, with the session ID and last message, under closed-sessions in the driver's folder.",
         "type": "boolean",
         "default": false
       }

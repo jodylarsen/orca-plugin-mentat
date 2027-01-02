@@ -12,7 +12,9 @@ afterEach(() => {
   while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true })
 })
 
-const ROW = { orcaSessionId: 'sess-1', state: 'done', terminalHandle: 'term_a', lastAssistantMessage: 'All done. token ghp_abcdefghijklmnopqrstuvwxyz0123456789', updatedAt: NOW - 30 * MIN }
+// Built at run time so that no token-shaped text stands in the source.
+const FAKE_TOKEN = ['ghp', 'a'.repeat(36)].join('_')
+const ROW = { orcaSessionId: 'sess-1', state: 'done', terminalHandle: 'term_a', lastAssistantMessage: `All done. token ${FAKE_TOKEN}`, updatedAt: NOW - 30 * MIN }
 const TARGET = { host: 'local', sessionId: 'sess-1', handle: 'term_a', agent: 'claude', label: 'one-off', project: 'proj', worktreePath: '/w/main', reason: 'no-work' as const }
 
 /** A fake Orca: the calls it got, in order, and what the reads return. */
@@ -47,7 +49,7 @@ describe('closeFinishedSession', () => {
     assert.equal(record.handle, 'term_a')
     assert.match(record.resume, /orca agent read orca_session_id:sess-1/)
     assert.match(record.lastMessage, /^All done\./)
-    assert.ok(!record.lastMessage.includes('ghp_abcdef'), 'a secret is redacted')
+    assert.ok(!record.lastMessage.includes(FAKE_TOKEN), 'a secret is redacted')
     assert.equal(fs.statSync(file).mode & 0o077, 0, 'readable by the owner only')
   })
   it('closes nothing when the record cannot be written', async () => {
