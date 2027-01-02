@@ -349,6 +349,8 @@ export function landedElsewhere({ pr, git }: SessionFacts, work: WorkItem): PrFa
  */
 export function mergeCoverage({ pr, git }: SessionFacts, work: WorkItem): { pr: PrFact; state: 'covered' | 'not-covered' | 'unknown' } | null {
   if (!pr || pr === 'none' || !pr.merged || !git || targetsOtherBase(pr, work, git)) return null
+  // A merge into the integration branch is judged against it: the base says nothing of what went there.
+  if (pr.base !== work.base) return { pr, state: pr.head === git.tip || git.contentInIntegration === true ? 'covered' : 'unknown' }
   const { merged } = tipInBase(git, work.base)
   if (pr.head === git.tip || merged === true) return { pr, state: 'covered' }
   return { pr, state: merged === false ? 'not-covered' : 'unknown' }

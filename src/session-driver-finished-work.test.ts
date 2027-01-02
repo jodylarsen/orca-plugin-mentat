@@ -90,6 +90,13 @@ describe('a branch with no pull request whose work is in the branch the reposito
     const d = run({ pr: 'none', git: git({ mergedIntoBase: false, contentInIntegration: true, atIntegrationTip: true, integrationBranch: 'develop' }) })
     assert.equal(d.decision.rule, 'open-pr')
   })
+  it('covers a merge into develop whose head moved on only when develop has the tip', () => {
+    const moved = pr({ merged: true, closed: true, base: 'develop', head: 'f'.repeat(40) })
+    const yes = run({ pr: moved, git: git({ mergedIntoBase: false, contentInIntegration: true, integrationBranch: 'develop' }) })
+    const no = run({ pr: moved, git: git({ mergedIntoBase: false, integrationBranch: 'develop' }) })
+    assert.equal(yes.decision.state, 'merged')
+    assert.notEqual(no.decision.state, 'merged')
+  })
   it('is still asked when the work is not there', () => {
     assert.equal(run({ pr: 'none', git: git({ mergedIntoBase: false, integrationBranch: 'develop' }) }).decision.rule, 'open-pr')
     assert.equal(run({ pr: 'none', git: git({ mergedIntoBase: false, contentInBase: true, integrationBranch: 'develop' }) }).decision.rule, 'open-pr')
