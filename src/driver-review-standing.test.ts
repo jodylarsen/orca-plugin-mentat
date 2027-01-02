@@ -270,4 +270,17 @@ describe('the standing of findings', () => {
       assert.equal(factAt(dir, R3).standing?.stage, 'before-cap')
     })
   })
+
+  it('gives a delta no standing behind fewer answered whole rounds than the process asks for', () => {
+    const dir = runs()
+    for (const [head, hour] of [[R1, 1], [R2, 2], [R3, 3]] as const) {
+      const out = whole(dir, head, hour, hour, { codex: finding('Medium') })
+      const file = path.join(out, 'verdict.json')
+      const v = JSON.parse(fs.readFileSync(file, 'utf8'))
+      if (hour === 3) v.providers.push({ name: 'claude', verdict: 'error', errorKind: 'timeout' })
+      fs.writeFileSync(file, JSON.stringify(v))
+    }
+    delta(dir, D1, R3, 4, 4, { codex: finding('Medium') })
+    assert.equal(factAt(dir, D1).standing, undefined)
+  })
 })

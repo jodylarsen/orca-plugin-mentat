@@ -133,6 +133,8 @@ export function standingOf(runDir: string, verdict: VerdictFile, round: number, 
   const standing = (stage: ReviewStanding['stage'], first: Finding | undefined, more: Partial<ReviewStanding>): ReviewStanding =>
     ({ stage, blocks: first !== undefined, ...caps, ...more, ...(first ? { finding: cleanText(first.text).slice(0, MAX_FINDING_CHARS) } : {}) })
   if (verdict.kind === 'delta') {
+    // A delta review stands in for a whole one only behind as many whole rounds as the process asks, each answered by every reviewer.
+    if (round < rules.wholeRoundCap) return undefined
     const changed = verdict.files.flatMap((f) => [norm(f.path), ...(f.oldPath ? [norm(f.oldPath)] : [])])
     const blocking = rules.blocking.delta as readonly string[]
     const first = found.find((f) => blocking.includes(f.severity) && (f.files === null || f.files.some((file) => touches(file, changed)) || mentionsChanged(f.text, changed)))

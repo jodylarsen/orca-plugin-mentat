@@ -67,6 +67,15 @@ describe('findings that no longer block', () => {
     })
     assert.deepEqual(rules, ['fix-review', 'fix-review', 'fix-review', 'fix-review', 'fix-review', 'fix-review', 'fix-review', 'round-cap'])
   })
+  it('asks for a whole review, not a fix, for findings of an unanchored delta that do not block', () => {
+    const r = findings({ stage: 'delta', blocks: false, deltaNumber: 1 }, { scope: 'delta', basis: 'delta-unanchored' })
+    const d = run(r)
+    assert.deepEqual([d.decision.rule, d.decision.state], ['run-review', 'review_due'])
+  })
+  it('does not cap a before-cap verdict by the tool\'s own round count, which also counts rounds nobody answered', () => {
+    const r = findings({ stage: 'before-cap', blocks: true }, { round: 3 })
+    assert.equal(run(r).decision.rule, 'fix-review')
+  })
   it('counts no head whose findings stand as a failed round', () => {
     const d = run(findings({ stage: 'at-cap', blocks: false }))
     assert.equal(d.record.failedReviewHeads, undefined)
