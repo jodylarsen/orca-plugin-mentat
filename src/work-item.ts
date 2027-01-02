@@ -597,6 +597,17 @@ export function restsOnWholeReview({ scope, basis }: ReviewFact): boolean {
   return basis === undefined ? scope !== 'delta' : basis !== 'delta-unanchored'
 }
 
+/**
+ * Findings that the owner's merge rules no longer count as a fault: from the last whole round on, or in
+ * a delta review that rests on those rounds, none of the severities that block at that stage stands in
+ * the changed lines. What is left is filed as follow-up issues, not fixed. Findings whose severity was
+ * not read (`standing` absent) are never such findings.
+ */
+export function findingsStand(review: ReviewFact): boolean {
+  const { standing } = review
+  return review.verdict === 'findings' && standing !== undefined && standing.stage !== 'before-cap' && !standing.blocks && restsOnWholeReview(review)
+}
+
 function reviewClean(pr: PrFact, { review, reviewSource }: SessionFacts): Finding {
   const head = shortSha(pr.head)
   if (!review) return ['unknown', reviewSource === 'unconfigured' ? 'the review tool is not set up' : 'the review verdict was not read']
@@ -604,6 +615,7 @@ function reviewClean(pr: PrFact, { review, reviewSource }: SessionFacts): Findin
   const missing: CriterionStatus = pr.merged ? 'unknown' : 'unmet'
   if (review === 'none' || review.head !== pr.head) return [missing, `no review verdict for ${head}`]
   if (review.verdict === 'error') return [missing, `the last review of ${head} did not finish`]
+  if (findingsStand(review)) return ['met', `the review of ${head} has no finding that blocks at this stage (${review.standing?.stage === 'delta' ? `delta review ${review.standing.deltaNumber ?? '?'}` : `whole round ${review.round}`}); the rest is for follow-up issues, which the driver cannot check`]
   if (review.verdict === 'findings') return ['unmet', `the review of ${head} has findings (round ${review.round})`]
   if (!restsOnWholeReview(review)) return ['unmet', `the clean review of ${head} covers only a delta that no whole-PR review leads up to`]
   return ['met', `the review of ${head} is clean`]

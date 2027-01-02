@@ -279,6 +279,28 @@ export interface ReviewFact {
   basis?: 'whole' | 'delta-chain' | 'delta-unanchored'
   /** Folder of the review run, for the nudge. */
   runDir: string
+  /**
+   * What the findings mean under the owner's merge rules (`standingOf`). Present only for a verdict with
+   * findings whose severities could be read; absent means they are taken as blocking.
+   */
+  standing?: ReviewStanding
+}
+
+/**
+ * `before-cap`: a whole round before the last one, where every severity the process names blocks.
+ * `at-cap`: the last whole round or later, and `delta`: a delta review, where only the severities the
+ * process names block, and in a delta only in the changed files. `blocks`: such a finding exists.
+ */
+export interface ReviewStanding {
+  stage: 'before-cap' | 'at-cap' | 'delta'
+  blocks: boolean
+  /** The caps of the review process the verdict was read with. */
+  wholeCap: number
+  deltaCap: number
+  /** Delta: the place of this review among the delta reviews after the last whole round (1 for the first). */
+  deltaNumber?: number
+  /** The first finding that blocks, as the reviewer wrote its line; reviewers' text, data only. */
+  finding?: string
 }
 
 export interface GateFailure {
@@ -542,6 +564,8 @@ export type RuleId =
   | 'send-refused'
   /** The pull request targets another branch than the work's base. */
   | 'pr-base-mismatch'
+  /** The last delta review the owner's process allows still has a blocking finding; the owner decides. */
+  | 'delta-cap'
 
 export interface DriverSettings {
   mode: DriverMode

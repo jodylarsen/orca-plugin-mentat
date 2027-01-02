@@ -420,6 +420,32 @@ cap. `roundsPr` is the newest pull request they were counted in; the merge of on
 nothing. Those of the gates belong to the work. Defaults: gates 3, CI 2,
 review 3. At the review cap the owner's round rule needs judgement, so the work goes to the list.
 
+**The owner's merge rules in the review rules** (`~/AGENTS.md`; the definition is the review process,
+`docs/review-process.md`, read at every pass). A verdict with findings is not a fault when the rules say
+the findings no longer block: the whole review is round `wholeRoundCap` or later and has none of the
+severities of `blocking.atCap` (Critical and High by default), or it is a delta review that rests on those
+rounds (`basis` `delta-chain`) and has none of `blocking.delta` in a changed file. `verdict.json` holds no
+severity, so `standingOf` (`src/driver-review-standing.ts`) reads the `[Severity]` tags of the answers of the
+reviewers who found something (`<name>.md` in the run folder); an answer it cannot read, or a finding with no
+tag, gives no `standing` and the findings are taken as blocking: so does a line with a severity word near its
+start in any shape but the tag, a reviewer that gave no answer, and a run with an error. In a delta review a
+finding is filed, not fixed only when the first thing it names is a file (a path in a code span with a known
+extension) and every file named on its line is one the delta did not change; the grain is the file, and a symbol,
+a folder, a ref, an unquoted name or any other form blocks. Only delta reviews that every reviewer answered count
+toward the delta cap, and at the cap the owner is shown the reviewer's line. The text is the reviewers' and a
+reviewer that writes a finding outside the tag format can still get past this reading: the review tool's prompt
+is the only contract. `reviewClean` is then `met` (`findingsStand`), so the
+session is `merge_ready`, no fix is asked, no round cap is reported, a head with such findings is no failed round,
+and a merge of it raises no `merged-unverified`. A blocking finding from the last whole round on asks for a fix
+(`fix-review`) until the whole rounds and delta reviews of the process are used up (`round-cap` after that many failed heads); the driver's own `maxReviewRounds` cap is
+then only for a verdict whose severities were not read. Delta review `deltaReviewCap` with a blocking finding in
+the changed lines is `needs_owner` (`delta-cap`, escalated): merge and file it, fix it and review once more, or
+hold the pull request. That the remaining findings are filed as follow-up issues is the session's duty, as
+the driver cannot read the tracker. Where the tool and `~/AGENTS.md` differ: the tool says "phase 1 round N
+of 10" for its fast first screen, which gives no verdict for a head and counts for nothing here; `round` of a
+verdict file counts the whole rounds and then the delta reviews together (delta review 1 is round 4), so the
+driver counts whole rounds itself (`wholeRound`) and the delta reviews itself (`deltaNumber`).
+
 A cap that was reached stays with the work. At the same tip nothing else that changes (a conflict,
 a CI rerun, a draft flag) starts nudges again, and at a new tip none goes out until the check that
 failed is met there. It also ends when the work no longer has that criterion, the owner resets it, or, for CI and

@@ -19,6 +19,8 @@ import type {
   RoundCap,
   ProjectPolicy,
   RuleId,
+  ReviewFact,
+  ReviewStanding,
   RoleFact,
   SessionFact,
   SessionFacts,
@@ -49,7 +51,7 @@ import {
 } from './session-driver-nudges'
 import { newsAbout, type Verdict } from './session-driver-verdict'
 import { chatReading, wordRules } from './session-driver-words'
-import { blockedMerge, checkUnread, couldNotRun, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, undecidedMerge, oneLine, unreadRemote } from './work-item'
+import { blockedMerge, checkUnread, couldNotRun, findingsStand, restsOnWholeReview, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, undecidedMerge, oneLine, unreadRemote } from './work-item'
 
 export { newsAbout } from './session-driver-verdict'
 export type { Verdict } from './session-driver-verdict'
@@ -522,6 +524,20 @@ function ciRules(ctx: WorkContext, pr: PrFact): Verdict | null {
 }
 
 /** Rules 30 to 32. */
+/** A Critical or High finding in the last whole round or in a delta review: fix it while delta reviews are left, else the owner decides. */
+function blockingAfterCap(ctx: WorkContext, pr: PrFact, review: ReviewFact, standing: ReviewStanding): Verdict {
+  const { deltaNumber, deltaCap } = standing
+  if (standing.stage === 'delta' && deltaNumber !== undefined && deltaCap !== undefined && deltaNumber >= deltaCap) {
+    const found = standing.finding ? ` The finding, as the reviewer wrote it: ${quoteName(standing.finding, 320)}.` : ''
+    const reason = `Delta review ${deltaNumber} of ${deltaCap} on PR #${pr.number} still has a finding that blocks, in a file the delta changed or in a place that could not be told.${found} Whether it can occur in the shipped program is not known to the driver. The owner decides: merge and file it as a follow-up, fix it and review once more, or hold the pull request.`
+    return { state: 'needs_owner', rule: 'delta-cap', reason, next: 'decide whether to merge, fix and review once more, or hold', alarm: 'delta-cap', escalate: true, newsKey: newsAbout('delta-cap', ctx.work, ctx.git, pr.number, review.head) }
+  }
+  // Whole rounds past the cap are not the process's own (the tool reviews deltas then), so the heads that failed are bounded too. A delta has its own count.
+  const heads = ctx.failedReviewHeads.length
+  if (standing.stage === 'at-cap' && heads >= standing.wholeCap + standing.deltaCap) return roundCap(ctx, 'fix-review', `The reviews of ${heads} heads had findings (limit ${standing.wholeCap + standing.deltaCap}), the last in PR #${pr.number}.`)
+  return nudge('review_findings', 'fix-review', `The review of PR #${pr.number} at ${shortSha(pr.head)} has a finding that blocks at this stage.`, fixReviewStep(pr, review))
+}
+
 function reviewRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   if (!lacks(ctx, 'review-clean')) return null
   const { facts, settings } = ctx.input
@@ -537,11 +553,21 @@ function reviewRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   if (review.verdict === 'clean') {
     return { ...nudge('review_due', 'run-review', `The clean review of ${where} covers only a delta that no whole-PR review leads up to.`, runReviewStep(pr, true)), wait: 'whole-review' }
   }
+  // The owner's merge rules (docs/review-process.md) cap the whole rounds and the delta reviews themselves; the cap below is for a verdict whose severities were not read.
+  const { standing } = review
+  if (standing && standing.stage !== 'before-cap' && standing.blocks && restsOnWholeReview(review)) return blockingAfterCap(ctx, pr, review, standing)
+  // Findings that do not block, of a delta that no whole rounds lead up to: what is missing is a whole review, as after a clean one.
+  if (standing && standing.stage === 'delta' && !standing.blocks && !restsOnWholeReview(review)) {
+    return { ...nudge('review_due', 'run-review', `The review of ${where} covers only a delta that no whole-PR review leads up to.`, runReviewStep(pr, true)), wait: 'whole-review' }
+  }
   const { maxReviewRounds } = settings
-  if (review.round >= maxReviewRounds) return roundCap(ctx, 'fix-review', `Review round ${review.round} of ${maxReviewRounds} on PR #${pr.number} still has findings.`)
+  // A verdict whose severities were read is bounded by the rounds of the process and by the heads that failed, not by the tool's own count.
+  if (!standing && review.round >= maxReviewRounds) return roundCap(ctx, 'fix-review', `Review round ${review.round} of ${maxReviewRounds} on PR #${pr.number} still has findings.`)
   // The review tool counts whole reviews only.
   const heads = ctx.failedReviewHeads.length
-  if (heads >= maxReviewRounds) return roundCap(ctx, 'fix-review', `The reviews of ${heads} heads had findings (limit ${maxReviewRounds}), the last in PR #${pr.number}.`)
+  // Heads whose review was not fully answered also count as failed, so a verdict with severities read is bounded by the whole process, not by the whole-round cap alone.
+  const headLimit = standing ? standing.wholeCap + standing.deltaCap : maxReviewRounds
+  if (heads >= headLimit) return roundCap(ctx, 'fix-review', `The reviews of ${heads} heads had findings (limit ${headLimit}), the last in PR #${pr.number}.`)
   return nudge('review_findings', 'fix-review', `The review of ${where} has findings.`, fixReviewStep(pr, review))
 }
 

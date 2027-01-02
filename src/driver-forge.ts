@@ -27,7 +27,8 @@ import type { FactSource, ForgeFailure } from './driver-forge-types'
 import { MAX_FAILING_NAMES } from './driver-limits'
 import { cleanText } from './driver-scrub'
 import type { CiState, PrFact, ReviewFact } from './driver-types'
-import { deltaCounts, type ReviewedRun } from './pr-review-process'
+import { standingOf, wasAnswered, type StandingRules } from './driver-review-standing'
+import { deltaCounts, defaultReviewProcess, type ReviewedRun } from './pr-review-process'
 import { GITHUB_API_URL, collectGithubPrFacts, githubClient, type CiFacts, type CiRollup, type PrFacts } from './pr-lifecycle-forge'
 import {
   VERDICT_FILE,
@@ -567,6 +568,13 @@ function runFolders(runsDir: string): string[] | null {
   }
 }
 
+/** The stage of a verdict counts only whole rounds that every reviewer answered: a round that timed out is no step towards the cap. */
+function answeredWholeRounds(verdict: VerdictFile, all: readonly VerdictFile[]): number {
+  const end = Date.parse(verdict.finishedAt)
+  const answered = all.filter((v) => v.kind === 'whole' && wasAnswered(v) && Date.parse(v.finishedAt) <= end)
+  return new Set([...answered.map((v) => v.head), ...(verdict.kind === 'whole' && wasAnswered(verdict) ? [verdict.head] : [])]).size
+}
+
 /**
  * The whole-PR round a verdict belongs to: the distinct heads with a whole-PR run that reached the
  * reviewers and finished no later than it. A whole-PR run counts itself, even when it stopped
@@ -579,6 +587,21 @@ function wholeRound(verdict: VerdictFile, all: readonly VerdictFile[]): number {
 }
 
 /**
+ * The place of a delta run among the delta reviews that came after the last whole round: the distinct heads
+ * with a delta run that every reviewer answered and finished after the `wholeCap`-th whole-PR head
+ * and no later than it. Delta reviews before that round are not the cap's.
+ */
+function deltaNumber(run: FoundVerdict, all: readonly FoundVerdict[], wholeCap: number): number {
+  const answered = (r: FoundVerdict): boolean => wasAnswered(r.verdict)
+  const wholeEnds = new Map<string, number>()
+  for (const r of all.filter((x) => x.verdict.kind === 'whole' && answered(x))) wholeEnds.set(r.verdict.head, Math.min(finishedMs(r), wholeEnds.get(r.verdict.head) ?? Infinity))
+  const last = [...wholeEnds.values()].sort((a, b) => a - b)[wholeCap - 1] ?? -Infinity
+  const end = finishedMs(run)
+  const counted = all.filter((r) => r.verdict.kind === 'delta' && answered(r) && finishedMs(r) > last && finishedMs(r) <= end)
+  return new Set([...counted.map((r) => r.verdict.head), run.verdict.head]).size
+}
+
+/**
  * The review tool's verdict for a pull request's exact head. `runsDir` is `<state dir>/pr-review`,
  * where a run writes `<owner>__<repo>-<number>-<first 12 of head>[-delta-<from>]/verdict.json`.
  * The head recorded in the file counts, not the folder's name. Of several runs on one head the one
@@ -587,7 +610,7 @@ function wholeRound(verdict: VerdictFile, all: readonly VerdictFile[]): number {
  * The round is counted here, as the tool's own number includes delta runs. A run on a head replaces
  * the earlier run of the same kind and start in its folder, so a chain is judged by what is left.
  */
-export function reviewFactFor(runsDir: string | null, repo: string, number: number, head: string, now: number = Date.now(), minWhole: number = DEFAULT_MIN_WHOLE_ROUNDS): ReviewLookup {
+export function reviewFactFor(runsDir: string | null, repo: string, number: number, head: string, now: number = Date.now(), minWhole: number = DEFAULT_MIN_WHOLE_ROUNDS, rules: StandingRules = defaultReviewProcess()): ReviewLookup {
   if (runsDir === null) return { review: null, source: 'unconfigured' }
   const folders = runFolders(runsDir)
   if (!folders) return { review: null, source: 'error' }
@@ -610,14 +633,17 @@ export function reviewFactFor(runsDir: string | null, repo: string, number: numb
   const last = decidingRun(onHead)
   if (!last) return { review: 'none', source: 'ok' }
   const run = strongestRun(last, onHead, all, minWhole)
+  const wholeRounds = wholeRound(run.verdict, all.map((f) => f.verdict))
+  const standing = run.verdict.verdict === 'findings' ? standingOf(run.runDir, run.verdict, answeredWholeRounds(run.verdict, all.map((f) => f.verdict)), deltaNumber(run, all, rules.wholeRoundCap), rules) : undefined
   const review: ReviewFact = {
     head,
     verdict: run.verdict.verdict,
-    round: wholeRound(run.verdict, all.map((f) => f.verdict)),
+    round: wholeRounds,
     scope: run.verdict.kind,
     ...(run.verdict.kind === 'delta' ? { fromHead: run.verdict.fromHead } : {}),
     basis: basisOf(run, all, minWhole),
-    runDir: run.runDir
+    runDir: run.runDir,
+    ...(standing ? { standing } : {})
   }
   return { review, source: 'ok' }
 }
