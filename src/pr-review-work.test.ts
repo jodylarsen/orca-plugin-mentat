@@ -765,7 +765,7 @@ describe('work mode: one review', () => {
   })
 
   describe('--for-pr: the verdict is also recorded where the pull request\'s verdicts are read', () => {
-    const forged = (repo: Repo, pull: (head: string, base: string) => unknown, opts: { cap?: number } = {}) => {
+    const forged = (repo: Repo, pull: (head: string, base: string) => unknown, opts: { cap?: number; deltaCap?: number } = {}) => {
       repo.git('remote', 'add', 'origin', 'git@forge.example:o/r.git')
       const base = repo.git('rev-parse', 'HEAD')
       repo.put('src/a.ts', 'export const a = 2\n')
@@ -773,12 +773,14 @@ describe('work mode: one review', () => {
       const s = setup({ token: 'forge-token-value', ...opts })
       s.deps.config = { ...s.deps.config, forgeApiUrl: 'https://forge.example/api/v1/' }
       const urls: string[] = []
+      const ci = { status: { state: 'success', statuses: [{}] } as unknown }
       // The forge always has the head the work tree has now, as after a push.
       s.deps.fetch = async (url) => {
+        if (String(url).includes('/status')) return Response.json(ci.status)
         urls.push(String(url))
         return Response.json(pull(repo.git('rev-parse', 'HEAD'), base))
       }
-      return { s, head, base, urls }
+      return { s, head, base, urls, ci }
     }
     const folder = (s: ReturnType<typeof setup>, name: string) => path.join(s.stateDir, 'pr-review', name)
 
@@ -852,6 +854,28 @@ describe('work mode: one review', () => {
       assert.equal((await s.review(repo)).exitCode, EXIT.clean)
     })
 
+    it('counts the delta reviews the pull request already had against the cap, before any reviewer is asked', async () => {
+      const repo = makeRepo()
+      const { s, head } = forged(repo, open, { cap: 1, deltaCap: 3 })
+      assert.equal((await s.review(repo, { forPr: 7 })).exitCode, EXIT.clean, s.out())
+      repo.put('src/a.ts', 'export const a = 3\n')
+      const second = repo.commitAll('second')
+      assert.match((await s.review(repo, { forPr: 7 })).next ?? '', /Recorded for pull request #7/, s.out())
+      // Two more delta reviews made by the pull request flow itself: copies of the recorded one, at other heads.
+      const real = path.join(folder(s, `o__r-7-${second.slice(0, 12)}-delta-${head.slice(0, 12)}`), 'verdict.json')
+      for (const [i, ch] of ['8', '9'].entries()) {
+        const h = ch.repeat(40)
+        prReview.writeVerdictFile(folder(s, `o__r-7-${h.slice(0, 12)}-delta-${head.slice(0, 12)}`), { ...JSON.parse(fs.readFileSync(real, 'utf8')), head: h, finishedAt: `2027-01-0${i + 1}T00:10:00.000Z` })
+      }
+      repo.put('src/a.ts', 'export const a = 4\n')
+      repo.commitAll('third')
+      const before = s.prompts.length
+      const r = await s.review(repo, { forPr: 7 })
+      assert.equal(r.exitCode, EXIT.cannotRun, s.out())
+      assert.match(r.detail ?? '', /pull request #7 has had 3 delta reviews and the cap is 3: the decision is the owner's/)
+      assert.equal(s.prompts.length, before)
+    })
+
     it('follows the chain of recorded reviews back to a whole one: a delta whose predecessor lost its start is refused', async () => {
       const repo = makeRepo()
       const { s, head } = forged(repo, open, { cap: 1 })
@@ -888,6 +912,20 @@ describe('work mode: one review', () => {
       const { s } = forged(repo, (h) => ({ state: 'closed', head: { sha: h }, base: { sha: 'e'.repeat(40) } }))
       const r = await s.review(repo, { forPr: 7 })
       assert.match(r.next ?? '', /NOT recorded for pull request #7: the pull request is closed, not open/)
+    })
+
+    it('records nothing while CI is red or still running, and records a head that has no CI at all', async () => {
+      for (const [status, reason] of [[{ state: 'failure', statuses: [{}] }, /CI on the head ended as "failure"/], [{ state: 'pending', statuses: [{}] }, /CI on the head has not finished/]] as const) {
+        const repo = makeRepo()
+        const { s, ci } = forged(repo, open)
+        ci.status = status
+        assert.match((await s.review(repo, { forPr: 7 })).next ?? '', reason)
+      }
+      const repo = makeRepo()
+      const { s, head, ci } = forged(repo, open)
+      ci.status = { state: '', total_count: 0, statuses: [] }
+      assert.match((await s.review(repo, { forPr: 7 })).next ?? '', /Recorded for pull request #7/)
+      assert.equal(JSON.parse(fs.readFileSync(path.join(folder(s, `o__r-7-${head.slice(0, 12)}`), 'verdict.json'), 'utf8')).ci, 'none')
     })
 
     it('never replaces a verdict the pull request already has for the head', async () => {

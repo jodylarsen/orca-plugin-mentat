@@ -11,7 +11,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { VERDICT_FILE, readVerdictFile, writeVerdictFile, type DeltaVerdictFile, type WholeVerdictFile } from './pr-review.ts'
+import { VERDICT_FILE, readVerdictFile, writeVerdictFile, type CiOutcome, type DeltaVerdictFile, type WholeVerdictFile } from './pr-review.ts'
 import { planMirror, repoProblem, type PullFacts } from './pr-review-mirror.ts'
 import type { WorkRunResult } from './pr-review-work.ts'
 
@@ -20,6 +20,8 @@ export interface MirrorDeps {
   readPull: (repo: string, number: number) => Promise<PullFacts>
   /** Whether the merge base of `baseSha` and `head` in the work tree is `mergeBase`. Throws when it cannot be computed (the commit is missing here). */
   mergeBaseIs: (root: string, baseSha: string, head: string, mergeBase: string) => Promise<boolean>
+  /** The combined CI state of `head`, read once. `pending` while it has not settled. */
+  readCi: (repo: string, head: string) => Promise<CiOutcome | 'pending'>
   /** `<state dir>/pr-review`. */
   runsDir: string
   print: (line: string) => void
@@ -109,8 +111,14 @@ export async function mirrorWorkReview(result: WorkRunResult, number: number, de
   } catch (err) {
     return refuse(`the merge base with the pull request's base ${pull.baseSha.slice(0, 12)} could not be computed here (${messageOf(err).slice(0, 200)}): fetch origin and review again`)
   }
+  let ci: CiOutcome | 'pending' = 'none'
+  try {
+    if (settled) ci = await deps.readCi(saved.repo, saved.head)
+  } catch (err) {
+    return refuse(`CI on the head could not be read: ${messageOf(err)}`)
+  }
   const fromHeadRecorded = deltaFields ? chainReaches(recordedReviews(deps.runsDir, saved.repo, number), deltaFields.fromHead, pull.baseSha) : undefined
-  const plan = planMirror({ work: saved, number, pull, baseCovered, ...(deltaFields ? { delta: deltaFields, fromHeadRecorded } : {}) })
+  const plan = planMirror({ work: saved, number, pull, baseCovered, ci, ...(deltaFields ? { delta: deltaFields, fromHeadRecorded } : {}) })
   if (!plan.ok) return refuse(plan.reason)
   const dir = path.join(deps.runsDir, plan.dirName)
   const taken = takenFolder(deps.runsDir, plan.dirName)

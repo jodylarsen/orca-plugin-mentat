@@ -775,6 +775,12 @@ async function runWork(args: RunArgs, deps: RunDeps): Promise<RunResult> {
         const pull = await client().json(`${repoPath(repo)}/pulls/${number}`)
         return { state: String(pull?.state ?? ''), headSha: String(pull?.head?.sha ?? ''), baseSha: String(pull?.base?.sha ?? '') }
       },
+      readCi: async (repo, head) => {
+        const st = await fetchCiStatus(client(), repo, head)
+        if (st.count === 0) return 'none'
+        if (!st.state || st.state === 'pending') return 'pending'
+        return st.state === 'success' || st.state === 'warning' || st.state === 'failure' ? st.state : 'error'
+      },
       mergeBaseIs: async (root, baseSha, head, mergeBase) => (await mergeBaseOf(deps.git ?? runGit, root, { ref: baseSha, sha: baseSha }, head)) === mergeBase,
       runsDir: path.join(deps.stateDir, 'pr-review'),
       print: deps.print

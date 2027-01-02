@@ -14,7 +14,7 @@ const work = (over: Partial<WorkVerdictFile> = {}): WorkVerdictFile => ({
 })
 
 const request = (over: Partial<MirrorRequest> = {}): MirrorRequest => ({
-  work: work(), number: 7, pull: { state: 'open', headSha: HEAD, baseSha: BASE }, baseCovered: true, ...over
+  work: work(), number: 7, pull: { state: 'open', headSha: HEAD, baseSha: BASE }, baseCovered: true, ci: 'success', ...over
 })
 
 describe('planMirror', () => {
@@ -30,6 +30,7 @@ describe('planMirror', () => {
     assert.equal(plan.verdict.kind, 'whole')
     assert.equal(plan.verdict.number, 7)
     assert.equal(plan.verdict.verdict, 'clean')
+    assert.equal(plan.verdict.ci, 'success')
     assert.equal(validateVerdict(plan.verdict).ok, true)
   })
 
@@ -50,6 +51,8 @@ describe('planMirror', () => {
     ['a delta review without its delta fields', { work: work({ fromHead: FROM }) }, /do not match the kind/],
     ['a whole review with delta fields', { delta: { fromHead: FROM, deltaHash: null, files: [], fullTextFiles: [], coverage: null } }, /do not match the kind/],
     ['a delta review whose starting head has no recorded review', { work: work({ fromHead: FROM }), delta: { fromHead: FROM, deltaHash: null, files: [], fullTextFiles: [], coverage: null } }, /chain of reviews has a gap/],
+    ['a head whose CI has not finished', { ci: 'pending' }, /CI on the head has not finished/],
+    ['a head whose CI failed', { ci: 'failure' }, /CI on the head ended as "failure"/],
     ['a number that is not a pull request', { number: 0 }, /not a positive whole number/]
   ]
   for (const [name, over, reason] of refused) {

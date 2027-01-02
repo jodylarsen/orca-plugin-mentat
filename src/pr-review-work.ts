@@ -42,6 +42,7 @@ import {
   reviewerShortfall,
   workHistory,
   workRunDirName,
+  reviewedRuns,
   wholeRound,
   lastReviewedHead,
   workRuns
@@ -183,6 +184,12 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
         `pull request #${args.forPr} has had ${round - 1} whole-PR reviews and whole rounds stop at ${config.process.wholeRoundCap}, so this would be round ${round}. ` +
           `Push the branch and review only the changes since the last reviewed head${last ? ` (${last})` : ''} with review_work and pr, which picks the delta review itself.`
       )
+    }
+  }
+  if (args.forPr !== undefined && scope.kind === 'delta' && config.process) {
+    const counted = new Set(reviewedRuns(runsDir, repo, args.forPr).filter((r) => r.fromHead !== null && r.head !== head).map((r) => r.head))
+    if (counted.size >= config.process.deltaReviewCap) {
+      throw new WorkError(`pull request #${args.forPr} has had ${counted.size} delta reviews and the cap is ${config.process.deltaReviewCap}: the decision is the owner's. Do not review another head until the owner has decided.`)
     }
   }
   if (scope.kind === 'whole' && scope.note) print(`note: ${scope.note}.`)
