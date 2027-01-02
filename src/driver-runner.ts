@@ -11,7 +11,7 @@ import { chatReadsText, earlierReadsText } from './driver-chat-message'
 import type { ChatReadCounts } from './driver-chat-types'
 import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
-import { newsMail } from './driver-news-mail'
+import { MAX_MAIL_LINES, newsMail } from './driver-news-mail'
 import { cleanText } from './driver-scrub'
 import { storedSender, storedStretch, trackSender, trackStandstill, type SenderHealth, type Stretch } from './driver-sender'
 import { shownClosing, trackFolder, type FolderHealth, type FolderState } from './driver-folder-health'
@@ -398,26 +398,40 @@ function notifyNews(run: PassRun): void {
   for (const body of shown) tell(run, body)
 }
 
+/** News that waited longer than this for a supervisor session is dropped: the scheduled check and the Driver tab still have it. */
+const MAIL_KEPT_MS = 24 * 60 * 60_000
+/** Mails of one pass at most: a long outage ends in a few batches, not in a flood. */
+const MAX_MAILS_PER_PASS = 3
+
 /**
  * Mails the news of this pass to the supervisor session, with what an earlier pass could not deliver. News is
  * raised once for each cause (the marks of the records), so each line goes once: a mail Orca refused is tried
- * again in the next pass, one that may have arrived is not. With no supervisor session to send as, the lines
- * wait. The scheduled check's text carries the same news, but only while a check runs.
+ * again in the next pass, one that may have arrived is not. With no supervisor session to send as, or where the
+ * driver may not act, the lines wait. A line of a session that is observed by now is dropped, and only the
+ * lines a mail carried leave the queue. The scheduled check's text carries the same news while a check runs.
  */
 async function mailNews(run: PassRun): Promise<void> {
-  const { deps } = run
+  const { deps, now } = run
   if (!deps.sendNews) return
   const { unmailed } = deps.memory
-  for (const outcome of sessionsWithNews(run, { observed: false })) unmailed.set(outcome.target.identity.key, newsLine(outcome))
-  const mail = newsMail([...unmailed.values()])
-  if (!mail || deps.senderProblem()) return
-  try {
-    const sent = await deps.sendNews(mail)
-    if (sent.result === 'failed') return void deps.logError?.('driver', `the mail of news to the supervisor was refused: ${cleanText(sent.detail ?? '')}`)
-  } catch (err: unknown) {
-    run.errors.push(`a mail of news: ${errorText(err)}`)
+  for (const outcome of sessionsWithNews(run, { observed: false })) {
+    const line = newsLine(outcome)
+    unmailed.set(`${outcome.target.identity.key}\n${line}`, { line, project: outcome.target.identity.project, at: now })
   }
-  unmailed.clear()
+  for (const [key, item] of unmailed) if (now - item.at > MAIL_KEPT_MS || isObserved(deps.settings, item.project)) unmailed.delete(key)
+  if (deps.senderProblem()) return
+  for (let sent = 0; sent < MAX_MAILS_PER_PASS; sent++) {
+    const due = [...unmailed].filter(([, item]) => deps.mayAct(item.project) === null).slice(0, MAX_MAIL_LINES)
+    const mail = newsMail(due.map(([, item]) => item.line))
+    if (!mail) return
+    try {
+      const res = await deps.sendNews(mail)
+      if (res.result === 'failed') return void deps.logError?.('driver', `the mail of news to the supervisor was refused: ${cleanText(res.detail ?? '')}`)
+    } catch (err: unknown) {
+      run.errors.push(`a mail of news: ${errorText(err)}`)
+    }
+    for (const [key] of due) unmailed.delete(key)
+  }
 }
 
 /** A line about a forge, which is about no session. */

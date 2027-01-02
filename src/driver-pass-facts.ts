@@ -91,8 +91,8 @@ export interface DriverMemory {
   folder: FolderTold
   /** Per session key: takes the marks of news that was withheld out of its record, while that could not be done in the store. */
   untold: Map<string, (record: DriverRecord) => DriverRecord>
-  /** Per session key: the line of news that no mail carried yet. In memory only: the scheduled check still has the news after a restart. */
-  unmailed: Map<string, string>
+  /** By session key and line: news that no mail carried yet, with the project it is about. In memory only: the scheduled check still has the news after a restart. */
+  unmailed: Map<string, { line: string; project: string; at: number }>
   /** The ends of the messages that were read from the conversations: the chats' whole last ones, and those before the last one. */
   chats: ChatMemory
 }

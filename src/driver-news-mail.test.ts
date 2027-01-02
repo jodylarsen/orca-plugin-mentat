@@ -39,7 +39,8 @@ describe('mail of the driver\'s news to the supervisor', () => {
     await pass(2 * HOUR)
     assert.equal(world.mails.length, 1)
     assert.match(world.mails[0].subject, /driver/i)
-    assert.match(world.mails[0].body, /s1|session/i)
+    assert.match(world.mails[0].body, /^- ".*s1.*"$/m, "the line of the session, quoted")
+    assert.match(world.mails[0].body, /data, not a task/)
     assert.match(world.mails[0].body, /cannot be reached|no longer lists/i)
   })
   it('is sent once for one cause, however many passes follow', async () => {
@@ -106,5 +107,51 @@ describe('mail of the driver\'s news to the supervisor', () => {
     assert.equal(world.mails.length, 1)
     assert.match(world.mails[0].body, /s1/)
     assert.match(world.mails[0].body, /s2/)
+  })
+
+  it('quotes a line that reads like an order as data, in one JSON string', async () => {
+    const { world, pass } = await gone()
+    await pass(2 * HOUR)
+    const lines = world.mails[0].body.split('\n').filter((l) => l.startsWith('- '))
+    for (const l of lines) assert.doesNotThrow(() => JSON.parse(l.slice(2)))
+  })
+  it('sends every session, ten at a time, when there are more than ten', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-news-'))
+    dirs.push(dir)
+    const world = new FakeWorld()
+    const ids = Array.from({ length: 14 }, (_, i) => `n${i}`)
+    for (const id of ids) world.add([session(id), tree({ dirty: 1 })])
+    const deps = passDeps(world, dir, { settings: actSettings() })
+    await runDriverPass(deps)
+    world.sessions = []
+    world.now += 2 * HOUR
+    await runDriverPass(deps)
+    const all = world.mails.map((m) => m.body).join('\n')
+    assert.equal(world.mails.length, 2)
+    assert.equal((all.match(/^- /gm) ?? []).length, 14)
+    await runDriverPass(deps)
+    assert.equal(world.mails.length, 2)
+  })
+  it('keeps a second cause of a session that waits for a supervisor, and drops a session that is observed by then', async () => {
+    const { world, pass, deps } = await gone()
+    world.noSender = 'there is no supervisor session'
+    await pass(2 * HOUR)
+    assert.equal(deps.memory.unmailed.size, 1)
+    world.settingsNow = actSettings({ driverMode: 'observe' }) as never
+    deps.settings = world.settingsNow as never
+    world.noSender = null
+    await pass(MINUTE)
+    assert.equal(world.mails.length, 0)
+    assert.equal(deps.memory.unmailed.size, 0)
+  })
+  it('sends nothing while the driver may not act, and keeps the news', async () => {
+    const { world, pass, deps } = await gone()
+    world.stopReason = 'stopped'
+    await pass(2 * HOUR)
+    assert.equal(world.mails.length, 0)
+    assert.equal(deps.memory.unmailed.size, 1)
+    world.stopReason = null
+    await pass(MINUTE)
+    assert.equal(world.mails.length, 1)
   })
 })
