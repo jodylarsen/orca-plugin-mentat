@@ -55,6 +55,13 @@ describe('readPairedHosts', () => {
     const got = await readPairedHosts(cliWith({ 'environment list': new Error('down') }))
     assert.ok(!got.ok && got.reason.length > 0)
   })
+  it('reads a name the way the settings are read, so a name with a space at its end can be named', async () => {
+    const got = await readPairedHosts(cliWith({ 'environment list': { environments: [{ id: 'e1', name: 'admin-01 ' }, { id: 'e3', name: '   ' }] } }))
+    assert.ok(got.ok)
+    assert.equal(got.hosts[0].label, 'admin-01')
+    assert.equal(isHostOff(hostList('admin-01'), got.hosts[0]), true)
+    assert.equal(got.hosts[1].label, 'e3', 'a blank name is no name')
+  })
   it('keeps the name as the owner sees it, so that a setting can name it', async () => {
     const got = await readPairedHosts(cliWith({ 'environment list': { environments: [{ id: 'e1', name: 'Mac (work)' }, { id: 'e2', name: 'Büro' }] } }))
     assert.ok(got.ok)
@@ -70,7 +77,8 @@ describe('readPairedHosts', () => {
 })
 
 describe('readHostListing', () => {
-  const good = { 'agent list': { agents: [AGENT], truncated: false }, 'terminal list': { terminals: [TERMINAL], truncated: false } }
+  const SCOPE = { hostIds: ['local'], omittedHostIds: [] }
+  const good = { 'agent list': { agents: [AGENT], truncated: false, hostScope: SCOPE }, 'terminal list': { terminals: [TERMINAL], truncated: false, hostScope: SCOPE } }
   it('asks the host by its ID and marks every row with the host, not with the "local" the host calls itself', async () => {
     const calls: string[][] = []
     const got = await readHostListing(cliWith(good, calls), ADMIN)
@@ -83,7 +91,12 @@ describe('readHostListing', () => {
     ['a failed agent list', { 'agent list': new Error('tunnel down') }],
     ['a failed terminal list', { 'terminal list': new Error('tunnel down') }],
     ['a truncated agent list', { 'agent list': { agents: [AGENT], truncated: true } }],
-    ['a truncated terminal list', { 'terminal list': { terminals: [TERMINAL], truncated: true } }]
+    ['a truncated terminal list', { 'terminal list': { terminals: [TERMINAL], truncated: true } }],
+    ['an agent list that omits the host itself', { 'agent list': { agents: [AGENT], truncated: false, hostScope: { hostIds: [], omittedHostIds: ['local'] } } }],
+    ['a terminal list that omits a host by its ID', { 'terminal list': { terminals: [TERMINAL], truncated: false, hostScope: { hostIds: ['local'], omittedHostIds: [ADMIN.host] } } }],
+    ['a terminal list that omits a host by its name', { 'terminal list': { terminals: [TERMINAL], truncated: false, hostScope: { hostIds: ['local'], omittedHostIds: ['admin-01'] } } }],
+    ['an agent list without the hosts it covers', { 'agent list': { agents: [AGENT], truncated: false } }],
+    ['a scope that does not list the host own sessions', { 'agent list': { agents: [AGENT], truncated: false, hostScope: { hostIds: ['runtime:other'], omittedHostIds: [] } } }]
   ]
   for (const [name, change] of bad) {
     it(`is not ok for ${name}, so nothing of the host is judged or sent to`, async () => {
@@ -91,8 +104,12 @@ describe('readHostListing', () => {
       assert.ok(!got.ok && got.reason.includes('admin-01'))
     })
   }
+  it('accepts a scope that omits only the hosts that server has paired itself', async () => {
+    const got = await readHostListing(cliWith({ ...good, 'agent list': { agents: [AGENT], truncated: false, hostScope: { hostIds: ['local'], omittedHostIds: ['runtime:other'] } } }), ADMIN)
+    assert.ok(got.ok)
+  })
   it('does not take a row of another host for the host own', async () => {
-    const got = await readHostListing(cliWith({ ...good, 'agent list': { agents: [AGENT, { ...AGENT, orcaSessionId: 'z', hostId: 'runtime:other' }], truncated: false } }), ADMIN)
+    const got = await readHostListing(cliWith({ ...good, 'agent list': { agents: [AGENT, { ...AGENT, orcaSessionId: 'z', hostId: 'runtime:other' }], truncated: false, hostScope: SCOPE } }), ADMIN)
     assert.ok(got.ok)
     assert.equal(got.agents.length, 1)
   })

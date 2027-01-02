@@ -185,7 +185,7 @@ export class FakeWorld {
   onCli: (args: readonly string[]) => void = () => {}
 
   /** The paired hosts: what `environment list` gives, and what the Orca of each lists of its own sessions (it calls them `local`). `failing`: a call it cannot answer. */
-  hosts: Array<{ id: string; name: string; sessions: FakeSession[]; failing?: string[] }> = []
+  hosts: Array<{ id: string; name: string; sessions: FakeSession[]; failing?: string[]; scope?: { hostIds: string[]; omittedHostIds: string[] } }> = []
 
   readonly sent: NudgeRequest[] = []
   readonly started: GateRunRequest[] = []
@@ -216,10 +216,10 @@ export class FakeWorld {
   orchestration: (args: readonly string[]) => unknown = () => ({ runs: [], workers: [] })
 
   /** A paired host's own Orca: its sessions are its `local` ones. */
-  private hostCli(host: { sessions: FakeSession[]; failing?: string[] }, call: string): unknown {
+  private hostCli(host: { sessions: FakeSession[]; failing?: string[]; scope?: { hostIds: string[]; omittedHostIds: string[] } }, call: string): unknown {
     if (host.failing?.includes(call)) throw new Error('the tunnel is down')
-    if (call === 'agent list') return { agents: host.sessions.map((s) => ({ ...agentRow(s), hostId: 'local' })), truncated: false, hostScope: { hostIds: ['local'], omittedHostIds: [] } }
-    if (call === 'terminal list') return { terminals: host.sessions.filter((s) => s.kind === 'terminal').map(terminalRow) }
+    if (call === 'agent list') return { agents: host.sessions.map((s) => ({ ...agentRow(s), hostId: 'local' })), truncated: false, hostScope: host.scope ?? { hostIds: ['local'], omittedHostIds: [] } }
+    if (call === 'terminal list') return { terminals: host.sessions.filter((s) => s.kind === 'terminal').map(terminalRow), hostScope: host.scope ?? { hostIds: ['local'], omittedHostIds: [] } }
     if (call === 'worktree ps') return { worktrees: [{ agents: host.sessions.map((s) => ({ paneKey: paneKey(s), address: s.kind === 'chat' ? `orca_session_id:${s.id}` : s.handle, agentWait: s.waiting ? { source: 'prompt' } : null })) }] }
     throw new Error(`unexpected call on a paired host: ${call}`)
   }

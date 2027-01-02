@@ -253,4 +253,30 @@ describe('a pass over a paired host', () => {
     const first = await clock(T0)
     assert.equal(await clock(T0 + 600_000), first)
   })
+
+  it('publishes no partial snapshot of a host: a scope that omits it keeps the record and the clock as they were', async () => {
+    const { world, pass, deps, dir } = setup()
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1', { message: ASKS })] }]
+    await pass()
+    const before = recordFiles(dir)
+    const since = deps.memory.statusSince.get(`${ADMIN}:r1`)
+    world.hosts[0].scope = { hostIds: [], omittedHostIds: ['local'] }
+    world.now += 3_600_000
+    const result = await pass()
+    assert.equal(result.error, undefined)
+    assert.deepEqual(recordFiles(dir), before)
+    assert.deepEqual(deps.memory.statusSince.get(`${ADMIN}:r1`), since)
+  })
+
+  it('keeps the names of the hosts from the whole list, also for a host that was not read', async () => {
+    const { world, pass, deps } = setup({ driverHostsOff: 'admin-01' })
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1')], failing: ['agent list'] }]
+    await pass()
+    assert.equal(deps.memory.hostLabels.get(ADMIN), 'admin-01', 'a host that is off or failed keeps its name')
+    world.onCli = (args) => {
+      if (args[0] === 'environment') throw new Error('no answer')
+    }
+    await pass()
+    assert.equal(deps.memory.hostLabels.get(ADMIN), 'admin-01', 'and a list of hosts that cannot be read leaves the names as they were')
+  })
 })

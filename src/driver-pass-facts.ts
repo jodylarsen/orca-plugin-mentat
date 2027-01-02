@@ -328,7 +328,7 @@ export async function readWorld(deps: FactDeps & { settings?: { hostsOff?: Reado
   // The paired hosts, whole or left out: what goes wrong there never stops this machine's sessions.
   const hosts = await readHostWorlds(deps.cli, deps.settings?.hostsOff, onlyHosts)
   // Only a read of every host says what they are called; a look at one session leaves the names as they were.
-  if (onlyHosts === undefined) deps.memory.hostLabels = new Map(hosts.worlds.map((w) => [w.host.host, w.host.label]))
+  if (onlyHosts === undefined && hosts.labels) deps.memory.hostLabels = new Map(hosts.labels)
   pruneMemory(deps.memory, [...listing.agents, ...hosts.worlds.flatMap((w) => [...w.agents, ...w.doubled])], known, hosts.unread)
   const [roles, waits, links] = await Promise.all([deps.roles(listing), readPermissionWaits(deps.cli, listing.terminals), deps.coordinators?.()])
   // A handle is a host's own: the waits of a host are kept under `<host>:<handle>`, a local one under the handle.

@@ -43,7 +43,9 @@ export async function readPairedHosts(cli: CliRunner): Promise<{ ok: true; hosts
       continue
     }
     seen.add(host)
-    hosts.push({ host, label: typeof env.name === 'string' && USABLE_LABEL.test(env.name) ? env.name : host })
+    // Trimmed as the settings are, so that a name with a space at its end can be written.
+    const name = typeof env.name === 'string' ? env.name.trim() : ''
+    hosts.push({ host, label: USABLE_LABEL.test(name) ? name : host })
   }
   return { ok: true, hosts, skipped }
 }
@@ -61,16 +63,36 @@ export interface HostListing {
 }
 
 /**
+ * Why an answer of a host does not cover the host's own sessions, or null. Orca says which hosts a list covers
+ * (`hostScope`): it must name the host's own (`local`, in the host's words) and omit neither it nor, by ID or name, the host
+ * itself. What the host omits of the hosts it paired itself is not ours. No scope is no proof, and a partial snapshot is no snapshot.
+ */
+function scopeProblem(scope: unknown, host: PairedHost): string | null {
+  const { hostIds, omittedHostIds } = rec(scope)
+  if (!Array.isArray(hostIds) || !Array.isArray(omittedHostIds)) return 'the list does not say which hosts it covers'
+  if (!hostIds.includes(LOCAL_HOST)) return 'the list does not cover the sessions of the host itself'
+  return [LOCAL_HOST, host.host, host.label].some((name) => omittedHostIds.includes(name)) ? 'the list leaves out the host itself' : null
+}
+
+/**
  * The agents and terminals of one paired host, whole or not at all: a failed or truncated list leaves the host
  * out of the pass, so nothing of it is judged from part of a list and nothing is sent to it.
  */
 export async function readHostListing(cli: CliRunner, host: PairedHost): Promise<HostListing | { ok: false; host: PairedHost; reason: string }> {
+  const scopes: unknown[] = []
+  const seeing: CliRunner = async (args, options) => {
+    const answer = await cli(args, options)
+    scopes.push(rec(answer).hostScope)
+    return answer
+  }
   const [agents, terminals] = await Promise.all([
-    readList(cli, ['agent', 'list', '--environment', host.host], 'agents'),
-    readList(cli, ['terminal', 'list', '--environment', host.host, '--limit', String(TERMINAL_LIST_LIMIT)], 'terminals')
+    readList(seeing, ['agent', 'list', '--environment', host.host], 'agents'),
+    readList(seeing, ['terminal', 'list', '--environment', host.host, '--limit', String(TERMINAL_LIST_LIMIT)], 'terminals')
   ])
   const failed = [agents, terminals].find((r) => !r.ok)
   if (failed && !failed.ok) return { ok: false, host, reason: `${host.label}: ${failed.reason}` }
+  const partial = scopes.map((scope) => scopeProblem(scope, host)).find((problem) => problem !== null)
+  if (partial) return { ok: false, host, reason: `${host.label}: ${partial}` }
   if (!agents.ok || !terminals.ok) return { ok: false, host, reason: `${host.label}: the lists could not be read` }
   // A row of a host that this host has paired itself is not this host's: its handles belong to that host.
   const own = (row: unknown): boolean => {
@@ -90,6 +112,8 @@ export interface HostsRead {
   worlds: HostWorld[]
   warnings: string[]
   unread: { all: boolean; hosts: readonly string[] }
+  /** The names of every paired host, read or not (off, failed): by environment ID. Absent when the list of hosts could not be read. */
+  labels?: ReadonlyMap<string, string>
 }
 
 /** One paired host as a pass reads it: its lists, and which of its agents wait on a prompt, by terminal handle. */
@@ -116,6 +140,7 @@ export async function readHostWorlds(cli: CliRunner, off: ReadonlySet<string> | 
     return waits ? { world: { ...listing, waits } } : { warning: `${host.label}: permission prompts could not be looked for; its sessions are not judged` }
   }))
   return {
+    labels: new Map(paired.hosts.map((h) => [h.host, h.label])),
     worlds: reads.flatMap((r) => ('world' in r ? [r.world] : [])),
     // What the pass remembers of a host it did not read is kept: the next pass should find the idle times it had.
     unread: { all: only !== undefined, hosts: asked.filter((_, i) => 'warning' in reads[i]).map((h) => h.host) },

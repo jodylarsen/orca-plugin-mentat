@@ -1444,7 +1444,7 @@ environment ID before anything else sees it; a row of a host that server has pai
 key is `<environment ID>:<session ID>`, its `place` is `<environment ID>:<path>`, so the same folder on two machines
 is two worktrees and a path of another machine is never opened or given to local git.
 
-- **Whole or not at all.** A host whose agent list, terminal list or permission-prompt look failed or was truncated is
+- **Whole or not at all.** A host whose agent list, terminal list or permission-prompt look failed or was truncated, or whose `hostScope` does not cover its own sessions (`hostIds` without `local`, or `omittedHostIds` naming `local`, its ID or its name; no `hostScope` at all) is
   left out of the pass with a warning (`World.warnings`): nothing is judged of it, nothing is sent to it, and this
   machine's sessions go on. A session a host lists twice is left out. A list of hosts that cannot be read leaves only this machine.
 - **Same rules, facts unknown.** The sessions are judged by `decideSession` like local ones, on what Orca lists
