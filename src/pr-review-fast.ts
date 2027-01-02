@@ -254,7 +254,9 @@ export async function writeFollowUpText(dir: string, number: number, secrets: re
     screen.medium.map(m => '\n- [ ] Medium\n\n      ' + publicText(m) + '\n').join('')
   if (secretReason(body, secrets)) throw new Error('Phase 1 follow-up withheld because it may contain a secret')
   const file = path.join(dir, 'follow-up-issue.md')
-  fs.writeFileSync(file, body, { mode: 0o600 })
+  // Always a fresh private file: the mode option applies only when a file is created, so an older file is taken out first.
+  fs.rmSync(file, { force: true })
+  fs.writeFileSync(file, body, { mode: 0o600, flag: 'wx' })
   return file
 }
 
