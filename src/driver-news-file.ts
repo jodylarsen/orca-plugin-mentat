@@ -13,6 +13,7 @@
  * `NEWS_KEEP_ARCHIVES * NEWS_MAX_BYTES` of news, and a reader that keeps the time of the last entry it handled
  * (see the doc) loses nothing inside it.
  */
+import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { cleanText } from './driver-scrub'
@@ -144,40 +145,33 @@ function tailOf(old: string, maxBytes: number): string {
 }
 
 /** An archive name that is not taken: the time, or the next number after the newest archive when two rotations share one. */
-function freeArchive(dir: string, now: number): string {
+function freeArchive(dir: string, now: number, list: (dir: string) => string[]): string {
   // A folder that cannot be listed fails the rotation: without the names there is no order, and pruning could take the new archive.
-  const taken = fs.readdirSync(dir).filter((name) => /^news\.jsonl\.\d{15}$/.test(name)).sort()
+  const taken = list(dir).filter((name) => /^news\.jsonl\.\d{15}$/.test(name)).sort()
   const newest = taken.length > 0 ? Number(taken[taken.length - 1].slice(NEWS_FILE.length + 1)) : 0
   return path.join(dir, `${NEWS_FILE}.${String(Math.max(now, newest + 1)).padStart(15, '0')}`)
 }
 
 function rotate(dir: string, file: string, old: string, entries: readonly NewsEntry[], now: number, maxBytes: number, list: (dir: string) => string[]): AppendResult {
   const tail = tailOf(old, maxBytes)
-  const archive = freeArchive(dir, now)
-  const next = `${file}.next`
-  const archiveTmp = `${archive}.tmp`
+  const archive = freeArchive(dir, now, list)
+  // A staging name of this attempt alone: another rotation never writes to it or removes it.
+  const next = `${file}.next.${process.pid}.${randomBytes(6).toString('hex')}`
   let archived = false
   try {
     fs.writeFileSync(next, tail + entries.map(lineOf).join(''), { mode: 0o600 })
-    fs.writeFileSync(archiveTmp, old, { mode: 0o600 })
-    try {
-      fs.linkSync(archiveTmp, archive)
-    } catch (err: unknown) {
-      // A name that is taken is the one thing never to get past; a file system with no hard links gets an exclusive copy.
-      if (err instanceof Error && 'code' in err && err.code === 'EEXIST') throw err
-      try {
-        fs.copyFileSync(archiveTmp, archive, fs.constants.COPYFILE_EXCL)
-      } catch (copyErr: unknown) {
-        // Only a name this attempt made is its own to remove: an exclusive copy that found the name taken made nothing.
-        archived = !(copyErr instanceof Error && 'code' in copyErr && copyErr.code === 'EEXIST')
-        throw copyErr
-      }
-    }
+    // The archive is made by an exclusive create: a name that is taken fails here, before anything is made, and the
+    // file is this attempt's own from the moment the create has succeeded.
+    const fd = fs.openSync(archive, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600)
     archived = true
-    fs.unlinkSync(archiveTmp)
+    try {
+      fs.writeFileSync(fd, old)
+    } finally {
+      fs.closeSync(fd)
+    }
     fs.renameSync(next, file)
   } catch (err: unknown) {
-    const failures = [next, archiveTmp, ...(archived ? [archive] : [])].map(unlinkQuietly).filter((f): f is string => f !== undefined)
+    const failures = [next, ...(archived ? [archive] : [])].map(unlinkQuietly).filter((f): f is string => f !== undefined)
     if (failures.length > 0 && err instanceof Error) err.message += ` (and could not remove: ${failures.join('; ')})`
     throw err
   }

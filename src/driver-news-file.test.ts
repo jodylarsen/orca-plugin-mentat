@@ -4,7 +4,6 @@
  */
 import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
-import realFs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
@@ -85,17 +84,17 @@ describe('appendNews', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
     dirs.push(dir)
     appendNews(dir, newsEntries({ ...base, causes: ['kept'] }))
-    fs.mkdirSync(path.join(dir, `${NEWS_FILE}.next`))
-    assert.throws(() => appendNews(dir, newsEntries({ ...base, causes: ['lost?'] }), 10, 1000))
+    fs.mkdirSync(path.join(dir, `${NEWS_FILE}.${String(1000).padStart(15, '0')}`))
+    assert.throws(() => appendNews(dir, newsEntries({ ...base, causes: ['lost?'] }), 10, 1000, () => []))
     assert.match(fs.readFileSync(path.join(dir, NEWS_FILE), 'utf8'), /kept/)
   })
   it('leaves no archive behind when rotation fails, however often it is tried', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
     dirs.push(dir)
     appendNews(dir, newsEntries({ ...base, causes: ['kept'] }))
-    fs.mkdirSync(path.join(dir, `${NEWS_FILE}.next`))
+    for (let i = 1; i <= 4; i++) fs.mkdirSync(path.join(dir, `${NEWS_FILE}.${String(i * 1000).padStart(15, '0')}`))
     const before = names(dir)
-    for (let i = 1; i <= 4; i++) assert.throws(() => appendNews(dir, newsEntries({ ...base, causes: ['x'] }), 10, i * 1000))
+    for (let i = 1; i <= 4; i++) assert.throws(() => appendNews(dir, newsEntries({ ...base, causes: ['x'] }), 10, i * 1000, () => []))
     assert.deepEqual(names(dir), before)
   })
   it('counts the news as written once the file is in place, and reports an archive that could not be removed', () => {
@@ -174,31 +173,26 @@ describe('appendNews', () => {
     appendNews(dir, [e(600, 'c')])
     assert.equal(lines(path.join(dir, NEWS_FILE)).map((l) => JSON.parse(l).at).at(-1), 1_000_001)
   })
-  it('keeps an archive it did not make when the copy finds the name taken, and leaves the file as it was', () => {
+  it('leaves an archive it did not make, and the file as it was, when the name is taken', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
     dirs.push(dir)
     appendNews(dir, newsEntries({ ...base, causes: ['first'] }))
     const name = `${NEWS_FILE}.${String(5000).padStart(15, '0')}`
-    const realLink = realFs.linkSync
-    const realCopy = realFs.copyFileSync
-    let hit = false
-    ;(realFs as unknown as { linkSync: unknown }).linkSync = () => {
-      throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
-    }
-    ;(realFs as unknown as { copyFileSync: unknown }).copyFileSync = () => {
-      fs.writeFileSync(path.join(dir, name), 'theirs')
-      hit = true
-      throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' })
-    }
-    try {
-      assert.throws(() => appendNews(dir, newsEntries({ ...base, causes: ['second'] }), 10, 5000))
-    } finally {
-      ;(realFs as unknown as { linkSync: unknown }).linkSync = realLink
-      ;(realFs as unknown as { copyFileSync: unknown }).copyFileSync = realCopy
-    }
-    assert.ok(hit)
+    fs.writeFileSync(path.join(dir, name), 'theirs')
+    // The listing did not show it (another rotation made it meanwhile): the exclusive create refuses the name.
+    assert.throws(() => appendNews(dir, newsEntries({ ...base, causes: ['second'] }), 10, 5000, () => []), /EEXIST/)
     assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), 'theirs')
     assert.match(fs.readFileSync(path.join(dir, NEWS_FILE), 'utf8'), /first/)
+    assert.deepEqual(names(dir).filter((n) => n.includes('.next')), [])
+  })
+  it('fails the rotation when the archives cannot be listed, and leaves everything as it was', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    appendNews(dir, newsEntries({ ...base, causes: ['first'] }))
+    const before = names(dir)
+    assert.throws(() => appendNews(dir, newsEntries({ ...base, causes: ['second'] }), 10, 5000, () => { throw new Error('EACCES') }), /EACCES/)
+    assert.deepEqual(names(dir), before)
+    assert.ok(!/second/.test(fs.readFileSync(path.join(dir, NEWS_FILE), 'utf8')))
   })
   it('never replaces an archive, when two rotations share a time', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
@@ -222,7 +216,9 @@ describe('appendNews', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
     dirs.push(dir)
     appendNews(dir, newsEntries({ ...base, causes: ['first'] }))
+    let calls = 0
     const result = appendNews(dir, newsEntries({ ...base, causes: ['second'] }), 10, 1000, () => {
+      if (calls++ === 0) return []
       throw new Error('EIO')
     })
     assert.match(result.warning ?? '', /could not be listed/)
