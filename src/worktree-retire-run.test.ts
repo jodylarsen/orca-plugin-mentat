@@ -849,6 +849,15 @@ describe('the driver retires a finished session\'s worktree itself', () => {
       assert.equal(rmCalls(calls).length, 0, `after ${allowedCalls}`)
     }
   })
+  it('names the terminals it closed when the removal then fails, and refuses a session whose own terminal is disconnected', async () => {
+    const other = { ...TERM_A, handle: 'term_shell', connected: false }
+    const failing = deps({ ps: ps([owned]), terminals: [LIVE_A, other], fail: 'worktree rm' })
+    assert.match(String(await retireDirectly(failing.d, who, 'a', TIP)), /terminals closed: term_shell/)
+    const own = { ...TERM_A, handle: OWNER.address, connected: false }
+    const gone = deps({ ps: ps([owned]), terminals: [own] })
+    assert.match(String(await retireDirectly(gone.d, who, 'a', TIP)), /cleanup-session/)
+    assert.equal(rmCalls(gone.calls).length, 0)
+  })
   it('refuses a listed session that is not the one the driver judged', async () => {
     const { d, calls } = deps({ ps: ps([{ ...WT_A, agents: [{ ...OWNER, orcaSessionId: 'someone-else' }] }]), terminals: [LIVE_A] })
     assert.match(String(await retireDirectly(d, who, 'a', TIP)), /not the one the driver judged/)

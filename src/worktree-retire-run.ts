@@ -332,7 +332,8 @@ export async function retireDirectly(deps: RetireDeps, who: SessionIdentity, bra
   const session = verdict.directSession
   if (!session || session.sessionId !== who.sessionId || (who.paneKey !== undefined && who.paneKey !== '' && session.paneKey !== who.paneKey)) return 'the listed session is not the one the driver judged'
   const done = await retireOne(deps, request, { ...verdict, row, tip, direct: { address, stillAllowed } })
-  return done.ok && done.removed === true ? null : `not removed: ${done.error ?? 'Orca did not confirm'}`
+  const closed = done.closed.length > 0 ? ` (terminals closed: ${done.closed.join(', ')})` : ''
+  return done.ok && done.removed === true ? null : `not removed: ${done.error ?? 'Orca did not confirm'}${closed}`
 }
 
 interface Planned extends Pick<Verdict, 'cleanup' | 'disconnectedOwner' | 'directSession' | 'connected' | 'closeTerminals' | 'closeConnected' | 'moveEntries'> {
