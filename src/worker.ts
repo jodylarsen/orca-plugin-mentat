@@ -76,6 +76,7 @@ import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } 
 import { bindShownHolds, noteAgentPause, noteProjectPause, pausesOf, readHeldSessions, unseenPauses } from './driver-held-sessions'
 import { isPausedAsWorker } from './driver-facts'
 import { withProjects } from './coordinator-links'
+import { createTerminalPrompts } from './driver-terminal'
 import { changeDriverMode, createForgeLookup, holdsAsStored, readHolds, retirementHolds, registerDriverHandlers, setupDriver } from './driver-wiring'
 import { workStateMachineView } from './work-states'
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
@@ -694,6 +695,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
 
   /** The session driver. It reads the worker's own state at each pass and starts after the first snapshot. */
   const driver = setupDriver({
+    prompts: createTerminalPrompts(orca.hooks, cli),
     retirementProblem: retireWorktrees.retirementProblem,
     ...sessionSources,
     notify: (title, body) => void showNotification(title, body),

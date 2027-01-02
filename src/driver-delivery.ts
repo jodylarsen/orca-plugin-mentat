@@ -1,23 +1,11 @@
 /** Direct local driver input. The pass checks the live process, waits and drafts before calling. */
 import { addressOf } from './driver-facts'
 import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
+import type { TerminalPrompts } from './driver-terminal'
 import { LOCAL_HOST } from './driver-place'
 import { OrcaCliError, sendRefused, type CliRunner } from './supervisor-state'
 
 export const NO_SENDER = 'there is no supervisor session to protect from driver input'
-
-/**
- * A single JSON string keeps quoted evidence and line breaks intact without typing control keys.
- * Orca uses bracketed paste for an agent, but the agent can exit to a shell after the last list.
- * Keep the input a single quoted word there, with no expansion, embedded quote or line break.
- */
-function terminalText(prompt: string): string {
-  return JSON.stringify(prompt).replace(/\\["\\]|[$!`%\p{Cc}\p{Zl}\p{Zp}“”„]/gu, (part) => {
-    if (part === '\\\\') return part
-    if (part === '\\"') return '\\u0022'
-    return '\\u' + part.charCodeAt(0).toString(16).padStart(4, '0')
-  })
-}
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -57,6 +45,7 @@ function chatResult(reply: unknown, { identity }: NudgeRequest): NudgeSendResult
 }
 
 interface DeliveryDeps {
+  prompts: TerminalPrompts
   cli: CliRunner
   supervisorHandle: () => string | null
 }
@@ -75,10 +64,19 @@ export async function sendDriverNudge(deps: DeliveryDeps, request: NudgeRequest)
       return chatResult(await deps.cli(['agent', 'send', '--environment', 'local', to, text]), request)
     }
     if (!request.processIncarnation || !identity.agent) return { result: 'failed', detail: 'the terminal process is unknown' }
-    // Orca binds a live terminal handle to the PTY generation, retires it on process
-    // replacement, and checks writability before the paste. Never resolve the pane again here.
-    const args = ['terminal', 'send', '--environment', 'local', '--terminal', to, '--text', terminalText(text), '--enter', '--wait-submit', '5']
-    return terminalResult(await deps.cli(args), request)
+    const staged = deps.prompts.stage(request, text, deps.supervisorHandle)
+    try {
+      const args = ['terminal', 'send', '--environment', 'local', '--terminal', to, '--text', staged.marker, '--enter', '--wait-submit', '5']
+      const result = terminalResult(await deps.cli(args), request)
+      if (!staged.released()) return { result: 'failed', detail: 'Orca did not release the driver prompt to the verified session' }
+      return result
+    } catch (err: unknown) {
+      // The reference expires in finally. Even a late hook cannot obtain the prompt now.
+      if (!staged.released()) return { result: 'failed', detail: 'Orca did not release the driver prompt to the verified session' }
+      throw err
+    } finally {
+      staged.close()
+    }
   } catch (err: unknown) {
     // execFile errors can include the whole command, including quoted evidence. Never journal them.
     if (err instanceof OrcaCliError && identity.kind === 'chat' && CHAT_REFUSALS.has(err.code) && /(?:nothing|no message) was sent\.$/i.test(err.message)) {

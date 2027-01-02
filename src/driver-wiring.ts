@@ -19,6 +19,7 @@ import { nodeGitRunner } from './driver-git'
 import { heldWithoutMemory, withHeldSessions, type HeldNow } from './driver-held-sessions'
 import { collectHoldSources } from './driver-hold-sources'
 import type { FactDeps } from './driver-pass-facts'
+import type { TerminalPrompts } from './driver-terminal'
 import { NO_SENDER, sendDriverNudge } from './driver-delivery'
 import { canonicalPath, LOCAL_HOST } from './driver-place'
 import { isRepoExcluded, readRepoNames } from './driver-project-names'
@@ -43,6 +44,7 @@ const REVIEW_RUNS_DIR = 'pr-review'
 const MAX_DETAIL_CHARS = 200
 
 export interface DriverWiringDeps {
+  prompts: TerminalPrompts
   retirementProblem?: FactDeps['retirementProblem']
   settings: () => PluginSettings
   paths: () => SupervisorPaths
@@ -318,7 +320,7 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       retirementProblem: deps.retirementProblem,
       excluded: (project, repoNames) => isRepoExcluded(project, { repoNames, excludedProjects: deps.settings().excludedProjects })
     },
-    sendNudge: (request) => sendDriverNudge({ cli: deps.cli, supervisorHandle: supervisor.sender }, request),
+    sendNudge: (request) => sendDriverNudge({ prompts: deps.prompts, cli: deps.cli, supervisorHandle: supervisor.sender }, request),
     senderProblem: () => (supervisor.sender() ? null : supervisor.why() ? `${NO_SENDER} (${supervisor.why()})` : NO_SENDER),
     worktreeExists: (worktreePath) => !isFolderGone(worktreePath),
     runCommand: runTestCommand,

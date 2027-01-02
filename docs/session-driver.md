@@ -1359,9 +1359,12 @@ and from files in the state folder, and the worker runs as the same user as the 
 - The driver submits a single automated prompt directly to the idle worker with
   `orca terminal send --text … --enter --wait-submit 5`. The agent must still match the live
   terminal by handle, pane, provider and process incarnation. A pane match alone cannot authorize
-  input. The prompt is one quoted JSON string so embedded line breaks and control characters
-  remain data even if the agent exits during submission. Only a matching receipt with
-  `turn_started` confirms delivery. Input acceptance alone is an unknown delivery (§4.2).
+  input. The CLI receives a one-use reference. Orca's `terminal.send` hook refuses it
+  on a raw terminal. Only `agent.prompt.before` can replace it with the original multiline
+  text. That hook rechecks the session ID, process, provider, worktree, idle state, draft and
+  protected supervisor before releasing the text. Other prompts pass through unchanged.
+  Only a matching receipt with `turn_started` confirms delivery. After release, input
+  acceptance alone is an unknown delivery (§4.2).
 - An enabled native chat gets `orca agent send` by session ID. A matching receipt confirms
   admission to that chat. Neither route uses orchestration mail, retries an uncertain send,
   steers a running turn or answers a permission prompt. The driver can also run approved gates.

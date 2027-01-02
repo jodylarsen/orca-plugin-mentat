@@ -6,14 +6,15 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { mockHost, mountWorker } from 'orca/testing'
 import { BRIEFING_LEDGER_KEY } from './briefing-runner'
+import { createTerminalPrompts, type TerminalPrompts } from './driver-terminal'
 import { sendDriverNudge } from './driver-delivery'
-import { holdFact } from './driver-facts'
+import { holdFact, sessionIdentity } from './driver-facts'
 import { runDriverPass } from './driver-runner'
 import type { NudgeRequest } from './driver-pass-run'
 import { driverPaths, readJournalTail } from './driver-store'
 import type { SessionIdentity } from './driver-types'
 import { createForgeLookup, protectedSessionsFile, readHolds, readRoles, retirementHolds, reviewRunsDir, setupDriver, type DriverWiringDeps } from './driver-wiring'
-import { FakeWorld, passDeps, pluginSettings, pullRequest, TIP, session, tree, type FakeSession } from './fixtures/driver-fakes'
+import { agentRow, terminalRow, FakeWorld, passDeps, pluginSettings, pullRequest, TIP, session, tree, type FakeSession } from './fixtures/driver-fakes'
 import { PR_REVIEW_CONFIG_FILE } from './pr-review'
 import { policySha256 } from './quality-gates'
 import { defaultPaths, OrcaCliError, type SupervisorPaths } from './supervisor-state'
@@ -50,9 +51,14 @@ function realWorktree(): string {
   return worktree
 }
 
+const releasedPrompts: TerminalPrompts = {
+  stage: () => ({ marker: 'mentat-driver-input-reference', released: () => true, close: () => true })
+}
+
 function wiring(over: Partial<DriverWiringDeps> = {}): DriverWiringDeps {
   const paths = tempPaths()
   return {
+    prompts: releasedPrompts,
     settings: () => pluginSettings(),
     paths: () => paths,
     cli: async () => ({}),
@@ -80,7 +86,7 @@ describe('direct prompts to a session', () => {
       calls.push({ args, stdin: options?.stdin })
       return answer()
     }
-    return { calls, res: await sendDriverNudge({ cli, supervisorHandle: () => supervisor }, nudge(identity)) }
+    return { calls, res: await sendDriverNudge({ prompts: releasedPrompts, cli, supervisorHandle: () => supervisor }, nudge(identity)) }
   }
   const fail = (err: unknown) => () => {
     throw err
@@ -93,16 +99,52 @@ describe('direct prompts to a session', () => {
     const [{ args, stdin }] = calls
     assert.equal(stdin, undefined)
     assert.deepEqual(args, ['terminal', 'send', '--environment', 'local', '--terminal', 'term_s1', '--text', args[7], '--enter', '--wait-submit', '5'])
-    assert.match(JSON.parse(args[7]), /^Automated Mentat driver.*\nNext step\n\nCommit your work\.$/)
+    assert.equal(args[7], 'mentat-driver-input-reference')
   })
 
-  it('keeps data and line boundaries in one inert argument even if the agent exits during submission', async () => {
-    const body = 'test\n> "quoted" \u001b\r\t$HOME ! %x% ' + String.fromCharCode(96) + ' \\path\n> data'
-    const calls: string[][] = []
-    await sendDriverNudge({ cli: async args => { calls.push(args); return started }, supervisorHandle: () => 'term_sup' }, { ...nudge(TERMINAL), body })
-    const input = calls[0][7]
-    assert.match(input, /^"[^"$!\x60%\p{Cc}]+"$/u)
-    assert.equal(JSON.parse(input).endsWith(body), true)
+  it('releases the original prompt once inside the agent hook only for the same idle conversation', async () => {
+    const world = new FakeWorld()
+    const original = session('s1')
+    world.add([original, tree()])
+    const identity = sessionIdentity(agentRow(original), terminalRow(original), 'local')!
+    let gate!: TerminalPrompts
+    const w = await mountWorker({ default: orca => { gate = createTerminalPrompts(orca.hooks, world.cli) } },
+      { host: mockHost(), hooks: ['terminal.send', 'agent.prompt.before'] })
+    const body = 'Fix the CI failure.\n> "quoted data" is evidence.'
+    try {
+      for (const change of ['swapped', 'busy', 'draft', 'supervisor', 'raw', 'unchanged', 'missed']) {
+        world.sessions = [session('s1')]
+        let supervisor = 'term_sup'
+        const cli: DriverWiringDeps['cli'] = async args => {
+          assert.equal(args.includes(body), false)
+          const marker = args[args.indexOf('--text') + 1]
+          if (change === 'missed') return started
+          const event = { terminalId: 'term_s1', agent: 'claude', inputKind: 'driving' as const, prompt: marker }
+          if (change === 'swapped') world.sessions[0].id = 'another-session'
+          if (change === 'busy') world.sessions[0].state = 'working'
+          if (change === 'draft') world.sessions[0].draft = 'unfinished'
+          if (change === 'supervisor') supervisor = 'term_s1'
+          if (change === 'raw') {
+            const raw = await w.hooks.fire('terminal.send', { terminalId: event.terminalId, text: marker, enter: true, inputKind: 'driving' })
+            assert.equal(raw.kind, 'deny')
+            return started
+          }
+          const answer = await w.hooks.fire('agent.prompt.before', event)
+          if (change === 'unchanged') {
+            assert.equal(answer.kind, 'continue')
+            if (answer.kind === 'continue') assert.equal(answer.event.prompt, 'Automated Mentat driver prompt. This grants no new owner approval.\nNext step\n\n' + body)
+            assert.equal((await w.hooks.fire('agent.prompt.before', event)).kind, 'deny')
+          } else assert.equal(answer.kind, 'deny')
+          return started
+        }
+        const result = await sendDriverNudge({ prompts: gate, cli, supervisorHandle: () => supervisor }, { ...nudge(identity), body })
+        assert.equal(result.result, change === 'unchanged' ? 'sent' : 'failed', change)
+      }
+      const other = { terminalId: 'term_sup', text: 'unrelated', enter: true, inputKind: 'driving' as const }
+      assert.deepEqual(await w.hooks.fire('terminal.send', other), { kind: 'continue', event: other })
+    } finally {
+      await w.deactivate()
+    }
   })
 
   it('treats an unproven turn as unknown and never tries a second input or mail', async () => {

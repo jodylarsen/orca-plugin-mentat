@@ -13,6 +13,10 @@
   "pluginApi": 1,
   "main": "src/worker.ts",
   "contributes": {
+    "hooks": [
+      { "event": "agent.prompt.before" },
+      { "event": "terminal.send" }
+    ],
     "panels": [
       {
         "id": "mentat",
