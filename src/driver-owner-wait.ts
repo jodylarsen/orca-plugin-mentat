@@ -27,8 +27,9 @@ export interface OwnerWaitNews {
 /** What the session waits for, from what is known: a prompt Orca found, a question in its message, or just for input. */
 export function waitKindOf(session: Pick<SessionFact, 'permissionWait' | 'lastMessage'> & { quotable?: string }): WaitKind {
   if (session.permissionWait === true) return 'permission-prompt'
-  const words = session.quotable || session.lastMessage
-  return classifyLastMessage(words) === 'question' ? 'question' : 'input'
+  // A question in either text is one; a text of white space only is no text.
+  const asks = [session.quotable, session.lastMessage].some((text) => !!text && text.trim() !== '' && classifyLastMessage(text) === 'question')
+  return asks ? 'question' : 'input'
 }
 
 const KIND_TEXT: Readonly<Record<WaitKind, string>> = {
@@ -47,7 +48,9 @@ export function firstLineQuoted(text: string | undefined): string {
   const line = (text ?? '').split(/\r\n|[\r\n\u2028\u2029\u0085]/).map((l) => l.replace(/\s+/g, ' ').trim()).find((l) => l !== '')
   if (!line) return ''
   // A question mark that ends a sentence, not one inside a URL or a path.
-  const end = /\?[*_`"'\u201D\u2019)\]]*(?=[\s:\u2026\u2014\u2013-]|$)/.exec(line)
+  // Inline code is looked over, not into: a question mark in it does not end the question.
+  const looked = line.replace(/`[^`]*`/g, (span) => ' '.repeat(span.length))
+  const end = /\?[*_`"'\u201D\u2019)\]!]*(?=[\s:\u2026\u2014\u2013-]|$)/.exec(looked)
   const question = end ? line.slice(0, end.index + end[0].length) : line
   return JSON.stringify(question.slice(0, MAX_QUOTE_CHARS).replace(/[\uD800-\uDBFF]$/, ''))
 }

@@ -339,7 +339,8 @@ function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, raised: r
   if (verdict.alarm) tell(verdict.alarm, verdict.reason, verdict.newsKey)
   // A wait for a person is news after one idle window, once for each wait (`since` tells one from the next).
   const waiting = shadowedBy === undefined ? ownerWaitNews({ rule: verdict.rule, session: facts.session, idleMinutes: settings.idleMinutes, now }) : null
-  if (waiting) tell('owner-wait', waiting.detail, String(facts.session.statusSince))
+  // Its key is the wait alone (not the state of the work), so a change of verdict during one wait does not tell it again.
+  if (waiting) news.push({ alarm: { kind: 'owner-wait', detail: waiting.detail }, key: waiting.key })
   if (work) for (const { key, detail } of mergeNews(work, facts, criteria, raised)) news.push({ alarm: { kind: 'merged-unverified', detail }, key })
   if (verdict.state === 'working') {
     const since = Math.max(facts.session.statusSince, timing.lastProgressAt)
