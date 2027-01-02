@@ -654,6 +654,21 @@ describe('pr-review run', () => {
       assert.equal(s.invoked.length, 5)
     })
 
+    it('without a publishing API it queues the Mediums as a grouped follow-up, tells the caller, and goes on to the whole round', async () => {
+      const s = setup({ ...allClean, claude: claudeOut('No findings.') })
+      const deps = withProcess(s, { fastRounds: 10 })
+      assert.equal(deps.followUpApi, undefined)
+      deps.runReviewer = async (inv, cwd, timeout) => inv.command === 'claude' && inv.args.includes('sonnet')
+        ? claudeOut('[Medium] edge case\n[Low] cosmetic') : s.deps.runReviewer!(inv, cwd, timeout)
+      const r = await runPrReview(args, deps)
+      assert.equal(r.verdict, 'clean', s.printed.join('\n'))
+      assert.equal(s.invoked.length, 5)
+      const note = s.printed.find((l) => /follow-up issue/i.test(l))
+      assert.ok(note, s.printed.join('\n'))
+      assert.doesNotMatch(s.printed.join('\n'), /MENTAT_REVIEW_PUBLISH/)
+      assert.match(r.next ?? '', /follow-up issue/i)
+    })
+
     const earlier = (s: ReturnType<typeof setup>, head: string, finishedAt: string) =>
       prReview.writeVerdictFile(path.join(s.stateDir, 'pr-review', `o__r-7-${head.slice(0, 12)}`), {
         schema: prReview.VERDICT_SCHEMA, kind: 'whole', repo: 'o/r', number: 7, head, base: BASE, diffHash: 'd'.repeat(64), round: 1, ci: 'success',

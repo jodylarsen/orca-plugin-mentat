@@ -242,6 +242,22 @@ export interface FollowUpWriter {
   ancestor?: Ancestor
 }
 
+/**
+ * The Mediums of a screen as one grouped follow-up issue text (a checkbox and the severity for each), written to
+ * `follow-up-issue.md` in the screen's folder, for a run that cannot publish. The caller files it and links it from the PR.
+ * Null when nothing is queued. No reviewer text outside an indented block; a secret stops it.
+ */
+export async function writeFollowUpText(dir: string, number: number, secrets: readonly string[], writer: Pick<FollowUpWriter, 'head' | 'covers' | 'ancestor'>): Promise<string | null> {
+  const screen = await matchingScreen(dir, writer.head, writer.covers, writer.ancestor)
+  if (!screen || screen.blocked || !screen.medium.length) return null
+  const body = 'Medium findings from review of #' + number + '. Verify each report before acting.\n' +
+    screen.medium.map(m => '\n- [ ] Medium\n\n      ' + publicText(m) + '\n').join('')
+  if (secretReason(body, secrets)) throw new Error('Phase 1 follow-up withheld because it may contain a secret')
+  const file = path.join(dir, 'follow-up-issue.md')
+  fs.writeFileSync(file, body, { mode: 0o600 })
+  return file
+}
+
 /** One checklist per batch, a receipt for each write. A lost reply needs reconciliation,
  * never a blind second POST. No reviewer text appears outside an indented code block. */
 export async function publishMediums(dir: string, number: number, secrets: readonly string[], writer: FollowUpWriter): Promise<number[]> {

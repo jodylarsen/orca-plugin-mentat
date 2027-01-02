@@ -62,7 +62,7 @@ import {
 } from './pr-review-delta.ts'
 import { duplicateArtifact, MAX_ARTIFACTS, parseArtifactSpec, runBranchReview, type ArtifactSpec } from './pr-review-branch.ts'
 import { applyTddFlag, buildTddDiff, collectTddChecked, finishTddFlags, newTddFlags, renderTdd, type TddArgs, type TddChecked, type TddFlags } from './pr-review-tdd.ts'
-import { fastFindings, refusedWrite, fastPrKey, phaseTwo, publishMediums, screenChange } from './pr-review-fast.ts'
+import { fastFindings, refusedWrite, fastPrKey, phaseTwo, publishMediums, screenChange, writeFollowUpText } from './pr-review-fast.ts'
 import { buildPrompt } from './pr-review-prompt.ts'
 
 export { buildPrompt, buildWorkPrompt } from './pr-review-prompt.ts'
@@ -620,6 +620,7 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
     throw new CannotRun(`not sending this PR to reviewers: ${reasons.join('; ')}. Ask the supervisor.`)
   }
 
+  let followUpNote: string | undefined
   deps.onReview?.(head)
   if (config.process && !reviewedRuns(runsDir, args.repo, args.number).length && (!delta || config.process.fastRounds)) {
     if (delta) throw new CannotRun('Phase 1 requires the whole PR before any delta review')
@@ -638,7 +639,15 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
         if (args.repoDir && await originRepository(deps.git ?? runGit, args.repoDir, () => config.forgeApiUrl) !== repository) {
           throw new CannotRun('The local origin does not match the PR forge and repository. No follow-ups were sent.')
         }
-        if (!deps.followUpApi) throw new CannotRun('Phase 1 Mediums are queued. Review from the matching Orca worktree or explicitly enable publication with MENTAT_REVIEW_PUBLISH=yes in the CLI')
+        if (!deps.followUpApi) {
+          // No write access here: the owner's rules ask for one grouped follow-up issue linked from the PR, so hand the text over and go on.
+          const file = await writeFollowUpText(dir, args.number, [token], { head })
+          if (file) {
+            followUpNote = `File the grouped follow-up issue from ${file} and link it from the PR (or call pr_open, which files it).`
+            print('Phase 1 Medium follow-up issue text: ' + file)
+          }
+          return
+        }
         const api = deps.followUpApi(config.forgeApiUrl, token)
         const account = await api.call('GET', 'user')
         const login = (account.json as { login?: unknown } | null)?.login
@@ -683,9 +692,10 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
     ...(tddRed ? { tddRed } : {})
   }, deltaFields)
   print(`\nVERDICT ${verdict.toUpperCase()} ${args.repo}#${args.number} ${head}`)
-  const next = config.process
+  const stepNext = config.process
     ? nextStep(config.process, { kind: delta ? 'delta' : 'whole', verdict, round: wholeRound(runsDir, args.repo, args.number, head), deltaRound, head, ...(args.autoDelta ? { flow: 'pr-auto' as const } : {}) })
     : undefined
+  const next = stepNext && followUpNote ? `${stepNext} ${followUpNote}` : stepNext
   if (next) print(`NEXT: ${next}`)
   const baseRef = typeof pull?.base?.ref === 'string' && pull.base.ref ? withoutSecret(pull.base.ref, token).slice(0, 255) : null
   const reviewed: ReviewedRange = { head, base, baseRef, fromHead: delta ? delta.fromHead : null, scope: delta ? 'delta' : 'whole', mode: 'pr', repository: forgeRepositoryId(config.forgeApiUrl, args.repo) }
