@@ -124,6 +124,8 @@ export interface PassRun {
   readonly errors: string[]
   /** Why this pass sends and runs nothing, or null. */
   blocked: string | null
+  /** Every due local terminal lacked a live process binding. */
+  missingBindings?: string
   readonly outcomes: Map<string, Outcome>
   /** The records the sessions were judged with. */
   readonly judgedWith: Map<string, DriverRecord | null>

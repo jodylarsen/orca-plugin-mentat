@@ -240,7 +240,12 @@ const inOrder = (a: Plan, b: Plan): number => Number(b.real) - Number(a.real) ||
 
 /** Send the messages that are due, within the caps of the pass and the hour. */
 async function sendNudges(run: PassRun, plans: readonly Plan[]): Promise<void> {
-  for (const plan of plans.filter((p) => nudgeOf(p.decision) && !p.o.recovered)) {
+  const due = plans.filter(p => nudgeOf(p.decision) && !p.o.recovered)
+  const terminals = due.filter(p => p.real && p.o.target.identity.kind === 'terminal')
+  if (terminals.length && terminals.every(({ o: { target: { entry } } }) => !entry || !promptBinding(entry.agent, entry.terminal))) {
+    run.missingBindings = 'Orca could not verify a live process for any worker terminal due for a prompt'
+  }
+  for (const plan of due) {
     const nobody = run.blocked ? null : run.deps.senderProblem()
     if (nobody) {
       waitForSender(run, plan, nobody)

@@ -54,12 +54,11 @@ export async function sendDriverNudge(deps: DeliveryDeps, request: NudgeRequest)
     try {
       const args = ['terminal', 'send', '--environment', 'local', '--terminal', to, '--text', staged.marker, '--enter', '--wait-submit', '5']
       const result = terminalResult(await deps.cli(args), request)
-      if (!staged.released()) return { result: 'failed', detail: 'Orca did not release the driver prompt to the verified session' }
+      if (!staged.released() && result.result !== 'failed') {
+        // Even a bare reference may have started a turn if the host bypassed the hook.
+        return { ...result, result: 'unknown', detail: 'Orca may have accepted input without releasing the verified prompt' }
+      }
       return result
-    } catch (err: unknown) {
-      // The reference expires in finally. Even a late hook cannot obtain the prompt now.
-      if (!staged.released()) return { result: 'failed', detail: 'Orca did not release the driver prompt to the verified session' }
-      throw err
     } finally {
       staged.close()
     }
@@ -69,6 +68,8 @@ export async function sendDriverNudge(deps: DeliveryDeps, request: NudgeRequest)
       return { result: 'failed', detail: 'Orca cannot observe terminal prompts on this host' }
     }
     if (err instanceof OrcaCliError && err.code === 'agent_prompt_blocked') return { result: 'failed', detail: 'Orca blocked input at a permission or trust prompt' }
+    if (err instanceof OrcaCliError && err.code === 'denied_by_plugin') return { result: 'failed', detail: 'A plugin refused the prompt before writing' }
+    if (err instanceof OrcaCliError && err.code === 'agent_prompt_composer_not_empty') return { result: 'failed', detail: 'Orca found unsent text before pasting' }
     if (sendRefused(err)) return { result: 'failed', detail: 'Orca refused the driver prompt' }
     const code = record(err).code
     const reason = typeof code === 'string' && /^[A-Za-z][A-Za-z0-9_]{1,48}$/.test(code) ? ` (${code})` : ''

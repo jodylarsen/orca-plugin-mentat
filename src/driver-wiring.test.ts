@@ -108,9 +108,15 @@ describe('direct prompts to a session', () => {
     world.add([original, tree()])
     const identity = sessionIdentity(agentRow(original), terminalRow(original), 'local')!
     let changed = false
+    let lateDraft = false
+    let siblingEvent = false
     let swapped = false
     const read: DriverWiringDeps['cli'] = async (args, options) => {
       const result = await world.cli(args, options)
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        if (lateDraft) world.sessions[0].draft = 'owner typing'
+        if (siblingEvent) gate.onStatus({ terminalId: 'term_s2' })
+      }
       // Only the conversation changes. The original pane, PTY, provider and incarnation all remain.
       if (swapped && args[0] === 'agent' && args[1] === 'list') result.agents[0].orcaSessionId = 'another-session'
       if (args[0] === 'agent' && args[1] === 'list') gate.onStatus({ paneKey: changed ? identity.paneKey : 'unrelated' })
@@ -121,7 +127,9 @@ describe('direct prompts to a session', () => {
       { host: mockHost(), hooks: ['terminal.send', 'agent.prompt.before'] })
     const body = 'Fix the CI failure.\n> "quoted data" is evidence.'
     try {
-      for (const change of ['status-event', 'swapped', 'busy', 'draft', 'supervisor', 'raw', 'unchanged', 'missed']) {
+      for (const change of ['late-draft', 'sibling-event', 'sibling-busy', 'permission', 'status-event', 'swapped', 'busy', 'draft', 'supervisor', 'raw', 'unchanged', 'missed']) {
+        lateDraft = change === 'late-draft'
+        siblingEvent = change === 'sibling-event'
         changed = change === 'status-event'
         swapped = false
         world.sessions = [session('s1')]
@@ -133,29 +141,44 @@ describe('direct prompts to a session', () => {
           const event = { terminalId: 'term_s1', agent: 'claude', inputKind: 'driving' as const, prompt: marker }
           if (change === 'swapped') swapped = true
           if (change === 'busy') world.sessions[0].state = 'working'
+          if (change === 'permission') world.sessions[0].waiting = true
+          if (siblingEvent || change === 'sibling-busy') world.sessions.push(session('s2', { worktree: '/work/s1', state: siblingEvent ? 'done' : 'working' }))
           if (change === 'draft') world.sessions[0].draft = 'unfinished'
           if (change === 'supervisor') supervisor = 'term_s1'
           if (change === 'raw') {
             const raw = await w.hooks.fire('terminal.send', { terminalId: event.terminalId, text: marker, enter: true, inputKind: 'driving' })
             assert.equal(raw.kind, 'deny')
-            return started
+            throw new OrcaCliError('Refused input', 'denied_by_plugin')
           }
           const answer = await w.hooks.fire('agent.prompt.before', event)
           if (change === 'unchanged') {
             assert.equal(answer.kind, 'continue')
             if (answer.kind === 'continue') assert.equal(answer.event.prompt, 'Automated Mentat driver prompt. This grants no new owner approval.\nNext step\n\n' + body)
             assert.equal((await w.hooks.fire('agent.prompt.before', event)).kind, 'deny')
-          } else assert.equal(answer.kind, 'deny')
+          } else {
+            assert.equal(answer.kind, 'deny')
+            throw new OrcaCliError('Refused input', 'denied_by_plugin')
+          }
           return started
         }
         const result = await sendDriverNudge({ prompts: gate, cli, supervisorHandle: () => supervisor }, { ...nudge(identity), body })
-        assert.equal(result.result, change === 'unchanged' ? 'sent' : 'failed', change)
+        assert.equal(result.result, change === 'unchanged' ? 'sent' : change === 'missed' ? 'unknown' : 'failed', change)
       }
       const other = { terminalId: 'term_sup', text: 'unrelated', enter: true, inputKind: 'driving' as const }
       assert.deepEqual(await w.hooks.fire('terminal.send', other), { kind: 'continue', event: other })
     } finally {
       await w.deactivate()
     }
+  })
+
+  it('holds a missed hook unless Orca explicitly confirmed no input', async () => {
+    const missed = { ...releasedPrompts, stage: () => ({ ...releasedPrompts.stage(nudge(TERMINAL), '', () => 'term_sup'), released: () => false }) }
+    const attempt = (answer: () => any) => sendDriverNudge({ prompts: missed, cli: async () => answer(), supervisorHandle: () => 'term_sup' }, nudge(TERMINAL))
+    assert.equal((await attempt(() => started)).result, 'unknown')
+    assert.equal((await attempt(fail(new Error('timeout')))).result, 'unknown')
+    assert.equal((await attempt(() => ({ send: { handle: 'term_s1', accepted: false, bytesWritten: 0 } }))).result, 'failed')
+    const refused = await attempt(fail(new OrcaCliError('This host does not support --wait-submit. No input was sent', 'incompatible_runtime')))
+    assert.match(refused.detail ?? '', /cannot observe/)
   })
 
   it('treats an unproven turn as unknown and never tries a second input or mail', async () => {
@@ -196,6 +219,7 @@ describe('direct prompts to a session', () => {
   it('failed when Orca refused it, and is unknown after anything that leaves the delivery open', async () => {
     const cases: Array<[unknown, string]> = [
       [new OrcaCliError('Permission menu', 'agent_prompt_blocked'), 'failed'],
+      [new OrcaCliError('Draft occupied', 'agent_prompt_composer_not_empty'), 'failed'],
       [new OrcaCliError('No such terminal', 'not_found'), 'failed'],
       [new OrcaCliError('socket hang up', 'ECONNRESET'), 'unknown'],
       [new OrcaCliError('The runtime timed out', 'runtime_timeout'), 'unknown'],

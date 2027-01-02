@@ -430,6 +430,7 @@ describe('what a pass sends', () => {
     assert.deepEqual(recordOf(dir, 's1').nudges, [])
     assert.equal(journal('nudge').length, 1)
     assert.match(journal('nudge')[0].detail ?? '', /live worker process/)
+    assert.equal(readHeartbeat(driverPaths(dir))?.standstill?.passes, 2)
   })
 
   it('sees a draft started while the final permission check was in progress', async () => {

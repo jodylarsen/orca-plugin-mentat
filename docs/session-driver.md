@@ -1371,8 +1371,10 @@ and from files in the state folder, and the worker runs as the same user as the 
   text. That hook rechecks the session ID, process, provider, worktree, idle state, draft and
   protected supervisor before releasing the text. A status change for the same pane cancels
   a pending reference. Other prompts pass through unchanged.
-  Only a matching receipt with `turn_started` confirms delivery. After release, input
-  acceptance alone is an unknown delivery (§4.2).
+  The hook checks sibling activity and permission waits and reads the draft last.
+  Orca also checks for a person's draft before paste and new typing before Enter.
+  Only a matching receipt with `turn_started` after release confirms delivery.
+  Even a bare reference might have started a turn. An uncertain delivery holds the step (§4.2).
 - Native chats have no terminal and receive no driver prompts. No worker nudge uses
   orchestration mail, retries an uncertain send, steers a running turn or answers a permission
   prompt. The driver can also run approved gates.
