@@ -158,6 +158,42 @@ describe('mail of the driver\'s news to the supervisor', () => {
     assert.deepEqual(causeLines('s1: blocked.', [{ detail: 'R' }], 'R'), ['s1: blocked. R'])
     assert.deepEqual(causeLines('s1: blocked.', [], 'R'), ['s1: blocked. R'])
   })
+  it('gives no line for an empty reason and no alarm', () => {
+    assert.deepEqual(causeLines('s1: blocked.', [], ''), [])
+    assert.deepEqual(causeLines('s1: blocked.', [{ detail: 'A' }], ''), ['s1: blocked. A'])
+  })
+  it('keeps the time a line was raised when the line is long', () => {
+    const mail = newsMail([datedLine('x'.repeat(900), Date.UTC(2027, 0, 1))])
+    assert.ok(mail)
+    assert.match(JSON.parse(mail.body.split('\n').at(-1)!.slice(2)), /\(raised 2027-01-01T00:00:00.000Z\)$/)
+  })
+  it('tries the next batch when Orca refuses one, and the refused lines wait behind the others', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-news-'))
+    dirs.push(dir)
+    const world = new FakeWorld()
+    for (let i = 0; i < 11; i++) world.add([session(`n${String(i).padStart(2, '0')}`), tree({ dirty: 1 })])
+    const deps = passDeps(world, dir, { settings: actSettings() })
+    await runDriverPass(deps)
+    world.sessions = []
+    world.now += 2 * HOUR
+    world.mailResult = { result: 'failed', detail: 'refused' }
+    await runDriverPass(deps)
+    assert.equal(world.mails.length, 2, 'the first batch and the batch behind it were both tried')
+    assert.equal(deps.memory.unmailed.size, 11)
+  })
+  it('does not stop the pass when the sender lookup throws', async () => {
+    const { world, pass, deps } = await gone()
+    world.noSender = 'there is no supervisor session'
+    await pass(2 * HOUR)
+    const senderProblem = deps.senderProblem
+    deps.senderProblem = () => {
+      throw new Error('lookup failed')
+    }
+    const { errors } = await runDriverPass(deps)
+    deps.senderProblem = senderProblem
+    assert.ok(errors.some((e) => /lookup failed/.test(e)))
+    assert.equal(deps.memory.unmailed.size, 1)
+  })
   it('says when a line was raised', () => {
     assert.equal(datedLine('s1: blocked. R', Date.UTC(2027, 0, 1)), 's1: blocked. R (raised 2027-01-01T00:00:00.000Z)')
   })

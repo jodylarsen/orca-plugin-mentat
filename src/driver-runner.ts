@@ -35,7 +35,7 @@ import {
   type Target,
   type World
 } from './driver-pass-facts'
-import { changeRecord, entryFor, errorText, journal, storeFailed, type DriverPassDeps, type Outcome, type PassRun } from './driver-pass-run'
+import { changeRecord, entryFor, errorText, journal, storeFailed, type DriverPassDeps, type NudgeSendResult, type Outcome, type PassRun } from './driver-pass-run'
 import { canonicalPath } from './driver-place'
 import { projectNameProblems } from './driver-project-names'
 import type { PolicyState } from './driver-policy-store'
@@ -392,7 +392,8 @@ function tell(run: Pick<PassRun, 'deps' | 'errors'>, body: string): void {
 const newsLine = ({ target, decision }: Outcome): string => `${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}. ${decision.alarms[0]?.detail ?? decision.reason}`
 
 /** One line for each cause the decision carries, so that a second alarm of a session is mailed too. */
-const newsLinesOf = ({ target, decision }: Outcome): string[] => causeLines(`${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}.`, decision.alarms, decision.reason)
+const newsLinesOf = ({ target, decision }: Outcome): string[] =>
+  causeLines(`${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}.`, decision.alarms, decision.actions.some((a) => a.kind === 'escalate') ? decision.reason : '')
 
 function notifyNews(run: PassRun): void {
   const lines = sessionsWithNews(run, { observed: false }).map(newsLine)
@@ -416,31 +417,51 @@ const MAX_MAILS_PER_PASS = 3
 async function mailNews(run: PassRun): Promise<void> {
   const { deps, now } = run
   if (!deps.sendNews) return
+  try {
+    await mailQueued(run, deps.sendNews, now)
+  } catch (err: unknown) {
+    // Mail is never a reason for the pass to send no nudge and run no gate.
+    run.errors.push(`the mail of news: ${errorText(err)}`)
+  }
+}
+
+async function mailQueued(run: PassRun, sendNews: NonNullable<DriverPassDeps['sendNews']>, now: number): Promise<void> {
+  const { deps } = run
   const { unmailed } = deps.memory
   for (const outcome of sessionsWithNews(run, { observed: false })) {
     for (const line of newsLinesOf(outcome)) unmailed.set(`${outcome.target.identity.key}\n${line}`, { line, project: outcome.target.identity.project, at: now })
   }
   for (const [key, item] of unmailed) if (now - item.at > MAIL_KEPT_MS || isObserved(deps.settings, item.project)) unmailed.delete(key)
-  if (deps.senderProblem()) return
+  if (unmailed.size === 0 || deps.senderProblem()) return
+  // A batch that Orca refused goes behind the others and is not tried again in this pass, so that one line it cannot take does not hold up the rest.
+  const refused = new Set<string>()
   for (let sent = 0; sent < MAX_MAILS_PER_PASS; sent++) {
-    const due = [...unmailed].filter(([, item]) => deps.mayAct(item.project) === null).slice(0, MAX_MAIL_LINES)
+    const due = [...unmailed].filter(([key, item]) => !refused.has(key) && deps.mayAct(item.project) === null).slice(0, MAX_MAIL_LINES)
     const mail = newsMail(due.map(([, item]) => datedLine(item.line, item.at)))
     if (!mail) return
+    let res: NudgeSendResult
     try {
-      const res = await deps.sendNews(mail)
-      if (res.result === 'failed') return void deps.logError?.('driver', `the mail of news to the supervisor was refused: ${cleanText(res.detail ?? '')}`)
-      if (res.result === 'unknown') {
-        // It may have arrived, so it is not repeated; but the owner is told it is uncertain, and the rest waits for the next pass.
-        deps.logError?.('driver', `the mail of ${due.length} news lines to the supervisor may not have arrived: ${cleanText(res.detail ?? '')}`)
-        for (const [key] of due) unmailed.delete(key)
-        return
-      }
+      res = await sendNews(mail)
     } catch (err: unknown) {
       run.errors.push(`a mail of ${due.length} news lines: ${errorText(err)}`)
       for (const [key] of due) unmailed.delete(key)
       return
     }
+    if (res.result === 'failed') {
+      deps.logError?.('driver', `the mail of news to the supervisor was refused: ${cleanText(res.detail ?? '')}`)
+      for (const [key, item] of due) {
+        unmailed.delete(key)
+        unmailed.set(key, item)
+        refused.add(key)
+      }
+      continue
+    }
     for (const [key] of due) unmailed.delete(key)
+    if (res.result === 'unknown') {
+      // It may have arrived, so it is not repeated; the owner is told it is uncertain, and the rest waits for the next pass.
+      deps.logError?.('driver', `the mail of ${due.length} news lines to the supervisor may not have arrived: ${cleanText(res.detail ?? '')}`)
+      return
+    }
   }
 }
 

@@ -18,11 +18,13 @@ export interface NewsMail {
 export function causeLines(head: string, alarms: readonly { detail: string }[], reason: string): string[] {
   const details = alarms.map((a) => a.detail)
   const causes = reason && !details.includes(reason) ? [reason, ...details] : details
-  return (causes.length > 0 ? causes : [reason]).map((cause) => `${head} ${cause}`)
+  return causes.map((cause) => `${head} ${cause}`)
 }
 
-/** A queued line as it is mailed: when it was raised is part of it, since it may have waited for a supervisor. */
-export const datedLine = (line: string, at: number): string => `${line} (raised ${new Date(at).toISOString()})`
+const RAISED = (at: number): string => ` (raised ${new Date(at).toISOString()})`
+
+/** A queued line as it is mailed: when it was raised is part of it, since it may have waited for a supervisor. The text is cut first, so that the time is never cut off. */
+export const datedLine = (line: string, at: number): string => `${cleanText(line).replace(/\s+/g, ' ').slice(0, MAX_LINE_CHARS - RAISED(at).length).replace(/[\uD800-\uDBFF]$/, '')}${RAISED(at)}`
 
 /**
  * The mail for these lines, or null when there are none. The lines are text of sessions, branches and forges, so
