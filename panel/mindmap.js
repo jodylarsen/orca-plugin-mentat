@@ -2,6 +2,8 @@ import { applyActiveFilter, formatOptionLines } from './logic.js'
 import { DETAIL_PANEL_ID } from './session-detail.js'
 import { renderStateSection, stateLabel } from './state-diagram.js'
 
+export const subagentText = (count) => esc(count + (count === 1 ? ' subagent' : ' subagents'))
+
 export function esc(val) {
   return String(val ?? '')
     .replaceAll('&', '&amp;')
@@ -507,7 +509,7 @@ function renderOutlineTree(snapshot, visibleIds, rels, state) {
           ${excludedBadgeHtml(n)}
           ${hiddenInOrcaBadgeHtml(n)}
           ${n.badge && !n.excluded ? `<span class="mm-badge">${esc(n.badge)}</span>` : ''}
-          ${n.runningSubagents ? `<span class="mm-badge">${esc(n.runningSubagents)} subagent${n.runningSubagents === 1 ? '' : 's'}</span>` : ''}
+          ${n.runningSubagents ? `<span class="mm-badge">${subagentText(n.runningSubagents)}</span>` : ''}
           <span class="mm-state-pill">${esc(stateLabel(snapshot.sessionStateMachine, n.state))}</span>
           ${pauseButtonHtml(n, snapshot)}
           ${relPills}

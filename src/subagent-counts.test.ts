@@ -9,6 +9,7 @@ const counts = (agents: unknown[], extra = {}) => subagentsBySession([session], 
 
 it('counts unique working children, preferring the current roster over the legacy copy', () => {
   assert.equal(counts([row]), 2)
+  assert.equal(counts([{ ...row, subagents: [{ id: 'abc', state: 'running' }] }]), 1)
   assert.equal(counts([{ ...row, children: [] }]), undefined)
   const children = [active, active, null, { ...active, id: 'cmd', kind: 'command' }, { ...active, id: 'ended', membership: 'settled' },
     ...['waiting', 'idle', 'blocked', 'done', 'unverifiable'].map(state => ({ ...active, id: state, state }))]

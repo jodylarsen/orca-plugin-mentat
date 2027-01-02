@@ -515,7 +515,8 @@ export async function collectOrcaMindMap(
 
     const state = deriveSessionState(a.state, a.lastAssistantMessage)
     const running = a._runningSubagents
-    const idleLead = running > 0 && state === 'working' && (a.mainAgentState === 'done' || a.mainAgentState === 'idle')
+    const lead = normalizeAgentState(a.mainAgentState)
+    const idleLead = running > 0 && state === 'working' && (lead === 'done' || lead === 'idle')
     const wInfo = handle ? workerByTerminal.get(handle) : null
     const role = a.role || wInfo?.projection?.role || (wInfo ? 'worker' : 'agent')
     const branch = term?.branch || a.branch || undefined

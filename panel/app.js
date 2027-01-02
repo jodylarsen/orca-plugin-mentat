@@ -1,4 +1,4 @@
-import { esc, pauseToast, renderMindMap } from './mindmap.js'
+import { esc, pauseToast, renderMindMap, subagentText } from './mindmap.js'
 import { reportError } from './report-error.js'
 import { reloadLaunchCard } from './launch.js'
 import { confirmStep, createConfirmGate, describeConfirm, CONFIRM_TTL_MS } from './confirm.js'
@@ -282,7 +282,7 @@ function renderTabs(snap) {
 function renderGlance(snap) {
   const s = snap.summary
   $('glance').innerHTML = `
-    <span class="tab-n c-working"><b>${esc(s.working)}</b> working${s.runningSubagents ? ` (${esc(s.runningSubagents)} subagent${s.runningSubagents === 1 ? '' : 's'})` : ''}</span>
+    <span class="tab-n c-working"><b>${esc(s.working)}</b> working${s.runningSubagents ? ` (${subagentText(s.runningSubagents)})` : ''}</span>
     <span class="tab-sep">·</span>
     <span class="tab-n c-waiting"><b>${s.waiting}</b> waiting</span>
     <span class="tab-sep">·</span>

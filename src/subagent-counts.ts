@@ -1,4 +1,5 @@
 /** Counts for the Agents tab only. Never create a worker, a terminal or a coverage row here. */
+import { normalizeAgentState } from './session-states'
 import type { MindMapNode } from './protocol'
 
 type Row = Record<string, unknown>
@@ -12,7 +13,7 @@ function runningChildren(row: Row): number {
   const ids = new Set<string>()
   for (const child of rows(current ? row.children : row.subagents)) {
     if (current && (child.kind !== 'agent' || child.membership !== 'live')) continue
-    if (named(child.id) && child.state === 'working') ids.add(child.id)
+    if (named(child.id) && named(child.state) && normalizeAgentState(child.state) === 'working') ids.add(child.id)
   }
   return ids.size
 }
