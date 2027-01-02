@@ -90,8 +90,7 @@ target changes, a question session of the target before is known only by the lis
 holds the newest 50 and every older one whose terminal Orca still lists. When a project
 is picked and its supervisor cannot be told (the project or its worktree is not listed, a list could not be
 read, several sessions could be it), roles are unknown: the pass does nothing, and the heartbeat says why. A
-`mentat` worktree with no session in it has no supervisor, which is known. Messages are sent as the session
-found this way.
+`mentat` worktree with no session in it has no supervisor, which is known. The driver protects the supervisor it finds this way.
 
 ## 3. Work items and completion criteria
 
@@ -420,6 +419,25 @@ cap. `roundsPr` is the newest pull request they were counted in; the merge of on
 nothing. Those of the gates belong to the work. Defaults: gates 3, CI 2,
 review 3. At the review cap the owner's round rule needs judgement, so the work goes to the list.
 
+**Finished work is reported as done** (Jody, 2027-01-01). Three facts that a merge through the work's own pull
+request did not cover, all read by content from the trees as they are now, never by a pull request's number and
+never from patch ids (`git cherry` would call a change that was cherry-picked and then reverted landed). (1) A pull
+request closed without a merge, and still at the tip, is no `pr-closed` block when the work is on the base anyway:
+the tip is in it (`mergedIntoBase`), or `GitFact.contentInBase` says the base has the tip's version of every file the
+branch changed since the merge base (at most 300 files, a submodule pointer compared like a file, names that did not decode refused;
+`src/driver-git-landed.ts`, commit objects only, no filter runs). `pr-open` and `pr-merged` are then met; `ci-green`
+and `review-clean` keep their own finding, so the driver never says checks passed that it did not read, and a closed
+pull request with a failed check is not done and gets no fix nudge. (2) A session still listed whose worktree folder
+is gone (`SessionFacts.folderGone`, from `worktreeExists` when git cannot be read) goes through `goneForGood`, so
+work that was finished before the folder went is `done`. Anything else is `unmanaged` (`no-work`, "removed in Orca", no alarm or news) when Orca's list of worktrees, read whole, no longer has the folder (`worktreeUnlisted`: a failed or cut list, or a row without a path, is not that), and stays `facts-unknown` while Orca still lists it, or when the session is gone as well and the record knows of work (that work may have been lost). Unfinished work of a worktree removed in Orca is no longer news: a known cost, asked for by the supervisor to end the noise. (3) A pull request
+into the branch the repository integrates on is no `pr-base-mismatch`: `GitFact.integrationBranch` (`develop`,
+`development`) is set when `origin/<name>` exists, is not the base, and shares history with the tip: a repository that keeps such a branch apart from its base integrates on it, so a pull request into it is no mismatch, whether the work was cut from it or from the base (a release or hotfix on the base changes nothing; a stale leftover branch is excused the same way, a known cost). A tip that is an ancestor of the base counts as landed by ancestry, as `mergedToBase` always did, so a merge that was later reverted on the base is not seen there (only a revert in the integration branch is, by trees). A pull request into it is judged against it: a merge into it covers the work
+and is named as such, and a closed one whose work is there (`GitFact.contentInIntegration`: it has, as it is now, the tip's version of every file the branch changed since it was cut from it, so a merge that was reverted is not landed) is done. A branch with no pull request and that fact
+is not asked to open one into the base, and a session on the integration branch itself has no work item. Known
+limit: a branch cut from an older commit of the integration branch with no commit of its own reads as in it. Not
+covered, and blocked (fail closed): work whose files the base changed again since, a branch of more than 300 files,
+and a closed pull request whose check failed (not done, no nudge, its criterion stays unmet).
+
 **The owner's merge rules in the review rules** (`~/AGENTS.md`; the definition is the review process,
 `docs/review-process.md`, read at every pass). A verdict with findings is not a fault when the rules say
 the findings no longer block: the whole review is round `wholeRoundCap` or later and has none of the
@@ -482,6 +500,22 @@ interruption, leads to no resume nudge and ends an earlier interruption. A reloa
 is not a restart. Work that is to be escalated is escalated, cut off or not, and the nudge cap of the
 step that comes next holds for the resume nudge too.
 
+### 4.1a Turns that change nothing
+
+Written 2027-01-01 from the agentic-dev #63 session, which was mailed a task three times and each time ran the mailbox check, wrote that it had changed nothing and stopped. Each turn counted as activity.
+
+`src/driver-idle-turns.ts` counts a turn as idle when a message of the driver (a well formed nudge recorded as `sent`; one that may not have arrived and one the owner cleared do not count) went out at or after the end of the last turn looked at and before this turn ended, and the progress key did not change over it. The key is the tip, the pull request's head and whether it is merged, the review's head, whether an owner question is open, the numbers of changed and untracked files, the commits `origin` lacks, whether the branch has an upstream, and the status of the criteria other than the gate criterion (the driver runs the gates, so a run of them is no act of the session). Only a turn that is over is compared (status `idle`, `done` or `error`, not `working` or at a prompt), and a turn that ended in `error` or was cut off is passed over and never counted. Any change of the key starts the count and a new stretch again (`since`). Nothing is compared while the session is working, since the turn end Orca reports is then the one before it, and a pass that could not read the forge or git leaves the count as it was. At `IDLE_TURNS_AT` (2) the decision raises the `idle-turns` alarm once per stretch (key: progress key and `since`): the session reads mail but does not act, and the next step is a direct terminal prompt or replacing the session once the worktree is checked for uncommitted work. The count is in the record (`idleTurns`), so a reload keeps it.
+
+Known limit: the key holds counts, not contents, so a session that edits files that were already changed, turn after turn, without committing, looks idle. That is why the alarm text sends the owner to look at the worktree before replacing anything.
+
+Second limit: only the driver's own nudges are messages here. Mail that another session or the supervisor sends to the terminal is not in the driver's facts, so a session that is only ever mailed by them is not counted until the driver has a fact for it.
+
+### 4.1b A session that waits for a person
+
+Written 2027-01-01 from the hourly review: 15 sessions were in Orca state `waiting` (4 local, 11 on admin-01), two asking the owner with the question tool which identity to push as and one on a permission prompt, for hours, and the driver only journalled `permission-wait`.
+
+`src/driver-owner-wait.ts` (`ownerWaitNews`, called from `dueAlarms`): a session whose status is `waiting` (Orca's status for both a question tool and a permission prompt; a prompt flag on a session with another status is not timed and only chooses the wording) for longer than `driverIdleMinutes` raises the alarm `owner-wait` once for that wait (the key is when the session entered the state, so leaving it and waiting again is new news). It is on the news file and in the mail like any alarm, and mail groups many into one mail with a line each. It is judged from the session's own state, so a session with no work item is told of too; the supervisor, question and briefing sessions (`role`) and paused sessions are not. The line says what it waits for (a question in its message, a permission prompt, or input) and quotes the first line of what the agent said as a JSON string, so that it is data; options that follow the question on its line or in later lines are not passed on (a question that names its options inside the sentence is quoted whole) and the driver never answers. For a paired host the facts a pass reads are the same (`status`, `statusSince`, `permissionWait`, `lastMessage`, `quotable`; a `statusSince` that is missing, zero or not a number is no wait), so it works there once those are read with the host.
+
 ### 4.2 Guards on a nudge
 
 A due nudge is sent only when every guard passes. Otherwise the decision carries `held` with the
@@ -519,8 +553,8 @@ reason and, once per facts key, the journal gets a `would` entry.
     resume nudge names the step after it, so that step's switch holds it too. Only rules that send a
     nudge have a switch. A session that offers a step whose kind is off gets no answer; its question
     stays with the owner.
-12. There is a supervisor session to send as (`no-sender`). Without one the message waits: Orca is not asked,
-    so it is no refusal, nothing is counted, and it goes in the first pass that has a sender, after the usual
+12. The supervisor session is known (`no-sender`). Without one the message waits: Orca is not asked,
+    so it is no refusal, nothing is counted, and it goes in the first pass that has a known supervisor, after the usual
     second look (§7).
 
 13. The worktree is known to be clean, for a message that asks for a merge or the exit routine, or for a
@@ -767,6 +801,25 @@ Mentat writes no owner-facing question text.
 The merge message says not to pull or merge the target branch into the work's branch afterwards. After a
 squash or rebase merge that would give the branch commits no pull request carried, and merged work would
 look unmerged.
+
+### 4.4a Retirement when it is due
+
+Asking the session to clean up (the `exit-routine` nudge) stays the first step for finished work. When the setting
+`driverRetireWhenDue` is on (off by default), the driver acts in the project, and **all** of these hold, the pass
+retires the worktree itself (`src/driver-retire-due.ts` decides, `src/driver-retire-step.ts` asks, at most three a
+pass): the work is `merged` or at its exit routine; the cleanup was asked for this very tip (`exitAskedTip`) by a
+nudge that was not refused, at least one idle window (`driverIdleMinutes`) ago; the session is listed, its status is
+`done` and has been for that window; no prompt waits, the owner has no unsent text (an unknown is a no), no other
+session of the worktree is busy, no owner question is open, the session and its project are not paused; the tree could be read. The newest cleanup nudge is the one that counts (a later refused one means the session was not asked). A try that did not remove the worktree is not repeated for the same tip within an hour (in memory), so blocked worktrees never starve the others. The call is
+`retireDirectly` (`src/worktree-retire-run.ts`): it reads Orca and git again and judges the worktree with
+`judgeWorktree(..., direct)`, which is every check of a retirement (merged and proven, pushed, clean tree,
+no ignored files that would be discarded, holds, open asks, drafts, live agents, protected repositories, one session
+at most, listed, and the one the session judged, checked again right before the removal) and only hands no cleanup to the session. It then removes the worktree and its
+merged branch (`orca worktree rm --delete-branch`, never forced) through the same `retireOne` as any retirement, so
+terminal closing, the re-reads before the removal and the backlog line are the same. The journal has one `retire` line
+for each try. A session gone from Orca (nobody listed) is not handled here, and one that disappears between the check and the removal stops it: the scheduled and owner-run retirement
+of `mentat.retireWorktrees` still is. A nudge that was never sent (the rule switched off, a refusal) never leads to a
+removal.
 
 ### 4.5 The supervisor's part
 
@@ -1144,7 +1197,7 @@ written before anything is sent, in both modes (`src/driver-stops.ts`). It has t
 its progress key, every guard that kept it back by its name (`idle-time`, `chat`, `dirty`, ...), or the
 rule that came before the step (a question, a prompt, a blocker), the idle time still to pass, and how
 the agent's last messages were read, which is the class of the one that decides (§4.3): `none`, `question`, `offer`, `waiting-owner`, `blocker` or `not-read` (also when only the start of a chat's message is known). It
-quotes no message. A message that is due and has no session to be sent as names the guard `no-sender`. A restart, or a stop that only gets another name, writes no second line. The owner's
+quotes no message. A message that is due and has no known supervisor names the guard `no-sender`. A restart, or a stop that only gets another name, writes no second line. The owner's
 draft and the caps per hour and per pass are looked at only right before sending, so they are not in
 it: the `would` or `nudge` line has them. A stop of paused work names the rule `paused` and no step, because
 the step is not looked for; lifting the pause writes no second line for the same stop. A session without a work item gets the line of §3.
@@ -1185,7 +1238,7 @@ up is no outage. The count of silent passes and whether the owner was told are k
 does to a decision is in §4. A failed request for the CI state takes nothing from the pull request that was read
 before it: only the CI state is unknown.
 
-**No session to send as.** This is a fault of the driver, not a "would". While messages wait for a supervisor
+**Supervisor unavailable.** This is a fault of the driver, not a "would". While messages wait for a supervisor
 session in `act` mode, the heartbeat (`noSender`) and the Driver tab show a fault line with the number of
 messages withheld and since when (`since`, `total`), and why the picked session was not found. The first
 pass of an outage writes the line to the error log, once (`src/driver-sender.ts`). After three passes in a row in which messages waited, one notification goes out; the
@@ -1217,8 +1270,10 @@ driver's folder: the owner is told of that at once and by itself (§6), and the 
 | `driverAnswerNextStep` | true | Send the next-step nudge to a session that asked about or offered that same step |
 | `driverVerifyRetirement` | false | Verify removal of merged worktrees, allow one guarded retry and escalate outstanding cleanup (§4.2) |
 | `driverPairedHosts` | false | With `includePairedHosts` on, show idle paired worktrees and flag enabled projects for on-host verification (§10) |
-| `driverDriveChats` | false | Send to chats too, although their unsent text cannot be seen (§10); not to one whose whole last message could not be read (§4.2, guard 14) |
+| `driverDriveChats` | false | Allow approved gates for native chats whose last message was read in full. Chats have no terminal and receive no driver prompts (§10) |
 | `driverDisabledRules` | empty | Comma-separated kinds of nudge that are not sent: `interrupted`, `continue`, `commit`, `fix-gates`, `push`, `open-pr`, `resolve-conflict`, `fix-ci`, `run-review`, `fix-review`, `undraft`, `merge`, `exit-routine` (§4.2) |
+| `driverHostsOff` | empty | Comma-separated names or IDs of paired Orca environments whose sessions the pass does not read. Empty: every paired host is read (§10.1) |
+| `driverActHosts` | empty | Comma-separated names or IDs of paired environments the driver may act on. Empty: their sessions are only observed (§10.1) |
 | `driverNudgeMerge` | false | Ask a session to merge once every criterion before the merge is met, and say yes to its offer to. Off, because the default criteria do not check a review (§4.2) |
 
 `driverSettingsFrom` is the only place that judges them. A value it cannot use (another type, a
@@ -1252,7 +1307,7 @@ repository, and the names in the setting and the approved rules that no project 
 
 ## 9. Panel
 
-A **Driver** tab: mode switch; heartbeat; a line for each forge that does not answer and one for messages without a session to send them as (§7); how many long chat messages were read whole and how many chats are held, and in a line of its own for how many other sessions the agent's earlier messages were read, came from memory or were not read (§4.3); the kinds of nudge that are switched off, and whether merges are asked for; counts per state;
+A **Driver** tab: mode switch; heartbeat; a line for each forge that does not answer and one for prompts waiting for a known supervisor (§7); how many long chat messages were read whole and how many chats are held, and in a line of its own for how many other sessions the agent's earlier messages were read, came from memory or were not read (§4.3); the kinds of nudge that are switched off, and whether merges are asked for; counts per state;
 the sessions without a work item that stopped in the last day (§3); the escalation list, with
 **Acknowledge the merge** for a merge without its checks; the driven
 sessions with state, reason, next step, criteria marks and why an action is held (a session whose state
@@ -1366,24 +1421,42 @@ and from files in the state folder, and the worker runs as the same user as the 
     two more when commits are missing or a changed file may be under a filter. Sessions in one worktree
     share the read, and the look before an act reads once more.
 
-- The driver never sends keys to a terminal, never answers a permission prompt, never interrupts
-  a turn, never launches or closes a session, never merges, approves, pushes or edits a file in a
-  worktree. Its only outward acts are a mail to a session and a gate command in that session's
-  worktree.
+- The driver submits a single automated prompt directly to the idle worker with
+  `orca terminal send --text … --enter --wait-submit 5`. The agent must still match the live
+  terminal by handle, pane, provider and process incarnation. A pane match alone cannot authorize
+  input. The CLI receives a one-use reference. Orca's `terminal.send` hook refuses it
+  on a raw terminal. Only `agent.prompt.before` can replace it with the original multiline
+  text. That hook rechecks the session ID, process, provider, worktree, idle state, draft and
+  protected supervisor before releasing the text. A status change for the same pane cancels
+  a pending reference. Other prompts pass through unchanged.
+  The hook checks sibling activity and permission waits and reads the draft last.
+  An event on a new or unidentified pane holds the prompt. Before release, the hook
+  checks for a stop, changes to settings or approved policy, and the owner's holds.
+  A fresh listing must still identify the protected supervisor, the worker's role
+  and the same last turn. Status changes since the second look cancel the step.
+  Repeated verification timeouts feed the driver's standstill warning.
+  The time limit runs from staging the reference. Controls other than a line feed
+  are refused before staging. A confirmed cancellation clears the intent without
+  recording a refusal.
+  Orca also checks for a person's draft before paste and new typing before Enter.
+  Only a matching receipt with `turn_started` after release confirms delivery.
+  Even a bare reference might have started a turn. An uncertain delivery holds the step (§4.2).
+- Native chats have no terminal and receive no driver prompts. No worker nudge uses
+  orchestration mail, retries an uncertain send, steers a running turn or answers a permission
+  prompt. The driver can also run approved gates.
+  It never launches or closes sessions, merges, approves, pushes or edits worktree files.
 - It never nudges the supervisor, a question session or a briefing session, and does nothing
   while it cannot tell which sessions those are.
 - In every mode but `off` the driver reads the newest entries of the conversation of each session it judges by its words,
   terminal or chat, and keeps only the ends of at most four messages of the agent, in memory (§4.3). Nothing of them is in a
   record, the journal, the view or a message but the words of a blocker. Excluding or pausing the project stops it.
-- A chat's unsent text cannot be read. What is not read is unknown, and unknown never leads to a
-  message, so chats are judged and never sent to unless `driverDriveChats` is on. With it on, a chat
-  whose whole last message is not proven to be known still gets none (§4.3), and a message can arrive while the owner is
-  typing there. In a terminal the text is looked for before each message, and nothing is sent when the
-  screen cannot be read.
+- A chat's unsent text cannot be read. Even with `driverDriveChats` on, only approved gates are
+  eligible for a chat whose whole last message was read (§4.3). The driver checks each terminal
+  for unsent text before submitting a prompt and holds input when it cannot read the screen.
 - A session is not sent to, and no gate runs in its worktree, while another session there is in a turn
   or waits for input.
 - Paused and excluded projects are never acted on.
-- Only local sessions receive nudges and gate runs. With both paired host settings on, a pass reads
+- Gate runs are local only. Nudges are local only; §10.1 says what is done with a paired host's sessions. With both paired host settings on, a pass reads
   each paired host’s worktree list. The Driver tab shows non-default branches where every listed
   session has been idle long enough. A busy sibling, a hold or an incomplete listing keeps a
   worktree out. Pauses use stable environment IDs. Older pane names and unscoped session
@@ -1391,12 +1464,38 @@ and from files in the state folder, and the worker runs as the same user as the 
   Only act projects are included in the supervisor check, subject to the chat switch.
   These entries need verification on their host. A branch name cannot establish whether a tree is
   clean, a pull request has merged or cleanup is safe. No remote path is passed to local git.
-- A nudge is sent as the supervisor session, as every mail from Mentat is. With no supervisor session
-  nothing is sent, and the journal, the heartbeat and the Driver tab say so (§7).
+- Prompts identify Mentat as their source. With no known supervisor session, nudges wait
+  and the journal, heartbeat and Driver tab say so (§7).
 - The Forgejo or Gitea address and token file are the ones in the `prReview*` settings. The GitHub
   token is the environment variable `GH_TOKEN` or `GITHUB_TOKEN` of the Orca process; with neither,
   GitHub pull requests count as not set up. A token is read when a request needs it and is never
   logged, stored or shown.
+
+### 10.1 The sessions of paired hosts
+
+A pass reads every paired environment `orca environment list` gives (`src/driver-hosts.ts`), unless `driverHostsOff`
+names it. Inside a paired server's lists its own sessions say `hostId: "local"`, so each row is marked with the
+environment ID before anything else sees it; a row of a host that server has paired itself is dropped. A session's
+key is `<environment ID>:<session ID>`, its `place` is `<environment ID>:<path>`, so the same folder on two machines
+is two worktrees and a path of another machine is never opened or given to local git.
+
+- **Whole or not at all.** A host whose agent list, terminal list or permission-prompt look failed or was truncated, or whose `hostScope` does not cover its own sessions (`hostIds` without `local`, or `omittedHostIds` naming `local`, its ID or its name; no `hostScope` at all) is
+  left out of the pass with a warning (`World.warnings`): nothing is judged of it, nothing is sent to it, and this
+  machine's sessions go on. A session a host lists twice is left out. A list of hosts that cannot be read leaves only this machine.
+- **Same rules, facts unknown.** The sessions are judged by `decideSession` like local ones, on what Orca lists
+  (status, last message, the last four messages as listed, permission prompts). Git and the forge are not read across hosts:
+  `git` is null with the reason `the worktree is on the paired host <name>`, so the state is `unknown`, and a stop
+  line in the journal says how the words were read. The conversation of a chat is not read on a host (its listed message stands).
+  No gate runs there, and no work item is adopted.
+- **No message is due yet.** Every rule that sends a message needs git or the forge, which are unknown for these sessions, so the driver judges, journals and counts them and sends them nothing. There is also no send path to a host yet (see "The address" below), so a rule that runs on the words alone needs one built first; `driverActHosts` lifts only the observed guard.
+- **Observed until named.** A paired host is observed (`isObserved`, guard `project`) unless `driverActHosts` names it
+  by ID or name, besides the mode and project settings; `mayAct` asks the same again right before a send.
+- **The address.** Not built. The driver's prompt to a session is a direct input to a terminal of this machine, gated by
+  hooks of this machine's Orca (`sendDriverNudge` refuses a session of another host and sends nothing). The earlier design,
+  a mail with `--on <environment ID>` ending in `orca orchestration reply --id <ID>` (the supervisor's handle does not
+  exist on that host, whose Orca has no saved environments), was dropped when main replaced mail by direct prompts;
+  the next part must decide how a prompt reaches a host terminal (`terminal send --environment <host>` with a gate on
+  that host) and how the host session answers.
 
 ## 11. Rollout
 
@@ -1411,13 +1510,12 @@ reviews are read only when the forge is set up (`prReview*` settings, or `GH_TOK
    Keep `gates-pass` out of any project's `criteria` until stage 4 for the same reason: with gate runs off it
    is `blocked` as `unverifiable`. Acknowledge the merges the list shows from before the driver.
 2. **Nudges in one project.** `driverMode` = `act`, `driverActProjects` = that project, a live supervisor
-   session to send as. Start with the kinds of nudge that proved right in stage 1 and switch the others
+   session. Start with the kinds of nudge that proved right in stage 1 and switch the others
    off with `driverDisabledRules`, for example `undraft,exit-routine`; take one out of the list at a time.
    Merges are not asked for until `driverNudgeMerge` is on. Before that, add `review-clean` to the criteria
    of each project that wants a review before a merge.
-   Chats get no message until `driverDriveChats` is on; look at how many `stop` lines name the guard
-   `chat` before deciding, and how many also name `chat-cut`: those chats get no message with it on either, and
-   `held` says why their last message could not be read whole.
+   Native chat nudges stay on hold. The `driverDriveChats` setting can enable approved gates
+   for chats. A `chat-cut` hold explains why the driver could not read the whole last message.
 3. **Advisory gates in that project.** Write the project rules with every gate `"required": false` and
    no `gates-pass`, approve them in the panel, and set `driverRunGates` = on. The gates run on each tip and
    are shown, and no work waits for them. Watch how long they take, whether they fail on work that is
@@ -1632,3 +1730,11 @@ Observe mode:
 
 Cost: each action, and each action noted in observe mode, takes two more session listings and a full
 read of git and the forge. A session held by the owner's draft takes one terminal read per pass.
+
+## Closing finished sessions
+
+After the pass's messages, `closeFinishedSessions` (`src/driver-close-pass.ts`) closes a terminal session that the rules give no work item (no repository, a main checkout, a status or research session, or a duplicate another session of its worktree carries) once it is done for `driverIdleMinutes`, has no unsent text, prompt, question or blocker, a clean tree with nothing unpushed, no saved stash entry, and is no supervisor, coordinator or excluded project. Act mode only; at most 10 a pass; a failed close is not tried again for 30 minutes.
+
+- **Record first.** `<driver dir>/closed-sessions/<time>-<session id>.json` holds the session ID, handle, last message (redacted) and the read command. It is written and read back before the close, and removed again if the close does not happen.
+- **Provenance.** Orca records no per-session provenance (`agent launch` and a hand-started session look the same in `agent list` and `terminal list`). The only recorded fact is the worktree's `lineage.origin`: `cli` and `orchestration` count as agent-launched, everything else (main checkouts, `manual`, no record) as hand-started, which closes only with `driverCloseHandStarted` on. A session opened by hand in a worktree the CLI made is therefore counted as agent-launched. A launch ledger would close that gap.
+- **Known limit.** Orca's `terminal close` does not check the draft itself. The draft is read on the screen twice, the second time right before the close; text typed in the few milliseconds after that read is lost with the terminal.

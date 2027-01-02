@@ -417,6 +417,86 @@ describe('what a pass sends', () => {
     })
   }
 
+  it('checks settings, holds and service shutdown synchronously at release and cancels without spending a nudge', async () => {
+    for (const change of ['pause', 'observe', 'stop']) {
+      const { world, pass, dir, journal } = setup([session('s1'), DIRTY])
+      const result = await pass({ sendNudge: async request => {
+        assert.equal(request.authorizationProblem(), null)
+        if (change === 'pause') world.pausedAgents.add('term_s1')
+        if (change === 'observe') world.settingsNow = actSettings({ driverMode: 'observe' })
+        if (change === 'stop') world.stopReason = 'stopped'
+        const why = request.authorizationProblem()
+        assert.ok(why)
+        return { result: 'failed', held: true, detail: why }
+      } })
+      assert.match(result.view.sessions[0].held ?? '', /paused|settings changed|stopped/, change)
+      assert.equal(world.nudgeTimes.length, 0)
+      assert.equal(recordOf(dir, 's1').intent, null)
+      assert.deepEqual(recordOf(dir, 's1').nudges, [])
+      assert.equal(journal('nudge').at(-1)?.held, true)
+    }
+  })
+
+  it('does not diagnose a driver-wide standstill for one stale pane beside a healthy worker', async () => {
+    const { world, pass, dir } = setup([session('s1'), DIRTY], [session('s2', { state: 'working' }), tree()])
+    await pass({ cli: async (args, options) => {
+      const result = await world.cli(args, options)
+      if (args[0] === 'terminal' && args[1] === 'list') delete result.terminals[0].ptyId
+      return result
+    } })
+    assert.equal(readHeartbeat(driverPaths(dir))?.standstill, undefined)
+    assert.equal(world.sent.length, 0)
+  })
+
+  it('cancels on a status change during the second look even when the worker is idle again', async () => {
+    const { world, pass, dir } = setup([session('s1'), DIRTY])
+    let version = 0
+    world.onCli = args => { if (args[0] === 'agent' && args[1] === 'list') version++ }
+    const { view } = await pass({
+      inputVersion: () => version,
+      sendNudge: async request => ({ result: 'failed', held: true, detail: request.authorizationProblem() ?? 'unexpected' })
+    })
+    assert.match(view.sessions[0].held ?? '', /changed during the second look/)
+    assert.equal(recordOf(dir, 's1').intent, null)
+  })
+
+  it('reports repeated verification timeouts as a driver standstill', async () => {
+    const { world, pass, dir } = setup([session('s1'), DIRTY])
+    for (let i = 0; i < 4; i++) {
+      await pass({ sendNudge: async () => ({ result: 'failed', held: true, verificationTimeout: true, detail: 'terminal verification timed out' }) })
+      world.now += 2 * MINUTE
+    }
+    assert.equal(recordOf(dir, 's1').nudges.length, 0)
+    assert.equal(world.notes.filter(n => n.includes('verification of worker input timed out')).length, 1)
+  })
+
+  it('records one hold without an intent or refusal while a terminal lacks a process binding', async () => {
+    const { world, pass, journal, dir } = setup([session('s1'), DIRTY])
+    const cli = async (args: string[], options?: { stdin?: string }) => {
+      const result = await world.cli(args, options)
+      if (args[0] === 'terminal' && args[1] === 'list') delete result.terminals[0].ptyId
+      return result
+    }
+    await pass({ cli })
+    await pass({ cli })
+    assert.equal(world.sent.length, 0)
+    assert.deepEqual(recordOf(dir, 's1').nudges, [])
+    assert.equal(journal('nudge').length, 1)
+    assert.match(journal('nudge')[0].detail ?? '', /live worker process/)
+    assert.equal(readHeartbeat(driverPaths(dir))?.standstill?.passes, 2)
+  })
+
+  it('sees a draft started while the final permission check was in progress', async () => {
+    const { world, pass, journal } = setup([session('s1'), DIRTY])
+    let reads = 0
+    world.onCli = (args) => {
+      if (args[0] === 'worktree' && args[1] === 'ps' && ++reads === 2) world.sessions[0].draft = 'wait'
+    }
+    await pass()
+    assert.equal(world.sent.length, 0)
+    assert.match(journal('nudge')[0].detail ?? '', /unsent text/)
+  })
+
   // The first message takes a second, as it does: what was read for it is young when the second is due.
   const betweenTwo: Array<[string, (w: FakeWorld) => void, RegExp]> = [
     ['became the supervisor', (w) => void (w.roles = { ...w.roles, supervisorHandles: ['term_s2'] }), /alone|other work|not driven/i],
@@ -785,6 +865,18 @@ describe('which sessions are driven', () => {
     await pass()
     assert.equal(world.sent.length, 0)
     assert.match(journal('nudge').at(-1)?.detail ?? '', /called off: .*Session s2/)
+  })
+
+  it('holds enabled chats before recording a delivery intent when the transport needs a terminal', async () => {
+    const { dir, world, pass, journal } = setup([session('s1', { kind: 'chat' }), DIRTY])
+    world.noSender = 'no supervisor'
+    const { view } = await pass({ settings: actSettings({ driverDriveChats: true }), chatNudgeProblem: 'no terminal' })
+    assert.equal(view.sessions[0].held, 'no terminal')
+    assert.deepEqual(readHeartbeat(driverPaths(dir))?.noSender, { held: 0, passes: 0 })
+    assert.equal(world.sent.length, 0)
+    assert.equal(recordOf(dir, 's1').intent, null)
+    assert.equal(journal('nudge').at(-1)?.held, true)
+    assert.match(journal('nudge').at(-1)?.detail ?? '', /no terminal/)
   })
 
   it('observes chats and sends to them only when the owner said so', async () => {

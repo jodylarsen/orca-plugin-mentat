@@ -166,6 +166,12 @@ describe('adoption', () => {
     })
   })
 
+  it('adopts no work for a session on the branch the repository integrates on', () => {
+    const r = adopt(git({ branch: 'develop', integrationBranch: 'develop', ahead: 2 }))
+    assert.equal('work' in r, false)
+    assert.equal('work' in adopt(git({ branch: 'fix-x', integrationBranch: 'develop' })), true)
+  })
+
   it('takes base and criteria from the project rules and drops a remote prefix', () => {
     const r = adopt(git({ base: 'develop', baseRef: 'origin/develop' }), { policy: { base: 'develop', criteria: ['committed'], gates: [] } })
     assert.ok('work' in r)

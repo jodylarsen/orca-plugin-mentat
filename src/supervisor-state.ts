@@ -1,3 +1,4 @@
+import { currentLiveCommit } from './live-commit-now'
 import { terminalPauseName } from './agent-pause'
 import { slugProject } from './blocker-document'
 import { followSession } from './supervisor-handle'
@@ -2047,7 +2048,7 @@ function logWake(
   logError: WakeOptions['logError']
 ): void {
   try {
-    appendWakeLog(paths.wakeLogPath, { ...entry, completed: countOrNull(paths.completedPath), requested: countOrNull(paths.requestedPath) })
+    appendWakeLog(paths.wakeLogPath, { ...entry, code: currentLiveCommit().text, completed: countOrNull(paths.completedPath), requested: countOrNull(paths.requestedPath) })
   } catch (err: unknown) {
     logError?.('wake', `Could not write ${WAKE_LOG_FILE}: ${errorMessage(err)}`)
   }

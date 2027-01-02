@@ -1539,6 +1539,39 @@ async function mountWith(
   return { host, w }
 }
 
+describe('Agents tab counts', () => {
+  it('includes live subagents in totals while coverage and agent nodes stay session-based', async () => {
+    const paths = makeTempPaths()
+    const calls: CliCall[] = []
+    const session = { orcaSessionId: 's1', paneKey: 't1:l1', agent: 'claude', state: 'working', mainAgentState: 'done', worktreeId: 'r1::/work/topic' }
+    const { w } = await mountWith(paths, worldCli({
+      projects: [{ id: 'p1', displayName: 'Alpha', kind: 'git', sourceRepoIds: ['r1'] }],
+      agents: [session],
+      override: ([a, b]) => a === 'worktree' && b === 'ps' ? {
+        worktrees: [{ agents: [{ ...session, subagentObservation: 'live', subagents: [
+          { id: 'a', state: 'working' }, { id: 'b', state: 'working' }, { id: 'c', state: 'idle' }
+        ] }] }]
+      } : undefined
+    }, calls))
+    try {
+      const snap: any = await w.request('supervisor.snapshot')
+      const { totalAgents, runningSubagents, working, idle } = snap.summary
+      assert.deepEqual({ totalAgents, runningSubagents, working, idle }, { totalAgents: 3, runningSubagents: 2, working: 2, idle: 1 })
+      const nodes: any[] = Object.values(snap.nodes)
+      assert.equal(nodes.filter(n => n.kind === 'agent').length, 1)
+      assert.match(nodes.find(n => n.kind === 'agent').subtitle, /2 subagents/)
+      const alpha = nodes.find(n => n.kind === 'project' && n.label === 'Alpha')
+      assert.deepEqual([alpha.metrics.totalChildren, alpha.metrics.workingChildren, alpha.metrics.doneChildren], [3, 2, 1])
+      assert.match(alpha.subtitle, /3 agents/)
+      assert.equal(snap.coverage[0].duplicate, false)
+      assert.equal(snap.coverage[0].working, 1)
+      assert.ok(callsOf(calls, 'worktree', 'ps').some(({ args }) => args.includes('local') && args.includes('2000')))
+    } finally {
+      await w.deactivate()
+    }
+  })
+})
+
 const ISSUED_KEY = 'supervisor.issuedOptions'
 const UNTRUSTED_CLOSE_RE = /Close refused: refresh the blocker document and try again/
 
@@ -3664,4 +3697,118 @@ describe('worker: review process', () => {
     assert.ok(snap.errors.some((e: string) => e.startsWith('Review process: ')))
     await w.deactivate()
   })
+})
+
+it('separates an empty roster, a waiting lead and missing subagent counts', async () => {
+  for (const mode of ['empty', 'waiting', 'blocked', 'unknown-parent', 'truncated', 'unavailable', 'unverifiable', 'malformed', 'mismatch']) {
+    const session = { orcaSessionId: 's', paneKey: 't:l', state: 'working', mainAgentState: mode === 'unknown-parent' ? undefined : ['waiting', 'blocked'].includes(mode) ? mode : 'done', worktreeId: 'r::/topic' }
+    const children = mode === 'empty' ? [] : [{ id: mode === 'malformed' ? undefined : 'a', kind: 'agent', state: 'working', membership: 'live' }]
+    const observation = { ...session, paneKey: mode === 'mismatch' ? 'other' : session.paneKey, subagentObservation: mode === 'unverifiable' ? mode : 'live', children }
+    const { w } = await mountWith(makeTempPaths(), worldCli({
+      projects: [{ id: 'p', displayName: 'Alpha', kind: 'git', sourceRepoIds: ['r'] }],
+      agents: [session],
+      override: ([a,b]) => a === 'worktree' && b === 'ps' ? mode === 'unavailable' ? {} : {
+        truncated: mode === 'truncated', worktrees: [{ agents: [observation] }]
+      } : undefined
+    }, []))
+    try {
+      const snap: any = await w.request('supervisor.snapshot')
+      const { working, idle, waiting, missingSubagentHosts } = snap.summary
+      const project = (Object.values(snap.nodes) as any[]).find(n => n.kind === 'project')
+      const expected = mode === 'empty' ? [0, 1, 0] : mode === 'waiting' ? [1, 0, 1] : [1, 0, 0]
+      assert.deepEqual([working, idle, waiting], expected, mode)
+      if (mode === 'blocked') assert.equal(snap.summary.activeBlockers, 1)
+      assert.deepEqual([project.metrics.workingChildren, project.metrics.doneChildren, project.metrics.waitingChildren], mode === 'blocked' ? [1, 0, 1] : expected, mode)
+      assert.deepEqual(missingSubagentHosts, ['empty', 'waiting', 'blocked'].includes(mode) ? undefined : ['local'], mode)
+    } finally {
+      await w.deactivate()
+    }
+  }
+})
+
+it('keeps a grouped worker with a working child in the owning project’s alert, document and reconciliation', async () => {
+  for (const state of ['waiting', 'blocked', 'idle', 'done']) {
+    const worker = { orcaSessionId: 's', terminalHandle: 'term_w', title: 'Worker', paneKey: 't:l', state: 'working', mainAgentState: state, worktreeId: 'r::/topic' }
+    const coordinator = { orcaSessionId: 'c', terminalHandle: 'term_c', paneKey: 'u:l', state: 'working', worktreeId: 'other::/other' }
+    const { w, host } = await mountWith(makeTempPaths(), worldCli({
+      projects: [{ id: 'p', displayName: 'Alpha', kind: 'git', sourceRepoIds: ['r'] }, { id: 'q', displayName: 'Other', kind: 'git', sourceRepoIds: ['other'] }],
+      agents: [worker, coordinator],
+      override: ([a,b]) => {
+        if (a === 'orchestration' && b === 'worker-list') return { workers: [{ terminal: 'term_w', projection: { parent: 'term_c' } }] }
+        if (a === 'worktree' && b === 'ps') return { worktrees: [{ agents: [{ ...worker, subagentObservation: 'live', subagents: [{ id: 'kid', state: 'working' }] }] }] }
+      }
+    }, []))
+    try {
+      const snap: any = await w.request('supervisor.snapshot')
+      const agent = Object.values(snap.nodes).find((n: any) => n.terminalHandle === 'term_w') as any
+      assert.equal(snap.nodes[agent.parentId].terminalHandle, 'term_c')
+      assert.equal(agent.state, 'working')
+      assert.equal(agent.leadState, state)
+      if (state === 'blocked') assert.ok(host.callsOf('notifications.show').some((c: any) => c.body.includes('term_w')))
+      const doc: any = await w.request('supervisor.openBlockerEditor', { project: 'alpha', open: false })
+      if (state === 'idle' || state === 'done') {
+        assert.deepEqual(doc.data.recentAgents.map((a: any) => a.state), ['working'])
+        assert.deepEqual(doc.data.roadmap.inFlight.map((a: any) => a.status), ['working'])
+        assert.match(doc.data.projectSummary[0], /1 active workstream, 0 waiting for input, and 0 completed/)
+        assert.equal(doc.data.blockers.length, 0)
+        continue
+      }
+      assert.deepEqual(doc.data.recentAgents.map((a: any) => a.state), [state])
+      assert.deepEqual(doc.data.roadmap.inFlight.map((a: any) => a.status), [state])
+      assert.match(doc.data.projectSummary[0], /0 active workstreams, 1 waiting for input/)
+      assert.ok(doc.data.blockers.some((b: any) => b.id === 'agent-term_w'))
+      const after: any = await w.request('supervisor.reconcileBriefing', { project: 'alpha', payload: doc.data })
+      assert.ok(after.data.blockers.some((b: any) => b.id === 'agent-term_w'))
+    } finally {
+      await w.deactivate()
+    }
+  }
+})
+
+it('resolves a commit from a grouped local folder worker even with a paired folder listed first', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const paths = makeTempPaths()
+  const repo = path.join(paths.home, 'worker')
+  fs.mkdirSync(repo)
+  const env = {
+    PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: paths.home, GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_DATE: '2001-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2001-01-01T00:00:00Z'
+  }
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Example', '-c', 'user.email=test@example.invalid', ...args], { cwd: repo, env, encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'main')
+  git('commit', '--allow-empty', '-q', '-m', 'Only in this folder')
+  const hash = git('rev-parse', 'HEAD').slice(0, 12)
+  const hand = { orcaSessionId: 'w', terminalHandle: 'term_w', paneKey: 'w:l', title: 'Check ' + hash, worktreeId: 'folder:notes', state: 'working' }
+  const manager = { orcaSessionId: 'c', terminalHandle: 'term_c', paneKey: 'c:l', worktreeId: 'r::/other', state: 'working' }
+  const remote = { ...hand, orcaSessionId: 'remote', title: 'Paired', paneKey: 'p:l', terminalHandle: 'term_remote' }
+  const cli = worldCli({
+    projects: [{ id: 'p', displayName: 'Other', kind: 'git', sourceRepoIds: ['r'] }],
+    agents: [hand, manager],
+    terminals: [{ handle: 'term_w', tabId: 'w', leafId: 'l', worktreePath: repo }],
+    override: args => {
+      const [a, b] = args
+      if (a === 'environment') return { environments: [{ id: 'paired', name: 'desk' }] }
+      if (a === 'orchestration' && b === 'worker-list') return { workers: [{ terminal: 'term_w', projection: { parent: 'term_c' } }] }
+      if (!args.includes('desk')) return
+      if (a === 'agent' && b === 'list') return { agents: [remote] }
+      if (a === 'project') return { projects: [] }
+      if (a === 'terminal') return { terminals: [{ handle: 'term_remote', tabId: 'p', leafId: 'l', worktreePath: paths.home }] }
+    }
+  }, [])
+  const { w } = await mountWith(paths, async (args, opts) => {
+    if (args[0] === 'agent' && args[1] === 'list' && args.includes('local')) await new Promise<void>(resolve => setImmediate(resolve))
+    return cli(args, opts)
+  }, { includePairedHosts: true })
+  try {
+    const snap: any = await w.request('supervisor.snapshot')
+    const folder = snap.nodes['project:folder-agents']
+    assert.equal(folder.worktreePath, undefined)
+    const agents = Object.values(snap.nodes).filter((a: any) => a.projectId === folder.id) as any[]
+    assert.deepEqual(agents.map(a => a.host), ['desk', 'local'])
+    assert.equal(snap.nodes[agents[1].parentId].terminalHandle, 'term_c')
+    const doc: any = await w.request('supervisor.openBlockerEditor', { project: 'workspace-folder-agents', open: false })
+    assert.match(doc.data.taskDescriptions[hash], /^Git commit .*Only in this folder/)
+  } finally {
+    await w.deactivate()
+  }
 })

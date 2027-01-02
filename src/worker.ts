@@ -1,3 +1,4 @@
+import { currentLiveCommit } from './live-commit-now'
 import fs from 'node:fs'
 import { projectPolicy } from './quality-gates'
 import { driverPaths } from './driver-store'
@@ -48,6 +49,7 @@ import {
   resolveActivePrompt,
   sha256Hex
 } from './prompt-approval'
+import { agentCounts } from './subagent-counts'
 import { collectOrcaMindMap } from './orca-collector'
 import { HANDLE_RE, isSupervisorTargetValue, parseSupervisorTarget, supervisorTargetForPicker } from './supervisor-target'
 import { resolvePromptDirSetting, type PromptDirResolution } from './prompt-dir'
@@ -76,6 +78,7 @@ import { sessionStateMachineView, trackSessionStates, type SessionStateRecord } 
 import { bindShownHolds, noteAgentPause, noteProjectPause, pausesOf, readHeldSessions, unseenPauses } from './driver-held-sessions'
 import { isPausedAsWorker } from './driver-facts'
 import { withProjects } from './coordinator-links'
+import { createTerminalPrompts } from './driver-terminal'
 import { changeDriverMode, createForgeLookup, holdsAsStored, readHolds, retirementHolds, registerDriverHandlers, setupDriver } from './driver-wiring'
 import { workStateMachineView } from './work-states'
 import { buildTicketItems, readOpenProjectBaseUrl, readTrackerIndexSafe } from './ticket-index'
@@ -693,8 +696,11 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
   })
 
   /** The session driver. It reads the worker's own state at each pass and starts after the first snapshot. */
+  const prompts = createTerminalPrompts(orca.hooks, cli)
   const driver = setupDriver({
+    prompts,
     retirementProblem: retireWorktrees.retirementProblem,
+    retireNow: retireWorktrees.retireNow,
     ...sessionSources,
     notify: (title, body) => void showNotification(title, body),
     logError,
@@ -735,7 +741,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     const notifyKey = [
       ...snap.briefings.flatMap((b) => b.activeBlockers.map((id) => `${b.project}:${id}`)),
       ...Object.values(snap.nodes)
-        .filter((n) => n.kind === 'agent' && n.state === 'blocked')
+        .filter((n) => n.kind === 'agent' && (n.leadState ?? n.state) === 'blocked')
         .map((n) => `agent:${n.host || 'local'}:${n.terminalHandle || n.id}`)
     ]
       .sort()
@@ -867,11 +873,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     clock.supervisorTargets = collected.supervisorTargets
 
     const agentNodes = Object.values(collected.nodes).filter((n) => n.kind === 'agent')
-    const working = agentNodes.filter((n) => n.state === 'working').length
-    // Blocked agents are counted under activeBlockers below, so the two counts do not overlap.
-    const waiting = agentNodes.filter((n) => n.state === 'waiting').length
-    const idle = agentNodes.filter((n) => n.state === 'done' || n.state === 'idle').length
-    const errors = agentNodes.filter((n) => n.state === 'error').length
+    const counts = agentCounts(agentNodes)
     const projectsCovered = activeCoverage.filter((c) => c.working > 0).length
     // A draft with an active blocker's id is that blocker's brief, already counted as a blocker.
     const pendingDecisions = separateDecisionCount(briefings)
@@ -883,7 +885,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
       }
     }
     const unlinkedBlockedAgents = agentNodes.filter(
-      (n) => n.state === 'blocked' && !(n.terminalHandle && linkedAgentHandles.has(n.terminalHandle))
+      (n) => (n.leadState ?? n.state) === 'blocked' && !(n.terminalHandle && linkedAgentHandles.has(n.terminalHandle))
     ).length
     const activeBlockers = briefings.reduce((acc, b) => acc + b.activeBlockers.length, 0) + unlinkedBlockedAgents
 
@@ -1037,12 +1039,10 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
       ownerBriefing,
       review,
       agentPlugins: agentPluginsShown,
+      liveCommit: currentLiveCommit(),
       summary: {
-        totalAgents: agentNodes.length,
-        working,
-        waiting,
-        idle,
-        errors,
+        ...counts,
+        ...(collected.missingSubagentHosts.length ? { missingSubagentHosts: collected.missingSubagentHosts } : {}),
         projectsCovered,
         projectsTotal: activeCoverage.length,
         pendingDecisions,
@@ -1969,14 +1969,16 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
 
     const projNode = Object.values(snap.nodes).find((n) => n.kind === 'project' && slugProject(n.label) === project)
     const location = await locateMentat(project)
-    const recentAgents = (projNode?.childrenIds || [])
-      .map((id) => snap.nodes[id])
-      .filter(Boolean)
-      .map((a) => ({ label: a.label, state: a.state, branch: a.branch || null }))
-
-    const termHandles = new Set(
-      (projNode?.childrenIds || []).map((id) => snap.nodes[id]?.terminalHandle).filter(Boolean)
-    )
+    // The map can group a worker under a coordinator from another project. The document
+    // follows the owning project. A working child keeps an idle parent's workstream open.
+    const projectAgents = projNode ? Object.values(snap.nodes)
+      .filter(n => n.kind === 'agent' && (n.projectId ?? n.parentId) === projNode.id)
+      .map((n): MindMapNode => {
+        const lead = n.leadState ?? n.state
+        return { ...n, state: n.runningSubagents && (lead === 'idle' || lead === 'done') ? 'working' : lead }
+      }) : []
+    const recentAgents = projectAgents.map(a => ({ label: a.label, state: a.state, branch: a.branch || null }))
+    const termHandles = new Set(projectAgents.map(a => a.terminalHandle).filter(Boolean))
     const recentMessages = snap.messages
       .filter((m) => termHandles.has(m.from) || termHandles.has(m.to) || m.subject.toLowerCase().includes(project))
       .slice(0, 8)
@@ -1987,7 +1989,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     const planLines = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8').split(/\r?\n/) : []
     const worktreeDir =
       projNode?.worktreePath ||
-      (projNode?.childrenIds || []).map((id) => snap.nodes[id]?.worktreePath).find(Boolean) ||
+      projectAgents.find(a => a.host === 'local' && a.worktreePath)?.worktreePath ||
       ''
     const repoDir = location.repoDir || worktreeDir || pathMod.join(paths.home, 'Developer', project)
 
@@ -2136,9 +2138,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     const draftById = new Map(allDrafts.map((d) => [String(d.id), d]))
 
     // Agents the mind-map shows as blocked or waiting: owner items even without a ledger entry.
-    const attentionNodes = (projNode?.childrenIds || [])
-      .map((id) => snap.nodes[id])
-      .filter((n) => n && n.kind === 'agent' && (n.state === 'blocked' || n.state === 'waiting') && n.terminalHandle)
+    const attentionNodes = projectAgents.filter(n => (n.state === 'blocked' || n.state === 'waiting') && n.terminalHandle)
     const agentMessages = await loadAgentMessages(attentionNodes, cli)
     const agentInputs = attentionNodes.map((n) => {
       const agent: AgentRef = {
@@ -2201,7 +2201,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     const roadmapInFlight: Array<{ id: string; title: string; status: string; owner: string }> = []
     const roadmapBacklog: Array<{ id: string; title: string; status: string; owner: string }> = []
 
-    for (const a of (projNode?.childrenIds || []).map((id) => snap.nodes[id]).filter(Boolean)) {
+    for (const a of projectAgents) {
       if (a.state === 'working' || a.state === 'waiting' || a.state === 'blocked') {
         roadmapInFlight.push({
           id: a.branch || a.agentType || 'agent',
@@ -2340,7 +2340,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
       const blockedAgentHandles = latestSnapshot
         ? new Set(
             Object.values(latestSnapshot.nodes)
-              .filter((n) => n.kind === 'agent' && (n.state === 'blocked' || n.state === 'waiting') && n.terminalHandle)
+              .filter((n) => n.kind === 'agent' && ['blocked', 'waiting'].includes(n.leadState ?? n.state) && n.terminalHandle)
               .map((n) => String(n.terminalHandle))
           )
         : undefined
@@ -2504,6 +2504,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     eventDebounce.unref?.()
   }
   orca.events.on('agent.status.changed', (payload: unknown) => {
+    prompts.onStatus(payload)
     driver.onAgentStatusEvent(payload)
     onOrcaEvent()
   })

@@ -44,7 +44,7 @@ export function serviceFake(dirs: string[], plugin: Partial<PluginSettings>, ...
     now: () => world.now,
     uptime: () => 30 * 24 * 3600,
     pid: process.pid,
-    facts: { cli, git, prLookup, forgeMeter, reviewLookup, roles, holds, retirementProblem, excluded },
+    facts: { cli, git, prLookup, forgeMeter, reviewLookup, roles, holds, retirementProblem, excluded, worktreeExists },
     sendNudge,
     senderProblem,
     worktreeExists,
