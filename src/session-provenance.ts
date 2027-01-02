@@ -18,14 +18,19 @@ const AGENT_ORIGINS: ReadonlySet<string> = new Set(['cli', 'orchestration'])
 export function readWorktreeOrigins(rows: readonly unknown[]): WorktreeOrigins {
   const origins = new Map<string, string>()
   if (!Array.isArray(rows)) return origins
+  const mains = new Set<string>()
   for (const row of rows) {
     if (row === null || typeof row !== 'object') continue
     const { path, lineage, isMainWorktree } = row as { path?: unknown; lineage?: unknown; isMainWorktree?: unknown }
     // A main checkout is nobody's launch, whatever its record says.
-    if (isMainWorktree === true) continue
+    if (isMainWorktree === true) {
+      if (typeof path === 'string' && path) mains.add(canonicalPath(path))
+      continue
+    }
     const origin = lineage !== null && typeof lineage === 'object' ? (lineage as { origin?: unknown }).origin : undefined
     if (typeof path === 'string' && path && typeof origin === 'string') origins.set(canonicalPath(path), origin)
   }
+  for (const main of mains) origins.delete(main)
   return origins
 }
 

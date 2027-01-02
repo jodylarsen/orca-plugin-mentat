@@ -8,6 +8,7 @@ import { collectGitFact } from './driver-git'
 import { closeFinishedSession } from './driver-close-act'
 import { closeSettingsOf, judgeClose, type CloseCandidate, type CloseSettings } from './driver-close-finished'
 import { entryFor, errorText, journal, type Outcome, type PassRun } from './driver-pass-run'
+import { sessionLabel } from './driver-pass-facts'
 import { LOCAL_HOST } from './driver-place'
 import { idleSince, isObserved } from './session-driver-guards'
 import { provenanceOfWorktree, readWorktreeOrigins, type WorktreeOrigins } from './session-provenance'
@@ -39,6 +40,7 @@ async function stashCount(run: PassRun, worktreePath: string): Promise<number | 
 
 async function originsOf(run: PassRun): Promise<WorktreeOrigins | null> {
   const read = await readList(run.deps.cli, ['worktree', 'list', '--environment', 'local', '--limit', '2000'], 'worktrees')
+  if (!read.ok) run.errors.push(`closing finished sessions: who made each worktree could not be read (${read.reason}); every session counts as started by hand`)
   return read.ok ? readWorktreeOrigins(read.items) : null
 }
 
@@ -62,6 +64,8 @@ async function freshFacts(run: PassRun, o: Outcome): Promise<Fresh | null> {
   if (o.facts.git !== null) {
     const git = await collectGitFact(run.deps.git, identity.worktreePath, o.facts.git.base ?? '')
     if (git === null) return null
+    // Another branch or a new commit is another state of the work than the one the rules judged.
+    if (git.fact.branch !== o.facts.git.branch || git.fact.tip !== o.facts.git.tip) return null
     facts = { ...o.facts, git: git.fact }
   }
   const coordinators = await coordinatorHandles(run)
@@ -77,7 +81,10 @@ const retryKey = (run: PassRun, key: string): string => `${run.deps.paths.dir}|$
 async function closeOne(run: PassRun, o: Outcome, origins: WorktreeOrigins | null, rules: CloseSettings): Promise<'closed' | 'unknown' | 'no'> {
   const { identity } = o.target
   const fresh = await freshFacts(run, o)
-  if (fresh === null || !identity.handle) return 'no'
+  if (fresh === null || !identity.handle) {
+    run.errors.push(`closing ${sessionLabel(identity)}: its tree, stash or coordinators could not be read again, or its branch changed; it stays open`)
+    return 'no'
+  }
   const candidate = candidateOf({ ...o, facts: fresh.facts }, { provenance: provenanceOfWorktree(origins, identity.worktreePath), stashes: fresh.stashes, coordinator: fresh.coordinator }, isObserved(run.deps.settings, identity.project))
   const verdict = judgeClose(candidate, rules, run.now)
   if (!verdict.close || !stillAllowed(run, candidate, identity.project)) return 'no'
@@ -88,7 +95,7 @@ async function closeOne(run: PassRun, o: Outcome, origins: WorktreeOrigins | nul
   })
   // A hold (text typed, activity, permission withdrawn) is the session's own state: no line, no delay. Anything else waits before it is tried again.
   if (!result.closed && result.held) return 'no'
-  if (!result.closed) failedAt.set(retryKey(run, identity.key), run.now)
+  if (!result.closed) failedAt.set(retryKey(run, identity.key), run.deps.now())
   const done = verdict.reason === 'duplicate' ? 'closed: another session of its worktree carries the work' : 'closed: it has no work item and nothing left to do'
   const detail = result.closed ? done : result.unknown ? `the close was sent and the answer is unknown: ${result.why}` : `not closed: ${result.why}`
   journal(run, [entryFor(run, o, { event: 'close', result: result.closed ? 'done' : result.unknown ? 'unknown' : 'failed', detail })])
@@ -108,13 +115,14 @@ export async function closeFinishedSessions(run: PassRun): Promise<void> {
     let closed = 0
     for (const o of maybe) {
       if (closed >= MAX_CLOSED_PER_PASS) break
+      if (!rules.closeHandStarted && provenanceOfWorktree(origins, o.target.identity.worktreePath) !== 'agent') continue
       if (run.now - (failedAt.get(retryKey(run, o.target.identity.key)) ?? -RETRY_AFTER_MS) < RETRY_AFTER_MS) continue
       try {
         if ((await closeOne(run, o, origins, rules)) !== 'no') closed += 1
       } catch (err: unknown) {
         // One session's failure does not stop the others; it waits before its next try.
         run.errors.push(`closing ${o.target.identity.key}: ${errorText(err)}`)
-        failedAt.set(retryKey(run, o.target.identity.key), run.now)
+        failedAt.set(retryKey(run, o.target.identity.key), run.deps.now())
       }
     }
   } catch (err: unknown) {

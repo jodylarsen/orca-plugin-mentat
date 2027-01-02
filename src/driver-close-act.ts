@@ -60,7 +60,9 @@ function row(answer: unknown, sessionId: string): Record<string, unknown> | unde
 
 /** The session as Orca lists it now, or the reason it may not be closed. */
 async function freshRow(deps: CloseActDeps, t: CloseTarget): Promise<Record<string, unknown> | string> {
-  const found = row(await deps.cli(['agent', 'list', '--environment', 'local']), t.sessionId)
+  const answer = await deps.cli(['agent', 'list', '--environment', 'local'])
+  if (!Array.isArray((answer as { agents?: unknown } | null)?.agents)) throw new Error('the session list has no agents in it')
+  const found = row(answer, t.sessionId)
   if (!found) return 'Orca no longer lists the session'
   if (found.state !== 'done') return 'the agent is no longer done'
   if (found.terminalHandle !== t.handle) return 'the session is not in the terminal that was planned'

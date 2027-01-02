@@ -65,6 +65,7 @@ describe('a pass closes finished sessions', () => {
     const t = setup([[session('a', { draft: 'half written' }), MAIN]], 'cli')
     await t.pass()
     assert.deepEqual(t.closed, [])
+    assert.equal(readJournalTail(driverPaths(t.dir), 100).filter((e) => e.event === 'close').length, 0, 'a held session writes no close line')
   })
   it('keeps a working session open', async () => {
     const t = setup([[session('a', { state: 'working' }), MAIN]], 'cli')

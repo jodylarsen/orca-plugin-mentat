@@ -77,6 +77,10 @@ describe('judgeClose', () => {
   it('an unread draft goes on to the close, which reads the screen and stops unless it is sure', () => {
     assert.equal(verdict(candidate({}, { session: session({ ownerDraft: null }) })).close, true)
   })
+  it('commits origin lacks are unpushed even when the branch is merged into a local base', () => {
+    const c = candidate({}, { git: git({ branch: 'main', mainCheckout: true, upstream: 'origin/main', ahead: 1, aheadOfBase: 0, mergedIntoBase: true }) })
+    assert.deepEqual(verdict(c), { close: false, why: 'unpushed' })
+  })
   it('a merged branch with nothing on origin counts as pushed', () => {
     const c = candidate({}, { git: git({ branch: 'done', upstream: null, ahead: null, mergedIntoBase: true, aheadOfBase: 0 }) })
     assert.equal(verdict(c).close, true)

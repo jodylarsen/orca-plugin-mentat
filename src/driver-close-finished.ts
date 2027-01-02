@@ -50,7 +50,8 @@ function treeProblem({ facts }: CloseCandidate, stashes: number | null): KeepRea
   const { git, noRepository } = facts
   if (git === null) return noRepository ? null : 'tree'
   if (git.treeUnknown !== undefined || git.dirty + git.untracked > 0) return 'tree'
-  const pushed = git.mergedIntoBase === true || (git.upstream !== null && git.ahead === 0)
+  // With a remote branch, it must have every commit; without one, only a branch already in the base has nothing to push.
+  const pushed = git.upstream !== null ? git.ahead === 0 : git.mergedIntoBase === true
   if (!pushed) return 'unpushed'
   return stashes === 0 ? null : 'stash'
 }
