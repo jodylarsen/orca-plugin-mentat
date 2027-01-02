@@ -654,6 +654,51 @@ describe('pr-review run', () => {
       assert.equal(s.invoked.length, 5)
     })
 
+    it('without a publishing API it queues the Mediums as a grouped follow-up, tells the caller, and goes on to the whole round', async () => {
+      const s = setup({ ...allClean, claude: claudeOut('No findings.') })
+      const deps = withProcess(s, { fastRounds: 10 })
+      assert.equal(deps.followUpApi, undefined)
+      deps.runReviewer = async (inv, cwd, timeout) => inv.command === 'claude' && inv.args.includes('sonnet')
+        ? claudeOut('[Medium] edge case\n[Low] cosmetic') : s.deps.runReviewer!(inv, cwd, timeout)
+      const r = await runPrReview(args, deps)
+      assert.equal(r.verdict, 'clean', s.printed.join('\n'))
+      assert.equal(s.invoked.length, 5)
+      const note = s.printed.find((l) => /follow-up issue/i.test(l))
+      assert.ok(note, s.printed.join('\n'))
+      assert.doesNotMatch(s.printed.join('\n'), /MENTAT_REVIEW_PUBLISH/)
+      assert.match(r.next ?? '', /follow-up issue/i)
+      const file = /: (\S+follow-up-issue\.md)/.exec(note!)?.[1]
+      assert.ok(file, note)
+      const text = fs.readFileSync(file!, 'utf8')
+      assert.match(text, /- \[ \] Medium/)
+      assert.match(text, /edge case/)
+      assert.doesNotMatch(text, /cosmetic/)
+      assert.equal(fs.statSync(file!).mode & 0o777, 0o600)
+      assert.deepEqual(fs.readdirSync(path.dirname(file!)).filter((n) => n.includes('.tmp-')), [])
+    })
+
+    it('names the follow-up text again in a later round that skips phase 1', async () => {
+      const s = setup({ ...allClean, claude: claudeOut('No findings.') })
+      const first = withProcess(s, { fastRounds: 10 })
+      first.runReviewer = async (inv, cwd, timeout) => inv.command === 'claude' && inv.args.includes('sonnet')
+        ? claudeOut('[Medium] edge case') : s.deps.runReviewer!(inv, cwd, timeout)
+      await runPrReview(args, first)
+      const again = await runPrReview(args, withProcess(s, { fastRounds: 10 }))
+      assert.match(again.next ?? '', /follow-up-issue\.md/, s.printed.join('\n'))
+    })
+
+    it('writes no follow-up text when no Medium is queued', async () => {
+      const s = setup({ ...allClean, claude: claudeOut('No findings.') })
+      const r = await runPrReview(args, withProcess(s, { fastRounds: 10 }))
+      assert.equal(r.verdict, 'clean')
+      assert.equal(s.printed.some((l) => /follow-up issue/i.test(l)), false)
+      assert.doesNotMatch(r.next ?? '', /follow-up issue/i)
+      const found: string[] = []
+      const walk = (d: string) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) e.isDirectory() ? walk(path.join(d, e.name)) : e.name === 'follow-up-issue.md' && found.push(path.join(d, e.name)) }
+      walk(s.stateDir)
+      assert.deepEqual(found, [])
+    })
+
     const earlier = (s: ReturnType<typeof setup>, head: string, finishedAt: string) =>
       prReview.writeVerdictFile(path.join(s.stateDir, 'pr-review', `o__r-7-${head.slice(0, 12)}`), {
         schema: prReview.VERDICT_SCHEMA, kind: 'whole', repo: 'o/r', number: 7, head, base: BASE, diffHash: 'd'.repeat(64), round: 1, ci: 'success',
