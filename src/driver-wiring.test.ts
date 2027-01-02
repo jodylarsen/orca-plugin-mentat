@@ -599,7 +599,7 @@ describe('the worker', () => {
 })
 
 describe('the mail of news to the supervisor', () => {
-  const mail = { subject: 'Driver news: 1 session needs attention', body: '- s1: blocked.' }
+  const mail = { subject: 'Driver news: 1 item needs attention', body: '- s1: blocked.' }
   it('is a dispatch from the supervisor to itself, with the text on stdin', async () => {
     const calls: Array<{ args: readonly string[]; stdin?: string }> = []
     const cli = async (args: readonly string[], options?: { stdin?: string }) => {

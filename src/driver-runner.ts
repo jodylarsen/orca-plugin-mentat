@@ -391,6 +391,12 @@ function tell(run: Pick<PassRun, 'deps' | 'errors'>, body: string): void {
  */
 const newsLine = ({ target, decision }: Outcome): string => `${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}. ${decision.alarms[0]?.detail ?? decision.reason}`
 
+/** One line for each cause the decision carries, so that a second alarm of a session is mailed too. */
+const newsLinesOf = ({ target, decision }: Outcome): string[] => {
+  const head = `${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}.`
+  return decision.alarms.length > 0 ? decision.alarms.map((a) => `${head} ${a.detail}`) : [`${head} ${decision.reason}`]
+}
+
 function notifyNews(run: PassRun): void {
   const lines = sessionsWithNews(run, { observed: false }).map(newsLine)
   const more = lines.length - MAX_NOTIFICATIONS
@@ -415,8 +421,7 @@ async function mailNews(run: PassRun): Promise<void> {
   if (!deps.sendNews) return
   const { unmailed } = deps.memory
   for (const outcome of sessionsWithNews(run, { observed: false })) {
-    const line = newsLine(outcome)
-    unmailed.set(`${outcome.target.identity.key}\n${line}`, { line, project: outcome.target.identity.project, at: now })
+    for (const line of newsLinesOf(outcome)) unmailed.set(`${outcome.target.identity.key}\n${line}`, { line, project: outcome.target.identity.project, at: now })
   }
   for (const [key, item] of unmailed) if (now - item.at > MAIL_KEPT_MS || isObserved(deps.settings, item.project)) unmailed.delete(key)
   if (deps.senderProblem()) return
@@ -427,8 +432,16 @@ async function mailNews(run: PassRun): Promise<void> {
     try {
       const res = await deps.sendNews(mail)
       if (res.result === 'failed') return void deps.logError?.('driver', `the mail of news to the supervisor was refused: ${cleanText(res.detail ?? '')}`)
+      if (res.result === 'unknown') {
+        // It may have arrived, so it is not repeated; but the owner is told it is uncertain, and the rest waits for the next pass.
+        deps.logError?.('driver', `the mail of ${due.length} news lines to the supervisor may not have arrived: ${cleanText(res.detail ?? '')}`)
+        for (const [key] of due) unmailed.delete(key)
+        return
+      }
     } catch (err: unknown) {
-      run.errors.push(`a mail of news: ${errorText(err)}`)
+      run.errors.push(`a mail of ${due.length} news lines: ${errorText(err)}`)
+      for (const [key] of due) unmailed.delete(key)
+      return
     }
     for (const [key] of due) unmailed.delete(key)
   }
