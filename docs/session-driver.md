@@ -1630,3 +1630,11 @@ Observe mode:
 
 Cost: each action, and each action noted in observe mode, takes two more session listings and a full
 read of git and the forge. A session held by the owner's draft takes one terminal read per pass.
+
+## Closing finished sessions
+
+After the pass's messages, `closeFinishedSessions` (`src/driver-close-pass.ts`) closes a terminal session that the rules give no work item (no repository, a main checkout, a status or research session, or a duplicate another session of its worktree carries) once it is done for `driverIdleMinutes`, has no unsent text, prompt, question or blocker, a clean tree with nothing unpushed, no saved stash entry, and is no supervisor, coordinator or excluded project. Act mode only; at most 10 a pass; a failed close is not tried again for 30 minutes.
+
+- **Record first.** `<driver dir>/closed-sessions/<time>-<session id>.json` holds the session ID, handle, last message (redacted) and the read command. It is written and read back before the close, and removed again if the close does not happen.
+- **Provenance.** Orca records no per-session provenance (`agent launch` and a hand-started session look the same in `agent list` and `terminal list`). The only recorded fact is the worktree's `lineage.origin`: `cli` and `orchestration` count as agent-launched, everything else (main checkouts, `manual`, no record) as hand-started, which closes only with `driverCloseHandStarted` on. A session opened by hand in a worktree the CLI made is therefore counted as agent-launched. A launch ledger would close that gap.
+- **Known limit.** Orca's `terminal close` does not check the draft itself. The draft is read on the screen twice, the second time right before the close; text typed in the few milliseconds after that read is lost with the terminal.

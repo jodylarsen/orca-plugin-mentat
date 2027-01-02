@@ -14,6 +14,10 @@ import { provenanceOfWorktree, readWorktreeOrigins, type WorktreeOrigins } from 
 /** Sessions closed in one pass at most; the rest wait for the next. */
 export const MAX_CLOSED_PER_PASS = 10
 
+/** A session whose close failed is not tried again for this long; a close that failed journals once. */
+const RETRY_AFTER_MS = 30 * 60_000
+const failedAt = new Map<string, number>()
+
 const PLACEHOLDER: Pick<CloseCandidate, 'provenance' | 'stashes' | 'coordinator'> = { provenance: 'agent', stashes: 0, coordinator: false }
 
 const candidateOf = (o: Outcome, extra: Pick<CloseCandidate, 'provenance' | 'stashes' | 'coordinator'>, observed: boolean): CloseCandidate => ({
@@ -51,25 +55,30 @@ export async function closeFinishedSessions(run: PassRun): Promise<void> {
       judgeClose(candidateOf(o, PLACEHOLDER, isObserved(settings, o.target.identity.project)), { ...rules, closeHandStarted: true }, run.now).close)
     if (maybe.length === 0) return
     const [origins, coordinators] = await Promise.all([originsOf(run), coordinatorHandles(run)])
-    const stashes = new Map<string, number | null>()
     let closed = 0
     for (const o of maybe) {
       if (closed >= MAX_CLOSED_PER_PASS) break
       const { identity } = o.target
-      if (!stashes.has(identity.worktreePath)) stashes.set(identity.worktreePath, o.facts.git === null ? 0 : await stashCount(run, identity.worktreePath))
+      if (run.now - (failedAt.get(identity.key) ?? -RETRY_AFTER_MS) < RETRY_AFTER_MS) continue
+      // Read for each session: another shell may have saved one since the last.
+      const stashes = o.facts.git === null ? 0 : await stashCount(run, identity.worktreePath)
       const candidate = candidateOf(o, {
         provenance: provenanceOfWorktree(origins, identity.worktreePath),
-        stashes: stashes.get(identity.worktreePath) ?? null,
+        stashes,
         coordinator: coordinators === null ? null : identity.handle !== undefined && coordinators.has(identity.handle)
       }, isObserved(settings, identity.project))
       const verdict = judgeClose(candidate, rules, run.now)
       if (!verdict.close || !identity.handle) continue
+      // The owner may have changed the settings while the pass read: the live ones decide at the moment of the close.
+      const live = run.deps.settingsNow()
+      if (live.mode !== 'act' || isObserved(live, identity.project) || !judgeClose(candidate, closeSettingsOf(live), run.now).close) continue
       const result = await closeFinishedSession({ cli: run.deps.cli, dir: run.deps.paths.dir, now: run.deps.now }, {
         host: identity.host, sessionId: identity.sessionId, handle: identity.handle,
         ...(identity.agent ? { agent: identity.agent } : {}), ...(identity.label ? { label: identity.label } : {}),
         project: identity.project, worktreePath: identity.worktreePath, reason: verdict.reason, idleSince: idleSince(o.facts.session)
       })
       if (result.closed) closed += 1
+      else failedAt.set(identity.key, run.now)
       journal(run, [entryFor(run, o, { event: 'close', result: result.closed ? 'done' : 'failed', detail: result.closed ? `closed: ${verdict.reason === 'duplicate' ? 'another session of its worktree carries the work' : 'it has no work item and nothing left to do'}` : `not closed: ${result.why}` })])
     }
   } catch (err: unknown) {

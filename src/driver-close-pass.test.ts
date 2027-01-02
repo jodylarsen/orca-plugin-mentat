@@ -16,7 +16,7 @@ afterEach(() => {
 /** A one-off session on the base branch of a main checkout: the rules give it no work item. */
 const MAIN = tree({ branch: 'main', upstream: 'origin/main', ahead: 0, aheadOfBase: 0, merged: true })
 
-function setup(list: Array<[FakeSession, FakeTree]>, origin: string | null, stashes = 0) {
+function setup(list: Array<[FakeSession, FakeTree]>, origin: string | null, stashes = 0, coordinating: string[] = []) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-closepass-'))
   dirs.push(dir)
   const world = new FakeWorld()
@@ -29,7 +29,7 @@ function setup(list: Array<[FakeSession, FakeTree]>, origin: string | null, stas
       ...base,
       settings,
       settingsNow: () => settings,
-      coordinators: async () => new Map<string, string>(),
+      coordinators: async () => new Map<string, string>(coordinating.map((handle) => [`worker-of-${handle}`, handle])),
       cli: async (args, options) => {
         if (args[0] === 'terminal' && args[1] === 'close') {
           closed.push(args[args.indexOf('--terminal') + 1]!)
@@ -75,6 +75,19 @@ describe('a pass closes finished sessions', () => {
     const t = setup([[session('a'), MAIN]], 'cli', 1)
     await t.pass()
     assert.deepEqual(t.closed, [])
+  })
+  it('keeps a coordinator open', async () => {
+    const t = setup([[session('a'), MAIN]], 'cli', 0, ['term_a'])
+    await t.pass()
+    assert.deepEqual(t.closed, [])
+  })
+  it('does not try a session again right after a failed close', async () => {
+    const t = setup([[session('a', { screen: 'stream' }), MAIN]], 'cli')
+    await t.pass()
+    const asked = t.world.gitCwds.length
+    await t.pass()
+    assert.deepEqual(t.closed, [])
+    assert.ok(t.world.gitCwds.length - asked < asked + 5)
   })
   it('closes nothing in observe mode', async () => {
     const t = setup([[session('a'), MAIN]], 'cli')

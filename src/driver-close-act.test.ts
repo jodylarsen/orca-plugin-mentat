@@ -47,7 +47,7 @@ describe('closeFinishedSession', () => {
     const record = JSON.parse(fs.readFileSync(file, 'utf8'))
     assert.equal(record.sessionId, 'sess-1')
     assert.equal(record.handle, 'term_a')
-    assert.match(record.resume, /orca agent read orca_session_id:sess-1/)
+    assert.match(record.readWith, /orca agent read orca_session_id:sess-1/)
     assert.match(record.lastMessage, /^All done\./)
     assert.ok(!record.lastMessage.includes(FAKE_TOKEN), 'a secret is redacted')
     assert.equal(fs.statSync(file).mode & 0o077, 0, 'readable by the owner only')
@@ -82,10 +82,29 @@ describe('closeFinishedSession', () => {
     const f = fake({ row: { ...ROW, terminalHandle: 'term_other' } })
     assert.equal((await closeFinishedSession(f.deps, TARGET)).closed, false)
   })
-  it('reports a refused close and leaves the record as the trail', async () => {
+  it('stops when the agent row has no time to compare against', async () => {
+    const { updatedAt: _t, ...bare } = ROW
+    const f = fake({ row: bare })
+    assert.equal((await closeFinishedSession(f.deps, { ...TARGET, idleSince: NOW - 30 * MIN })).closed, false)
+    assert.ok(!f.calls.includes('terminal close'))
+  })
+  it('refuses a session ID that is not a plain file name', async () => {
+    const f = fake({ row: { ...ROW, orcaSessionId: '../x' } })
+    assert.equal((await closeFinishedSession(f.deps, { ...TARGET, sessionId: '../x' })).closed, false)
+    assert.ok(!f.calls.includes('terminal close'))
+  })
+  it('redacts a secret that the length limit would have cut in two', async () => {
+    const long = `${FAKE_TOKEN}${'x'.repeat(1980)}`
+    const f = fake({ row: { ...ROW, lastAssistantMessage: long } })
+    await closeFinishedSession(f.deps, TARGET)
+    const file = path.join(f.dir, 'closed-sessions', fs.readdirSync(path.join(f.dir, 'closed-sessions'))[0]!)
+    assert.ok(!JSON.parse(fs.readFileSync(file, 'utf8')).lastMessage.includes('a'.repeat(16)))
+  })
+  it('reports a refused close and leaves no record that says it closed', async () => {
     const f = fake({ closeFails: true })
     const res = await closeFinishedSession(f.deps, TARGET)
     assert.equal(res.closed, false)
     assert.match(String((res as { why: string }).why), /refused/)
+    assert.deepEqual(fs.readdirSync(path.join(f.dir, 'closed-sessions')), [])
   })
 })

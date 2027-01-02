@@ -4,7 +4,7 @@
  * say it has no work item (`no-work`: no repository, a main checkout, a research or status session, or
  * a duplicate another session of its worktree carries) and ALL of these hold for one idle window:
  * Orca says done for longer than `driverIdleMinutes`; nothing unsent in its terminal; no prompt, no open
- * question, no blocker; a clean tree with nothing unpushed and no stash; not the supervisor, a
+ * question, no blocker (Orca `done` excludes its blocked states; the message check reads a reported one); a clean tree with nothing unpushed and no stash; not the supervisor, a
  * coordinator or in an excluded project; and it was launched by an agent, or the owner allowed
  * closing hand-started ones (`driverCloseHandStarted`).
  */

@@ -50,13 +50,19 @@ async function freshRow(deps: CloseActDeps, t: CloseTarget): Promise<Record<stri
   if (!found) return 'Orca no longer lists the session'
   if (found.state !== 'done') return 'the agent is no longer done'
   if (found.terminalHandle !== t.handle) return 'the session is not in the terminal that was planned'
+  if (t.idleSince !== undefined && (typeof found.updatedAt !== 'number' || !Number.isFinite(found.updatedAt))) return 'it is not known when the session last did something'
   if (t.idleSince !== undefined && typeof found.updatedAt === 'number' && found.updatedAt > t.idleSince) return 'the session was active again'
   return found
 }
 
-function writeRecord(deps: CloseActDeps, t: CloseTarget, found: Record<string, unknown>): string | null {
-  const message = typeof found.lastAssistantMessage === 'string' ? found.lastAssistantMessage.slice(-LAST_MESSAGE_KEPT) : null
-  const file = path.join(deps.dir, CLOSED_DIR, `${deps.now()}-${t.sessionId}.json`)
+/** The record's file. The session ID is a file name here, so anything but a plain name is refused by the caller. */
+const recordFile = (deps: CloseActDeps, t: CloseTarget): string => path.join(deps.dir, CLOSED_DIR, `${deps.now()}-${t.sessionId}.json`)
+const isPlainName = (id: string): boolean => /^[A-Za-z0-9._-]{1,128}$/.test(id) && !id.includes('..')
+
+function writeRecord(deps: CloseActDeps, t: CloseTarget, found: Record<string, unknown>): { file: string } | string {
+  // Scrubbed whole first: a secret cut in two by the length limit would lose the prefix the scrubber knows it by.
+  const message = typeof found.lastAssistantMessage === 'string' ? cleanText(found.lastAssistantMessage).slice(-LAST_MESSAGE_KEPT) : null
+  const file = recordFile(deps, t)
   const record = {
     closedAt: deps.now(),
     reason: t.reason,
@@ -67,14 +73,15 @@ function writeRecord(deps: CloseActDeps, t: CloseTarget, found: Record<string, u
     label: t.label ? cleanText(t.label) : null,
     project: t.project,
     worktreePath: t.worktreePath,
-    lastMessage: message === null ? null : cleanText(message),
-    resume: `orca agent read orca_session_id:${t.sessionId}`
+    lastMessage: message,
+    // Orca has no command that resumes a session: this reads what it said. Resume it with the agent tool's own resume, by this ID.
+    readWith: `orca agent read orca_session_id:${t.sessionId}`
   }
   try {
     writeJsonAtomic(file, record)
     fs.chmodSync(file, 0o600)
     const back: unknown = JSON.parse(fs.readFileSync(file, 'utf8'))
-    return (back as { sessionId?: unknown }).sessionId === t.sessionId ? null : 'the record did not read back'
+    return (back as { sessionId?: unknown }).sessionId === t.sessionId ? { file } : 'the record did not read back'
   } catch (err: unknown) {
     return `the record could not be written: ${errorText(err)}`
   }
@@ -87,9 +94,24 @@ export async function closeFinishedSession(deps: CloseActDeps, t: CloseTarget): 
     const draft = await readOwnerDraft(deps.cli, t.handle)
     if (draft === true) return fail('unsent text appeared in the terminal')
     if (draft === null) return fail('unsent text could not be looked for')
-    const problem = writeRecord(deps, t, found)
-    if (problem) return fail(problem)
-    await deps.cli(['terminal', 'close', '--environment', 'local', '--terminal', t.handle])
+    if (!isPlainName(t.sessionId)) return fail('the session ID is not a plain name')
+    const written = writeRecord(deps, t, found)
+    if (typeof written === 'string') return fail(written)
+    // Looked at once more right before the close, so that the window for text typed meanwhile is as short as Orca allows:
+    // Orca has no close that checks the draft itself.
+    const last = await freshRow(deps, t)
+    const draftAgain = typeof last === 'string' ? false : await readOwnerDraft(deps.cli, t.handle)
+    if (typeof last === 'string' || draftAgain !== false) {
+      // Nothing was closed, so the record would say otherwise.
+      fs.rmSync(written.file, { force: true })
+      return fail(typeof last === 'string' ? last : 'unsent text appeared in the terminal')
+    }
+    try {
+      await deps.cli(['terminal', 'close', '--environment', 'local', '--terminal', t.handle])
+    } catch (err: unknown) {
+      fs.rmSync(written.file, { force: true })
+      throw err
+    }
     return { closed: true }
   } catch (err: unknown) {
     return fail(errorText(err))
