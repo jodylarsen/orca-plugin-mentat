@@ -499,7 +499,7 @@
       {
         "key": "driverActHosts",
         "title": "Session driver: paired hosts it may act on",
-        "description": "Comma-separated names or IDs of paired Orca environments (a name with a comma in it is written as its ID) where the driver may send messages, besides the project and mode settings. Empty: the sessions of a paired host are only observed, which is how a new host starts. Git and the forge are not read across hosts, so no rule that needs them is due for such a session yet: this setting only readies the path. A message to such a session ends with how to reply from that host.",
+        "description": "Comma-separated names or IDs of paired Orca environments (a name with a comma in it is written as its ID) where the driver may send messages, besides the project and mode settings. Empty: the sessions of a paired host are only observed, which is how a new host starts. Git and the forge are not read across hosts, so no nudge that needs them is due for such a session yet. Naming a host does let its sessions appear in the supervisor's check and in the driver's news mail. A message to such a session ends with how to reply from that host.",
         "type": "string",
         "default": "",
         "maxLength": 300

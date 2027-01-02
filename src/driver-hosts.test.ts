@@ -121,4 +121,20 @@ describe('readHostListing', () => {
     assert.deepEqual(got.worlds, [])
     assert.deepEqual(got.unread.hosts, ['e1'])
   })
+
+  const WITH_PS = (ps: unknown) => ({ ...good, 'environment list': ENVIRONMENTS, 'worktree ps': ps })
+  it('leaves a host out whose permission prompts were read with a scope that omits it', async () => {
+    const whole = await readHostWorlds(cliWith(WITH_PS({ worktrees: [], truncated: false, hostScope: SCOPE })), undefined)
+    assert.equal(whole.worlds.length, 1)
+    for (const hostScope of [{ hostIds: [], omittedHostIds: ['local'] }, undefined]) {
+      const got = await readHostWorlds(cliWith(WITH_PS({ worktrees: [], truncated: false, ...(hostScope ? { hostScope } : {}) })), undefined)
+      assert.deepEqual(got.worlds, [])
+      assert.deepEqual(got.unread.hosts, [ADMIN.host])
+    }
+  })
+  it('takes no permission wait from a row of a host the host itself paired', async () => {
+    const ps = { worktrees: [{ agents: [{ address: TERMINAL.handle, hostId: 'runtime:other', agentWait: { source: 'prompt' } }] }], truncated: false, hostScope: SCOPE }
+    const got = await readHostWorlds(cliWith(WITH_PS(ps)), undefined)
+    assert.equal(got.worlds[0].waits.has(TERMINAL.handle), false)
+  })
 })

@@ -140,7 +140,7 @@ export async function readHostWorlds(cli: CliRunner, off: ReadonlySet<string> | 
   const reads = await Promise.all(asked.map(async (host): Promise<{ world: HostWorld } | { warning: string }> => {
     const listing = await readHostListing(cli, host)
     if (!listing.ok) return { warning: `${listing.reason}; its sessions are not judged` }
-    const waits = await readPermissionWaits(cli, listing.terminals, host.host)
+    const waits = await readPermissionWaits(cli, listing.terminals, host.host, (scope) => scopeProblem(scope, host))
     return waits ? { world: { ...listing, waits } } : { warning: `${host.label}: permission prompts could not be looked for; its sessions are not judged` }
   }))
   return {

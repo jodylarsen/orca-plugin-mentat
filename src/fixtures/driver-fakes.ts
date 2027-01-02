@@ -220,7 +220,7 @@ export class FakeWorld {
     if (host.failing?.includes(call)) throw new Error('the tunnel is down')
     if (call === 'agent list') return { agents: host.sessions.map((s) => ({ ...agentRow(s), hostId: 'local' })), truncated: false, hostScope: host.scope ?? { hostIds: ['local'], omittedHostIds: [] } }
     if (call === 'terminal list') return { terminals: host.sessions.filter((s) => s.kind === 'terminal').map(terminalRow), hostScope: host.scope ?? { hostIds: ['local'], omittedHostIds: [] } }
-    if (call === 'worktree ps') return { worktrees: [{ agents: host.sessions.map((s) => ({ paneKey: paneKey(s), address: s.kind === 'chat' ? `orca_session_id:${s.id}` : s.handle, agentWait: s.waiting ? { source: 'prompt' } : null })) }] }
+    if (call === 'worktree ps') return { worktrees: [{ agents: host.sessions.map((s) => ({ paneKey: paneKey(s), address: s.kind === 'chat' ? `orca_session_id:${s.id}` : s.handle, agentWait: s.waiting ? { source: 'prompt' } : null })) }], hostScope: host.scope ?? { hostIds: ['local'], omittedHostIds: [] } }
     throw new Error(`unexpected call on a paired host: ${call}`)
   }
 
