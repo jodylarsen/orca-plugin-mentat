@@ -1,3 +1,4 @@
+import { currentLiveCommit } from './live-commit-now'
 import fs from 'node:fs'
 import { projectPolicy } from './quality-gates'
 import { driverPaths } from './driver-store'
@@ -695,6 +696,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
   /** The session driver. It reads the worker's own state at each pass and starts after the first snapshot. */
   const driver = setupDriver({
     retirementProblem: retireWorktrees.retirementProblem,
+    retireNow: retireWorktrees.retireNow,
     ...sessionSources,
     notify: (title, body) => void showNotification(title, body),
     logError,
@@ -1037,6 +1039,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
       ownerBriefing,
       review,
       agentPlugins: agentPluginsShown,
+      liveCommit: currentLiveCommit(),
       summary: {
         totalAgents: agentNodes.length,
         working,

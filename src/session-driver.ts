@@ -299,10 +299,11 @@ function trackReviewRounds(list: readonly string[], work: WorkItem | null, { fac
  * that was closed, or not read, ends nothing, or opening another one would be a way past the cap. The
  * numbers of a repository only go up, so a lower one is an earlier pull request and says nothing here.
  */
-function roundsForPull(rounds: Rounds, { pr }: SessionFacts, work: WorkItem | null): Rounds {
+function roundsForPull(rounds: Rounds, facts: SessionFacts, work: WorkItem | null): Rounds {
+  const { pr } = facts
   const { failedReviewHeads: _heads, roundsPr, roundCap, ...rest } = rounds
   if (!work || !pr || pr === 'none' || (roundsPr !== undefined && pr.number < roundsPr)) return rounds
-  if (!pr.merged || targetsOtherBase(pr, work)) return { ...rounds, roundsPr: pr.number }
+  if (!pr.merged || targetsOtherBase(pr, work, facts.git)) return { ...rounds, roundsPr: pr.number }
   return { ...rest, failedCiHeads: [], ...(roundCap?.rule === 'fix-gates' ? { roundCap } : {}) }
 }
 

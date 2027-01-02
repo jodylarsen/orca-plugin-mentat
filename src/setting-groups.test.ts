@@ -41,7 +41,7 @@ describe('settings tab groups', () => {
   })
 
   it('asks for confirmation before a command, path, host or widening change, and for nothing else', () => {
-    const guarded = new Set(['prReviewCodexCommand', 'prReviewClaudeCommand', 'prReviewGoogleCommand', 'prReviewTokenFile', 'prReviewForgeApiUrl', 'supervisorPromptDir', 'driverPolicyFile', 'allowedLinkHosts', 'driverMode', 'driverActProjects', 'driverNudgeMerge', 'driverActHosts', 'driverHostsOff', 'driverRunGates', 'driverDriveChats', 'driverPairedHosts', 'driverVerifyRetirement', 'driverAnswerNextStep', 'driverDisabledRules', 'driverDefaultCriteria', 'retireReviewEnabled', 'prOpenForgeUser', 'prOpenMaxOpenPrs'])
+    const guarded = new Set(['prReviewCodexCommand', 'prReviewClaudeCommand', 'prReviewGoogleCommand', 'prReviewTokenFile', 'prReviewForgeApiUrl', 'supervisorPromptDir', 'driverPolicyFile', 'allowedLinkHosts', 'driverMode', 'driverActProjects', 'driverNudgeMerge', 'driverActHosts', 'driverHostsOff', 'driverRunGates', 'driverDriveChats', 'driverPairedHosts', 'driverVerifyRetirement', 'driverRetireWhenDue', 'driverAnswerNextStep', 'driverDisabledRules', 'driverDefaultCriteria', 'retireReviewEnabled', 'prOpenForgeUser', 'prOpenMaxOpenPrs'])
     for (const key of guarded) assert.ok(guardFor(key), key)
     for (const key of declared.filter((k) => !guarded.has(k))) assert.equal(guardFor(key), null, key)
   })

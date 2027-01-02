@@ -15,6 +15,7 @@ import {
   ZOOM_MAX,
   ZOOM_MIN
 } from './logic.js'
+import { liveCommitFooter } from './live-commit.js'
 import { createDriverController } from './driver-actions.js'
 import { driverTabHtml } from './driver-tab.js'
 import { createOwnerBriefingController } from './owner-briefing-actions.js'
@@ -360,6 +361,10 @@ function renderAll(force = false) {
   $('footer-status').textContent = snapshot.errors?.length
     ? `${snapshot.errors.length} warning(s): ${snapshot.errors[0]}`
     : `${snapshot.hosts.join('+')} · check #${snapshot.clock.requested} · ${snapshot.clock.lastWakeMessage}`
+  const code = liveCommitFooter(snapshot.liveCommit)
+  $('footer-code').textContent = code.text
+  $('footer-code').title = code.text
+  $('footer-code').classList.toggle('avverte', code.warn)
   $('footer-clock').textContent = new Date(snapshot.generatedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
 }
 
