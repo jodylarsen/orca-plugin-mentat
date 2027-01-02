@@ -36,15 +36,20 @@ export function subagentsBySession(agents: readonly unknown[], report: unknown) 
   // Ordinary sessions do not advertise a roster. A folded working state or an
   // advertised observation does require a verifiable match, including zero.
   const expected = new Set<unknown>()
-  const unknownLead = new Set<unknown>()
+  const unknownLead = new Set<string>()
   let incomplete = false
   for (const { orcaSessionId: id, paneKey, state, mainAgentState } of rows(agents)) {
-    if (named(state) && normalizeAgentState(state) === 'working' && mainAgentState !== undefined) {
+    const working = named(state) && normalizeAgentState(state) === 'working'
+    if (!named(id)) {
+      if (working) incomplete = true
+      continue
+    }
+    if (working) {
       const lead = normalizeAgentState(named(mainAgentState) ? mainAgentState : undefined)
-      if (lead !== 'working') expected.add(id)
+      if (lead !== 'working' && mainAgentState !== undefined) expected.add(id)
       if (lead === 'unknown') unknownLead.add(id)
     }
-    if (named(id)) panes.set(id, panes.has(id) ? undefined : paneKey)
+    panes.set(id, panes.has(id) ? undefined : paneKey)
   }
   const seen = new Set<string>()
   for (const tree of report.worktrees) {
@@ -73,10 +78,9 @@ export function subagentsBySession(agents: readonly unknown[], report: unknown) 
       seen.add(id)
       if (!named(row.paneKey) || panes.get(id) !== row.paneKey) continue
       const count = runningChildren(row)
-      if (count !== undefined) {
-        if (count > 0 && unknownLead.has(id)) incomplete = true
-        counts.set(id, count)
-      }
+      // A working aggregate may represent only a child. Without a parent state, keep the
+      // original session count and warn, including when the observed roster just emptied.
+      if (count !== undefined && !unknownLead.has(id)) counts.set(id, count)
     }
   }
   return { counts, incomplete: incomplete || [...expected].some(id => !named(id) || !counts.has(id)) }

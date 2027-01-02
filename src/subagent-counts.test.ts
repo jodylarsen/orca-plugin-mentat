@@ -53,3 +53,16 @@ it('checks normalized parent states, legacy membership and nested lists for the 
   }
   assert.equal(counts([{ ...row, subagents: [{ ...active, kind: 'command' }, { ...active, membership: 'settled' }] }]), 0)
 })
+
+it('keeps the aggregate when a working parent has no usable state or identifier', () => {
+  for (const mainAgentState of [undefined, null, '', 'unknown', 5]) {
+    for (const children of [[], [active]]) {
+      const parent = { ...session, state: 'working', mainAgentState }
+      const report = { worktrees: [{ agents: [{ ...row, children }] }] }
+      const result = subagentsBySession([parent], report)
+      assert.equal(result.incomplete, true)
+      assert.equal(result.counts.size, 0)
+      assert.equal(subagentsBySession([{ ...parent, orcaSessionId: undefined }], report).incomplete, true)
+    }
+  }
+})

@@ -891,7 +891,7 @@ describe('running subagents in the Agents tab', () => {
     const { cli } = fakeCli({
       projects: [{ ...PROJECT, gitRemoteIdentity: { canonicalKey: 'host/owner/alpha' } }],
       environments: [{ id: 'remote1', name: 'desk' }],
-      agents: [agentRow(1)],
+      agents: [agentRow(1, { mainAgentState: 'working' })],
       rosters: { local: [roster(1)], desk: [roster(3)] }
     })
     const result = await collectOrcaMindMap({ ...SETTINGS, includePairedHosts: true }, [], 1, cli)

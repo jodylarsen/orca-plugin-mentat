@@ -736,7 +736,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     const notifyKey = [
       ...snap.briefings.flatMap((b) => b.activeBlockers.map((id) => `${b.project}:${id}`)),
       ...Object.values(snap.nodes)
-        .filter((n) => n.kind === 'agent' && n.state === 'blocked')
+        .filter((n) => n.kind === 'agent' && (n.leadState ?? n.state) === 'blocked')
         .map((n) => `agent:${n.host || 'local'}:${n.terminalHandle || n.id}`)
     ]
       .sort()
@@ -2132,14 +2132,14 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     // Agents the mind-map shows as blocked or waiting: owner items even without a ledger entry.
     const attentionNodes = (projNode?.childrenIds || [])
       .map((id) => snap.nodes[id])
-      .filter((n) => n && n.kind === 'agent' && (n.state === 'blocked' || n.state === 'waiting') && n.terminalHandle)
+      .filter((n) => n && n.kind === 'agent' && ['blocked', 'waiting'].includes(n.leadState ?? n.state) && n.terminalHandle)
     const agentMessages = await loadAgentMessages(attentionNodes, cli)
     const agentInputs = attentionNodes.map((n) => {
       const agent: AgentRef = {
         handle: String(n.terminalHandle),
         host: n.host || 'local',
         label: n.label,
-        state: n.state === 'waiting' ? 'waiting' : 'blocked',
+        state: (n.leadState ?? n.state) === 'waiting' ? 'waiting' : 'blocked',
         message: agentMessages.get(n.id) ?? n.lastMessage ?? ''
       }
       const draft = draftForAgent(allDrafts, agent.handle)
@@ -2334,7 +2334,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
       const blockedAgentHandles = latestSnapshot
         ? new Set(
             Object.values(latestSnapshot.nodes)
-              .filter((n) => n.kind === 'agent' && (n.state === 'blocked' || n.state === 'waiting') && n.terminalHandle)
+              .filter((n) => n.kind === 'agent' && ['blocked', 'waiting'].includes(n.leadState ?? n.state) && n.terminalHandle)
               .map((n) => String(n.terminalHandle))
           )
         : undefined

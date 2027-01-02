@@ -3700,8 +3700,8 @@ describe('worker: review process', () => {
 })
 
 it('separates an empty roster, a waiting lead and missing subagent counts', async () => {
-  for (const mode of ['empty', 'waiting', 'blocked', 'truncated', 'unavailable', 'unverifiable', 'malformed', 'mismatch']) {
-    const session = { orcaSessionId: 's', paneKey: 't:l', state: 'working', mainAgentState: ['waiting', 'blocked'].includes(mode) ? mode : 'done', worktreeId: 'r::/topic' }
+  for (const mode of ['empty', 'waiting', 'blocked', 'unknown-parent', 'truncated', 'unavailable', 'unverifiable', 'malformed', 'mismatch']) {
+    const session = { orcaSessionId: 's', paneKey: 't:l', state: 'working', mainAgentState: mode === 'unknown-parent' ? undefined : ['waiting', 'blocked'].includes(mode) ? mode : 'done', worktreeId: 'r::/topic' }
     const children = mode === 'empty' ? [] : [{ id: mode === 'malformed' ? undefined : 'a', kind: 'agent', state: 'working', membership: 'live' }]
     const observation = { ...session, paneKey: mode === 'mismatch' ? 'other' : session.paneKey, subagentObservation: mode === 'unverifiable' ? mode : 'live', children }
     const { w } = await mountWith(makeTempPaths(), worldCli({
