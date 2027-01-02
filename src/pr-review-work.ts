@@ -42,6 +42,8 @@ import {
   reviewerShortfall,
   workHistory,
   workRunDirName,
+  wholeRound,
+  lastReviewedHead,
   workRuns
 } from './pr-review-process.ts'
 import { WorkError, continuesReview, isAncestor, mergeBaseOf, readTreeState, readWorkHead, originRepository, repositoryKey, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
@@ -56,6 +58,8 @@ export interface WorkRunArgs {
   base?: string
   /** `--delta-after-cap`: the owner allowed one more review past the cap on delta reviews of the review process. */
   deltaAfterCap?: boolean
+  /** `--for-pr N`: the review is also recorded for pull request N, so its whole rounds are counted with the pull request's. */
+  forPr?: number
   readContext: () => string
   outDir?: string
 }
@@ -170,6 +174,17 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
   if (history.ignored) print(`note: ${history.ignored} earlier review${history.ignored === 1 ? '' : 's'} under this branch name ${history.ignored === 1 ? 'does' : 'do'} not count here: the reviewed head does not lead to this one (another line of work, or the history was rewritten), or the review was measured from another merge base (the base has moved, or another base was named).`)
   const scope = await chooseReviewScope(config.process, history.wholeRound, history.lastHead, async () => true)
   const fromHead = scope.kind === 'delta' ? scope.fromHead : null
+  // A review given for a pull request counts with the pull request's own rounds: the whole rounds it already had, reviewed here or by the pull request flow, are spent.
+  if (args.forPr !== undefined && scope.kind === 'whole' && config.process) {
+    const round = wholeRound(runsDir, repo, args.forPr, head)
+    if (round > config.process.wholeRoundCap) {
+      const last = lastReviewedHead(runsDir, repo, args.forPr, head)
+      throw new WorkError(
+        `pull request #${args.forPr} has had ${round - 1} whole-PR reviews and whole rounds stop at ${config.process.wholeRoundCap}, so this would be round ${round}. ` +
+          `Push the branch and review only the changes since the last reviewed head${last ? ` (${last})` : ''} with review_work and pr, which picks the delta review itself.`
+      )
+    }
+  }
   if (scope.kind === 'whole' && scope.note) print(`note: ${scope.note}.`)
   if (fromHead) print(`delta review: only the changes since ${fromHead}, the head reviewed last (whole rounds stop at round ${config.process?.wholeRoundCap}).`)
   // The cap on delta reviews, before the earlier verdict of this head is cleared and before anything is built. Every review is put on record for

@@ -765,7 +765,7 @@ function knownSecretsOf(deps: RunDeps): string[] {
 async function runWork(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const secrets = knownSecretsOf(deps)
   let r = await runWorkReview(
-    { repoDir: args.repoDir ?? '', base: args.base, deltaAfterCap: args.deltaAfterCap, readContext: () => readContext(args.contextFile, deps.config.tokenFile), outDir: args.outDir },
+    { repoDir: args.repoDir ?? '', base: args.base, deltaAfterCap: args.deltaAfterCap, forPr: args.forPr, readContext: () => readContext(args.contextFile, deps.config.tokenFile), outDir: args.outDir },
     { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, knownSecrets: secrets, onReview: deps.onReview, review: (prompt, runsDir, outDir, config, fast) => runReviewers(prompt, { ...deps, config, fast }, runsDir, outDir, secrets) }
   )
   if (args.forPr !== undefined) {

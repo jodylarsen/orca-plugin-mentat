@@ -832,6 +832,26 @@ describe('work mode: one review', () => {
       assert.match(gap.next ?? '', /NOT recorded for pull request #7: no review of .* is recorded for the pull request/)
     })
 
+    it('counts the whole rounds the pull request already had, and stops a local whole review past the cap before any reviewer is asked', async () => {
+      const repo = makeRepo()
+      const { s } = forged(repo, open)
+      for (const [i, ch] of ['1', '2', '3'].entries()) {
+        const earlierHead = ch.repeat(40)
+        prReview.writeVerdictFile(folder(s, `o__r-7-${earlierHead.slice(0, 12)}`), {
+          schema: prReview.VERDICT_SCHEMA, kind: 'whole', repo: 'o/r', number: 7, head: earlierHead, base: 'b'.repeat(40), diffHash: 'd'.repeat(64), round: i + 1, ci: 'success',
+          verdict: 'findings', errorKind: null, providers: [{ name: 'codex', verdict: 'findings', errorKind: null }],
+          startedAt: `2027-01-0${i + 1}T00:00:00.000Z`, finishedAt: `2027-01-0${i + 1}T00:10:00.000Z`
+        })
+      }
+      const before = s.prompts.length
+      const r = await s.review(repo, { forPr: 7 })
+      assert.equal(r.exitCode, EXIT.cannotRun, s.out())
+      assert.match(r.detail ?? '', /pull request #7 has had 3 whole-PR reviews and whole rounds stop at 3, so this would be round 4/)
+      assert.equal(s.prompts.length, before, 'no reviewer was asked')
+      // The same branch without --for-pr is unaffected by the pull request's rounds.
+      assert.equal((await s.review(repo)).exitCode, EXIT.clean)
+    })
+
     it('follows the chain of recorded reviews back to a whole one: a delta whose predecessor lost its start is refused', async () => {
       const repo = makeRepo()
       const { s, head } = forged(repo, open, { cap: 1 })
@@ -896,8 +916,13 @@ describe('work mode: one review', () => {
       repo.commitAll('change')
       const s = setup({ token: 'forge-token-value' })
       s.deps.config = { ...s.deps.config, forgeApiUrl: 'https://forge.example/api/v1/' }
-      s.deps.fetch = async () => assert.fail('no forge call for a repository without an OWNER/REPO')
+      let calls = 0
+      s.deps.fetch = async () => {
+        calls++
+        return new Response('no', { status: 500 })
+      }
       const r = await s.review(repo, { forPr: 7 })
+      assert.equal(calls, 0, 'no forge call for a repository without an OWNER/REPO')
       assert.match(r.next ?? '', /NOT recorded for pull request #7: the repository "local\//)
     })
 
