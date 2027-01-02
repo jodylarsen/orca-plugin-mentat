@@ -332,8 +332,8 @@ function cleanupSession(facts: RetireFacts, w: WorktreeRow, tip: string, disconn
   return { address, sessionId, paneKey }
 }
 
-/** The driver can attest to one finished session only. It grants none of the owner's other overrides. */
-export function judgeWorktree(facts: RetireFacts, w: WorktreeRow, finishedAddress?: string): Verdict {
+/** The driver can attest to one finished session only. It grants none of the owner's other overrides. `direct`: the driver retires the worktree itself, with no cleanup handed to the session. */
+export function judgeWorktree(facts: RetireFacts, w: WorktreeRow, finishedAddress?: string, direct = false): Verdict {
   const reasons: Reason[] = []
   const add = (code: string, text: string): void => {
     if (!reasons.some((r) => r.code === code)) reasons.push({ code, text })
@@ -404,12 +404,13 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow, finishedAddres
       if (problem) add('hold', problem)
     }
     // Only an explicit, fresh plan for a now sessionless worktree can retire it after a handoff.
-    if (facts.cleanupRequested?.has(w.path) && !disconnected && !(finished && !w.agents.length && !mine.some((t) => t.connected))) {
+    if (facts.cleanupRequested?.has(w.path) && !disconnected && !direct && !(finished && !w.agents.length && !mine.some((t) => t.connected))) {
       add('cleanup-requested', 'cleanup already requested for this tip')
     }
   }
   const owner = review === null && !reasons.length && g && !('error' in g) ? cleanupSession(facts, w, g.tip, disconnected, add) : undefined
-  const cleanup = disconnected ? undefined : owner
+  // The driver's own retirement of a worktree whose session no longer acts: every check above and in `cleanupSession` stands, but nothing is handed to the session.
+  const cleanup = disconnected || direct ? undefined : owner
   const disconnectedOwner = disconnected ? owner : undefined
   const keep = reasons.length > 0
   return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close.filter((h) => h !== disconnectedOwner?.address), closeConnected: keep ? [] : closeConnected, connected, review, moveEntries: keep || reviewGit === null ? [] : moveEntriesOf(reviewGit), ...(!keep && cleanup ? { cleanup } : {}), ...(!keep && disconnectedOwner ? { disconnectedOwner } : {}) }

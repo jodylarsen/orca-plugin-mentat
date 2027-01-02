@@ -441,6 +441,8 @@ export interface PluginSettings {
   driverDriveChats: boolean
   driverPairedHosts: boolean
   driverVerifyRetirement: boolean
+  /** Retire the worktree of finished work itself once its session, asked to clean up, is done and idle. Off by default. */
+  driverRetireWhenDue: boolean
   /** Rule IDs of the nudges the driver does not send, separated by commas; empty: it sends every kind. */
   driverDisabledRules: string
   /** Send the message that asks a session to merge. Off by default: a merge has rules the driver does not check. */

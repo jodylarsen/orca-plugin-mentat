@@ -306,9 +306,33 @@ export async function retirementProblem(deps: RetireDeps, who: SessionIdentity, 
   return null
 }
 
+/**
+ * The driver retires the worktree of a session that no longer acts (its agent is done, or there is none), with all
+ * the checks of a retirement and no cleanup handed to the session. The target is the one the driver judged: a
+ * different branch, tip or worktree is refused. Returns why nothing was removed, or null when it was.
+ */
+export async function retireDirectly(deps: RetireDeps, who: SessionIdentity, branch: string, tip: string): Promise<string | null> {
+  if (who.host !== LOCAL_HOST || !branch || !SHA_RE.test(tip)) return 'cannot verify the local retirement target'
+  const address = addressOf(who) ?? undefined
+  const folder = makeCanon(deps)(who.worktreePath)
+  const request: RetireRequest = { callerPath: '', finished: [], holds: [], allowProtected: [], reviewOnly: false, apply: true, planHash: '' }
+  const facts = await collect(deps, request, folder, 'driver', who.project)
+  const row = facts.worktrees.find((w) => w.path === folder)
+  const view = facts.git.get(folder)
+  if (!row || row.repo.toLowerCase() !== who.project || row.branch !== branch || tipOf(view) !== tip) return 'the retirement worktree, branch or tip differs'
+  // The one session Orca lists there is this one, or none is listed.
+  if (row.agents.length > 1 || (row.agents.length === 1 && (address === undefined || row.agents[0].address !== address))) return 'another session is in the worktree'
+  const verdict = judgeWorktree(facts, row, address, true)
+  if (verdict.verdict !== 'retire') return `retirement held: ${verdict.reasons.map((r) => r.code).join(', ')}`
+  const done = await retireOne(deps, request, { ...verdict, row, tip, direct: { ...(address !== undefined ? { address } : {}) } })
+  return done.ok && done.removed === true ? null : `not removed: ${done.error ?? 'Orca did not confirm'}`
+}
+
 interface Planned extends Pick<Verdict, 'cleanup' | 'disconnectedOwner' | 'connected' | 'closeTerminals' | 'closeConnected' | 'moveEntries'> {
   row: WorktreeRow
   tip: string
+  /** The driver retires this worktree itself: the address of its finished session, or none when no session is left. */
+  direct?: { address?: string }
 }
 
 /** Reads the worktree again and returns its verdict, or why it is no longer what was planned. */
@@ -318,7 +342,7 @@ async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned
   const view = facts.git.get(planned.row.path)
   if (!row || !view || 'error' in view) return { ok: false, error: 'changed since the plan: the worktree or its git state could not be read again' }
   if (row.id !== planned.row.id || row.instanceId !== planned.row.instanceId || row.branch !== planned.row.branch) return { ok: false, error: 'changed since the plan: not the same worktree or branch' }
-  const verdict = judgeWorktree(facts, row)
+  const verdict = judgeWorktree(facts, row, planned.direct?.address, planned.direct !== undefined)
   if (verdict.verdict !== 'retire') return { ok: false, error: `changed since the plan: ${verdict.reasons.map((r) => r.code).join(', ')}` }
   if (view.tip !== planned.tip) return { ok: false, error: 'changed since the plan: the tip moved' }
   if (!isDeepStrictEqual(verdict.cleanup, planned.cleanup) || !isDeepStrictEqual(verdict.disconnectedOwner, planned.disconnectedOwner)) return { ok: false, error: 'changed since the plan: not the same cleanup session' }

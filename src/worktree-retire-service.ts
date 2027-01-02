@@ -22,7 +22,7 @@ import { DEFAULT_QUIET_MS, parseWorktrees } from './worktree-retire'
 import type { WorktreeRow } from './worktree-retire'
 import type { CachedPrLookup } from './driver-forge'
 import { readGitView } from './worktree-retire-git'
-import { checkRequest, retirementProblem, runRetirement, type RetireDeps, type RetireOutcome, type RetireRequest } from './worktree-retire-run'
+import { checkRequest, retireDirectly, retirementProblem, runRetirement, type RetireDeps, type RetireOutcome, type RetireRequest } from './worktree-retire-run'
 import { moveToQueue } from './worktree-review-move'
 import { REVIEW_RECORD_DIR, checkRecordInput, ensureMarker, readReviewRecords, removeReviewRecord, writeReviewRecord } from './worktree-review-record'
 
@@ -103,6 +103,8 @@ export interface ScheduledRun {
 export type RetireHandler = ((input: unknown, context: unknown) => Promise<RetireAnswer>) & {
   /** The driver's read-only check of one session, never a batch apply. */
   retirementProblem: NonNullable<FactDeps['retirementProblem']>
+  /** The driver's own retirement of one finished session's worktree; why not, or null when it was removed. Shares the one-run-at-a-time rule. */
+  retireNow: NonNullable<FactDeps['retireNow']>
   /** One run of the schedule: plans review worktrees only and applies exactly that plan. No caller and no owner's list. */
   /** `stillEnabled` is asked again before the apply, so a setting turned off while the plan was made stops the run. */
   runScheduled: (stillEnabled?: () => boolean) => Promise<ScheduledRun>
@@ -216,7 +218,19 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
     const problem = await retirementProblem(run, who, branch, tip)
     return running ? 'another retirement run is in progress' : problem
   }
-  return Object.assign(handler, { runScheduled, retirementProblem: checkSession })
+  const retireNow: RetireHandler['retireNow'] = async (who, branch, tip) => {
+    if (running) return 'another retirement run is in progress'
+    running = true
+    try {
+      return await retireDirectly(run, who, branch, tip)
+    } catch (err: unknown) {
+      deps.logError('retireWorktrees', err)
+      return errorText(err)
+    } finally {
+      running = false
+    }
+  }
+  return Object.assign(handler, { runScheduled, retirementProblem: checkSession, retireNow })
 }
 
 export type RecordAnswer = { ok: true; file: string } | { ok: false; error: string }
