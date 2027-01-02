@@ -255,6 +255,18 @@ describe('the standing of findings', () => {
       assert.equal(delta1('[High] `docs/x.md:3` and userid.ts:9 lose data', ['src/id.ts'])?.blocks, false)
       assert.equal(delta1('[High] `docs/x.md:3` and (src/id.ts:9) lose data', ['src/id.ts'])?.blocks, true)
     })
+    it('reads the lines under a finding too, and a longer extension or name is another file', () => {
+      assert.equal(delta1('[Critical] `docs/auth.md:10` — revoked users keep access\nThe guard removed at src/auth.ts:42 was the only check.')?.blocks, true)
+      assert.equal(delta1('[High] `docs/x.md:3` — src/id.tsx:9 drops writes\nnothing else', ['src/id.ts'])?.blocks, false)
+    })
+    it('gives no standing for a colon after a location, or a spaced hyphen after a label', () => {
+      for (const other of ['`a.ts:9`: every write is lost on retry', 'Finding 2 - High - writes are lost']) {
+        const dir = runs()
+        threeRounds(dir, { codex: finding('Medium') })
+        delta(dir, D1, R3, 4, 4, { codex: `[Low] \`docs/x.md:1\` — wording\n${other}` }, ['src/auth.ts'])
+        assert.equal(factAt(dir, D1).standing, undefined, other)
+      }
+    })
     it('gives no standing for a severity in a shape the tag reader skipped', () => {
       const low = '[Low] `docs/x.md:1` — wording'
       for (const other of ['Finding 2: [High] `a.ts:9` loses data', '**Severity:** High', '| High | a.ts | data loss |']) {

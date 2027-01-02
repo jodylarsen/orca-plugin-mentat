@@ -27,9 +27,9 @@ const FINDING_RE = /^[\s>#*_+-]*(?:\d+[.)]\s*)?[\s>#*_-]*\[(critical|high|medium
  * dash, or after "severity"), or first on the line, or a code-span location first on the line. Prose that only has the
  * word ("a high retry count") is no such line.
  */
-const LABEL_RE = /\b(?:critical|high|medium|low)\b\s*(?:severity|priority)?\s*[:—–]|\b(?:severity|priority)\s*[:=—–]?\s*(?:critical|high|medium|low)\b|^[\s>#*_+\-[(]*(?:\d+[.)]\s*)?(?:critical|high)\b/i
+const LABEL_RE = /\b(?:critical|high|medium|low)\b\s*(?:severity|priority)?\s*[:—–]|\b(?:critical|high)\b\s+-\s|\b(?:severity|priority)\s*[:=—–]?\s*(?:critical|high|medium|low)\b|^[\s>#*_+\-[(]*(?:\d+[.)]\s*)?(?:critical|high)\b/i
 const SEVERITY_SHAPES_RE = /\[(?:critical|high|medium|low)\]|\|\s*(?:critical|high|medium|low)\s*\||\b(?:severity|priority)\b[\s*_:=|—–-]*(?:critical|high|medium|low)\b/i
-const LOCATION_LINE_RE = /^[\s>#*_+-]*(?:\d+[.)]\s*)?`[^`\s]+:\d+[^`]*`\s*[—–-]/
+const LOCATION_LINE_RE = /^[\s>#*_+-]*(?:\d+[.)]\s*)?`[^`\s]+:\d+[^`]*`\s*[—–:-]/
 const SPANS_RE = /`([^`\s]+)`/g
 const LOCATION_RE = /^(.+?)(?::\d+(?::\d+)?(?:-\d+)?)?$/
 /** A name is a file only with an extension that is one: `Class.method`, `origin/main` and a folder are no file. */
@@ -44,6 +44,8 @@ interface Finding {
   files: string[] | null
   /** The line, cleaned, for the owner. */
   text: string
+  /** The lines after it that carry no tag: what the finding says in more words, and where. */
+  more: string
 }
 
 const norm = (p: string): string => p.replace(/^\.\//, '')
@@ -85,8 +87,9 @@ function parseAnswer(text: string): Finding[] | null {
   const found: Finding[] = []
   for (const line of text.split(/\r?\n/)) {
     const m = FINDING_RE.exec(line)
-    if (m) found.push({ severity: m[1].toLowerCase(), files: filesOf(m[2]), text: line.trim() })
+    if (m) found.push({ severity: m[1].toLowerCase(), files: filesOf(m[2]), text: line.trim(), more: '' })
     else if (LABEL_RE.test(line) || SEVERITY_SHAPES_RE.test(line) || LOCATION_LINE_RE.test(line)) return null
+    else if (found.length > 0) found[found.length - 1].more += `\n${line}`
   }
   return found.length > 0 ? found : null
 }
@@ -116,7 +119,7 @@ function mentionsChanged(text: string, changed: readonly string[]): boolean {
   const named = (name: string): boolean => {
     for (let at = text.indexOf(name); at !== -1; at = text.indexOf(name, at + 1)) {
       // A name inside a longer one (`id.ts` in `userid.ts`) is another file.
-      if (!/[\w.-]/.test(text[at - 1] ?? ' ')) return true
+      if (!/[\w.-]/.test(text[at - 1] ?? ' ') && !/[\w-]/.test(text[at + name.length] ?? ' ') && !/^\.\w/.test(text.slice(at + name.length))) return true
     }
     return false
   }
@@ -144,7 +147,7 @@ export function standingOf(runDir: string, verdict: VerdictFile, round: number, 
     if (round < rules.wholeRoundCap) return undefined
     const changed = verdict.files.flatMap((f) => [norm(f.path), ...(f.oldPath ? [norm(f.oldPath)] : [])])
     const blocking = rules.blocking.delta as readonly string[]
-    const first = found.find((f) => blocking.includes(f.severity) && (f.files === null || f.files.some((file) => touches(file, changed)) || mentionsChanged(f.text, changed)))
+    const first = found.find((f) => blocking.includes(f.severity) && (f.files === null || f.files.some((file) => touches(file, changed)) || mentionsChanged(`${f.text}${f.more}`, changed)))
     return standing('delta', first, { deltaNumber })
   }
   const atCap = round >= rules.wholeRoundCap
