@@ -136,6 +136,14 @@ describe('expandIgnored', () => {
     assert.equal(expandIgnored(root, ['x.log', 'linked.json', '.claude/'], { maxEntries: 5 }).opaque.length, 0)
   })
 
+  it('refuses a listed build folder that is a regular file now, or cannot be read', () => {
+    fs.writeFileSync(path.join(root, '.next'), 'unique notes')
+    assert.deepEqual(expandIgnored(root, ['.next/']).opaque.map((o) => o.entry), ['.next/'])
+    fs.writeFileSync(path.join(root, 'plain'), 'x')
+    // a path under a file cannot be looked at: ENOTDIR is not absence
+    assert.deepEqual(expandIgnored(root, ['plain/build/']).opaque.map((o) => o.entry), ['plain/build/'])
+  })
+
   it('refuses a listed build folder that is a link now, and accepts one that is gone', () => {
     fs.symlinkSync(path.join(root, '.claude'), path.join(root, 'dist'))
     assert.deepEqual(expandIgnored(root, ['dist/']).opaque.map((o) => o.entry), ['dist/'])

@@ -101,11 +101,12 @@ function walk(root: string, rel: string, into: string[], budget: { left: number 
   return why
 }
 
-const isLink = (root: string, entry: string): boolean => {
+/** Why a listed build folder is not one to discard unseen: anything but a real folder, or one that is gone, is refused. */
+const buildFolderProblem = (root: string, entry: string): string | null => {
   try {
-    return fs.lstatSync(path.join(root, ...entry.split('/').filter(Boolean))).isSymbolicLink()
-  } catch {
-    return false
+    return fs.lstatSync(path.join(root, ...entry.split('/').filter(Boolean))).isDirectory() ? null : 'it is not a folder any more, or is a link'
+  } catch (err: unknown) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? null : 'it could not be read'
   }
 }
 
@@ -166,8 +167,9 @@ export function expandIgnored(root: string, entries: readonly string[], limits: 
       continue
     }
     if (listedBuild.has(e)) {
-      // A build folder that git lists by itself is build output, as it always was; it is not opened. One that is a link now is not a folder to discard unseen.
-      if (isLink(root, e)) opaque.push({ entry: e, why: 'it is a link now' })
+      // A build folder that git lists by itself is build output, as it always was; it is not opened. One that is a link or a file now is not a folder to discard unseen.
+      const problem = buildFolderProblem(root, e)
+      if (problem !== null) opaque.push({ entry: e, why: problem })
       else out.add(e)
       continue
     }
