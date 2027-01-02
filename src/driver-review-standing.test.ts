@@ -251,6 +251,10 @@ describe('the standing of findings', () => {
       assert.equal(delta1('[High] `docs/spec.md` promises a retry but auth.ts:40 no longer retries')?.blocks, true)
       assert.equal(delta1('[High] `docs/x.md` is contradicted: `app/job.rb:4` drops writes', ['app/job.rb'])?.blocks, true)
     })
+    it('does not take a longer file name for a changed one', () => {
+      assert.equal(delta1('[High] `docs/x.md:3` and userid.ts:9 lose data', ['src/id.ts'])?.blocks, false)
+      assert.equal(delta1('[High] `docs/x.md:3` and (src/id.ts:9) lose data', ['src/id.ts'])?.blocks, true)
+    })
     it('gives no standing for a severity in a shape the tag reader skipped', () => {
       const low = '[Low] `docs/x.md:1` — wording'
       for (const other of ['Finding 2: [High] `a.ts:9` loses data', '**Severity:** High', '| High | a.ts | data loss |']) {

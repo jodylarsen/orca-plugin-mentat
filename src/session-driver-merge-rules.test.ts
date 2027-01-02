@@ -67,6 +67,17 @@ describe('findings that no longer block', () => {
     })
     assert.deepEqual(rules, ['fix-review', 'fix-review', 'fix-review', 'fix-review', 'fix-review', 'fix-review', 'fix-review', 'round-cap'])
   })
+  it('does not put a fully answered round before the cap to the round cap because earlier heads timed out', () => {
+    const heads = Array.from({ length: 4 }, (_, i) => String(i + 1).repeat(40))
+    let record = null as ReturnType<typeof decide>['record'] | null
+    const rules = heads.map((head, i) => {
+      const r = findings({ stage: 'before-cap', blocks: true }, { head, round: i + 1 })
+      const d = decide({ ...withKinds(REVIEWED), record, now: NOW + i * 4 * HOUR, facts: facts({ review: r, git: git({ tip: head }), pr: pr({ head }), gates: gates({ tip: head }) }) })
+      record = d.record
+      return d.decision.rule
+    })
+    assert.deepEqual(rules, ['fix-review', 'fix-review', 'fix-review', 'fix-review'])
+  })
   it('asks for a whole review, not a fix, for findings of an unanchored delta that do not block', () => {
     const r = findings({ stage: 'delta', blocks: false, deltaNumber: 1 }, { scope: 'delta', basis: 'delta-unanchored' })
     const d = run(r)

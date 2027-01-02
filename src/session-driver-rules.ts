@@ -565,7 +565,9 @@ function reviewRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   if (!standing && review.round >= maxReviewRounds) return roundCap(ctx, 'fix-review', `Review round ${review.round} of ${maxReviewRounds} on PR #${pr.number} still has findings.`)
   // The review tool counts whole reviews only.
   const heads = ctx.failedReviewHeads.length
-  if (heads >= maxReviewRounds) return roundCap(ctx, 'fix-review', `The reviews of ${heads} heads had findings (limit ${maxReviewRounds}), the last in PR #${pr.number}.`)
+  // Heads whose review was not fully answered also count as failed, so a verdict with severities read is bounded by the whole process, not by the whole-round cap alone.
+  const headLimit = standing ? standing.wholeCap + standing.deltaCap : maxReviewRounds
+  if (heads >= headLimit) return roundCap(ctx, 'fix-review', `The reviews of ${heads} heads had findings (limit ${headLimit}), the last in PR #${pr.number}.`)
   return nudge('review_findings', 'fix-review', `The review of ${where} has findings.`, fixReviewStep(pr, review))
 }
 

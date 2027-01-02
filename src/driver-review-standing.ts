@@ -113,7 +113,14 @@ export function wasAnswered(verdict: VerdictFile): boolean {
 
 /** Whether the line of a finding names a changed file anywhere, quoted or not, by its path or its file name. */
 function mentionsChanged(text: string, changed: readonly string[]): boolean {
-  return changed.some((c) => text.includes(c) || text.includes(c.slice(c.lastIndexOf('/') + 1)))
+  const named = (name: string): boolean => {
+    for (let at = text.indexOf(name); at !== -1; at = text.indexOf(name, at + 1)) {
+      // A name inside a longer one (`id.ts` in `userid.ts`) is another file.
+      if (!/[\w.-]/.test(text[at - 1] ?? ' ')) return true
+    }
+    return false
+  }
+  return changed.some((c) => named(c) || named(c.slice(c.lastIndexOf('/') + 1)))
 }
 
 /** Whether a finding's file is one of the changed ones; a name that is the tail of another counts, so that a path given from another root is never taken for unchanged. */
