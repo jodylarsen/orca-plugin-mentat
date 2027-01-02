@@ -641,7 +641,7 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
         }
         if (!deps.followUpApi) {
           // No write access here: the owner's rules ask for one grouped follow-up issue linked from the PR, so hand the text over and go on.
-          const file = await writeFollowUpText(dir, args.number, [token], { head })
+          const file = await writeFollowUpText(dir, args.number, [token], {})
           if (file) {
             followUpNote = `File the grouped follow-up issue from ${file} and link it from the PR (or call pr_open, which files it).`
             print('Phase 1 Medium follow-up issue text: ' + file)

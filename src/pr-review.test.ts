@@ -667,6 +667,20 @@ describe('pr-review run', () => {
       assert.ok(note, s.printed.join('\n'))
       assert.doesNotMatch(s.printed.join('\n'), /MENTAT_REVIEW_PUBLISH/)
       assert.match(r.next ?? '', /follow-up issue/i)
+      const file = /: (\S+follow-up-issue\.md)/.exec(note!)?.[1]
+      assert.ok(file, note)
+      const text = fs.readFileSync(file!, 'utf8')
+      assert.match(text, /- \[ \] Medium/)
+      assert.match(text, /edge case/)
+      assert.doesNotMatch(text, /cosmetic/)
+    })
+
+    it('writes no follow-up text when no Medium is queued', async () => {
+      const s = setup({ ...allClean, claude: claudeOut('No findings.') })
+      const r = await runPrReview(args, withProcess(s, { fastRounds: 10 }))
+      assert.equal(r.verdict, 'clean')
+      assert.equal(s.printed.some((l) => /follow-up issue/i.test(l)), false)
+      assert.doesNotMatch(r.next ?? '', /follow-up issue/i)
     })
 
     const earlier = (s: ReturnType<typeof setup>, head: string, finishedAt: string) =>
