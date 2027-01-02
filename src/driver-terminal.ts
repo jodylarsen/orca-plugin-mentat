@@ -40,10 +40,11 @@ async function inputProblem(cli: CliRunner, pending: Pending, now: () => number)
   // Read the draft last. Orca also refuses a person's draft at paste time and checks for typing
   // since the paste just before Enter (agent-prompt-permission-guards and agent-prompt-submit-holds).
   if (await readOwnerDraft(bounded, identity.handle) !== false) return 'there is unsent text or the draft could not be read'
-  if ([...pending.changed].some(key => !elsewhere.has(key))) return 'a session changed during terminal verification'
+  pending.elsewhere = elsewhere
+  const binding = promptBinding(agent, terminal)
   return current && current.sessionId === identity.sessionId && current.paneKey === identity.paneKey &&
     current.agent === identity.agent && current.handle === identity.handle && current.worktreePath === identity.worktreePath &&
-    current.project === identity.project && promptBinding(agent, terminal)?.incarnation === processIncarnation &&
+    current.project === identity.project && binding && binding.ptyId === pending.request.ptyId && binding.incarnation === processIncarnation &&
     ['idle', 'done', 'error'].includes(ownStateOf(agent)) ? null : 'the worker conversation or process changed'
 }
 
@@ -54,6 +55,7 @@ interface Pending {
   deadline: number
   hold?: string
   changed: Set<string>
+  elsewhere?: Set<string>
   claimed: boolean
   released: boolean
 }
@@ -81,7 +83,9 @@ export function createTerminalPrompts(hooks: OrcaWorkerApi['hooks'], cli: CliRun
       const reason = problem ?? (!supervisor || supervisor === event.terminalId ? 'the supervisor is protected' : current.request.authorizationProblem())
       if (now() >= current.deadline) current.hold = 'terminal verification timed out'
       else if (reason !== null) current.hold = reason
-      if (current.hold || pending.get(event.prompt) !== current) return denied
+      // No await between checking these events and handing the prompt to the host.
+      if (current.hold === undefined && [...current.changed].some(key => !current.elsewhere?.has(key))) current.hold = 'a session changed during terminal verification'
+      if (current.hold !== undefined || pending.get(event.prompt) !== current) return denied
     } catch {
       current.hold = 'terminal authorization could not be checked'
       return denied
@@ -92,11 +96,11 @@ export function createTerminalPrompts(hooks: OrcaWorkerApi['hooks'], cli: CliRun
   return {
     // An event can overtake the list response. Remember it until the worktree is known.
     onStatus(payload: unknown) {
-      if (!payload || typeof payload !== 'object') return
-      const { paneKey, terminalId } = payload as { paneKey?: unknown; terminalId?: unknown }
+      const { paneKey, terminalId } = (payload ?? {}) as { paneKey?: unknown; terminalId?: unknown }
+      const keys = [paneKey, terminalId].filter((key): key is string => typeof key === 'string' && key.trim().length > 0)
       for (const entry of pending.values()) {
-        if (typeof paneKey === 'string') entry.changed.add(paneKey)
-        if (typeof terminalId === 'string') entry.changed.add(terminalId)
+        if (!keys.length) entry.hold = 'an unidentified session changed during terminal verification'
+        for (const key of keys) entry.changed.add(key)
       }
     },
     stage(request: NudgeRequest, prompt: string, protectedHandle: () => string | null) {

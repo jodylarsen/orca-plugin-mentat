@@ -19,6 +19,7 @@ export interface NudgeRequest {
   authorizationProblem: () => string | null
   /** The live terminal process from both lists. Chats have no terminal. */
   processIncarnation?: string
+  ptyId?: string
   identity: SessionIdentity
   subject: string
   body: string

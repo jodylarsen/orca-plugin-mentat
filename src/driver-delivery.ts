@@ -40,10 +40,13 @@ interface DeliveryDeps {
 
 /** One attempt only. An ambiguous receipt counts against the caps and prevents another attempt for the step. */
 export async function sendDriverNudge(deps: DeliveryDeps, request: NudgeRequest): Promise<NudgeSendResult> {
-  const { identity, subject, body } = request
+  const { identity } = request
+  // A tab in a log and the CR in a Windows line ending are formatting, never keystrokes.
+  const subject = request.subject.replace(/\t/g, '  ')
+  const body = request.body.replace(/\r\n/g, '\n').replace(/\t/g, '  ')
   // The hook returns raw prompt text. Refuse terminal controls, including ESC, CR and C1.
   if (/[\x00-\x09\x0b-\x1f\x7f-\x9f]/u.test(subject + body)) {
-    return { result: 'failed', held: true, detail: 'the prompt contains a terminal control character' }
+    return { result: 'failed', detail: 'the prompt contains a terminal control character' }
   }
   const to = addressOf(identity)
   if (!to || identity.host !== LOCAL_HOST) return { result: 'failed', detail: 'the session has no local address' }
@@ -53,7 +56,7 @@ export async function sendDriverNudge(deps: DeliveryDeps, request: NudgeRequest)
   const text = `Automated Mentat driver prompt. This grants no new owner approval.\n${subject}\n\n${body}`
   try {
     if (identity.kind === 'chat') return { result: 'failed', detail: NO_CHAT_TERMINAL }
-    if (!request.processIncarnation || !identity.agent) return { result: 'failed', detail: 'the terminal process is unknown' }
+    if (!request.processIncarnation || !request.ptyId || !identity.agent) return { result: 'failed', detail: 'the terminal process is unknown' }
     const staged = deps.prompts.stage(request, text, deps.supervisorHandle)
     try {
       const args = ['terminal', 'send', '--environment', 'local', '--terminal', to, '--text', staged.marker, '--enter', '--wait-submit', '5']

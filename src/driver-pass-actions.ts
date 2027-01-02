@@ -133,9 +133,10 @@ interface ConfirmedNudge {
   look: SecondLook
   nudge: Nudge
   processIncarnation?: string
+  ptyId?: string
 }
 
-async function trySend(run: PassRun, { look, nudge, processIncarnation }: ConfirmedNudge, requestKey: string): Promise<NudgeSendResult> {
+async function trySend(run: PassRun, { look, nudge, processIncarnation, ptyId }: ConfirmedNudge, requestKey: string): Promise<NudgeSendResult> {
   try {
     const { deps } = run
     const { identity } = look.target
@@ -151,7 +152,7 @@ async function trySend(run: PassRun, { look, nudge, processIncarnation }: Confir
       if ('error' in holds) return 'the current holds could not be read'
       return holdReason(holdFact(identity, holds.sources))
     }
-    return await deps.sendNudge({ identity, authorizationProblem, subject: nudge.subject, body: nudge.body, requestKey, ...(processIncarnation ? { processIncarnation } : {}) })
+    return await deps.sendNudge({ identity, authorizationProblem, subject: nudge.subject, body: nudge.body, requestKey, ...(processIncarnation ? { processIncarnation, ptyId } : {}) })
   } catch (err: unknown) {
     // It broke somewhere on the way: the message may have been delivered.
     return { result: 'unknown', detail: errorText(err) }
@@ -189,7 +190,7 @@ async function confirmNudge(run: PassRun, plan: Plan): Promise<ConfirmedNudge | 
         first.identity.paneKey !== last.identity.paneKey || first.identity.agent !== last.identity.agent) {
       return 'could not confirm the same live agent in the worker terminal'
     }
-    return { look, nudge, processIncarnation: binding.incarnation }
+    return { look, nudge, processIncarnation: binding.incarnation, ptyId: binding.ptyId }
   }
   return { look, nudge }
 }
