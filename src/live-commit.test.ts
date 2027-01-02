@@ -75,11 +75,33 @@ describe('what git may legally hold', () => {
     }
   })
   it('refuses a ref name git would refuse, a backslash and a path that climbs', () => {
-    for (const name of ['a..b', 'a b', 'a\\b', 'x.lock', 'a//b', 'a:b']) {
+    for (const name of ['a..b', 'a b', 'a\\b', 'x.lock', 'a//b', 'a:b', './main', '.hidden', 'main.', 'dir/.x']) {
       const d = dir()
       put(path.join(d, '.git/HEAD'), `ref: refs/heads/${name}\n`)
+      // The destination the path would reach holds a valid commit, so only the refusal of the name gives null.
+      put(path.join(d, '.git/refs/heads/main'), `${A}\n`)
+      put(path.join(d, '.git', 'refs/heads', name.replace(/[\\:]/g, '_')), `${A}\n`)
       assert.equal(checkoutCommit(d), null, name)
     }
+  })
+  it('keeps a legal name that ends in a no-break space, which is not a line end', () => {
+    const d = dir()
+    put(path.join(d, '.git/HEAD'), 'ref: refs/heads/feature\u00a0\n')
+    put(path.join(d, '.git/refs/heads/feature\u00a0'), `${B}\n`)
+    put(path.join(d, '.git/refs/heads/feature'), `${A}\n`)
+    assert.equal(checkoutCommit(d), B)
+  })
+  it('does not fall back to an older packed ref when the loose one is damaged or cannot be read', () => {
+    const d = dir()
+    put(path.join(d, '.git/HEAD'), 'ref: refs/heads/main\n')
+    put(path.join(d, '.git/packed-refs'), `${A} refs/heads/main\n`)
+    put(path.join(d, '.git/refs/heads/main'), 'damaged')
+    assert.equal(checkoutCommit(d), null)
+    fs.rmSync(path.join(d, '.git/refs/heads/main'))
+    fs.mkdirSync(path.join(d, '.git/refs/heads/main'))
+    assert.equal(checkoutCommit(d), null)
+    fs.rmdirSync(path.join(d, '.git/refs/heads/main'))
+    assert.equal(checkoutCommit(d), A, 'a ref that is not there is the packed one')
   })
 })
 
@@ -88,15 +110,15 @@ describe('nodeLiveCommitFs', () => {
     const d = dir()
     fs.mkdirSync(path.join(d, '.git'))
     execFileSync('mkfifo', [path.join(d, '.git/HEAD')])
-    assert.equal(nodeLiveCommitFs.read(path.join(d, '.git/HEAD')), null)
+    assert.deepEqual(nodeLiveCommitFs.read(path.join(d, '.git/HEAD')), { unreadable: true })
     assert.equal(checkoutCommit(d), null)
   })
   it('reads a regular file and says null for a missing one and a folder', () => {
     const d = dir()
     put(path.join(d, 'f'), 'text')
-    assert.equal(nodeLiveCommitFs.read(path.join(d, 'f')), 'text')
-    assert.equal(nodeLiveCommitFs.read(path.join(d, 'missing')), null)
-    assert.equal(nodeLiveCommitFs.read(d), null)
+    assert.deepEqual(nodeLiveCommitFs.read(path.join(d, 'f')), { text: 'text' })
+    assert.deepEqual(nodeLiveCommitFs.read(path.join(d, 'missing')), { missing: true })
+    assert.deepEqual(nodeLiveCommitFs.read(d), { unreadable: true })
   })
 })
 
@@ -135,7 +157,7 @@ describe('liveCommitView', () => {
     const v = liveCommitView(A, A, B, '/x')
     assert.equal(v.reloadNeeded, false)
     assert.equal(v.mainDiffers, true)
-    assert.match(v.text, /fast-forward the folder, then reload/)
+    assert.match(v.text, /if the folder is behind it, fast-forward the folder, then reload/)
   })
   it('never claims the worker is current when a commit is not known', () => {
     const v = liveCommitView(null, A, A, '/x')
@@ -147,5 +169,6 @@ describe('liveCommitView', () => {
   it('names the folder commit when that is the unknown one', () => {
     const v = liveCommitView(A, null, null, '/x')
     assert.match(v.text, /^worker runs aaaaaaa; the folder's commit not known$/)
+    assert.match(liveCommitView(A, null, B, '/x').text, /the folder's commit not known; origin\/main is bbbbbbb, not what runs/)
   })
 })
