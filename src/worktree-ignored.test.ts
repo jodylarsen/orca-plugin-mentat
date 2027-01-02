@@ -145,6 +145,16 @@ describe('expandIgnored', () => {
     assert.deepEqual(expandIgnored(root, ['plain/a/b/build/']).opaque.map((o) => o.entry), ['plain/a/b/build/'], 'however deep')
   })
 
+  it('refuses a listed build folder when a folder above it became a link, whether or not the target has it', () => {
+    fs.mkdirSync(path.join(root, 'elsewhere', 'b', 'build'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'elsewhere-empty', 'b'), { recursive: true })
+    fs.symlinkSync(path.join(root, 'elsewhere'), path.join(root, 'a'))
+    fs.symlinkSync(path.join(root, 'elsewhere-empty'), path.join(root, 'c'))
+    assert.deepEqual(expandIgnored(root, ['a/b/build/']).opaque.map((o) => o.entry), ['a/b/build/'], 'the target has it')
+    assert.deepEqual(expandIgnored(root, ['c/b/build/']).opaque.map((o) => o.entry), ['c/b/build/'], 'the target lacks it')
+    assert.deepEqual(expandIgnored(root, ['elsewhere/b/missing/build/']), { entries: ['elsewhere/b/missing/build/'], opaque: [] }, 'gone below real folders')
+  })
+
   it('refuses a listed build folder that is a link now, and accepts one that is gone', () => {
     fs.symlinkSync(path.join(root, '.claude'), path.join(root, 'dist'))
     assert.deepEqual(expandIgnored(root, ['dist/']).opaque.map((o) => o.entry), ['dist/'])

@@ -101,21 +101,18 @@ function walk(root: string, rel: string, into: string[], budget: { left: number 
   return why
 }
 
-/** Why a listed build folder is not one to discard unseen: anything but a real folder, or one that is gone under real folders, is refused. */
+/**
+ * Why a listed build folder is not one to discard unseen. Each prefix of the path is looked at from the top (`lstat` does not follow
+ * only the last part, so a link earlier in the path would be followed): the first part that is not a real folder refuses it, and a part
+ * that is gone is accepted only below folders that were verified.
+ */
 const buildFolderProblem = (root: string, entry: string): string | null => {
   const parts = entry.split('/').filter(Boolean)
-  try {
-    return fs.lstatSync(path.join(root, ...parts)).isDirectory() ? null : 'it is not a folder any more, or is a link'
-  } catch (err: unknown) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return 'it could not be read'
-  }
-  // Gone: but a folder above it that became a file or a link (Windows says ENOENT for a path under a file) is no absence.
-  for (let n = parts.length - 1; n > 0; n--) {
+  for (let n = 1; n <= parts.length; n++) {
     try {
-      if (!fs.lstatSync(path.join(root, ...parts.slice(0, n))).isDirectory()) return 'a folder above it is not a folder any more, or is a link'
-      return null
+      if (!fs.lstatSync(path.join(root, ...parts.slice(0, n))).isDirectory()) return 'it, or a folder above it, is not a folder any more, or is a link'
     } catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return 'it could not be read'
+      return (err as NodeJS.ErrnoException).code === 'ENOENT' ? null : 'it could not be read'
     }
   }
   return null
