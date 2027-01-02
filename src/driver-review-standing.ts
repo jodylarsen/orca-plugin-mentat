@@ -28,6 +28,7 @@ const FINDING_RE = /^[\s>#*_+-]*(?:\d+[.)]\s*)?[\s>#*_-]*\[(critical|high|medium
  * word ("a high retry count") is no such line.
  */
 const LABEL_RE = /\b(?:critical|high|medium|low)\b\s*(?:severity|priority)?\s*[:—–]|\b(?:severity|priority)\s*[:=—–]?\s*(?:critical|high|medium|low)\b|^[\s>#*_+\-[(]*(?:\d+[.)]\s*)?(?:critical|high)\b/i
+const SEVERITY_SHAPES_RE = /\[(?:critical|high|medium|low)\]|\|\s*(?:critical|high|medium|low)\s*\||\b(?:severity|priority)\b[\s*_:=|—–-]*(?:critical|high|medium|low)\b/i
 const LOCATION_LINE_RE = /^[\s>#*_+-]*(?:\d+[.)]\s*)?`[^`\s]+:\d+[^`]*`\s*[—–-]/
 const SPANS_RE = /`([^`\s]+)`/g
 const LOCATION_RE = /^(.+?)(?::\d+(?::\d+)?(?:-\d+)?)?$/
@@ -85,7 +86,7 @@ function parseAnswer(text: string): Finding[] | null {
   for (const line of text.split(/\r?\n/)) {
     const m = FINDING_RE.exec(line)
     if (m) found.push({ severity: m[1].toLowerCase(), files: filesOf(m[2]), text: line.trim() })
-    else if (LABEL_RE.test(line) || LOCATION_LINE_RE.test(line)) return null
+    else if (LABEL_RE.test(line) || SEVERITY_SHAPES_RE.test(line) || LOCATION_LINE_RE.test(line)) return null
   }
   return found.length > 0 ? found : null
 }
@@ -110,6 +111,11 @@ export function wasAnswered(verdict: VerdictFile): boolean {
   return verdict.errorKind === null && verdict.providers.length > 0 && verdict.providers.every((p) => p.verdict === 'clean' || p.verdict === 'findings')
 }
 
+/** Whether the line of a finding names a changed file anywhere, quoted or not, by its path or its file name. */
+function mentionsChanged(text: string, changed: readonly string[]): boolean {
+  return changed.some((c) => text.includes(c) || text.includes(c.slice(c.lastIndexOf('/') + 1)))
+}
+
 /** Whether a finding's file is one of the changed ones; a name that is the tail of another counts, so that a path given from another root is never taken for unchanged. */
 function touches(file: string, changed: readonly string[]): boolean {
   return changed.some((c) => c === file || c.endsWith(`/${file}`) || file.endsWith(`/${c}`))
@@ -129,7 +135,7 @@ export function standingOf(runDir: string, verdict: VerdictFile, round: number, 
   if (verdict.kind === 'delta') {
     const changed = verdict.files.flatMap((f) => [norm(f.path), ...(f.oldPath ? [norm(f.oldPath)] : [])])
     const blocking = rules.blocking.delta as readonly string[]
-    const first = found.find((f) => blocking.includes(f.severity) && (f.files === null || f.files.some((file) => touches(file, changed))))
+    const first = found.find((f) => blocking.includes(f.severity) && (f.files === null || f.files.some((file) => touches(file, changed)) || mentionsChanged(f.text, changed)))
     return standing('delta', first, { deltaNumber })
   }
   const atCap = round >= rules.wholeRoundCap

@@ -568,6 +568,13 @@ function runFolders(runsDir: string): string[] | null {
   }
 }
 
+/** The stage of a verdict counts only whole rounds that every reviewer answered: a round that timed out is no step towards the cap. */
+function answeredWholeRounds(verdict: VerdictFile, all: readonly VerdictFile[]): number {
+  const end = Date.parse(verdict.finishedAt)
+  const answered = all.filter((v) => v.kind === 'whole' && wasAnswered(v) && Date.parse(v.finishedAt) <= end)
+  return new Set([...answered.map((v) => v.head), ...(verdict.kind === 'whole' && wasAnswered(verdict) ? [verdict.head] : [])]).size
+}
+
 /**
  * The whole-PR round a verdict belongs to: the distinct heads with a whole-PR run that reached the
  * reviewers and finished no later than it. A whole-PR run counts itself, even when it stopped
@@ -627,7 +634,7 @@ export function reviewFactFor(runsDir: string | null, repo: string, number: numb
   if (!last) return { review: 'none', source: 'ok' }
   const run = strongestRun(last, onHead, all, minWhole)
   const wholeRounds = wholeRound(run.verdict, all.map((f) => f.verdict))
-  const standing = run.verdict.verdict === 'findings' ? standingOf(run.runDir, run.verdict, wholeRounds, deltaNumber(run, all, rules.wholeRoundCap), rules) : undefined
+  const standing = run.verdict.verdict === 'findings' ? standingOf(run.runDir, run.verdict, answeredWholeRounds(run.verdict, all.map((f) => f.verdict)), deltaNumber(run, all, rules.wholeRoundCap), rules) : undefined
   const review: ReviewFact = {
     head,
     verdict: run.verdict.verdict,

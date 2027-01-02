@@ -238,4 +238,36 @@ describe('the standing of findings', () => {
       assert.equal(factAt(dir, D2).standing?.deltaNumber, 1)
     })
   })
+
+  describe('round 3 of the review of this module', () => {
+    const delta1 = (answer: string, files = ['src/auth.ts']) => {
+      const dir = runs()
+      threeRounds(dir, { codex: finding('Medium') })
+      delta(dir, D1, R3, 4, 4, { codex: answer }, files)
+      return factAt(dir, D1).standing
+    }
+    it('blocks when a changed file is named anywhere on the line, quoted or not, by path or by name', () => {
+      assert.equal(delta1('[Critical] `docs/auth.md:10` describes the permission check removed from src/auth.ts:42')?.blocks, true)
+      assert.equal(delta1('[High] `docs/spec.md` promises a retry but auth.ts:40 no longer retries')?.blocks, true)
+      assert.equal(delta1('[High] `docs/x.md` is contradicted: `app/job.rb:4` drops writes', ['app/job.rb'])?.blocks, true)
+    })
+    it('gives no standing for a severity in a shape the tag reader skipped', () => {
+      const low = '[Low] `docs/x.md:1` — wording'
+      for (const other of ['Finding 2: [High] `a.ts:9` loses data', '**Severity:** High', '| High | a.ts | data loss |']) {
+        assert.equal(delta1(`${low}\n\n${other}`), undefined, other)
+      }
+    })
+    it('counts only whole rounds that every reviewer answered for the stage', () => {
+      const dir = runs()
+      for (const [head, hour] of [[R1, 1], [R2, 2]] as const) {
+        const out = whole(dir, head, hour, hour, { codex: finding('Medium') })
+        const file = path.join(out, 'verdict.json')
+        const v = JSON.parse(fs.readFileSync(file, 'utf8'))
+        v.providers.push({ name: 'claude', verdict: 'error', errorKind: 'timeout' })
+        fs.writeFileSync(file, JSON.stringify(v))
+      }
+      whole(dir, R3, 3, 3, { codex: finding('Low') })
+      assert.equal(factAt(dir, R3).standing?.stage, 'before-cap')
+    })
+  })
 })
