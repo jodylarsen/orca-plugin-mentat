@@ -6,7 +6,7 @@ import { afterEach, describe, it } from 'node:test'
 import { readWorld } from './driver-pass-facts'
 import { runDriverPass } from './driver-runner'
 import { driverPaths, readJournalTail } from './driver-store'
-import { FakeWorld, T0, actSettings, passDeps, recordFiles, session, tree, type FakeSession } from './fixtures/driver-fakes'
+import { FakeWorld, T0, actSettings, conversation, passDeps, recordFiles, session, tree, type FakeSession } from './fixtures/driver-fakes'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -134,5 +134,28 @@ describe('a pass over a paired host', () => {
     await pass()
     assert.equal(world.sent.length, 1, 'the local session was sent a message')
     assert.equal(asked.filter((a) => a.startsWith('agent list') && a.includes(ADMIN)).length, 1, 'the host was listed once, for the pass, and not again for the look before the send')
+  })
+
+  it('keeps the names of the hosts through a look at one session, and prunes local memory while a host is unread', async () => {
+    const { world, pass, deps } = setup()
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1')] }]
+    await pass()
+    assert.equal(deps.memory.hostLabels.get(ADMIN), 'admin-01')
+    const look = await readWorld(deps, T0, new Set())
+    assert.ok(look.ok)
+    assert.equal(deps.memory.hostLabels.get(ADMIN), 'admin-01', 'a look that reads no host does not forget their names')
+    deps.memory.turnOutcomes.set('gone-pane', { outcome: 'ended', at: T0 })
+    world.hosts[0].failing = ['agent list']
+    await pass()
+    assert.equal(deps.memory.turnOutcomes.has('gone-pane'), false, 'a host that cannot be read does not keep local memory that nothing lists')
+  })
+
+  it('judges a session of a host on its own words, not on a local chat that has the same ID', async () => {
+    const { world, pass, journal } = setup()
+    world.add([session('x', { kind: 'chat', project: 'example', message: 'All done.' }), tree()])
+    world.conversations.set('x', conversation('x', 'All done.'))
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('x', { message: ASKS })] }]
+    await pass()
+    assert.match(journal().find((e) => e.key === `${ADMIN}:x` && e.event === 'stop')?.detail ?? '', /read as: question/)
   })
 })

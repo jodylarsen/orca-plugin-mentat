@@ -1414,6 +1414,7 @@ is two worktrees and a path of another machine is never opened or given to local
   `git` is null with the reason `the worktree is on the paired host <name>`, so the state is `unknown`, and a stop
   line in the journal says how the words were read. The conversation of a chat is not read on a host (its listed message stands).
   No gate runs there, and no work item is adopted.
+- **No message is due yet.** Every rule that sends a message needs git or the forge, which are unknown for these sessions, so the driver judges, journals and counts them and sends them nothing. The send path below is in place for the day a rule runs on facts of the words alone; `driverActHosts` decides only whether it may be used.
 - **Observed until named.** A paired host is observed (`isObserved`, guard `project`) unless `driverActHosts` names it
   by ID or name, besides the mode and project settings; `mayAct` asks the same again right before a send.
 - **The address.** A message to such a session is sent by this machine's Orca with `--on <environment ID>`

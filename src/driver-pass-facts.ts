@@ -295,7 +295,6 @@ function unreadRoles(roles: RoleSources): string[] {
 
 /** Forget what is kept of sessions and panes that are gone. An event may name a pane newer than the list: only what was known before it goes. */
 function pruneMemory(memory: DriverMemory, agents: readonly unknown[], known: { sessions: ReadonlySet<string>; panes: ReadonlySet<string> }, unread: HostsRead['unread']): void {
-  const listed = (key: string): string[] => agents.flatMap((a) => (typeof field(a, key) === 'string' ? [field(a, key) as string] : []))
   // The sessions of a host that was not listed keep what is known of them.
   const ofUnread = (k: string): boolean => (unread.all ? !k.startsWith(`${LOCAL_HOST}:`) : unread.hosts.some((h) => k.startsWith(`${h}:`)))
   const keep = (map: Map<string, unknown>, before: ReadonlySet<string>, present: readonly string[]): void =>
@@ -303,10 +302,11 @@ function pruneMemory(memory: DriverMemory, agents: readonly unknown[], known: { 
   const sessions = agents.flatMap((a) => (typeof field(a, 'orcaSessionId') === 'string' ? [`${field(a, 'hostId') ?? LOCAL_HOST}:${field(a, 'orcaSessionId')}`] : []))
   keep(memory.statusSince, known.sessions, sessions)
   keep(memory.simulated, known.sessions, sessions)
-  // Panes and chats carry no host: they are pruned only when every host was listed.
-  if (unread.all || unread.hosts.length > 0) return
-  keep(memory.turnOutcomes, known.panes, listed('paneKey'))
-  pruneChats(memory.chats, new Set(listed('orcaSessionId')))
+  // Turn outcomes come from this machine's events and chats are read here only: what a paired host lists adds to neither.
+  const here = agents.filter((a) => (field(a, 'hostId') ?? LOCAL_HOST) === LOCAL_HOST)
+  const hereListed = (key: string): string[] => here.flatMap((a) => (typeof field(a, key) === 'string' ? [field(a, key) as string] : []))
+  keep(memory.turnOutcomes, known.panes, hereListed('paneKey'))
+  pruneChats(memory.chats, new Set(hereListed('orcaSessionId')))
 }
 
 /**
@@ -320,7 +320,8 @@ export async function readWorld(deps: FactDeps & { settings?: { hostsOff?: Reado
   if (!listing.ok) return { ok: false, reason: cleanText(listing.reason) }
   // The paired hosts, whole or left out: what goes wrong there never stops this machine's sessions.
   const hosts = await readHostWorlds(deps.cli, deps.settings?.hostsOff, onlyHosts)
-  deps.memory.hostLabels = new Map(hosts.worlds.map((w) => [w.host.host, w.host.label]))
+  // Only a read of every host says what they are called; a look at one session leaves the names as they were.
+  if (onlyHosts === undefined) deps.memory.hostLabels = new Map(hosts.worlds.map((w) => [w.host.host, w.host.label]))
   pruneMemory(deps.memory, [...listing.agents, ...hosts.worlds.flatMap((w) => w.agents)], known, hosts.unread)
   const [roles, waits, links] = await Promise.all([deps.roles(listing), readPermissionWaits(deps.cli, listing.terminals), deps.coordinators?.()])
   // A handle is a host's own: the waits of a host are kept under `<host>:<handle>`, a local one under the handle.
@@ -612,7 +613,7 @@ export const heldDoubleOf = ({ doubles, holds, rememberedHolds }: World, { place
 function presentSession(entry: SessionEntry, world: World, memory: DriverMemory, ownerDraft: boolean | null, now: number): SessionFact & SiblingListing & CutMessage {
   const { identity, agent, terminal, updatedAt } = entry
   const permissionWait = identity.handle ? (world.waits?.get(identity.host === LOCAL_HOST ? identity.handle : `${identity.host}:${identity.handle}`) ?? null) : null
-  const chat = world.chats?.get(identity.sessionId)
+  const chat = identity.host === LOCAL_HOST ? world.chats?.get(identity.sessionId) : undefined
   const read = sessionFact(agent, terminal, { statusSince: now, permissionWait, ownerDraft, ...(chat ? { chat } : {}) })
   const { paneKey } = identity
   const message = field(agent, 'lastAssistantMessage')
