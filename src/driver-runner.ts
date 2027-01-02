@@ -517,7 +517,7 @@ function noteStandstill(deps: DriverPassDeps, { run, error, folder }: Work, stor
   // The owner was told of that at once. The stretch goes on when the folder is safe again.
   if (folder?.unsafe) return storedStretch(deps.memory.standstill ?? stored)
   const hasActed = run !== undefined && run.sent + run.started > 0
-  const problem = hasActed ? null : (error ?? run?.blocked ?? null)
+  const problem = hasActed ? null : (error ?? run?.blocked ?? run?.missingBindings ?? run?.verificationProblem ?? null)
   const { standstill, notify } = trackStandstill(deps.memory.standstill ?? stored, problem)
   if (notify) tell({ deps, errors }, notify)
   return standstill

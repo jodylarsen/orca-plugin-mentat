@@ -13,6 +13,10 @@
   "pluginApi": 1,
   "main": "src/worker.ts",
   "contributes": {
+    "hooks": [
+      { "event": "agent.prompt.before" },
+      { "event": "terminal.send" }
+    ],
     "panels": [
       {
         "id": "mentat",
@@ -454,8 +458,8 @@
       },
       {
         "key": "driverDriveChats",
-        "title": "Session driver: act on chats",
-        "description": "Off: chats are only observed. The driver shows the state of their work, sends them nothing and runs no gates for them, because it cannot see whether you have unsent text in a chat. On: chats are treated like terminals, but a chat whose whole last message could not be read gets no message and no gate run. A message can arrive while you are typing there. This setting does not decide what is read. In every mode but off the driver reads the newest entries of the conversation of each session it judges, terminal or chat: a session is judged by the agent's last four messages, back to what you last wrote, and of a chat with a long last message Orca lists only the start. It keeps only the ends of those messages, in memory, and in its records at most the words of a blocker the agent reports. Excluding or pausing the project stops the reading.",
+        "title": "Session driver: allow approved gates for chats",
+        "description": "Native chats have no terminal and receive no driver prompts. When enabled, approved gates can run for chats whose whole last message the driver could read. When disabled, chats are only observed. This setting does not decide what is read. In every mode but off the driver reads the newest entries of the conversation of each session it judges, terminal or chat: a session is judged by the agent's last four messages, back to what you last wrote, and of a chat with a long last message Orca lists only the start. It keeps only the ends of those messages, in memory, and in its records at most the words of a blocker the agent reports. Excluding or pausing the project stops the reading.",
         "type": "boolean",
         "default": false
       },

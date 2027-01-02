@@ -1,6 +1,6 @@
 /**
  * What the owner is told when the driver may act and cannot (docs/session-driver.md section 7): messages
- * wait because there is no supervisor session to send them as, or a whole pass sends and starts nothing
+ * wait because there is no known supervisor session, or a whole pass sends and starts nothing
  * for a reason of the driver's own. Both are counted in passes in a row, kept in the heartbeat, and told
  * in one notification for each stretch that lasts. Pure: the runner does the counting and the telling.
  */

@@ -7,6 +7,7 @@
  */
 import { isDeepStrictEqual } from 'node:util'
 import { HOUR_MS, MAX_NUDGES_PER_HOUR, type DeliveryLedger } from './driver-deliveries'
+import { holdFact, holdReason, promptBinding } from './driver-facts'
 import { sessionLabel, type RemoteFacts, type Target } from './driver-pass-facts'
 import { canonicalPath } from './driver-place'
 import { changedReason, draftProblem, planFor, rememberSimulated, secondLook, type Plan, type SecondLook } from './driver-pass-look'
@@ -128,9 +129,37 @@ function sendingStopped(run: PassRun, plan: Plan): string | null {
   return plan.real ? deps.mayAct(plan.o.target.identity.project) : null
 }
 
-async function trySend(run: PassRun, look: SecondLook, nudge: Nudge, requestKey: string): Promise<NudgeSendResult> {
+interface ConfirmedNudge {
+  look: SecondLook
+  nudge: Nudge
+  processIncarnation?: string
+  ptyId?: string
+}
+
+async function trySend(run: PassRun, { look, nudge, processIncarnation, ptyId }: ConfirmedNudge, requestKey: string, version: number | undefined): Promise<NudgeSendResult> {
   try {
-    return await run.deps.sendNudge({ identity: look.target.identity, subject: nudge.subject, body: nudge.body, requestKey })
+    const { deps } = run
+    const { identity } = look.target
+    const settings = deps.settingsNow()
+    const authorizationProblem = () => {
+      if (deps.inputVersion?.(identity) !== version) return 'a session changed during the second look'
+      const stopped = deps.mayAct(identity.project)
+      if (stopped) return stopped
+      const current = deps.settingsNow()
+      if (current.mode !== 'act' || !isDeepStrictEqual(settings, current)) return 'the driver settings changed'
+      const policy = deps.readPolicy()
+      if (policy.error || policy.approvedSha256 !== look.policySha256) return 'the approved project rules changed'
+      const holds = deps.holds(undefined, deps.memory.repoNames ?? undefined)
+      if ('error' in holds) return 'the current holds could not be read'
+      return holdReason(holdFact(identity, holds.sources))
+    }
+    // Keep the conversation in the pass. The transport receives a comparison, never a copy.
+    const { updatedAt, lastAssistantMessage } = (look.target.entry?.agent ?? {}) as Record<string, unknown>
+    const sameTurn = (fresh: unknown) => {
+      const row = fresh as Record<string, unknown>
+      return row.updatedAt === updatedAt && row.lastAssistantMessage === lastAssistantMessage
+    }
+    return await deps.sendNudge({ identity, authorizationProblem, subject: nudge.subject, body: nudge.body, requestKey, ...(processIncarnation ? { processIncarnation, ptyId, sameTurn } : {}) })
   } catch (err: unknown) {
     // It broke somewhere on the way: the message may have been delivered.
     return { result: 'unknown', detail: errorText(err) }
@@ -153,13 +182,24 @@ function inLedger(run: PassRun, change: (ledger: DeliveryLedger) => void): strin
 const JOURNAL_RESULT = { sent: 'done', failed: 'failed', unknown: 'unknown' } as const
 
 /** The message, when the second look calls for the very one that was planned; else why it is off. */
-async function confirmNudge(run: PassRun, plan: Plan): Promise<{ look: SecondLook; nudge: Nudge } | string> {
+async function confirmNudge(run: PassRun, plan: Plan): Promise<ConfirmedNudge | string> {
   const look = await secondLook(run, plan)
   if (typeof look === 'string') return look
   const nudge = nudgeOf(look.decision)
   const { factsKey, progressKey } = plan.decision
   const isSame = nudge?.rule === nudgeOf(plan.decision)?.rule && look.decision.factsKey === factsKey && look.decision.progressKey === progressKey
-  return nudge && isSame ? { look, nudge } : changedReason(look.decision)
+  if (!nudge || !isSame) return changedReason(look.decision)
+  if (look.target.identity.kind === 'terminal') {
+    const first = plan.o.target.entry
+    const last = look.target.entry
+    const binding = first && promptBinding(first.agent, first.terminal)
+    if (!binding || !last || !isDeepStrictEqual(binding, promptBinding(last.agent, last.terminal)) ||
+        first.identity.paneKey !== last.identity.paneKey || first.identity.agent !== last.identity.agent) {
+      return 'could not confirm the same live agent in the worker terminal'
+    }
+    return { look, nudge, processIncarnation: binding.incarnation, ptyId: binding.ptyId }
+  }
+  return { look, nudge }
 }
 
 const nudgeRecord = ({ decision }: Plan, rule: NudgeRecord['rule'], at: number, result: NudgeRecord['result']): NudgeRecord => ({
@@ -170,7 +210,7 @@ const nudgeRecord = ({ decision }: Plan, rule: NudgeRecord['rule'], at: number, 
   result
 })
 
-/** The message waits for a session to send it as (the guard `no-sender`). It was not sent and not refused: nothing is counted against the work. */
+/** The prompt waits for the supervisor to be identified (the guard `no-sender`). It was not sent and not refused: nothing is counted against the work. */
 function waitForSender(run: PassRun, plan: Plan, why: string): void {
   if (plan.real) run.waitingForSender += 1
   noteHold(run, plan, 'nudge', why)
@@ -190,6 +230,7 @@ async function simulateSend(run: PassRun, plan: Plan): Promise<void> {
 async function sendOne(run: PassRun, plan: Plan): Promise<void> {
   const { o } = plan
   const planned = nudgeOf(plan.decision)!
+  const version = run.deps.inputVersion?.(o.target.identity)
   const requestKey = writeIntent(run, o, planned)
   if (!requestKey) return
   const confirmed = await confirmNudge(run, plan)
@@ -198,7 +239,7 @@ async function sendOne(run: PassRun, plan: Plan): Promise<void> {
     return noteHold(run, plan, 'nudge', o.retirementHold, 'retirement')
   }
   if (typeof confirmed === 'string') return cancel(run, o, planned, confirmed)
-  const { look, nudge } = confirmed
+  const { nudge } = confirmed
   // Asked again, with nothing awaited from here to the sending: without a sender Orca is not asked, so it is no refusal.
   const nobody = run.deps.senderProblem()
   if (nobody) {
@@ -209,7 +250,13 @@ async function sendOne(run: PassRun, plan: Plan): Promise<void> {
   // Entered first: a message that is not in the ledger must not go out.
   const notEntered = inLedger(run, (ledger) => ledger.note({ id: requestKey, at, result: 'unknown' }))
   if (notEntered) return cancel(run, o, planned, notEntered)
-  const { result, requestId, detail } = await trySend(run, look, nudge, requestKey)
+  const { result, requestId, detail, held, verificationTimeout } = await trySend(run, confirmed, requestKey, version)
+  if (verificationTimeout) run.verificationProblem = 'verification of worker input timed out'
+  if (held && result === 'failed') {
+    inLedger(run, ledger => ledger.settle(requestKey, result))
+    o.inputHold = detail ?? 'input was held before writing'
+    return cancel(run, o, planned, o.inputHold)
+  }
   if (result === 'failed') run.refused += 1
   else run.sent += 1
   inLedger(run, (ledger) => ledger.settle(requestKey, result))
@@ -222,7 +269,25 @@ const inOrder = (a: Plan, b: Plan): number => Number(b.real) - Number(a.real) ||
 
 /** Send the messages that are due, within the caps of the pass and the hour. */
 async function sendNudges(run: PassRun, plans: readonly Plan[]): Promise<void> {
-  for (const plan of plans.filter((p) => nudgeOf(p.decision) && !p.o.recovered)) {
+  const due = plans.filter(p => nudgeOf(p.decision) && !p.o.recovered)
+  const terminals = due.filter(p => p.real && p.o.target.identity.kind === 'terminal')
+  if (terminals.length && !run.world.entries.some(e => e.reachable && promptBinding(e.agent, e.terminal))) {
+    run.missingBindings = 'Orca could not verify a live process for any local agent terminal'
+  }
+  for (const plan of due) {
+    // Old hosts and panes that have returned to a shell can stay listed indefinitely.
+    // Hold once before writing an intent. confirmNudge repeats the check on the fresh listing.
+    const { entry, identity } = plan.o.target
+    if (identity.kind === 'chat' && run.deps.chatNudgeProblem) {
+      plan.o.inputHold = run.deps.chatNudgeProblem
+      noteHold(run, plan, 'nudge', run.deps.chatNudgeProblem)
+      continue
+    }
+    if (identity.kind === 'terminal' && (!entry || !promptBinding(entry.agent, entry.terminal))) {
+      plan.o.inputHold = 'could not verify a live worker process in the terminal'
+      noteHold(run, plan, 'nudge', plan.o.inputHold)
+      continue
+    }
     const nobody = run.blocked ? null : run.deps.senderProblem()
     if (nobody) {
       waitForSender(run, plan, nobody)
