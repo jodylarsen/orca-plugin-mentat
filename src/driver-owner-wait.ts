@@ -6,14 +6,14 @@
  * is raised once for each wait: a wait is told apart by when the session entered it, so leaving the state and
  * waiting again is new news. Pure.
  */
-import type { SessionFact } from './driver-types'
+import type { RuleId, SessionFact } from './driver-types'
 import { classifyLastMessage } from './session-driver-messages'
 
 const MINUTE_MS = 60_000
 const MAX_QUOTE_CHARS = 160
 
 /** Rules of sessions the driver leaves alone: their wait is not news. */
-const NOT_TOLD: ReadonlySet<string> = new Set(['role', 'paused'])
+const NOT_TOLD: ReadonlySet<RuleId> = new Set<RuleId>(['role', 'paused'])
 
 export type WaitKind = 'question' | 'permission-prompt' | 'input'
 
@@ -25,9 +25,10 @@ export interface OwnerWaitNews {
 }
 
 /** What the session waits for, from what is known: a prompt Orca found, a question in its message, or just for input. */
-export function waitKindOf(session: Pick<SessionFact, 'permissionWait' | 'lastMessage'>): WaitKind {
+export function waitKindOf(session: Pick<SessionFact, 'permissionWait' | 'lastMessage'> & { quotable?: string }): WaitKind {
   if (session.permissionWait === true) return 'permission-prompt'
-  return classifyLastMessage(session.lastMessage) === 'question' ? 'question' : 'input'
+  const words = session.quotable || session.lastMessage
+  return classifyLastMessage(words) === 'question' ? 'question' : 'input'
 }
 
 const KIND_TEXT: Readonly<Record<WaitKind, string>> = {
@@ -43,10 +44,10 @@ const KIND_TEXT: Readonly<Record<WaitKind, string>> = {
  * Empty when there is none.
  */
 export function firstLineQuoted(text: string | undefined): string {
-  const line = (text ?? '').split(/\r\n|\r|\n/).map((l) => l.replace(/\s+/g, ' ').trim()).find((l) => l !== '')
+  const line = (text ?? '').split(/\r\n|[\r\n\u2028\u2029\u0085]/).map((l) => l.replace(/\s+/g, ' ').trim()).find((l) => l !== '')
   if (!line) return ''
   // A question mark that ends a sentence, not one inside a URL or a path.
-  const end = /\?[*_`"'\u201D\u2019)\]]*(?=\s|$)/.exec(line)
+  const end = /\?[*_`"'\u201D\u2019)\]]*(?=[\s:\u2026\u2014\u2013-]|$)/.exec(line)
   const question = end ? line.slice(0, end.index + end[0].length) : line
   return JSON.stringify(question.slice(0, MAX_QUOTE_CHARS).replace(/[\uD800-\uDBFF]$/, ''))
 }
@@ -58,11 +59,13 @@ export function firstLineQuoted(text: string | undefined): string {
  * a session with no work item is told of too. A supervisor, question or briefing session (`role`) and a paused
  * one are not: they have their own owners. `statusSince` is when the session entered the wait.
  */
-export function ownerWaitNews(input: { rule: string; session: SessionFact; idleMinutes: number; now: number }): OwnerWaitNews | null {
+export function ownerWaitNews(input: { rule: RuleId; session: SessionFact; idleMinutes: number; now: number }): OwnerWaitNews | null {
   const { rule, session, idleMinutes, now } = input
   if (NOT_TOLD.has(rule) || !session.present || session.status !== 'waiting') return null
+  // A time that was not read is no wait: it never counts as an old one.
+  if (!Number.isFinite(session.statusSince) || session.statusSince <= 0) return null
   const waited = now - session.statusSince
-  if (waited < idleMinutes * MINUTE_MS) return null
+  if (!(waited >= idleMinutes * MINUTE_MS)) return null
   const kind = waitKindOf(session)
   const quote = firstLineQuoted(session.quotable)
   const minutes = Math.floor(waited / MINUTE_MS)
