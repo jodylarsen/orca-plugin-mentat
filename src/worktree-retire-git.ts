@@ -11,7 +11,8 @@ import type { CachedPrLookup } from './driver-forge'
 import type { GitFact, PrFact } from './driver-types'
 import { collectGitFact, gitEnvironment, type GitRunner } from './driver-git'
 import { INTEGRATION_BRANCHES, isIntegrationBranch } from './integration-branch'
-import { keptIgnoredEntries, outermost, type GitView } from './worktree-retire'
+import { outermost, type GitView } from './worktree-retire'
+import { expandIgnored, keptIgnoredEntries, keptNotBuildOutput, MAX_REGENERABLE_BYTES, parseRegenerable, REGENERABLE_FILE } from './worktree-ignored'
 import { moveProblem, newestChangeMs } from './worktree-review-move'
 import { MARKER_FILE } from './worktree-review-record'
 import { readRegularText } from './worktree-safe-read'
@@ -272,6 +273,23 @@ async function reviewFacts(git: GitRunner, list: RemoteListAsk, worktreePath: st
   }
 }
 
+/** The repository's declaration at `tip`, only when it is a regular file of that commit (a link's target text is no declaration). */
+async function readDeclaration(git: GitRunner, worktreePath: string, tip: string): Promise<string[]> {
+  const entry = await out(git, worktreePath, ['ls-tree', tip, '--', REGENERABLE_FILE])
+  if (entry === null || !/^100(644|755) blob [0-9a-f]{40,64}\t/.test(entry)) return []
+  // Its size first: a large blob is never read into memory.
+  const sized = ((await out(git, worktreePath, ['cat-file', '-s', `${tip}:${REGENERABLE_FILE}`])) ?? '').trim()
+  if (!/^[0-9]{1,9}$/.test(sized) || Number(sized) > MAX_REGENERABLE_BYTES) return []
+  return parseRegenerable((await out(git, worktreePath, ['cat-file', 'blob', `${tip}:${REGENERABLE_FILE}`])) ?? '')
+}
+
+/** A branch worktree that holds ignored files to move aside: where its private git folder is, and whether they can be moved safely. */
+async function branchMoveFacts(git: GitRunner, worktreePath: string, kept: readonly string[]): Promise<Pick<GitView, 'gitDir' | 'moveProblem'>> {
+  // The private git folder is always read: a review queue inside it is lost with the removal, with files to move or without.
+  const gitDir = ((await out(git, worktreePath, ['rev-parse', '--absolute-git-dir'])) ?? '').trim()
+  return { gitDir: gitDir === '' ? null : gitDir, ...(kept.length > 0 ? { moveProblem: moveProblem(worktreePath, outermost(kept)) } : {}) }
+}
+
 interface Target {
   base: string | null
   /** The merged pull request whose head is the tip, when ancestry does not show the merge (squash or rebase), and what it left on the base. */
@@ -361,6 +379,14 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
   const before = await refTip()
   const ignored = await out(git, worktreePath, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'])
   if (ignored === null) return { error: 'the ignored files could not be listed' }
+  const listed = ignored.split('\0').filter(Boolean)
+  // A detached worktree is a review of a pull request head, which the author controls: it declares nothing, its folders are not walked,
+  // and only build output goes with it. A branch worktree is merged work: a wholly ignored folder is walked so that each file is
+  // judged by itself, and the declaration is read from the commit under judgement (never the work tree, where an ignored file could stand in for it).
+  const review = f.branch === ''
+  const expanded = review ? { entries: listed, opaque: [] } : expandIgnored(worktreePath, listed)
+  const regenerable = review ? [] : await readDeclaration(git, worktreePath, f.tip)
+  const kept = review ? keptNotBuildOutput(listed) : keptIgnoredEntries(expanded.entries, regenerable)
   // Merge evidence is computed here against that one commit, never taken from a name that can move.
   let merged: boolean | null = null
   let ahead: number | null = null
@@ -393,9 +419,11 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
     mainCheckout: f.mainCheckout,
     liveBaseTip: live,
     baseRefTip: before !== null && before === after ? before : null,
-    ignoredEntries: ignored.split('\0').filter(Boolean),
+    ignoredEntries: expanded.entries,
+    regenerable,
+    ...(expanded.opaque.length > 0 ? { ignoredOpaque: expanded.opaque.map((o) => `${o.entry}: ${o.why}`) } : {}),
     hasOwnWork: ownWork,
     // A review worktree is detached; only its facts are read for it, and the move is judged on the paths the plan would move.
-    ...(f.branch === '' ? await reviewFacts(git, list, worktreePath, f.tip, keptIgnoredEntries(ignored.split('\0').filter(Boolean))) : {})
+    ...(review ? await reviewFacts(git, list, worktreePath, f.tip, kept) : await branchMoveFacts(git, worktreePath, kept))
   }
 }
