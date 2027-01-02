@@ -674,6 +674,33 @@ describe('pr-review run', () => {
       }
     })
 
+    it('keeps the answers and gives its own next step when the PR head moves before publication', async () => {
+      const s = setup({ ...allClean, claude: claudeOut('No findings.') })
+      const deps = withProcess(s, { fastRounds: 10 })
+      const moved = 'b'.repeat(40)
+      const inner = deps.fetch
+      let seenReviewers = 0
+      deps.runReviewer = async (inv, cwd, timeout) => {
+        seenReviewers++
+        return inv.command === 'claude' && inv.args.includes('sonnet') ? claudeOut('[Medium] edge case') : s.deps.runReviewer!(inv, cwd, timeout)
+      }
+      deps.followUpApi = (base, token) => createForgeApi(base, token, async () => Response.json({ login: 'bot' }))
+      deps.fetch = async (url, init) => {
+        const out = await inner(url, init)
+        // Once the reviewers have answered, the forge reports another head.
+        if (seenReviewers >= 3 && new URL(url).pathname.endsWith('/pulls/7')) {
+          const body = await out.json() as { head: { sha: string } }
+          return { ...out, json: async () => ({ ...body, head: { sha: moved } }), text: async () => JSON.stringify({ ...body, head: { sha: moved } }) } as typeof out
+        }
+        return out
+      }
+      const r = await runPrReview(args, deps)
+      assert.equal(r.verdict, 'findings', s.printed.join('\n'))
+      assert.ok(r.answers.length > 0)
+      assert.match(r.detail ?? '', /PR head changed/)
+      assert.match(r.next ?? '', /newer head than the one reviewed/)
+    })
+
     const earlier = (s: ReturnType<typeof setup>, head: string, finishedAt: string) =>
       prReview.writeVerdictFile(path.join(s.stateDir, 'pr-review', `o__r-7-${head.slice(0, 12)}`), {
         schema: prReview.VERDICT_SCHEMA, kind: 'whole', repo: 'o/r', number: 7, head, base: BASE, diffHash: 'd'.repeat(64), round: 1, ci: 'success',
