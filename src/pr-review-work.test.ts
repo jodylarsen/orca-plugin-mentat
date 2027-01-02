@@ -885,7 +885,7 @@ describe('work mode: one review', () => {
       const { s, head } = forged(repo, open, { cap: 3 })
       assert.equal((await s.review(repo, { forPr: 7 })).exitCode, EXIT.clean, s.out()) // round 1: both histories
       repo.put('src/a.ts', 'export const a = 3\n')
-      repo.commitAll('second')
+      const second = repo.commitAll('second')
       assert.equal((await s.review(repo)).exitCode, EXIT.clean, s.out()) // round 2: this work only
       const h = '9'.repeat(40)
       const real = path.join(folder(s, `o__r-7-${head.slice(0, 12)}`), 'verdict.json')
@@ -896,6 +896,7 @@ describe('work mode: one review', () => {
       const r = await s.review(repo, { forPr: 7 })
       assert.equal(r.exitCode, EXIT.cannotRun, s.out())
       assert.match(r.detail ?? '', /has had 3 whole-PR reviews and whole rounds stop at 3, so this would be round 4/)
+      assert.ok((r.detail ?? '').includes(`(${second})`), r.detail) // the delta starts at the head reviewed here, not at a head of the pull request record this one does not lead from
       assert.equal(s.prompts.length, before)
     })
 

@@ -183,10 +183,11 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
     ])
     const round = wholeHeads.size + 1
     if (round > config.process.wholeRoundCap) {
-      const last = lastReviewedHead(runsDir, repo, args.forPr, head)
+      // The head to start from is the one reviewed last that this head leads to: one reviewed here first, else the pull request's own.
+      const last = history.lastHead ?? lastReviewedHead(runsDir, repo, args.forPr, head)
       throw new WorkError(
         `pull request #${args.forPr} has had ${round - 1} whole-PR reviews and whole rounds stop at ${config.process.wholeRoundCap}, so this would be round ${round}. ` +
-          `Push the branch and review only the changes since the last reviewed head${last ? ` (${last})` : ''} with review_work and pr, which picks the delta review itself.`
+          `Review only the changes since the last reviewed head${last ? ` (${last})` : ''}: push the branch and use review_work with pr, or review that delta here.`
       )
     }
   }
