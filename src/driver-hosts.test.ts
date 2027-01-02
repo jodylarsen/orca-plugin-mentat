@@ -132,6 +132,13 @@ describe('readHostListing', () => {
       assert.deepEqual(got.unread.hosts, [ADMIN.host])
     }
   })
+  it('takes no permission wait from a worktree of a host the host itself paired (Orca puts hostId on the worktree, checked live 2027-01-02)', async () => {
+    const ps = { worktrees: [{ hostId: 'runtime:other', agents: [{ address: TERMINAL.handle, agentWait: { source: 'prompt' } }] }], truncated: false, hostScope: SCOPE }
+    const got = await readHostWorlds(cliWith(WITH_PS(ps)), undefined)
+    assert.equal(got.worlds[0].waits.has(TERMINAL.handle), false)
+    const own = { worktrees: [{ hostId: 'local', agents: [{ address: TERMINAL.handle, agentWait: { source: 'prompt' } }] }], truncated: false, hostScope: SCOPE }
+    assert.equal((await readHostWorlds(cliWith(WITH_PS(own)), undefined)).worlds[0].waits.get(TERMINAL.handle), true)
+  })
   it('takes no permission wait from a row of a host the host itself paired', async () => {
     const ps = { worktrees: [{ agents: [{ address: TERMINAL.handle, hostId: 'runtime:other', agentWait: { source: 'prompt' } }] }], truncated: false, hostScope: SCOPE }
     const got = await readHostWorlds(cliWith(WITH_PS(ps)), undefined)

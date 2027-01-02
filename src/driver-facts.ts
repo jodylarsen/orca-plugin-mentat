@@ -516,7 +516,7 @@ export async function readPermissionWaits(
   const waits = new Map<string, boolean>()
   // On a paired host the rows of hosts that host paired itself are not its sessions.
   const ownRow = (row: Record<string, unknown>): boolean => environment === 'local' || row.hostId === undefined || row.hostId === null || row.hostId === 'local'
-  for (const row of read.items.flatMap((w) => list(rec(w).agents) ?? []).map(rec).filter(ownRow)) {
+  for (const row of read.items.map(rec).filter(ownRow).flatMap((w) => list(w.agents) ?? []).map(rec).filter(ownRow)) {
     const address = str(row.address)
     const handle = str(rec(terminalOf(row, terminals)).handle) ?? (address?.startsWith(TERMINAL_HANDLE_PREFIX) ? address : undefined)
     const verdict = waitVerdict(row)
