@@ -14,7 +14,7 @@ export type WorktreeOrigins = ReadonlyMap<string, string>
 
 const AGENT_ORIGINS: ReadonlySet<string> = new Set(['cli', 'orchestration'])
 
-/** The rows of `orca worktree list` as a map from path to origin. A row without a readable origin is left out. */
+/** The rows of `orca worktree list` as a map from path to origin. A row without a readable origin is recorded as 'unreadable', rows that disagree as 'conflict'; neither counts as agent-launched. */
 export function readWorktreeOrigins(rows: readonly unknown[]): WorktreeOrigins {
   const origins = new Map<string, string>()
   if (!Array.isArray(rows)) return origins
