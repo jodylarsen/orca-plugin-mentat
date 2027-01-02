@@ -1217,6 +1217,8 @@ driver's folder: the owner is told of that at once and by itself (§6), and the 
 | `driverPairedHosts` | false | With `includePairedHosts` on, show idle paired worktrees and flag enabled projects for on-host verification (§10) |
 | `driverDriveChats` | false | Send to chats too, although their unsent text cannot be seen (§10); not to one whose whole last message could not be read (§4.2, guard 14) |
 | `driverDisabledRules` | empty | Comma-separated kinds of nudge that are not sent: `interrupted`, `continue`, `commit`, `fix-gates`, `push`, `open-pr`, `resolve-conflict`, `fix-ci`, `run-review`, `fix-review`, `undraft`, `merge`, `exit-routine` (§4.2) |
+| `driverHostsOff` | empty | Comma-separated names or IDs of paired Orca environments whose sessions the pass does not read. Empty: every paired host is read (§10.1) |
+| `driverActHosts` | empty | Comma-separated names or IDs of paired environments the driver may act on. Empty: their sessions are only observed (§10.1) |
 | `driverNudgeMerge` | false | Ask a session to merge once every criterion before the merge is met, and say yes to its offer to. Off, because the default criteria do not check a review (§4.2) |
 
 `driverSettingsFrom` is the only place that judges them. A value it cannot use (another type, a
@@ -1381,7 +1383,7 @@ and from files in the state folder, and the worker runs as the same user as the 
 - A session is not sent to, and no gate runs in its worktree, while another session there is in a turn
   or waits for input.
 - Paused and excluded projects are never acted on.
-- Only local sessions receive nudges and gate runs. With both paired host settings on, a pass reads
+- Gate runs are local only. Nudges reach a paired host's session only by §10.1. With both paired host settings on, a pass reads
   each paired host’s worktree list. The Driver tab shows non-default branches where every listed
   session has been idle long enough. A busy sibling, a hold or an incomplete listing keeps a
   worktree out. Pauses use stable environment IDs. Older pane names and unscoped session
@@ -1395,6 +1397,29 @@ and from files in the state folder, and the worker runs as the same user as the 
   token is the environment variable `GH_TOKEN` or `GITHUB_TOKEN` of the Orca process; with neither,
   GitHub pull requests count as not set up. A token is read when a request needs it and is never
   logged, stored or shown.
+
+### 10.1 The sessions of paired hosts
+
+A pass reads every paired environment `orca environment list` gives (`src/driver-hosts.ts`), unless `driverHostsOff`
+names it. Inside a paired server's lists its own sessions say `hostId: "local"`, so each row is marked with the
+environment ID before anything else sees it; a row of a host that server has paired itself is dropped. A session's
+key is `<environment ID>:<session ID>`, its `place` is `<environment ID>:<path>`, so the same folder on two machines
+is two worktrees and a path of another machine is never opened or given to local git.
+
+- **Whole or not at all.** A host whose agent list, terminal list or permission-prompt look failed or was truncated is
+  left out of the pass with a warning (`World.warnings`): nothing is judged of it, nothing is sent to it, and this
+  machine's sessions go on. A session a host lists twice is left out. A list of hosts that cannot be read leaves only this machine.
+- **Same rules, facts unknown.** The sessions are judged by `decideSession` like local ones, on what Orca lists
+  (status, last message, the last four messages as listed, permission prompts). Git and the forge are not read across hosts:
+  `git` is null with the reason `the worktree is on the paired host <name>`, so the state is `unknown`, and a stop
+  line in the journal says how the words were read. The conversation of a chat is not read on a host (its listed message stands).
+  No gate runs there, and no work item is adopted.
+- **Observed until named.** A paired host is observed (`isObserved`, guard `project`) unless `driverActHosts` names it
+  by ID or name, besides the mode and project settings; `mayAct` asks the same again right before a send.
+- **The address.** A message to such a session is sent by this machine's Orca with `--on <environment ID>`
+  (`sendDriverNudge`). The supervisor's handle does not exist on that host (the host's Orca has no saved environments, so
+  `--on` cannot name this machine), so every message ends with `REPLY_HOW`: reply with
+  `orca orchestration reply --id <the ID in the header of this message>`, the only form that works from there.
 
 ## 11. Rollout
 

@@ -279,6 +279,14 @@ export function reviewRunsDir(stateDir: string): string | null {
 // Messages
 // ---------------------------------------------------------------------------
 
+/**
+ * The supervisor's terminal handle means nothing on a paired host, which has no such terminal: a session there
+ * can only answer this message. The same words end every message to a paired host's session.
+ */
+export const REPLY_HOW = "Reply with: orca orchestration reply --id <the ID in the header of this message> --body '<your answer>'. The supervisor is on another host, so a message sent to it by handle cannot arrive."
+
+const withReplyHow = (body: string, host: string): string => (host === LOCAL_HOST ? body : `${body}\n\n${REPLY_HOW}`)
+
 const NO_SENDER = 'there is no supervisor session to send the message as'
 
 const shortText = (err: unknown): string => errorText(err).replace(/\s+/g, ' ').slice(0, MAX_DETAIL_CHARS)
@@ -301,9 +309,11 @@ export async function sendDriverNudge(deps: Pick<DriverWiringDeps, 'cli' | 'supe
   if (!from) return { result: 'failed', detail: NO_SENDER }
   // Never to the supervisor itself, whatever was read about the session before.
   if (to === from) return { result: 'failed', detail: 'the session is the supervisor' }
-  const args = ['orchestration', 'send', '--environment', 'local', '--from', from, '--to', to, '--type', 'question', '--subject', request.subject, '--body-file', '-']
+  // A session of a paired host is mailed by this machine's Orca with `--on`; the handle is that host's own.
+  const where = request.identity.host === LOCAL_HOST ? [] : ['--on', request.identity.host]
+  const args = ['orchestration', 'send', '--environment', 'local', ...where, '--from', from, '--to', to, '--type', 'question', '--subject', request.subject, '--body-file', '-']
   try {
-    const requestId = requestIdOf(await deps.cli(args, { stdin: request.body }))
+    const requestId = requestIdOf(await deps.cli(args, { stdin: withReplyHow(request.body, request.identity.host) }))
     return { result: 'sent', ...(requestId ? { requestId } : {}) }
   } catch (err: unknown) {
     const refused = sendRefused(err)

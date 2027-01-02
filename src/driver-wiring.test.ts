@@ -65,8 +65,8 @@ function wiring(over: Partial<DriverWiringDeps> = {}): DriverWiringDeps {
   }
 }
 
-const TERMINAL = { key: 'local:s1', kind: 'terminal', handle: 'term_s1', sessionId: 's1' } as SessionIdentity
-const CHAT = { key: 'local:s2', kind: 'chat', sessionId: 's2' } as SessionIdentity
+const TERMINAL = { key: 'local:s1', host: 'local', kind: 'terminal', handle: 'term_s1', sessionId: 's1' } as SessionIdentity
+const CHAT = { key: 'local:s2', host: 'local', kind: 'chat', sessionId: 's2' } as SessionIdentity
 const nudge = (identity: SessionIdentity): NudgeRequest => ({ identity, subject: 'Next step', body: 'Commit your work.', requestKey: 'key-1' })
 
 describe('a message to a session', () => {
@@ -96,6 +96,21 @@ describe('a message to a session', () => {
   it('goes to a chat by its session ID', async () => {
     const { calls } = await sendTo(CHAT)
     assert.equal(calls[0].args[calls[0].args.indexOf('--to') + 1], 'orca_session_id:s2')
+  })
+
+  it('goes to a session of a paired host with --on, and ends with how that session replies, because the supervisor has no terminal there', async () => {
+    const admin = { ...TERMINAL, key: 'd1bd0bf4:s1', host: 'd1bd0bf4', hostLabel: 'admin-01' } as SessionIdentity
+    const { calls, res } = await sendTo(admin)
+    assert.equal(res.result, 'sent')
+    assert.deepEqual(calls[0].args, ['orchestration', 'send', '--environment', 'local', '--on', 'd1bd0bf4', '--from', 'term_sup', '--to', 'term_s1', '--type', 'question', '--subject', 'Next step', '--body-file', '-'])
+    assert.ok(calls[0].stdin?.startsWith('Commit your work.\n\nReply with: orca orchestration reply --id <the ID in the header of this message>'))
+    assert.ok(calls[0].stdin?.includes('cannot arrive'))
+  })
+
+  it('carries no reply text and no --on to a local session', async () => {
+    const { calls } = await sendTo({ ...TERMINAL, host: 'local' } as SessionIdentity)
+    assert.ok(!calls[0].args.includes('--on'))
+    assert.equal(calls[0].stdin, 'Commit your work.')
   })
 
   it('failed when Orca refused it, and is unknown after anything that leaves the delivery open', async () => {

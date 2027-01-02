@@ -5,6 +5,7 @@
  * the messages act mode would have sent.
  */
 import { holdFact, holdReason, listSessions, readOwnerDraft, sessionIdentity, terminalOf } from './driver-facts'
+import { hostNamesOf } from './driver-host-names'
 import { doubleHold } from './driver-double-holds'
 import { canonicalPath } from './driver-place'
 import { LOCAL_HOST, collectRemoteFacts, completeFacts, createGitReader, drivenByWorktree, mergesOfOthers, pinProblemOf, readChatNow, readWorld, rulesFor, shadowOf, type FactContext, type FactDeps, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
@@ -58,7 +59,7 @@ export function rememberSimulated(run: PassRun, record: DriverRecord, nudge: Nud
 export function planFor(run: PassRun, o: Outcome): Plan {
   const { settings } = run.deps
   const { identity, shadowedBy } = o.target
-  const real = !isObserved(settings, identity.project)
+  const real = !isObserved(settings, identity.project, hostNamesOf(identity))
   if (real) return { o, real, decision: o.decision, record: o.record }
   const record = withSimulated(run, o.record)
   const { decision } = decideSession({ record, identity, facts: o.facts, policy: o.remote.policy, settings: asIfAllowed(settings, identity.project), now: run.now, worktreeMerges: o.worktreeMerges, ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
@@ -78,9 +79,9 @@ export interface SecondLook {
   policySha256: string
 }
 
-export async function draftProblem(run: PassRun, { kind, handle = '' }: SessionIdentity): Promise<string | null> {
+export async function draftProblem(run: PassRun, { kind, handle = '', host }: SessionIdentity): Promise<string | null> {
   if (kind !== 'terminal') return null
-  const draft = await readOwnerDraft(run.deps.cli, handle)
+  const draft = await readOwnerDraft(run.deps.cli, handle, host)
   if (draft === false) return null
   return draft ? 'the owner has unsent text in the session' : 'could not tell whether the owner has unsent text in the session'
 }
@@ -127,7 +128,8 @@ function contextNow(run: PassRun): { ctx: FactContext; policySha256: string } | 
 async function lookAgain(run: PassRun, { o, real, decision: planned }: Plan): Promise<SecondLook | string> {
   const { deps } = run
   const judged = o.target.identity
-  const moved = await relist(run, judged)
+  // A paired host's session is looked at again with the whole world below: git is not asked there, and its list is not this machine's.
+  const moved = judged.host === LOCAL_HOST ? await relist(run, judged) : null
   if (moved) return moved
   const context = contextNow(run)
   if (typeof context === 'string') return context
@@ -184,7 +186,7 @@ async function lookAgain(run: PassRun, { o, real, decision: planned }: Plan): Pr
   if (shadowedBy !== undefined) return `the work is carried by another session now: ${shadowedBy}`
   // The same step may come out for other words, and they were not what the plan was made on.
   if (isOtherMessage(o.facts.session, facts.session)) return "the chat's last message changed since it was judged"
-  return (real ? deps.mayAct(target.identity.project) : null) ?? { target, facts, decision, record, remote, policySha256: context.policySha256 }
+  return (real ? deps.mayAct(target.identity.project, hostNamesOf(target.identity)) : null) ?? { target, facts, decision, record, remote, policySha256: context.policySha256 }
 }
 
 /**

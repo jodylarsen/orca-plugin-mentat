@@ -30,6 +30,7 @@ import { RECENT_ENTRIES, buildDriverView, checkRows, freshForMs, observedLately,
 import { judgeAgain, type LastLook } from './driver-judge'
 import { LONG_PASS_MS, createPassWatchdog } from './driver-watchdog'
 import { MAX_NOTE_CHARS, applyOwnerAction, driverNote, type OwnerAction } from './session-driver'
+import { actsOnHost, hostNamesOf } from './driver-host-names'
 import { isObserved, observedBecause } from './session-driver-guards'
 import { oneLine, shortSha } from './work-item'
 
@@ -101,10 +102,11 @@ export interface DriverService {
 const refuse = (error: string): OwnerResult => ({ ok: false, error })
 
 /** What the owner switched since the driver began to act for a project, when it now only observes there. */
-function switchedToObserving(settings: DriverRuntimeSettings, project: string): string | null {
-  const [first] = observedBecause(settings, project)
+function switchedToObserving(settings: DriverRuntimeSettings, project: string, hostNames?: readonly string[]): string | null {
+  const [first] = observedBecause(settings, project, hostNames)
   if (!first) return null
   if (first.guard === 'mode') return `the mode is now ${settings.mode}`
+  if (hostNames && !actsOnHost(settings.actHosts, hostNames)) return first.reason
   return settings.repoNames === null ? first.reason : 'the driver may no longer act in this project'
 }
 
@@ -189,9 +191,9 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     }
   })
 
-  const mayAct = (project: string): string | null => {
+  const mayAct = (project: string, hostNames?: readonly string[]): string | null => {
     if (stopped) return 'the driver was stopped'
-    return switchedToObserving(settingsNow(), project) ?? keeper.lost() ?? unsafeFolder()
+    return switchedToObserving(settingsNow(), project, hostNames) ?? keeper.lost() ?? unsafeFolder()
   }
 
   const rulesNow = (): PolicyState => policyState({ paths, policyFile: deps.settings().policyFile })
@@ -202,7 +204,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
   /** The part of it that follows the owner's switches. */
   const gatesSwitchedOff = ({ identity, policySha256 }: GateRunRequest): string | null => {
     const settings = settingsNow()
-    const observing = switchedToObserving(settings, identity.project)
+    const observing = switchedToObserving(settings, identity.project, hostNamesOf(identity))
     if (observing) return observing
     if (!settings.runGates) return 'gate runs are off now'
     const open = unsafeFolder()
@@ -470,7 +472,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       if (!last || settings.mode !== 'act' || !observedLately(last, settings, now)) return ''
       // The rows come from records that anybody may have written, then or now.
       if (look?.unsafeFolder || memory.folder.unsafe || unsafeFolder()) return ''
-      const list = driverNote(rows.filter((r) => !isObserved(settings, r.project)), { now, stallMinutes: settings.stallMinutes })
+      const list = driverNote(rows.filter((r) => !isObserved(settings, r.project, hostNamesOf({ host: r.host, hostLabel: memory.hostLabels.get(r.host) }))), { now, stallMinutes: settings.stallMinutes })
       const ready = !blocked && !watchdog.problem()
       const holds = ready && paired && look && settings.pairedHosts ? deps.facts.holds(undefined, settings.repoNames ?? undefined) : undefined
       const remote = paired && look && holds && 'sources' in holds
