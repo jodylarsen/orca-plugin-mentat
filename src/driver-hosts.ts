@@ -103,6 +103,8 @@ export interface HostWorld extends HostListing {
  * A list of hosts that cannot be read leaves this machine's sessions as they are.
  */
 export async function readHostWorlds(cli: CliRunner, off: ReadonlySet<string> | undefined, only?: ReadonlySet<string>): Promise<HostsRead> {
+  // A look that reads no host asks for no list of them either.
+  if (only?.size === 0) return { worlds: [], warnings: [], unread: { all: true, hosts: [] } }
   const paired = await readPairedHosts(cli)
   if (!paired.ok) return { worlds: [], warnings: [`the paired hosts could not be read, so their sessions are not judged: ${paired.reason}`], unread: { all: true, hosts: [] } }
   // `only`: the look right before an act reads the host of its session and no other.

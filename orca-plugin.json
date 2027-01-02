@@ -484,7 +484,7 @@
       {
         "key": "driverHostsOff",
         "title": "Session driver: paired hosts it does not read",
-        "description": "Comma-separated names or IDs of paired Orca environments (as orca environment list shows them) whose sessions the driver leaves out. Empty: the sessions of every paired host are read, judged by the same rules as local ones and shown with their host. Git and forge facts are not read across hosts, so those sessions are judged on what they say and do.",
+        "description": "Comma-separated names or IDs of paired Orca environments (as orca environment list shows them; a name with a comma in it is written as its ID) whose sessions the driver leaves out. Empty: the sessions of every paired host are read, judged by the same rules as local ones and shown with their host. Git and forge facts are not read across hosts, so those sessions are judged on what they say and do.",
         "type": "string",
         "default": "",
         "maxLength": 300
@@ -492,7 +492,7 @@
       {
         "key": "driverActHosts",
         "title": "Session driver: paired hosts it may act on",
-        "description": "Comma-separated names or IDs of paired Orca environments where the driver may send messages, besides the project and mode settings. Empty: the sessions of a paired host are only observed, which is how a new host starts. Git and the forge are not read across hosts, so no rule that needs them is due for such a session yet: this setting only readies the path. A message to such a session ends with how to reply from that host.",
+        "description": "Comma-separated names or IDs of paired Orca environments (a name with a comma in it is written as its ID) where the driver may send messages, besides the project and mode settings. Empty: the sessions of a paired host are only observed, which is how a new host starts. Git and the forge are not read across hosts, so no rule that needs them is due for such a session yet: this setting only readies the path. A message to such a session ends with how to reply from that host.",
         "type": "string",
         "default": "",
         "maxLength": 300

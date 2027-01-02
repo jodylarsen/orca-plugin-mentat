@@ -225,7 +225,8 @@ function hostEntry({ host, agents: _agents, terminals }: HostWorld, agent: unkno
     terminal,
     updatedAt: typeof updatedAt === 'number' ? updatedAt : 0,
     reachable: sessionFact(agent, terminal, { statusSince: 0, permissionWait: null, ownerDraft: null }).reachable,
-    hasRole: role.supervisor || role.question || role.briefing || roles.ambiguousSessions?.has(identity.sessionId) === true
+    // The ambiguous sessions of roles are of this machine's listing: a host session is none of them.
+    hasRole: role.supervisor || role.question || role.briefing
   }
 }
 

@@ -6,7 +6,7 @@ import { afterEach, describe, it } from 'node:test'
 import { presentSession, readWorld } from './driver-pass-facts'
 import { runDriverPass } from './driver-runner'
 import { driverPaths, readJournalTail } from './driver-store'
-import { FakeWorld, T0, actSettings, conversation, passDeps, recordFiles, session, tree, type FakeSession } from './fixtures/driver-fakes'
+import { FakeWorld, T0, actSettings, agentRow, conversation, passDeps, recordFiles, session, tree, type FakeSession } from './fixtures/driver-fakes'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -210,5 +210,47 @@ describe('a pass over a paired host', () => {
     assert.ok(read.ok)
     assert.equal(read.world.waits?.get(`${ADMIN}:term_r1`), true)
     assert.ok(read.world.problems.some((p) => p.includes('permission prompts')), 'and nothing is sent, as before')
+  })
+
+  it('asks for no list of hosts when a look reads none, and takes no host session for an ambiguous local one', async () => {
+    const { world, deps } = setup()
+    const asked: string[] = []
+    world.onCli = (args) => void asked.push(args.join(' '))
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('x')] }]
+    const x = session('x', { worktree: '/work/x' })
+    world.add([x, tree()])
+    world.extraAgents.push({ ...agentRow(x), state: 'working' })
+    const full = await readWorld(deps, T0)
+    assert.ok(full.ok)
+    assert.ok(full.world.roles.ambiguousSessions?.has('x'), 'the local session is listed twice with other facts')
+    assert.equal(full.world.entries.find((e) => e.identity.key === `${ADMIN}:x`)?.hasRole, false, 'the host session is not ambiguous')
+    asked.length = 0
+    await readWorld(deps, T0, new Set())
+    assert.ok(asked.every((a) => !a.startsWith('environment')), 'no environment list for a look that reads no host')
+  })
+
+  it('leaves the record of a host session as it was while the host cannot be read', async () => {
+    const { world, pass, dir } = setup()
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1', { message: ASKS })] }]
+    await pass()
+    const before = recordFiles(dir)
+    world.now += 3_600_000
+    world.hosts[0].failing = ['agent list']
+    await pass()
+    assert.deepEqual(recordFiles(dir), before, 'not rewritten, not archived, not judged gone')
+  })
+
+  it('keeps the idle clock of a host session from one read of the world to the next', async () => {
+    const { world, deps } = setup()
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1', { state: 'waiting', updatedAt: T0 - 3_600_000 })] }]
+    const clock = async (now: number) => {
+      const read = await readWorld(deps, now)
+      assert.ok(read.ok)
+      const entry = read.world.entries.find((e) => e.identity.key === `${ADMIN}:r1`)
+      assert.ok(entry)
+      return presentSession(entry, read.world, deps.memory, null, now).statusSince
+    }
+    const first = await clock(T0)
+    assert.equal(await clock(T0 + 600_000), first)
   })
 })
