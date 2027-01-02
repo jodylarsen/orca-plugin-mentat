@@ -654,7 +654,8 @@ export function presentSession(entry: SessionEntry, world: World, memory: Driver
   const permissionWait = identity.handle ? (world.waits?.get(identity.host === LOCAL_HOST ? identity.handle : `${identity.host}:${identity.handle}`) ?? null) : null
   const chat = identity.host === LOCAL_HOST ? world.chats?.get(identity.sessionId) : undefined
   const read = sessionFact(agent, terminal, { statusSince: now, permissionWait, ownerDraft, ...(chat ? { chat } : {}) })
-  const { paneKey } = identity
+  // Turn outcomes are events of this machine, keyed by its pane keys: a pane key of a host may equal one of them.
+  const paneKey = identity.host === LOCAL_HOST ? identity.paneKey : undefined
   const message = field(agent, 'lastAssistantMessage')
   // Redacted whole and then cut: half a secret would no longer be recognised. What was kept of a chat has nothing to redact.
   const quotable = chat && 'message' in chat ? read.lastMessage : typeof message === 'string' ? cleanText(message).slice(-LAST_MESSAGE_MAX_CHARS) : ''

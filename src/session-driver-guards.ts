@@ -9,6 +9,7 @@ import { CHAT_PROBLEMS, type ChatProblem } from './driver-chat-types'
 import { siblingReason } from './driver-listed-twice'
 import type { NudgeStep } from './session-driver-nudges'
 import { actsOnHost, hostNamesOf } from './driver-host-names'
+import { LOCAL_HOST } from './driver-place'
 import { entryMeaning, type ActSettings } from './driver-shared-names'
 import { findProjectName } from './project-name'
 import { quoteName } from './work-item'
@@ -101,6 +102,8 @@ export function heldGuards({ settings, identity, facts, record, now }: GuardInpu
   const status = session.ownStatus ?? session.status
   const idleMs = now - idleSince(session)
   const list: Finding[] = [
+    // The driver's prompt is a direct input to a terminal of this machine: no prompt path to another host's session exists yet.
+    ['project', identity.host !== LOCAL_HOST && 'a prompt cannot be sent to a session of another host yet'],
     ['unreachable', !session.reachable && 'the session cannot be reached'],
     ['prompt', session.permissionWait === true && 'the session waits on a prompt'],
     // A chat's status says when it waits; a terminal's prompt has to be looked at.
