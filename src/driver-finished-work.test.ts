@@ -42,7 +42,7 @@ it('stays unknown when the work was not finished and Orca still lists the worktr
   assert.equal(recordOf(dir, 's1').rule, 'facts-unknown')
 })
 
-it('is no news when the folder is gone and Orca no longer lists the worktree, and stays unknown when the list was not read whole', async () => {
+it('is no news when the folder is gone and Orca no longer lists the worktree of a session it still lists, and stays unknown when the list was not read whole', async () => {
   const { dir, world, deps } = await start(false)
   world.trees.clear()
   world.now += 2 * HOUR
