@@ -169,7 +169,7 @@ describe('judgeWorktree', () => {
     const movable = { gitDir: '/repo/.git/worktrees/done-one', moveProblem: null }
     const judged = (view: Partial<GitView>, over: Partial<RetireFacts> = {}) => {
       const f = facts({ queueRoot: '/home/u/reports/orca-review-queue', ...over })
-      f.git.set(PATH, git(view))
+      f.git.set(PATH, git({ gitDir: movable.gitDir, ...view }))
       return judgeWorktree(f, f.worktrees[0])
     }
 
@@ -194,7 +194,7 @@ describe('judgeWorktree', () => {
       const codes = (view: Partial<GitView>, over: Partial<RetireFacts> = {}): string[] => judged({ ...entries, ...view }, over).reasons.map((r) => r.code)
       assert.ok(codes(movable, { queueRoot: undefined }).includes('unmovable'))
       assert.ok(codes(movable, { queueRoot: `${PATH}/q` }).includes('unmovable'))
-      assert.ok(codes({ moveProblem: null }).includes('unmovable'), 'the git folder is not known')
+      assert.ok(codes({ moveProblem: null, gitDir: null }).includes('unmovable'), 'the git folder is not known')
       assert.ok(codes({ ...movable, moveProblem: 'x is a symbolic link' }).includes('unmovable'))
       assert.ok(!codes(movable).includes('unmovable'))
     })
@@ -218,6 +218,7 @@ describe('judgeWorktree', () => {
       assert.ok(codes({ queueRoot: `${PATH}/target/queue` }).includes('unmovable'))
       assert.ok(codes({ queueRoot: '/repo/.git/worktrees/done-one/queue' }).includes('unmovable'))
       assert.deepEqual(codes({ queueRoot: '/home/u/q' }), [])
+      assert.ok(codes({ queueRoot: '/home/u/q' }, { gitDir: null }).includes('unmovable'), 'a git folder that could not be read keeps it')
     })
 
     it('binds the moved files to the plan, so a new ignored file after the plan is a change', () => {

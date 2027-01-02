@@ -136,6 +136,12 @@ describe('expandIgnored', () => {
     assert.equal(expandIgnored(root, ['x.log', 'linked.json', '.claude/'], { maxEntries: 5 }).opaque.length, 0)
   })
 
+  it('refuses a listed build folder that is a link now, and accepts one that is gone', () => {
+    fs.symlinkSync(path.join(root, '.claude'), path.join(root, 'dist'))
+    assert.deepEqual(expandIgnored(root, ['dist/']).opaque.map((o) => o.entry), ['dist/'])
+    assert.deepEqual(expandIgnored(root, ['coverage/']), { entries: ['coverage/'], opaque: [] })
+  })
+
   it('refuses a listed folder that is a link now, and a build folder that git listed with entries beneath it is walked', () => {
     fs.symlinkSync(path.join(root, '.claude'), path.join(root, 'gen-link'))
     assert.deepEqual(expandIgnored(root, ['gen-link/']).opaque.map((o) => o.entry), ['gen-link/'])

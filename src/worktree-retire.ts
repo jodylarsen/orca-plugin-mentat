@@ -259,7 +259,9 @@ function queueInsideReasons(facts: RetireFacts, w: WorktreeRow, g: GitView): Rea
   const within = (outer: string): boolean => queue === path.resolve(outer) || queue.startsWith(path.resolve(outer) + path.sep)
   const out: Reason[] = []
   if (within(w.path)) out.push({ code: 'unmovable', text: 'the review queue lies inside this worktree' })
-  if (typeof g.gitDir === 'string' && g.gitDir !== '' && within(g.gitDir)) out.push({ code: 'unmovable', text: 'the review queue lies inside the private git folder of this worktree' })
+  // Without the private git folder the queue cannot be placed against it: the worktree is kept.
+  if (typeof g.gitDir !== 'string' || g.gitDir === '') out.push({ code: 'unmovable', text: 'the private git folder of this worktree is not known' })
+  else if (within(g.gitDir)) out.push({ code: 'unmovable', text: 'the review queue lies inside the private git folder of this worktree' })
   return out
 }
 

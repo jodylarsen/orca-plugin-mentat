@@ -101,6 +101,14 @@ function walk(root: string, rel: string, into: string[], budget: { left: number 
   return why
 }
 
+const isLink = (root: string, entry: string): boolean => {
+  try {
+    return fs.lstatSync(path.join(root, ...entry.split('/').filter(Boolean))).isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
 const isRealFolder = (root: string, entry: string): boolean => {
   try {
     return fs.lstatSync(path.join(root, ...entry.split('/').filter(Boolean))).isDirectory()
@@ -158,8 +166,9 @@ export function expandIgnored(root: string, entries: readonly string[], limits: 
       continue
     }
     if (listedBuild.has(e)) {
-      // A build folder that git lists by itself is build output, as it always was; it is not opened.
-      out.add(e)
+      // A build folder that git lists by itself is build output, as it always was; it is not opened. One that is a link now is not a folder to discard unseen.
+      if (isLink(root, e)) opaque.push({ entry: e, why: 'it is a link now' })
+      else out.add(e)
       continue
     }
     if (!e.endsWith('/')) {
