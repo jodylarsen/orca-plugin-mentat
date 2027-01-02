@@ -339,3 +339,11 @@ started from (`planMirror` in `src/pr-review-mirror.ts`; the run is `src/pr-revi
 made against another base (for example `develop` for a pull request into `main`) is therefore not copied: the
 output says `not recorded for pull request #N` and why. Repeat the review with `base` set to the pull
 request's base branch.
+
+A delta review is copied only when the pull request's record reaches back from the delta's starting head to a
+whole review, each link measured from the pull request's base as the forge has it now; a chain that is cut, that
+has a cycle or that was measured from another base is refused. The copy is a record of what was reviewed and
+for which base; the forge is read once, so a pull request retargeted in the moment after that read is recorded
+with the base it had, and a reader that relies on the verdict checks that base against the pull request's present
+base as well as its head. A copy is never made over a folder that is there, and a refused copy is not retried by
+itself: repeat the review.

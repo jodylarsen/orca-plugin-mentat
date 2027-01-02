@@ -832,6 +832,22 @@ describe('work mode: one review', () => {
       assert.match(gap.next ?? '', /NOT recorded for pull request #7: no review of .* is recorded for the pull request/)
     })
 
+    it('follows the chain of recorded reviews back to a whole one: a delta whose predecessor lost its start is refused', async () => {
+      const repo = makeRepo()
+      const { s, head } = forged(repo, open, { cap: 1 })
+      assert.equal((await s.review(repo, { forPr: 7 })).exitCode, EXIT.clean, s.out())
+      repo.put('src/a.ts', 'export const a = 3\n')
+      const second = repo.commitAll('second')
+      assert.match((await s.review(repo, { forPr: 7 })).next ?? '', /Recorded for pull request #7/, s.out())
+      // Only the whole review of the first head goes: the delta of the second still exists, and leads to nothing.
+      fs.rmSync(folder(s, `o__r-7-${head.slice(0, 12)}`), { recursive: true, force: true })
+      repo.put('src/a.ts', 'export const a = 4\n')
+      repo.commitAll('third')
+      const r = await s.review(repo, { forPr: 7 })
+      assert.match(r.next ?? '', /NOT recorded for pull request #7: no review of .* is recorded/)
+      assert.ok(fs.existsSync(folder(s, `o__r-7-${second.slice(0, 12)}-delta-${head.slice(0, 12)}`)))
+    })
+
     it('does not take a review of another repository or pull request for the record of a delta start', async () => {
       const repo = makeRepo()
       const { s, head } = forged(repo, open, { cap: 1 })

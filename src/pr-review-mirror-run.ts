@@ -11,7 +11,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { VERDICT_FILE, readVerdictFile, writeVerdictFile } from './pr-review.ts'
+import { VERDICT_FILE, readVerdictFile, writeVerdictFile, type DeltaVerdictFile, type WholeVerdictFile } from './pr-review.ts'
 import { planMirror, repoProblem, type PullFacts } from './pr-review-mirror.ts'
 import type { WorkRunResult } from './pr-review-work.ts'
 
@@ -29,23 +29,36 @@ export type MirrorOutcome = { recorded: true; dir: string } | { recorded: false;
 
 const messageOf = (err: unknown): string => (err as { message?: string } | null)?.message || String(err)
 
-/** Whether a finished review of `head` is on record for this pull request: a verdict file of this repository and number. */
-function hasRecordedReview(runsDir: string, repo: string, number: number, head: string): boolean {
+/** The finished reviews of this pull request that are on record: verdict files of this repository and number. */
+function recordedReviews(runsDir: string, repo: string, number: number): (WholeVerdictFile | DeltaVerdictFile)[] {
   const prefix = `${repo.replace('/', '__')}-${number}-`.toLowerCase()
   let folders: string[] = []
   try {
     folders = fs.readdirSync(runsDir)
   } catch {
-    return false
+    return []
   }
-  return folders.some((f) => {
-    if (!f.toLowerCase().startsWith(prefix)) return false
+  const found: (WholeVerdictFile | DeltaVerdictFile)[] = []
+  for (const f of folders) {
+    if (!f.toLowerCase().startsWith(prefix)) continue
     const read = readVerdictFile(path.join(runsDir, f, VERDICT_FILE))
-    if (!read.ok || (read.verdict.kind !== 'whole' && read.verdict.kind !== 'delta')) return false
+    if (!read.ok || (read.verdict.kind !== 'whole' && read.verdict.kind !== 'delta')) continue
     const v = read.verdict
     // The folder name is a hint only (`a__b/c` and `a/b__c` share one): the verdict says whose it is.
-    return v.repo.toLowerCase() === repo.toLowerCase() && v.number === number && v.head === head && v.verdict !== 'error'
-  })
+    if (v.repo.toLowerCase() === repo.toLowerCase() && v.number === number && v.verdict !== 'error') found.push(v)
+  }
+  return found
+}
+
+/**
+ * Whether the pull request's record reaches back from `head` to a whole review with no gap: each link is a review
+ * of the head asked for, measured from `baseSha`, the pull request's base now, and a delta review leads to its own
+ * `fromHead`. A chain that is cut, has a cycle, or was measured from another base is no chain.
+ */
+function chainReaches(reviews: readonly (WholeVerdictFile | DeltaVerdictFile)[], head: string, baseSha: string, seen: ReadonlySet<string> = new Set()): boolean {
+  if (seen.has(head)) return false
+  const next = new Set([...seen, head])
+  return reviews.some((v) => v.head === head && v.base === baseSha && (v.kind === 'whole' || chainReaches(reviews, v.fromHead, baseSha, next)))
 }
 
 /** The name of a folder that holds `name` in any letter case, else null. Readers compare these names without case. */
@@ -96,7 +109,7 @@ export async function mirrorWorkReview(result: WorkRunResult, number: number, de
   } catch (err) {
     return refuse(`the merge base with the pull request's base ${pull.baseSha.slice(0, 12)} could not be computed here (${messageOf(err).slice(0, 200)}): fetch origin and review again`)
   }
-  const fromHeadRecorded = deltaFields ? hasRecordedReview(deps.runsDir, saved.repo, number, deltaFields.fromHead) : undefined
+  const fromHeadRecorded = deltaFields ? chainReaches(recordedReviews(deps.runsDir, saved.repo, number), deltaFields.fromHead, pull.baseSha) : undefined
   const plan = planMirror({ work: saved, number, pull, baseCovered, ...(deltaFields ? { delta: deltaFields, fromHeadRecorded } : {}) })
   if (!plan.ok) return refuse(plan.reason)
   const dir = path.join(deps.runsDir, plan.dirName)
