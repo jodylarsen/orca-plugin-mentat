@@ -28,7 +28,8 @@ export const DRIVER_SETTING_DEFAULTS: Readonly<Pick<PluginSettings, DriverSettin
   driverPairedHosts: false,
   driverVerifyRetirement: false,
   driverDisabledRules: '',
-  driverNudgeMerge: false
+  driverNudgeMerge: false,
+  driverCloseHandStarted: false
 }
 
 /** Smallest and largest value of the number settings, as in orca-plugin.json. */
@@ -87,7 +88,7 @@ function readNumber(settings: PluginSettings, key: keyof typeof DRIVER_SETTING_R
 }
 
 type TextKey = 'driverActProjects' | 'driverDefaultCriteria' | 'driverPolicyFile' | 'driverDisabledRules'
-type FlagKey = 'driverRunGates' | 'driverAnswerNextStep' | 'driverDriveChats' | 'driverPairedHosts' | 'driverVerifyRetirement' | 'driverNudgeMerge'
+type FlagKey = 'driverRunGates' | 'driverAnswerNextStep' | 'driverDriveChats' | 'driverPairedHosts' | 'driverVerifyRetirement' | 'driverNudgeMerge' | 'driverCloseHandStarted'
 
 /** The text of a setting, read further by `read`; another type is the default and a problem. */
 function readText<T>(settings: PluginSettings, key: TextKey, read: (text: string) => Read<T>): Read<T> {
@@ -195,6 +196,7 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
   const paired = readFlag(settings, 'driverPairedHosts')
   const disabled = readText(settings, 'driverDisabledRules', readDisabledRules)
   const nudgeMerge = readFlag(settings, 'driverNudgeMerge')
+  const closeHandStarted = readFlag(settings, 'driverCloseHandStarted')
   return {
     ...DEFAULT_DRIVER_SETTINGS,
     mode: mode.value,
@@ -206,11 +208,12 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
     answerNextStep: answerNextStep.value,
     driveChats: driveChats.value,
     verifyRetirement: retirement.value,
+    closeHandStarted: closeHandStarted.value,
     pairedHosts: settings.includePairedHosts === true && paired.value,
     disabledRules: switchedOffRules(disabled.value, nudgeMerge.value),
     intervalSeconds: interval.value,
     policyFile: policy.value,
     excludedProjects: settings.excludedProjects,
-    problems: [mode, interval, projects, criteria, idle, perDay, policy, runGates, answerNextStep, driveChats, paired, retirement, disabled, nudgeMerge].flatMap((r) => r.problems)
+    problems: [mode, interval, projects, criteria, idle, perDay, policy, runGates, answerNextStep, driveChats, paired, retirement, disabled, nudgeMerge, closeHandStarted].flatMap((r) => r.problems)
   }
 }

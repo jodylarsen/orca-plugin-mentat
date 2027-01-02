@@ -1,0 +1,89 @@
+/** Closing a finished session: the record is on disk before the terminal is closed, and a fresh read can stop it. */
+import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { afterEach, describe, it } from 'node:test'
+import { closeFinishedSession } from './driver-close-act'
+import { MIN, NOW } from './session-driver-fixtures'
+
+const dirs: string[] = []
+afterEach(() => {
+  while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true })
+})
+
+const ROW = { orcaSessionId: 'sess-1', state: 'done', terminalHandle: 'term_a', lastAssistantMessage: 'All done. token ghp_abcdefghijklmnopqrstuvwxyz0123456789', updatedAt: NOW - 30 * MIN }
+const TARGET = { host: 'local', sessionId: 'sess-1', handle: 'term_a', agent: 'claude', label: 'one-off', project: 'proj', worktreePath: '/w/main', reason: 'no-work' as const }
+
+/** A fake Orca: the calls it got, in order, and what the reads return. */
+function fake(over: { row?: unknown; screen?: unknown; closeFails?: boolean } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-close-'))
+  dirs.push(dir)
+  const calls: string[] = []
+  const recordsAtClose: string[][] = []
+  const cli = async (args: string[]): Promise<unknown> => {
+    calls.push(args.slice(0, 2).join(' '))
+    if (args[0] === 'agent' && args[1] === 'list') return { agents: [over.row ?? ROW] }
+    if (args[0] === 'terminal' && args[1] === 'read') return { terminal: over.screen ?? { source: 'screen', tail: [] } }
+    if (args[0] === 'terminal' && args[1] === 'close') {
+      recordsAtClose.push(fs.existsSync(path.join(dir, 'closed-sessions')) ? fs.readdirSync(path.join(dir, 'closed-sessions')) : [])
+      if (over.closeFails) throw new Error('refused')
+      return { close: { handle: 'term_a' } }
+    }
+    throw new Error(`unexpected ${args.join(' ')}`)
+  }
+  return { dir, calls, recordsAtClose, deps: { cli, dir, now: () => NOW } }
+}
+
+describe('closeFinishedSession', () => {
+  it('writes the record, with the last message and session ID, before it closes', async () => {
+    const f = fake()
+    const res = await closeFinishedSession(f.deps, TARGET)
+    assert.deepEqual(res, { closed: true })
+    assert.equal(f.recordsAtClose[0]?.length, 1, 'the record existed when the close ran')
+    const file = path.join(f.dir, 'closed-sessions', f.recordsAtClose[0]![0]!)
+    const record = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert.equal(record.sessionId, 'sess-1')
+    assert.equal(record.handle, 'term_a')
+    assert.match(record.resume, /orca agent read orca_session_id:sess-1/)
+    assert.match(record.lastMessage, /^All done\./)
+    assert.ok(!record.lastMessage.includes('ghp_abcdef'), 'a secret is redacted')
+    assert.equal(fs.statSync(file).mode & 0o077, 0, 'readable by the owner only')
+  })
+  it('closes nothing when the record cannot be written', async () => {
+    const f = fake()
+    fs.writeFileSync(path.join(f.dir, 'closed-sessions'), 'a file where the folder should be')
+    const res = await closeFinishedSession(f.deps, TARGET)
+    assert.equal(res.closed, false)
+    assert.ok(!f.calls.includes('terminal close'))
+  })
+  it('stops when the terminal now has unsent text', async () => {
+    const f = fake({ screen: { source: 'screen', draft: 'half a sentence' } })
+    assert.deepEqual(await closeFinishedSession(f.deps, TARGET), { closed: false, why: 'unsent text appeared in the terminal' })
+    assert.ok(!f.calls.includes('terminal close'))
+  })
+  it('stops when the draft cannot be read', async () => {
+    const f = fake({ screen: { source: 'stream' } })
+    assert.equal((await closeFinishedSession(f.deps, TARGET)).closed, false)
+    assert.ok(!f.calls.includes('terminal close'))
+  })
+  it('stops when the agent is no longer done', async () => {
+    const f = fake({ row: { ...ROW, state: 'working' } })
+    assert.equal((await closeFinishedSession(f.deps, TARGET)).closed, false)
+    assert.ok(!f.calls.includes('terminal close'))
+  })
+  it('stops when the session was active again since the plan', async () => {
+    const f = fake({ row: { ...ROW, updatedAt: NOW - 1 * MIN } })
+    assert.equal((await closeFinishedSession({ ...f.deps }, { ...TARGET, idleSince: NOW - 30 * MIN })).closed, false)
+  })
+  it('stops when the session is listed under another terminal', async () => {
+    const f = fake({ row: { ...ROW, terminalHandle: 'term_other' } })
+    assert.equal((await closeFinishedSession(f.deps, TARGET)).closed, false)
+  })
+  it('reports a refused close and leaves the record as the trail', async () => {
+    const f = fake({ closeFails: true })
+    const res = await closeFinishedSession(f.deps, TARGET)
+    assert.equal(res.closed, false)
+    assert.match(String((res as { why: string }).why), /refused/)
+  })
+})
