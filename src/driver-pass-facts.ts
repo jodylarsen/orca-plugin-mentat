@@ -540,8 +540,8 @@ function orcaListsFolders(ctx: FactContext): Promise<ReadonlySet<string> | null>
     const folders = new Set<string>()
     for (const entry of result.items) {
       if (!entry || typeof entry !== 'object' || !('hostId' in entry) || typeof entry.hostId !== 'string' || !entry.hostId) return null
-      if (entry.hostId !== LOCAL_HOST) continue
       if (!('path' in entry) || typeof entry.path !== 'string' || !entry.path) return null
+      if (entry.hostId !== LOCAL_HOST) continue
       folders.add(canonicalPath(entry.path))
     }
     return folders

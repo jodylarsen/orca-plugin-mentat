@@ -49,9 +49,22 @@ it('is no news when the folder is gone and Orca no longer lists the worktree, an
   await runDriverPass(deps)
   assert.deepEqual([recordOf(dir, 's1').state, recordOf(dir, 's1').rule], ['unmanaged', 'no-work'])
   const second = await start(false)
-  second.world.worktrees = [{ hostId: 'local' }]
+  second.world.worktrees = [{ hostId: 'remote' }]
   second.world.trees.clear()
   second.world.now += 2 * HOUR
   await runDriverPass(second.deps)
   assert.equal(recordOf(second.dir, 's1').rule, 'facts-unknown')
+})
+
+it('stays unknown when the list of worktrees cannot be read at all', async () => {
+  const { dir, world, deps } = await start(false)
+  const cli = deps.cli
+  deps.cli = async (args, options) => {
+    if (args[0] === 'worktree' && args[1] === 'list') throw new Error('orca is busy')
+    return cli(args, options)
+  }
+  world.trees.clear()
+  world.now += 2 * HOUR
+  await runDriverPass(deps)
+  assert.equal(recordOf(dir, 's1').rule, 'facts-unknown')
 })
