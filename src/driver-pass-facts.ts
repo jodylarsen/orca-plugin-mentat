@@ -788,8 +788,9 @@ export function completeFacts(input: FactInput): SessionFacts & PinFact {
     session: entry ? presentSession(entry, world, ctx.deps.memory, ownerDraft, now) : goneSession(identity, record, now),
     role: identity.host === LOCAL_HOST ? roleFact(identity, world.roles) : roleFact(identity, { ...world.roles, supervisorHandles: [], supervisorSessionIds: [], askSessions: [], briefingHandles: [], protectedSessions: undefined, besideSupervisor: undefined, ambiguousSessions: undefined }),
     holds: withDoubleHold(world.holds ? holdFact(identity, world.holds) : carriedHolds(identity, record, world, ctx.deps), entry ? heldDoubleOf(world, entry) : undefined),
-    bootAt: ctx.bootAt,
-    ...(ctx.orcaStartedAt !== undefined ? { orcaStartedAt: ctx.orcaStartedAt } : {}),
+    // This machine's boot and Orca start say nothing of another host's sessions: a turn there was not cut off by them.
+    ...(identity.host === LOCAL_HOST ? { bootAt: ctx.bootAt } : {}),
+    ...(identity.host === LOCAL_HOST && ctx.orcaStartedAt !== undefined ? { orcaStartedAt: ctx.orcaStartedAt } : {}),
     git,
     ...(remote.gitProblem ? { gitProblem: remote.gitProblem } : {}),
     ...(remote.folderGone ? { folderGone: true as const } : {}),
