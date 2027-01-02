@@ -1448,7 +1448,7 @@ and from files in the state folder, and the worker runs as the same user as the 
 - A session is not sent to, and no gate runs in its worktree, while another session there is in a turn
   or waits for input.
 - Paused and excluded projects are never acted on.
-- Gate runs are local only. Nudges reach a paired host's session only by §10.1. With both paired host settings on, a pass reads
+- Gate runs are local only. Nudges are local only; §10.1 says what is done with a paired host's sessions. With both paired host settings on, a pass reads
   each paired host’s worktree list. The Driver tab shows non-default branches where every listed
   session has been idle long enough. A busy sibling, a hold or an incomplete listing keeps a
   worktree out. Pauses use stable environment IDs. Older pane names and unscoped session
@@ -1479,7 +1479,7 @@ is two worktrees and a path of another machine is never opened or given to local
   `git` is null with the reason `the worktree is on the paired host <name>`, so the state is `unknown`, and a stop
   line in the journal says how the words were read. The conversation of a chat is not read on a host (its listed message stands).
   No gate runs there, and no work item is adopted.
-- **No message is due yet.** Every rule that sends a message needs git or the forge, which are unknown for these sessions, so the driver judges, journals and counts them and sends them nothing. The send path below is in place for the day a rule runs on facts of the words alone; `driverActHosts` decides only whether it may be used.
+- **No message is due yet.** Every rule that sends a message needs git or the forge, which are unknown for these sessions, so the driver judges, journals and counts them and sends them nothing. There is also no send path to a host yet (see "The address" below), so a rule that runs on the words alone needs one built first; `driverActHosts` lifts only the observed guard.
 - **Observed until named.** A paired host is observed (`isObserved`, guard `project`) unless `driverActHosts` names it
   by ID or name, besides the mode and project settings; `mayAct` asks the same again right before a send.
 - **The address.** Not built. The driver's prompt to a session is a direct input to a terminal of this machine, gated by
