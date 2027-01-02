@@ -23,6 +23,25 @@ describe('reviewer failure record', () => {
     assert.match(note, /Error: bad/)
   })
 
+  it('finds a secret that a terminal escape splits, in the file and in the detail', () => {
+    const split = `Error: ${TOKEN.slice(0, 10)}\x1b[0m${TOKEN.slice(10)}`
+    assert.doesNotMatch(causeNote({ exitCode: 1, stderr: split }, [TOKEN]), /forge-token/)
+    assert.doesNotMatch(failureRecord({ exitCode: 1, stderr: split }, [TOKEN]), /forge-token/)
+    const key = `Error: AKIA\x1b[0m${'ABCDEFGHIJKLMNOP'}`
+    assert.doesNotMatch(causeNote({ exitCode: 1, stderr: key }, []), /AKIA/)
+    assert.doesNotMatch(failureRecord({ exitCode: 1, stderr: key }, []), /AKIA/)
+  })
+
+  it('leaves no terminal control in the saved file but keeps its lines', () => {
+    const rec = failureRecord({ exitCode: 1, stderr: '\x1b[31mred\x1b[0m\r\nnext\rOVER' }, [])
+    assert.ok(!/[\x00-\x08\x0b-\x1f\x7f]/.test(rec.replace(/\n/g, '')))
+    assert.match(rec, /red\nnext OVER/)
+  })
+
+  it('does not take a word that only contains "rate" for a reason', () => {
+    assert.match(causeNote({ exitCode: 1, stderr: 'Error: unauthorized\nRun codex login to generate a new session\n' }, []), /unauthorized/)
+  })
+
   it('says so when stderr is empty and when the process has no exit code', () => {
     assert.match(causeNote({ exitCode: 3, stderr: '' }, []), /no stderr/)
     assert.match(causeNote({ exitCode: null, stderr: '' }, []), /no exit code/)

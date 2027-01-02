@@ -14,9 +14,15 @@ function redacted(text: string, secrets: readonly string[]): string {
   return secrets.reduce((t, s) => (s.length >= MIN_SECRET_CHARS ? t.split(s).join('[redacted]') : t), text)
 }
 
-/** Stderr safe to write: known secrets replaced, and the whole text withheld when it still looks like a credential. */
+const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]/g
+const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g
+
+/** Terminal sequences and control characters taken out (line breaks and tabs stay), before anything is checked: a secret split by an escape must be whole when it is looked for. */
+const sanitized = (text: string): string => text.replace(ANSI_RE, '').replace(/\r\n/g, '\n').replace(CONTROL_RE, ' ')
+
+/** Stderr safe to write: plain text, known secrets replaced, and the whole text withheld when it still looks like a credential. */
 function safeStderr(stderr: string, secrets: readonly string[]): string {
-  const clean = redacted(stderr, secrets)
+  const clean = redacted(sanitized(stderr), secrets)
   const why = secretReason(clean, secrets)
   return why ? `[stderr withheld: it matches a secret rule (${why})]` : clean
 }
@@ -28,12 +34,10 @@ export function failureRecord(failure: ProcessFailure, secrets: readonly string[
   return `exit code: ${failure.exitCode ?? 'none'}\n--- stderr ---\n${kept}\n`
 }
 
-const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]/g
-const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g
-const CAUSE_WORDS_RE = /error|fail|limit|quota|exceed|exhaust|denied|refus|unavailable|timeout|rate/i
+const CAUSE_WORDS_RE = /error|fail|limit|quota|exceed|exhaust|denied|refus|unavailable|timeout|\brate\b/i
 
-/** A line with terminal escapes and control characters (a carriage return included) taken out. */
-const plainLine = (line: string): string => line.replace(ANSI_RE, '').replace(CONTROL_RE, ' ').trim()
+/** A line of already sanitized stderr. */
+const plainLine = (line: string): string => line.trim()
 
 /** One short sentence for the result detail: the exit code and the line of stderr that most likely gives the reason (the last one that names an error, else the last one). */
 export function causeNote(failure: ProcessFailure, secrets: readonly string[]): string {
