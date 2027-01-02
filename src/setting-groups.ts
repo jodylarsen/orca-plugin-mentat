@@ -114,7 +114,7 @@ export const SETTING_GROUPS: readonly SettingGroup[] = [
       { key: 'driverVerifyRetirement', guard: CHANGES_DRIVER },
       { key: 'driverPairedHosts', guard: CHANGES_DRIVER },
       { key: 'driverDisabledRules', guard: CHANGES_DRIVER },
-      { key: 'driverHostsOff' },
+      { key: 'driverHostsOff', guard: CHANGES_DRIVER },
       { key: 'driverActHosts', guard: CHANGES_DRIVER },
       { key: 'driverNudgeMerge', guard: CHANGES_DRIVER }
     ]

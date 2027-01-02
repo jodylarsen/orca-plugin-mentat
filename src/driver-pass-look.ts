@@ -36,6 +36,9 @@ function asIfAllowed(settings: DriverRuntimeSettings, project: string, hostNames
   return { ...rest, mode: 'act', actProjects: new Set([...settings.actProjects, project]), actHosts: new Set([...(settings.actHosts ?? []), ...(hostNames ?? [])]) }
 }
 
+/** The hosts a look right before an act reads: that of its session, and for a local session none. */
+const onlyHostOf = ({ host }: SessionIdentity): ReadonlySet<string> => new Set(host === LOCAL_HOST ? [] : [host])
+
 /** The record as it would be, had the messages gone out. */
 function withSimulated(run: PassRun, record: DriverRecord): DriverRecord {
   const simulated = run.deps.memory.simulated.get(record.key)
@@ -151,7 +154,7 @@ async function lookAgain(run: PassRun, { o, real, decision: planned }: Plan): Pr
       return problem
     }
   }
-  const [read, draft] = await Promise.all([readWorld(deps, deps.now()), draftProblem(run, judged)])
+  const [read, draft] = await Promise.all([readWorld(deps, deps.now(), onlyHostOf(judged)), draftProblem(run, judged)])
   if (!read.ok) return read.reason
   if (draft) return draft
   // After the list, so that both show the same message: one written meanwhile is not the listed one.
@@ -197,7 +200,7 @@ export async function gatePlaceProblem(deps: Pick<DriverPassDeps, keyof FactDeps
   const git = await createGitReader(deps.git)(worktreePath, '')
   if (!git) return 'git could not be read in the worktree'
   if ('configChanged' in git) return git.configChanged
-  const read = await readWorld(deps, deps.now())
+  const read = await readWorld(deps, deps.now(), new Set())
   if (!read.ok) return read.reason
   if (read.world.problems[0]) return read.world.problems[0]
   // From here to the gate nothing is waited for.

@@ -6,7 +6,7 @@ import { afterEach, describe, it } from 'node:test'
 import { readWorld } from './driver-pass-facts'
 import { runDriverPass } from './driver-runner'
 import { driverPaths, readJournalTail } from './driver-store'
-import { FakeWorld, T0, actSettings, passDeps, session, tree, type FakeSession } from './fixtures/driver-fakes'
+import { FakeWorld, T0, actSettings, passDeps, recordFiles, session, tree, type FakeSession } from './fixtures/driver-fakes'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -25,7 +25,7 @@ function setup(over: Parameters<typeof actSettings>[0] = {}) {
   const deps = passDeps(world, dir, { settings: actSettings({ driverActProjects: 'example,infra', ...over }) })
   const pass = () => runDriverPass(deps)
   const journal = () => readJournalTail(driverPaths(dir), 500).reverse()
-  return { world, pass, journal, deps }
+  return { world, pass, journal, deps, dir }
 }
 
 /** A session of admin-01: the same folder name a local session may have, on another machine. */
@@ -99,7 +99,7 @@ describe('a pass over a paired host', () => {
     world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1', { waiting: true }), remote('d1', { state: 'working' }), remote('d1', { state: 'done' })] }]
     const read = await readWorld(deps, T0)
     assert.ok(read.ok)
-    assert.equal(read.world.waits?.get('term_r1'), true, 'the prompt of a session of the host is not lost')
+    assert.equal(read.world.waits?.get(`${ADMIN}:term_r1`), true, 'the prompt of a session of the host is not lost')
     assert.ok(read.world.busy.some((b) => b.place === `${ADMIN}:${FOLDER}` && b.listedTwice), 'a session listed twice may be in a turn')
     assert.ok(read.world.entries.every((e) => e.identity.sessionId !== 'd1'), 'and is not judged')
   })
@@ -112,5 +112,27 @@ describe('a pass over a paired host', () => {
     world.hosts[0].failing = ['agent list']
     await pass()
     assert.ok(deps.memory.statusSince.has(`${ADMIN}:r1`), 'one failed call does not start its idle time again')
+  })
+
+  it('keeps the record of a host session for a pass in which the host cannot be read', async () => {
+    const { world, pass, dir } = setup()
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1', { message: ASKS })] }]
+    await pass()
+    const before = recordFiles(dir)
+    assert.ok([...before.keys()].some((name) => name.includes('r1')))
+    world.hosts[0].failing = ['agent list']
+    await pass()
+    assert.deepEqual([...recordFiles(dir).keys()].sort(), [...before.keys()].sort())
+  })
+
+  it('asks a paired host nothing again right before a message to a local session', async () => {
+    const { world, pass } = setup()
+    const asked: string[] = []
+    world.onCli = (args) => void asked.push(args.join(' '))
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1')] }]
+    world.add([session('l1'), tree()])
+    await pass()
+    assert.equal(world.sent.length, 1, 'the local session was sent a message')
+    assert.equal(asked.filter((a) => a.startsWith('agent list') && a.includes(ADMIN)).length, 1, 'the host was listed once, for the pass, and not again for the look before the send')
   })
 })

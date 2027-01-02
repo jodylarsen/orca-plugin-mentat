@@ -111,6 +111,12 @@ function switchedToObserving(settings: DriverRuntimeSettings, project: string, h
   return settings.repoNames === null ? first.reason : 'the driver may no longer act in this project'
 }
 
+/** Whether a row is in the supervisor's check: the driver acts there, and the owner did not switch its paired host off since the pass. */
+function isForCheck(settings: DriverRuntimeSettings, r: { project: string; host: string }, label?: string): boolean {
+  const names = hostNamesOf({ host: r.host, ...(label ? { hostLabel: label } : {}) })
+  return !isObserved(settings, r.project, names) && !(names && isHostOff(settings.hostsOff, { host: r.host, label: names.at(-1) ?? r.host }))
+}
+
 export function createDriverService(deps: DriverServiceDeps): DriverService {
   const { paths } = deps
   const memory = createDriverMemory()
@@ -473,7 +479,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       if (!last || settings.mode !== 'act' || !observedLately(last, settings, now)) return ''
       // The rows come from records that anybody may have written, then or now.
       if (look?.unsafeFolder || memory.folder.unsafe || unsafeFolder()) return ''
-      const list = driverNote(rows.filter((r) => !isObserved(settings, r.project, hostNamesOf({ host: r.host, hostLabel: memory.hostLabels.get(r.host) }))), { now, stallMinutes: settings.stallMinutes })
+      const list = driverNote(rows.filter((r) => isForCheck(settings, r, memory.hostLabels.get(r.host))), { now, stallMinutes: settings.stallMinutes })
       const ready = !blocked && !watchdog.problem()
       const holds = ready && paired && look && settings.pairedHosts ? deps.facts.holds(undefined, settings.repoNames ?? undefined) : undefined
       const remote = paired && look && holds && 'sources' in holds

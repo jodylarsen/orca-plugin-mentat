@@ -33,7 +33,7 @@ import { readRepoNames, type RepoNamesRead } from './driver-project-names'
 import { entryMeaning, type RepoNames } from './driver-shared-names'
 import type { MergeRead, PinFact } from './driver-forge-types'
 import { doubleHold, doubleSessions, placesOf, type DoubleSession } from './driver-double-holds'
-import { readHostWorlds, type HostWorld } from './driver-hosts'
+import { readHostWorlds, type HostsRead, type HostWorld } from './driver-hosts'
 import { LOCAL_HOST, canonicalPath } from './driver-place'
 import { doubleListingProblems, type DoubleHold, type DoubleListing, type SiblingListing } from './driver-listed-twice'
 import { GitConfigChangedError, collectGitFact, gitFactProblem, type GitRunner } from './driver-git'
@@ -294,13 +294,17 @@ function unreadRoles(roles: RoleSources): string[] {
 }
 
 /** Forget what is kept of sessions and panes that are gone. An event may name a pane newer than the list: only what was known before it goes. */
-function pruneMemory(memory: DriverMemory, agents: readonly unknown[], known: { sessions: ReadonlySet<string>; panes: ReadonlySet<string> }): void {
+function pruneMemory(memory: DriverMemory, agents: readonly unknown[], known: { sessions: ReadonlySet<string>; panes: ReadonlySet<string> }, unread: HostsRead['unread']): void {
   const listed = (key: string): string[] => agents.flatMap((a) => (typeof field(a, key) === 'string' ? [field(a, key) as string] : []))
+  // The sessions of a host that was not listed keep what is known of them.
+  const ofUnread = (k: string): boolean => (unread.all ? !k.startsWith(`${LOCAL_HOST}:`) : unread.hosts.some((h) => k.startsWith(`${h}:`)))
   const keep = (map: Map<string, unknown>, before: ReadonlySet<string>, present: readonly string[]): void =>
-    pruneSessionTimes(map, new Set([...present, ...[...map.keys()].filter((k) => !before.has(k))]))
+    pruneSessionTimes(map, new Set([...present, ...[...map.keys()].filter((k) => !before.has(k) || ofUnread(k))]))
   const sessions = agents.flatMap((a) => (typeof field(a, 'orcaSessionId') === 'string' ? [`${field(a, 'hostId') ?? LOCAL_HOST}:${field(a, 'orcaSessionId')}`] : []))
   keep(memory.statusSince, known.sessions, sessions)
   keep(memory.simulated, known.sessions, sessions)
+  // Panes and chats carry no host: they are pruned only when every host was listed.
+  if (unread.all || unread.hosts.length > 0) return
   keep(memory.turnOutcomes, known.panes, listed('paneKey'))
   pruneChats(memory.chats, new Set(listed('orcaSessionId')))
 }
@@ -309,19 +313,18 @@ function pruneMemory(memory: DriverMemory, agents: readonly unknown[], known: { 
  * Everything a pass reads once. Not ok when the sessions, or which of them have a role of their own,
  * are not known: then no session may be judged at all.
  */
-/** `settings`: those of the pass, as far as the paired hosts it reads are concerned. */
-export async function readWorld(deps: FactDeps & { settings?: { hostsOff?: ReadonlySet<string> } }, now: number): Promise<{ ok: true; world: World } | { ok: false; reason: string }> {
+/** `settings`: those of the pass, as far as the paired hosts it reads are concerned. `onlyHosts`: the IDs of the only paired hosts to read; a look at a local session names none. */
+export async function readWorld(deps: FactDeps & { settings?: { hostsOff?: ReadonlySet<string> } }, now: number, onlyHosts?: ReadonlySet<string>): Promise<{ ok: true; world: World } | { ok: false; reason: string }> {
   const known = { sessions: new Set(deps.memory.statusSince.keys()), panes: new Set(deps.memory.turnOutcomes.keys()) }
   const listing = await listSessions(deps.cli)
   if (!listing.ok) return { ok: false, reason: cleanText(listing.reason) }
   // The paired hosts, whole or left out: what goes wrong there never stops this machine's sessions.
-  const hosts = await readHostWorlds(deps.cli, deps.settings?.hostsOff)
+  const hosts = await readHostWorlds(deps.cli, deps.settings?.hostsOff, onlyHosts)
   deps.memory.hostLabels = new Map(hosts.worlds.map((w) => [w.host.host, w.host.label]))
-  // Not while a host could not be read: what is remembered of its sessions is not forgotten for one failed call.
-  if (hosts.unread === 0) pruneMemory(deps.memory, [...listing.agents, ...hosts.worlds.flatMap((w) => w.agents)], known)
+  pruneMemory(deps.memory, [...listing.agents, ...hosts.worlds.flatMap((w) => w.agents)], known, hosts.unread)
   const [roles, waits, links] = await Promise.all([deps.roles(listing), readPermissionWaits(deps.cli, listing.terminals), deps.coordinators?.()])
-  // Handles are unique over the hosts, so one map serves the sessions of all of them.
-  const allWaits = waits && new Map([...waits, ...hosts.worlds.flatMap((w) => [...w.waits])])
+  // A handle is a host's own: the waits of a host are kept under `<host>:<handle>`, a local one under the handle.
+  const allWaits = waits && new Map([...waits, ...hosts.worlds.flatMap((w) => [...w.waits].map(([handle, wait]): [string, boolean] => [`${w.host.host}:${handle}`, wait]))])
   const unread = unreadRoles(roles)
   if (unread.length > 0) {
     const why = roles.supervisorHandles === null && roles.supervisorProblem ? `: ${cleanText(roles.supervisorProblem)}` : ''
@@ -608,7 +611,7 @@ export const heldDoubleOf = ({ doubles, holds, rememberedHolds }: World, { place
 
 function presentSession(entry: SessionEntry, world: World, memory: DriverMemory, ownerDraft: boolean | null, now: number): SessionFact & SiblingListing & CutMessage {
   const { identity, agent, terminal, updatedAt } = entry
-  const permissionWait = identity.handle ? (world.waits?.get(identity.handle) ?? null) : null
+  const permissionWait = identity.handle ? (world.waits?.get(identity.host === LOCAL_HOST ? identity.handle : `${identity.host}:${identity.handle}`) ?? null) : null
   const chat = world.chats?.get(identity.sessionId)
   const read = sessionFact(agent, terminal, { statusSince: now, permissionWait, ownerDraft, ...(chat ? { chat } : {}) })
   const { paneKey } = identity

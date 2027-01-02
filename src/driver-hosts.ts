@@ -85,6 +85,13 @@ export async function readHostListing(cli: CliRunner, host: PairedHost): Promise
   return { ok: true, host, agents: rows.filter((row) => !twice(row)).map(mark), terminals: terminals.items.filter(own).map(mark), listedTwice: new Set(rows.filter(twice).map((row) => rec(row).orcaSessionId)).size, doubled: rows.filter(twice).map(mark) }
 }
 
+/** What a read of the paired hosts gives. `unread`: whose memory must not be pruned, because its sessions were not listed (`all`: every host's). */
+export interface HostsRead {
+  worlds: HostWorld[]
+  warnings: string[]
+  unread: { all: boolean; hosts: readonly string[] }
+}
+
 /** One paired host as a pass reads it: its lists, and which of its agents wait on a prompt, by terminal handle. */
 export interface HostWorld extends HostListing {
   waits: Map<string, boolean>
@@ -95,10 +102,11 @@ export interface HostWorld extends HostListing {
  * a warning, and so nothing is judged of it or sent to it; a host the owner switched off is left out without one.
  * A list of hosts that cannot be read leaves this machine's sessions as they are.
  */
-export async function readHostWorlds(cli: CliRunner, off: ReadonlySet<string> | undefined): Promise<{ worlds: HostWorld[]; warnings: string[]; unread: number }> {
+export async function readHostWorlds(cli: CliRunner, off: ReadonlySet<string> | undefined, only?: ReadonlySet<string>): Promise<HostsRead> {
   const paired = await readPairedHosts(cli)
-  if (!paired.ok) return { worlds: [], warnings: [`the paired hosts could not be read, so their sessions are not judged: ${paired.reason}`], unread: 1 }
-  const asked = paired.hosts.filter((host) => !isHostOff(off, host))
+  if (!paired.ok) return { worlds: [], warnings: [`the paired hosts could not be read, so their sessions are not judged: ${paired.reason}`], unread: { all: true, hosts: [] } }
+  // `only`: the look right before an act reads the host of its session and no other.
+  const asked = paired.hosts.filter((host) => !isHostOff(off, host) && (only === undefined || only.has(host.host)))
   const reads = await Promise.all(asked.map(async (host): Promise<{ world: HostWorld } | { warning: string }> => {
     const listing = await readHostListing(cli, host)
     if (!listing.ok) return { warning: `${listing.reason}; its sessions are not judged` }
@@ -107,8 +115,8 @@ export async function readHostWorlds(cli: CliRunner, off: ReadonlySet<string> | 
   }))
   return {
     worlds: reads.flatMap((r) => ('world' in r ? [r.world] : [])),
-    // What the pass remembers of a host it could not read is kept: the next pass should find the idle times it had.
-    unread: reads.filter((r) => 'warning' in r).length + paired.skipped,
+    // What the pass remembers of a host it did not read is kept: the next pass should find the idle times it had.
+    unread: { all: only !== undefined, hosts: asked.filter((_, i) => 'warning' in reads[i]).map((h) => h.host) },
     warnings: [
       ...(paired.skipped > 0 ? [`${paired.skipped} paired host(s) have no usable name or ID and are not read`] : []),
       ...reads.flatMap((r) => ('warning' in r ? [r.warning] : 'world' in r && r.world.listedTwice > 0 ? [`${r.world.host.label} lists ${r.world.listedTwice} session(s) twice; they are not judged`] : []))
