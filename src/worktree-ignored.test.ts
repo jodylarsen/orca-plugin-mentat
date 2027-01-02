@@ -40,7 +40,11 @@ describe('parseRegenerable', () => {
   })
 
   it('reads every path that fits the byte limit', () => {
-    assert.equal(parseRegenerable(Array.from({ length: 1000 }, (_, i) => `g${i}/`).join('\n')).length, 1000)
+    const letters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+    const paths = [...letters].flatMap((x) => [...letters].map((y) => `${x}${y}`))
+    const text = paths.join('\n')
+    assert.ok(text.length <= 8192 && paths.length > 2500)
+    assert.equal(parseRegenerable(text).length, paths.length)
   })
 
   it('counts the size of the declaration in bytes, not characters', () => {

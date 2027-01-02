@@ -20,7 +20,6 @@ export const REGENERABLE_FILE = '.mentat-regenerable'
 /** What a name with a byte that is no UTF-8 decodes to: the name cannot be told apart from another, so it is never judged. */
 const BAD_BYTE = '\uFFFD'
 export const MAX_REGENERABLE_BYTES = 8192
-const MAX_REGENERABLE_PATHS = 2000
 /** How many paths one worktree's ignored folders may hold before they cannot be judged (`ignored-unread`). */
 export const MAX_EXPANDED = 5000
 
@@ -38,7 +37,6 @@ export function parseRegenerable(text: string): string[] {
     const parts = line.replace(/\/$/, '').split('/')
     if (parts.some((p) => p === '' || p === '.' || p === '..' || p.toLowerCase() === '.git')) continue
     out.push(line)
-    if (out.length >= MAX_REGENERABLE_PATHS) break
   }
   return out
 }
