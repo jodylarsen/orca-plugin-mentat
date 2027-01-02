@@ -32,7 +32,9 @@ export function retireDueTarget({ settings, project, decision, record, facts, no
   const asked = [...record.nudges].reverse().find((n) => n.rule === 'exit-routine')
   if (!asked || asked.result === 'failed' || now - asked.at < settings.idleMinutes * MINUTE_MS) return null
   // The session was listed, is done, and has said or held nothing since: only then did the nudge bring nothing.
-  if (!session.present || session.status !== 'done' || session.permissionWait !== false || session.ownerDraft !== false) return null
+  // The owner's draft is not a fact of the pass (it is read only when a message is due), so the runner reads it live right before retiring;
+  // one the pass did see is still respected.
+  if (!session.present || session.status !== 'done' || session.permissionWait !== false || session.ownerDraft === true) return null
   if (session.siblingBusy === true || holds.ownerQuestionOpen || isPaused(holds)) return null
   if (now - Math.max(session.statusSince, session.lastTurnEndedAt ?? 0) < settings.idleMinutes * MINUTE_MS) return null
   return { branch: git.branch, tip: git.tip }
