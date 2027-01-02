@@ -119,12 +119,54 @@ describe('appendNews', () => {
     assert.throws(
       () =>
         appendLines(file, 'a\nb\n', (fd, data) => {
-          fs.writeSync(fd, data.slice(0, 3))
+          fs.writeSync(fd, data.subarray(0, 3))
           throw new Error('ENOSPC')
         }),
       /ENOSPC/
     )
     assert.deepEqual(lines(file).map((l) => JSON.parse(l).text), ['before'])
+  })
+  it('writes on after a short write, and cuts back a write that stops making progress', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    const file = path.join(dir, NEWS_FILE)
+    appendLines(file, 'one\ntwo\n', (fd, data, offset) => fs.writeSync(fd, data, offset, Math.min(3, data.length - offset)))
+    assert.equal(fs.readFileSync(file, 'utf8'), 'one\ntwo\n')
+    let calls = 0
+    assert.throws(() => appendLines(file, 'three\n', (fd, data, offset) => (calls++ === 0 ? fs.writeSync(fd, data, offset, 2) : 0)), /took no more bytes/)
+    assert.equal(fs.readFileSync(file, 'utf8'), 'one\ntwo\n')
+  })
+  it('gives entries of one millisecond different times, so a checkpoint on the time splits none', () => {
+    const made = newsEntries({ ...base, at: 5, causes: ['a', 'b', 'c'] })
+    assert.ok(made[0].at < made[1].at && made[1].at < made[2].at)
+  })
+  it('never replaces an archive, when two rotations share a time', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    appendNews(dir, newsEntries({ ...base, causes: ['first'] }))
+    appendNews(dir, newsEntries({ ...base, causes: ['second'] }), 10, 1000)
+    appendNews(dir, newsEntries({ ...base, causes: ['third'] }), 10, 1000)
+    const archives = names(dir).filter((n) => /^news\.jsonl\.\d+$/.test(n))
+    assert.equal(archives.length, 2)
+    assert.match(fs.readFileSync(path.join(dir, archives[0]), 'utf8'), /first/)
+  })
+  it('bounds the carried tail by bytes, so long lines do not rotate at once', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    const long = Array.from({ length: 300 }, (_, i) => newsEntries({ ...base, causes: [`${i} ${'x'.repeat(380)}`] })[0])
+    appendNews(dir, long, 1e9)
+    appendNews(dir, newsEntries({ ...base, causes: ['next'] }), 64 * 1024, 2000)
+    assert.ok(fs.statSync(path.join(dir, NEWS_FILE)).size <= 64 * 1024 + 2000)
+  })
+  it('counts the news as written when the archives cannot be listed', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    appendNews(dir, newsEntries({ ...base, causes: ['first'] }))
+    const result = appendNews(dir, newsEntries({ ...base, causes: ['second'] }), 10, 1000, () => {
+      throw new Error('EIO')
+    })
+    assert.match(result.warning ?? '', /could not be listed/)
+    assert.match(fs.readFileSync(path.join(dir, NEWS_FILE), 'utf8'), /second/)
   })
   it('says how many lines a full backlog dropped, once the file can be written', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))

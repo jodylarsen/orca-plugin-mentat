@@ -22,6 +22,9 @@ export const NEWS_MAX_BYTES = 256 * 1024
 /** Lines a rotated file carries into the new one. */
 export const NEWS_KEEP_LINES = 200
 export const NEWS_KEEP_ARCHIVES = 5
+/** The carried tail is also cut to this share of the size limit, so that a file of long lines cannot rotate again at once. */
+const TAIL_SHARE = 4
+const TAIL_FLOOR_BYTES = 64 * 1024
 const MAX_TEXT_CHARS = 400
 
 export interface NewsEntry {
@@ -49,11 +52,18 @@ export interface NewsSource {
   step: string | null
 }
 
+let lastAt = 0
+/** A time that is later than any handed out before in this process, so that a reader's checkpoint on `at` never splits entries that share a millisecond. */
+function uniqueAt(at: number): number {
+  lastAt = Math.max(at, lastAt + 1)
+  return lastAt
+}
+
 const oneLine = (text: string, max: number): string => cleanText(text).replace(/\s+/g, ' ').trim().slice(0, max).replace(/[\uD800-\uDBFF]$/, '')
 
 /** The entries for one session's news: one for each cause. */
 export function newsEntries({ causes, step, at, host, session, label, rule }: NewsSource): NewsEntry[] {
-  return causes.map((cause) => ({ at, host, session, label: oneLine(label, 120), rule, text: oneLine(cause, MAX_TEXT_CHARS), step: oneLine(step ?? '', MAX_TEXT_CHARS) }))
+  return causes.map((cause) => ({ at: uniqueAt(at), host, session, label: oneLine(label, 120), rule, text: oneLine(cause, MAX_TEXT_CHARS), step: oneLine(step ?? '', MAX_TEXT_CHARS) }))
 }
 
 const lineOf = (entry: NewsEntry): string => `${JSON.stringify(entry)}\n`
@@ -68,11 +78,13 @@ function readIfPresent(file: string): string | null {
 }
 
 /** Remove a file that this attempt made; a failure to do so is the caller's to hear of, after the first error. */
-function unlinkQuietly(file: string): void {
+function unlinkQuietly(file: string): string | undefined {
   try {
     fs.unlinkSync(file)
-  } catch {
-    // It may not exist: the attempt failed before it was made.
+    return undefined
+  } catch (err: unknown) {
+    // A file the attempt did not get to make is not there: that is no failure.
+    return err instanceof Error && 'code' in err && err.code === 'ENOENT' ? undefined : `${path.basename(file)}: ${err instanceof Error ? err.message : 'failed'}`
   }
 }
 
@@ -82,8 +94,13 @@ export interface AppendResult {
 }
 
 /** Archives older than the newest `NEWS_KEEP_ARCHIVES` go. Their names sort by time. Returns what could not be removed. */
-function pruneArchives(dir: string): string | undefined {
-  const archives = fs.readdirSync(dir).filter((name) => /^news\.jsonl\.\d+$/.test(name)).sort()
+function pruneArchives(dir: string, list: (dir: string) => string[]): string | undefined {
+  let archives: string[]
+  try {
+    archives = list(dir).filter((name) => /^news\.jsonl\.\d{15}$/.test(name)).sort()
+  } catch (err: unknown) {
+    return `old news archives could not be listed: ${err instanceof Error ? err.message : 'failed'}`
+  }
   const failed: string[] = []
   for (const name of archives.slice(0, Math.max(0, archives.length - NEWS_KEEP_ARCHIVES))) {
     try {
@@ -100,33 +117,66 @@ function pruneArchives(dir: string): string | undefined {
  * prepared under temporary names first; the rename of the new file is the commit point, and a failure before it
  * removes what this attempt made.
  */
-function rotate(dir: string, file: string, old: string, entries: readonly NewsEntry[], now: number): AppendResult {
-  const tail = old.split('\n').filter((l) => l !== '').slice(-NEWS_KEEP_LINES).map((l) => `${l}\n`).join('')
-  const archive = path.join(dir, `${NEWS_FILE}.${String(now).padStart(15, '0')}`)
+function tailOf(old: string, maxBytes: number): string {
+  const kept: string[] = []
+  let bytes = 0
+  for (const line of old.split('\n').filter((l) => l !== '').reverse()) {
+    const size = Buffer.byteLength(line) + 1
+    if (kept.length >= NEWS_KEEP_LINES || bytes + size > Math.max(maxBytes / TAIL_SHARE, TAIL_FLOOR_BYTES)) break
+    kept.push(`${line}\n`)
+    bytes += size
+  }
+  return kept.reverse().join('')
+}
+
+/** An archive name that is not taken: the time, or the next number after the newest archive when two rotations share one. */
+function freeArchive(dir: string, now: number): string {
+  const taken = fs.readdirSync(dir).filter((name) => /^news\.jsonl\.\d{15}$/.test(name)).sort()
+  const newest = taken.length > 0 ? Number(taken[taken.length - 1].slice(NEWS_FILE.length + 1)) : 0
+  return path.join(dir, `${NEWS_FILE}.${String(Math.max(now, newest + 1)).padStart(15, '0')}`)
+}
+
+function rotate(dir: string, file: string, old: string, entries: readonly NewsEntry[], now: number, maxBytes: number, list: (dir: string) => string[]): AppendResult {
+  const tail = tailOf(old, maxBytes)
+  const archive = freeArchive(dir, now)
   const next = `${file}.next`
   const archiveTmp = `${archive}.tmp`
+  let archived = false
   try {
     fs.writeFileSync(next, tail + entries.map(lineOf).join(''), { mode: 0o600 })
     fs.writeFileSync(archiveTmp, old, { mode: 0o600 })
-    fs.renameSync(archiveTmp, archive)
+    fs.linkSync(archiveTmp, archive)
+    archived = true
+    fs.unlinkSync(archiveTmp)
     fs.renameSync(next, file)
   } catch (err: unknown) {
-    for (const made of [next, archiveTmp, archive]) unlinkQuietly(made)
+    const failures = [next, archiveTmp, ...(archived ? [archive] : [])].map(unlinkQuietly).filter((f): f is string => f !== undefined)
+    if (failures.length > 0 && err instanceof Error) err.message += ` (and could not remove: ${failures.join('; ')})`
     throw err
   }
-  const warning = pruneArchives(dir)
+  const warning = pruneArchives(dir, list)
   return warning ? { warning } : {}
 }
 
 /** Append the lines in one write; a write that fails part way is cut back to the size the file had, so that no entry is half there. */
-export function appendLines(file: string, text: string, write: (fd: number, data: string) => unknown = fs.writeSync): void {
+export function appendLines(file: string, text: string, write: (fd: number, data: Buffer, offset: number) => number = (fd, data, offset) => fs.writeSync(fd, data, offset)): void {
   const fd = fs.openSync(file, 'a', 0o600)
   try {
     const before = fs.fstatSync(fd).size
+    const data = Buffer.from(text, 'utf8')
     try {
-      write(fd, text)
+      let done = 0
+      while (done < data.length) {
+        const n = write(fd, data, done)
+        if (!(n > 0)) throw new Error('the news file took no more bytes')
+        done += n
+      }
     } catch (err: unknown) {
-      fs.ftruncateSync(fd, before)
+      try {
+        fs.ftruncateSync(fd, before)
+      } catch (cut: unknown) {
+        throw new Error(`${err instanceof Error ? err.message : 'write failed'}; cutting the partial write back also failed (${cut instanceof Error ? cut.message : 'failed'}), the file may end in a partial entry`)
+      }
       throw err
     }
   } finally {
@@ -139,12 +189,12 @@ export function appendLines(file: string, text: string, write: (fd: number, data
  * crash) gets one first, so that the fragment cannot take the new entry with it. Throws when the entries could not
  * be written, and then none of them is in the file: the caller keeps them and tries again.
  */
-export function appendNews(dir: string, entries: readonly NewsEntry[], maxBytes: number = NEWS_MAX_BYTES, now: number = Date.now()): AppendResult {
+export function appendNews(dir: string, entries: readonly NewsEntry[], maxBytes: number = NEWS_MAX_BYTES, now: number = Date.now(), list: (dir: string) => string[] = (d) => fs.readdirSync(d)): AppendResult {
   if (entries.length === 0) return {}
   const file = path.join(dir, NEWS_FILE)
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   const old = readIfPresent(file)
-  if (old !== null && Buffer.byteLength(old) >= maxBytes) return rotate(dir, file, old, entries, now)
+  if (old !== null && Buffer.byteLength(old) >= maxBytes) return rotate(dir, file, old, entries, now, maxBytes, list)
   const lead = old !== null && old !== '' && !old.endsWith('\n') ? '\n' : ''
   appendLines(file, lead + entries.map(lineOf).join(''))
   return {}
