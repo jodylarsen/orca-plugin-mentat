@@ -388,6 +388,8 @@ export interface SessionFacts {
   worktreeGone?: boolean
   /** The worktree's folder does not exist, whether or not the session is still listed (a worktree retired after its work merged). What was finished before stays finished. */
   folderGone?: true
+  /** The folder is gone and Orca's list of worktrees, read whole, no longer has it: removed, not unreadable. */
+  worktreeUnlisted?: true
   /** The folder is gone but Orca has not confirmed its removal. */
   retirementProblem?: string
   /** The session is gone and its worktree is on this branch now, not on that of the work; empty: on none. `git` then says what was last seen of the work's own branch, or is null. */
@@ -662,7 +664,7 @@ export type DriverAction =
   | { kind: 'escalate'; rule: RuleId; summary: string }
 
 export interface DriverAlarm {
-  /** `stuck`, `stall`, `nudge-cap`, `round-cap`, `send-refused`, `no-gates`, `gates-unapproved`, `criterion-unverifiable`, `pr-base-mismatch`, `merged-unverified`, `gate-slot`, `git-config-changed`, `reopened`. */
+  /** `stuck`, `stall`, `idle-turns`, `nudge-cap`, `round-cap`, `send-refused`, `no-gates`, `gates-unapproved`, `criterion-unverifiable`, `pr-base-mismatch`, `merged-unverified`, `gate-slot`, `git-config-changed`, `reopened`. */
   kind: string
   detail: string
 }
