@@ -128,6 +128,7 @@ export const TOOLS: readonly ToolDefinition[] = [
           additionalProperties: false
         },
         context: { type: 'string', maxLength: MAX_CONTEXT_CHARS, description: 'What the change is for and what was tested, as facts: the ticket, the completion criteria, the commands run and what they printed. The reviewers read it as data.' },
+        for_pr: { type: 'integer', minimum: 1, description: "Only for a review of committed work (no pr): the number of the open pull request of this branch. When the forge confirms that the pull request head is the commit reviewed and that the review started at the merge base of the pull request's base and that head, the verdict is also recorded for the pull request, so the supervisor and the driver find it and the rounds are counted together. Otherwise the review stands as a local one and the output says why." },
         delta_after_cap: { type: 'boolean', description: 'True only when the owner has allowed one more review of this work, after a result said that the delta reviews of the review process are used up. It lets one head through. Never set it by yourself.' }
       },
       required: ['repo_dir'],
@@ -176,11 +177,13 @@ export interface ReviewWorkRequest {
   context?: string
   /** The owner allowed one more delta review past the cap of the review process. */
   deltaAfterCap?: boolean
+  /** The open pull request a review of committed work is also recorded for, when the forge confirms it. */
+  forPr?: number
 }
 
 /** Check the arguments of `review_work`. Throws `Refused` with the reason. Touches the file system only to see that `repo_dir` is a folder. */
 export function checkReviewWork(args: Record<string, unknown>): ReviewWorkRequest {
-  onlyKeys(args, ['repo_dir', 'base', 'pr', 'context', 'delta_after_cap'], 'review_work')
+  onlyKeys(args, ['repo_dir', 'base', 'pr', 'context', 'delta_after_cap', 'for_pr'], 'review_work')
   const dir = args.repo_dir
   if (typeof dir !== 'string' || !dir) throw new Refused('repo_dir is required: the absolute path of the worktree')
   if (dir.length > MAX_PATH_CHARS || dir.includes('\0')) throw new Refused('repo_dir is not a usable path')
@@ -218,6 +221,11 @@ export function checkReviewWork(args: Record<string, unknown>): ReviewWorkReques
     if (typeof args.context !== 'string') throw new Refused('context must be text')
     if (args.context.length > MAX_CONTEXT_CHARS) throw new Refused(`context is ${args.context.length} characters; at most ${MAX_CONTEXT_CHARS} are taken`)
     if (args.context.trim()) out.context = args.context
+  }
+  if (args.for_pr !== undefined) {
+    if (out.pr) throw new Refused('for_pr does not apply with pr: that review is already of the pull request')
+    if (!Number.isInteger(args.for_pr) || (args.for_pr as number) <= 0 || (args.for_pr as number) > MAX_PR_NUMBER) throw new Refused('for_pr must be a positive whole number')
+    out.forPr = args.for_pr as number
   }
   if (args.delta_after_cap !== undefined) {
     if (typeof args.delta_after_cap !== 'boolean') throw new Refused('delta_after_cap must be true or false')
@@ -380,6 +388,7 @@ async function startRun(io: McpIo, started: Set<string>, request: ReviewWorkRequ
   const resultFile = path.join(runDir, RESULT_FILE)
   const args = request.pr ? [request.pr.repo, String(request.pr.number), '--auto-delta', '--repo-dir', request.repoDir] : ['--work', '--repo-dir', request.repoDir, ...(request.base ? ['--base', request.base] : [])]
   if (request.deltaAfterCap) args.push('--delta-after-cap')
+  if (request.forPr !== undefined) args.push('--for-pr', String(request.forPr))
   if (request.context) {
     const contextFile = path.join(runDir, CONTEXT_FILE)
     fs.writeFileSync(contextFile, request.context, { mode: 0o600 })

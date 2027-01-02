@@ -83,7 +83,7 @@ function setup(opts: { cap?: number; deltaCap?: number; onPrint?: (line: string)
       return (opts.reply ?? (() => answer('No findings.')))(inv.stdin)
     }
   }
-  const review = (repo: Repo, more: { base?: string; contextFile?: string; deltaAfterCap?: boolean; outDir?: string } = {}) => runPrReview({ repo: '', number: 0, ciOnly: false, work: true, repoDir: repo.dir, ...more }, deps)
+  const review = (repo: Repo, more: { base?: string; contextFile?: string; deltaAfterCap?: boolean; outDir?: string; forPr?: number } = {}) => runPrReview({ repo: '', number: 0, ciOnly: false, work: true, repoDir: repo.dir, ...more }, deps)
   const verdicts = () => {
     const dir = path.join(stateDir, 'pr-review', WORK_RUNS_FOLDER)
     return (fs.existsSync(dir) ? fs.readdirSync(dir) : []).map((f) => JSON.parse(fs.readFileSync(path.join(dir, f, 'verdict.json'), 'utf8')))
@@ -762,6 +762,65 @@ describe('work mode: one review', () => {
     const s = setup()
     await s.review(repo)
     assert.equal(s.verdicts()[0].repo, 'some-owner/some.repo', s.out())
+  })
+
+  describe('--for-pr: the verdict is also recorded where the pull request\'s verdicts are read', () => {
+    const forged = (repo: Repo, pull: (head: string, base: string) => unknown) => {
+      repo.git('remote', 'add', 'origin', 'git@forge.example:o/r.git')
+      const base = repo.git('rev-parse', 'HEAD')
+      repo.put('src/a.ts', 'export const a = 2\n')
+      const head = repo.commitAll('change')
+      const s = setup({ token: 'forge-token-value' })
+      s.deps.config = { ...s.deps.config, forgeApiUrl: 'https://forge.example/api/v1/' }
+      const urls: string[] = []
+      s.deps.fetch = async (url) => {
+        urls.push(String(url))
+        return Response.json(pull(head, base))
+      }
+      return { s, head, base, urls }
+    }
+    const folder = (s: ReturnType<typeof setup>, name: string) => path.join(s.stateDir, 'pr-review', name)
+
+    it('writes a whole verdict of the pull request when the forge confirms head and base', async () => {
+      const repo = makeRepo()
+      const { s, head, base, urls } = forged(repo, (h, b) => ({ state: 'open', head: { sha: h }, base: { sha: b } }))
+      const r = await s.review(repo, { forPr: 7 })
+      assert.equal(r.exitCode, EXIT.clean, s.out())
+      assert.deepEqual(urls, ['https://forge.example/api/v1/repos/o/r/pulls/7'])
+      const dir = folder(s, `o__r-7-${head.slice(0, 12)}`)
+      const v = JSON.parse(fs.readFileSync(path.join(dir, 'verdict.json'), 'utf8'))
+      assert.equal(v.kind, 'whole')
+      assert.equal(v.number, 7)
+      assert.equal(v.head, head)
+      assert.equal(v.base, base)
+      assert.equal(v.verdict, 'clean')
+      assert.match(s.out(), /Verdict recorded for o\/r#7/)
+    })
+
+    it('records nothing, and says why, when the forge has another head', async () => {
+      const repo = makeRepo()
+      const { s } = forged(repo, (_h, b) => ({ state: 'open', head: { sha: 'f'.repeat(40) }, base: { sha: b } }))
+      const r = await s.review(repo, { forPr: 7 })
+      assert.equal(r.exitCode, EXIT.clean, s.out())
+      assert.match(s.out(), /not recorded for pull request #7: the pull request head is ffffffffffff/)
+      assert.equal(fs.readdirSync(path.join(s.stateDir, 'pr-review')).some((f) => f.startsWith('o__r-')), false)
+    })
+
+    it('records nothing when the forge cannot be read', async () => {
+      const repo = makeRepo()
+      const { s } = forged(repo, () => ({}))
+      s.deps.fetch = async () => new Response('no', { status: 500 })
+      const r = await s.review(repo, { forPr: 7 })
+      assert.equal(r.exitCode, EXIT.clean, s.out())
+      assert.match(s.out(), /not recorded for pull request #7: the forge could not be read/)
+    })
+
+    it('takes --for-pr only with --work and a number', () => {
+      assert.equal(parseRunArgs(['--work', '--repo-dir', '/w', '--for-pr', '7']).forPr, 7)
+      assert.throws(() => parseRunArgs(['--work', '--repo-dir', '/w', '--for-pr', 'x']), /pull request number/)
+      assert.throws(() => parseRunArgs(['--work', '--repo-dir', '/w', '--for-pr', '1', '--for-pr', '2']), /given twice/)
+      assert.throws(() => parseRunArgs(['o/r', '7', '--for-pr', '7']), /needs --work/)
+    })
   })
 
   it('stops when the folder is no work tree, and when no reviewer is configured', async () => {

@@ -322,3 +322,20 @@ keep the rest. The severity definitions are not stored and always apply.
 The file has the same protection as the review tool's settings: any program running as the
 owner can write it. A session that weakens it is not stopped by the tool; the panel shows
 what is in force.
+
+## Recording a local review for its pull request (`for_pr`)
+
+A review of committed work (no `pr`) writes its verdict in its own run folder, where the supervisor and the
+session driver do not look. Give `review_work` the argument `for_pr` (CLI `--for-pr N`) and, when the review
+has ended as `clean` or `findings`, the tool also writes a verdict of kind `whole` or `delta` into
+`<state dir>/pr-review/<owner>__<repo>-<N>-<head12>[-delta-<from12>]/`, the folder a review of the pull
+request itself would use. Those folders are what `wholeRound`, the delta cap import and the driver read, so a
+local whole round and a pull request round are counted together.
+
+The copy is an addition and never a condition of the review. It is made only when the forge, read once with
+the configured token, says that pull request N of the repository `origin` names is open, that its head is the
+commit reviewed, and when the merge base of the pull request's base and that head is the base the review
+started from (`planMirror` in `src/pr-review-mirror.ts`; the run is `src/pr-review-mirror-run.ts`). A review
+made against another base (for example `develop` for a pull request into `main`) is therefore not copied: the
+output says `not recorded for pull request #N` and why. Repeat the review with `base` set to the pull
+request's base branch.

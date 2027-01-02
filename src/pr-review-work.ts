@@ -29,7 +29,7 @@ import {
   type VerdictErrorKind,
   type WorkVerdictFile
 } from './pr-review.ts'
-import { DeltaError, buildDelta, buildDeltaPrompt, drawFence, type DeltaBuild } from './pr-review-delta.ts'
+import { DeltaError, buildDelta, buildDeltaPrompt, deltaFieldsOf, drawFence, type DeltaBuild, type DeltaVerdictFields } from './pr-review-delta.ts'
 import { NOT_RECORDED_STEP, notRecorded, pendingMaxAgeMs, takePlace, workCapKey, type FoundReview, type ReviewPlace } from './pr-review-delta-cap.ts'
 import { holdVerdict } from './pr-review-held-verdict.ts'
 import { runGit, toplevel } from './pr-review-git.ts'
@@ -93,6 +93,10 @@ export interface WorkRunResult {
   base: string
   baseRef: string
   fromHead: string | null
+  /** The work tree's top folder, the verdict file written for this review and, for a delta review, its delta fields: what a copy for a pull request needs. */
+  root?: string
+  saved?: WorkVerdictFile
+  deltaFields?: DeltaVerdictFields
 }
 
 /** Room in the prompt above the diff cap for what is not the diff: the opening, the branch line and the author context. */
@@ -192,10 +196,12 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
   if (!args.outDir) clearOld(outDir)
 
   const identity = { schema: VERDICT_SCHEMA as typeof VERDICT_SCHEMA, kind: 'work' as const, repo, branch, head, base, baseRef: baseRef.ref, fromHead, startedAt }
+  let lastSaved: WorkVerdictFile | undefined
   const save = (rest: { diffHash: string | null; round: number | null; verdict: ReviewVerdict; errorKind: VerdictErrorKind | null; providers: ProviderVerdict[] }) => {
     try {
       const verdict: WorkVerdictFile = { ...identity, ...rest, finishedAt: new Date(deps.now()).toISOString() }
       writeVerdictFile(outDir, verdict)
+      lastSaved = verdict
     } catch (err) {
       warn(`could not write ${VERDICT_FILE}`, err)
     }
@@ -268,5 +274,5 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
   print(`\nVERDICT ${verdict.toUpperCase()} ${repo} branch ${branch} ${head}`)
   const next = config.process ? nextStep(config.process, { kind: fromHead ? 'delta' : 'whole', verdict, round: history.wholeRound, deltaRound, head, flow: 'work', base: { ref: baseRef.ref, sha: base } }) : undefined
   if (next) print(`NEXT: ${next}`)
-  return { verdict, outDir, results, round, ...(next ? { next } : {}), head, base, baseRef: baseRef.ref, fromHead }
+  return { verdict, outDir, results, round, ...(next ? { next } : {}), head, base, baseRef: baseRef.ref, fromHead, root, ...(lastSaved ? { saved: lastSaved } : {}), ...(fromHead ? { deltaFields: deltaFieldsOf(built) } : {}) }
 }
