@@ -853,7 +853,7 @@ describe('running subagents in the Agents tab', () => {
     orcaSessionId: 's1', paneKey: 'tab1:leaf1', subagentObservation: 'live',
     subagents: Array.from({ length: count }, (_, i) => ({ id: String(i), state: 'working' }))
   })
-  it('joins each roster within its host and counts an agent only in its own project', async () => {
+  it('joins rosters within each host and combines the project copies', async () => {
     const { cli } = fakeCli({
       projects: [{ ...PROJECT, gitRemoteIdentity: { canonicalKey: 'host/owner/alpha' } }],
       environments: [{ id: 'remote1', name: 'desk' }],

@@ -7,9 +7,10 @@ const rows = (value: unknown): Row[] => Array.isArray(value) ? value.filter((r) 
 const named = (id: unknown): id is string => typeof id === 'string' && id.trim().length > 0
 
 /** New hosts publish child work (including non-agents). The legacy roster may describe the very same children. */
-function runningChildren(row: Row): number {
-  if (row.subagentObservation !== 'live') return 0
+function runningChildren(row: Row): number | undefined {
+  if (row.subagentObservation !== 'live') return undefined
   const current = row.children !== undefined
+  if (!Array.isArray(current ? row.children : row.subagents)) return undefined
   const ids = new Set<string>()
   for (const child of rows(current ? row.children : row.subagents)) {
     if (current && (child.kind !== 'agent' || child.membership !== 'live')) continue
@@ -38,7 +39,7 @@ export function subagentsBySession(agents: readonly unknown[], report: unknown):
       seen.add(id)
       if (!named(row.paneKey) || panes.get(id) !== row.paneKey) continue
       const count = runningChildren(row)
-      if (count) counts.set(id, count)
+      if (count !== undefined) counts.set(id, count)
     }
   }
   return counts
@@ -48,20 +49,28 @@ export function subagentsBySession(agents: readonly unknown[], report: unknown):
 export function agentCounts(nodes: readonly MindMapNode[]) {
   let working = 0
   let idle = 0
+  let waiting = 0
+  let errors = 0
   let runningSubagents = 0
   for (const n of nodes) {
     runningSubagents += n.runningSubagents ?? 0
-    if (n.state === 'idle' || n.state === 'done' || n.idleLead) idle++
-    else if (n.state === 'working') working++
+    const state = n.leadState ?? n.state
+    if (state === 'idle' || state === 'done') idle++
+    else if (state === 'working') working++
+    else if (state === 'waiting') waiting++
+    else if (state === 'error') errors++
   }
-  return { totalAgents: nodes.length + runningSubagents, working: working + runningSubagents, idle, runningSubagents }
+  return { totalAgents: nodes.length + runningSubagents, working: working + runningSubagents, idle, waiting, errors, runningSubagents }
 }
 
 /** Project nodes are counted before the map groups workers under coordinators in other projects. */
 export function includeSubagents(project: MindMapNode, nodes: Record<string, MindMapNode>, prefix: string): void {
-  const stats = agentCounts(project.childrenIds.map((id) => nodes[id]))
+  const sessions = project.childrenIds.map((id) => nodes[id])
+  if (!sessions.some(n => n.runningSubagents || n.leadState)) return
+  const stats = agentCounts(sessions)
+  const blocked = sessions.filter(n => (n.leadState ?? n.state) === 'blocked').length
+  project.metrics = { ...project.metrics, workingChildren: stats.working, waitingChildren: stats.waiting + blocked, doneChildren: stats.idle, totalChildren: stats.totalAgents }
   if (!stats.runningSubagents) return
-  project.metrics = { ...project.metrics, workingChildren: stats.working, doneChildren: stats.idle, totalChildren: stats.totalAgents }
   project.runningSubagents = stats.runningSubagents
   project.subtitle = prefix + stats.totalAgents + ' agents · ' + subagentLabel(stats.runningSubagents)
 }

@@ -146,6 +146,7 @@ export interface CollectedOrcaData {
   activeSupervisors: string[]
   automationEnabled: boolean
   automationLastRunAt: number | null
+  missingSubagentHosts: string[]
   errors: string[]
 }
 
@@ -209,6 +210,7 @@ export async function collectOrcaMindMap(
   const allTerminals: any[] = []
   const rawMessages: any[] = []
   let sessionsComplete = true
+  const missingSubagentHosts: string[] = []
   // `${host}:${repoId}` of every repo hidden from that host's Orca sidebar (`orca repo hide`).
   const hiddenRepoKeys = new Set<string>()
 
@@ -229,9 +231,12 @@ export async function collectOrcaMindMap(
       for (const r of safeArray(repoRes?.repos)) {
         if (r?.id && isRepoHidden(r)) hiddenRepoKeys.add(`${host}:${r.id}`)
       }
+      if (!Array.isArray(psRes?.worktrees) || psRes.truncated || !Array.isArray(agentRes?.agents) || agentRes.truncated) {
+        missingSubagentHosts.push(host)
+      }
       const agents = safeArray(agentRes?.agents)
       const counts = subagentsBySession(agents, agentRes?.truncated ? null : psRes)
-      for (const a of agents) allAgents.push({ ...a, _host: host, _runningSubagents: counts.get(a?.orcaSessionId) ?? 0 })
+      for (const a of agents) allAgents.push({ ...a, _host: host, _runningSubagents: counts.get(a?.orcaSessionId) })
       for (const t of safeArray(termRes?.terminals)) allTerminals.push({ ...t, _host: host })
       for (const m of safeArray(inboxRes?.messages)) rawMessages.push({ ...m, _host: host })
     })
@@ -516,7 +521,9 @@ export async function collectOrcaMindMap(
     const state = deriveSessionState(a.state, a.lastAssistantMessage)
     const running = a._runningSubagents
     const lead = normalizeAgentState(a.mainAgentState)
-    const idleLead = running > 0 && state === 'working' && (lead === 'done' || lead === 'idle')
+    // The main agent can be idle or waiting while the aggregate is working, even if
+    // its last child finished between agent list and worktree ps (a verified zero).
+    const leadKnown = running !== undefined && state === 'working' && lead !== 'unknown' && lead !== state
     const wInfo = handle ? workerByTerminal.get(handle) : null
     const role = a.role || wInfo?.projection?.role || (wInfo ? 'worker' : 'agent')
     const branch = term?.branch || a.branch || undefined
@@ -528,7 +535,8 @@ export async function collectOrcaMindMap(
       projectId: projNodeId,
       kind: 'agent',
       label: a.title || a.workspace || a.agent || 'Agent',
-      ...(running ? { runningSubagents: running, ...(idleLead ? { idleLead: true } : {}) } : {}),
+      ...(running ? { runningSubagents: running } : {}),
+      ...(leadKnown ? { leadState: lead } : {}),
       subtitle: `${running ? subagentLabel(running) + ' · ' : ''}${a.agent || 'agent'} · ${a.workspace || a.repo || a._host}${branch ? ` (${branch})` : ''}`,
       state,
       host: a._host,
@@ -864,6 +872,7 @@ export async function collectOrcaMindMap(
     coverage,
     unmappedAgents,
     ignoredFolderAgents,
+    missingSubagentHosts: missingSubagentHosts.sort(),
     listedSessions: sessionsComplete
       ? new Set([...allTerminals.map((t) => t.handle), ...allAgents.flatMap((a) => [a.terminalHandle, a.orcaSessionId, `agent:${a._host}:${a.paneKey || a.orcaSessionId}`])].filter(Boolean).map(String))
       : null,

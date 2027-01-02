@@ -624,7 +624,7 @@ function renderInspector(node, snapshot, state) {
       <div class="ins-kv">
         <span class="ins-k">Kind</span><span class="ins-v">${esc(node.kind)}${node.role ? ` (${esc(node.role)})` : ''}</span>
         <span class="ins-k">Host</span><span class="ins-v">${esc(node.host)}</span>
-        ${node.runningSubagents ? `<span class="ins-k">Running subagents</span><span class="ins-v">${esc(node.runningSubagents)}${node.idleLead ? ' · parent idle' : ''}</span>` : ''}
+        ${node.runningSubagents ? `<span class="ins-k">Running subagents</span><span class="ins-v">${esc(node.runningSubagents)}${node.leadState ? ' · parent ' + esc(stateLabel(snapshot.sessionStateMachine, node.leadState)) : ''}</span>` : ''}
         ${node.agentType ? `<span class="ins-k">Agent</span><span class="ins-v">${esc(node.agentType)}</span>` : ''}
         ${node.workspaceName ? `<span class="ins-k">Workspace</span><span class="ins-v">${esc(node.workspaceName)}</span>` : ''}
         ${node.branch ? `<span class="ins-k">Branch</span><span class="ins-v">${esc(node.branch)}</span>` : ''}

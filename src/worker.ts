@@ -869,9 +869,6 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
 
     const agentNodes = Object.values(collected.nodes).filter((n) => n.kind === 'agent')
     const counts = agentCounts(agentNodes)
-    // Blocked agents are counted under activeBlockers below, so the two counts do not overlap.
-    const waiting = agentNodes.filter((n) => n.state === 'waiting').length
-    const errors = agentNodes.filter((n) => n.state === 'error').length
     const projectsCovered = activeCoverage.filter((c) => c.working > 0).length
     // A draft with an active blocker's id is that blocker's brief, already counted as a blocker.
     const pendingDecisions = separateDecisionCount(briefings)
@@ -1039,8 +1036,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
       agentPlugins: agentPluginsShown,
       summary: {
         ...counts,
-        waiting,
-        errors,
+        ...(collected.missingSubagentHosts.length ? { missingSubagentHosts: collected.missingSubagentHosts } : {}),
         projectsCovered,
         projectsTotal: activeCoverage.length,
         pendingDecisions,

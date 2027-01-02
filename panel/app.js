@@ -284,6 +284,7 @@ function renderGlance(snap) {
   $('glance').innerHTML = `
     <span class="tab-n c-working"><b>${esc(s.working)}</b> working${s.runningSubagents ? ` (${subagentText(s.runningSubagents)})` : ''}</span>
     <span class="tab-sep">·</span>
+    ${s.missingSubagentHosts?.length ? `<span class="tab-n c-waiting" title="${esc(s.missingSubagentHosts.join(', '))}">Subagent counts incomplete</span><span class="tab-sep">·</span>` : ''}
     <span class="tab-n c-waiting"><b>${s.waiting}</b> waiting</span>
     <span class="tab-sep">·</span>
     <span class="tab-n c-done"><b>${s.idle}</b> idle</span>

@@ -1540,7 +1540,7 @@ async function mountWith(
 }
 
 describe('Agents tab counts', () => {
-  it('includes live subagents in the totals while coverage and driver targets stay session-based', async () => {
+  it('includes live subagents in totals while coverage and agent nodes stay session-based', async () => {
     const paths = makeTempPaths()
     const calls: CliCall[] = []
     const session = { orcaSessionId: 's1', paneKey: 't1:l1', agent: 'claude', state: 'working', mainAgentState: 'done', worktreeId: 'r1::/work/topic' }
@@ -3697,4 +3697,29 @@ describe('worker: review process', () => {
     assert.ok(snap.errors.some((e: string) => e.startsWith('Review process: ')))
     await w.deactivate()
   })
+})
+
+it('separates an empty roster, a waiting lead and missing subagent counts', async () => {
+  for (const mode of ['empty', 'waiting', 'truncated', 'unavailable']) {
+    const session = { orcaSessionId: 's', paneKey: 't:l', state: 'working', mainAgentState: mode === 'waiting' ? 'waiting' : 'done', worktreeId: 'r::/topic' }
+    const children = mode === 'empty' ? [] : [{ id: 'a', kind: 'agent', state: 'working', membership: 'live' }]
+    const { w } = await mountWith(makeTempPaths(), worldCli({
+      projects: [{ id: 'p', displayName: 'Alpha', kind: 'git', sourceRepoIds: ['r'] }],
+      agents: [session],
+      override: ([a,b]) => a === 'worktree' && b === 'ps' ? mode === 'unavailable' ? {} : {
+        truncated: mode === 'truncated', worktrees: [{ agents: [{ ...session, subagentObservation: 'live', children }] }]
+      } : undefined
+    }, []))
+    try {
+      const snap: any = await w.request('supervisor.snapshot')
+      const { working, idle, waiting, missingSubagentHosts } = snap.summary
+      const project = (Object.values(snap.nodes) as any[]).find(n => n.kind === 'project')
+      const expected = mode === 'empty' ? [0, 1, 0] : mode === 'waiting' ? [1, 0, 1] : [1, 0, 0]
+      assert.deepEqual([working, idle, waiting], expected, mode)
+      assert.deepEqual([project.metrics.workingChildren, project.metrics.doneChildren, project.metrics.waitingChildren], expected, mode)
+      assert.deepEqual(missingSubagentHosts, ['truncated', 'unavailable'].includes(mode) ? ['local'] : undefined, mode)
+    } finally {
+      await w.deactivate()
+    }
+  }
 })
