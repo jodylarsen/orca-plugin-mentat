@@ -17,10 +17,15 @@ function pluginFolder(): string | null {
   }
 }
 
+/** What runs (`running`, read when the worker loaded) against what `folder` and its `origin/main` have now. Reads three small files. */
+export function liveCommitAt(folder: string | null, running: string | null): LiveCommitView {
+  return liveCommitView(running, folder ? checkoutCommit(folder) : null, folder ? originMainCommit(folder) : null, folder ?? '<plugin folder>')
+}
+
 const FOLDER = pluginFolder()
 const RUNNING = FOLDER ? checkoutCommit(FOLDER) : null
 
-/** What runs against what the folder and `origin/main` have now. Reads three small files. */
+/** What runs against what the folder and `origin/main` have now. */
 export function currentLiveCommit(): LiveCommitView {
-  return liveCommitView(RUNNING, FOLDER ? checkoutCommit(FOLDER) : null, FOLDER ? originMainCommit(FOLDER) : null, FOLDER ?? '<plugin folder>')
+  return liveCommitAt(FOLDER, RUNNING)
 }

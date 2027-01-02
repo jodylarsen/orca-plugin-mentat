@@ -80,7 +80,7 @@ describe('what git may legally hold', () => {
       put(path.join(d, '.git/HEAD'), `ref: refs/heads/${name}\n`)
       // The destination the path would reach holds a valid commit, so only the refusal of the name gives null.
       put(path.join(d, '.git/refs/heads/main'), `${A}\n`)
-      put(path.join(d, '.git', 'refs/heads', name.replace(/[\\:]/g, '_')), `${A}\n`)
+      put(path.join(d, '.git/packed-refs'), `${A} refs/heads/${name}\n`)
       assert.equal(checkoutCommit(d), null, name)
     }
   })
@@ -98,10 +98,27 @@ describe('what git may legally hold', () => {
     put(path.join(d, '.git/refs/heads/main'), 'damaged')
     assert.equal(checkoutCommit(d), null)
     fs.rmSync(path.join(d, '.git/refs/heads/main'))
-    fs.mkdirSync(path.join(d, '.git/refs/heads/main'))
-    assert.equal(checkoutCommit(d), null)
-    fs.rmdirSync(path.join(d, '.git/refs/heads/main'))
+    fs.symlinkSync(path.join(d, 'nowhere'), path.join(d, '.git/refs/heads/main'))
+    assert.equal(checkoutCommit(d), null, 'a dangling link')
+    fs.rmSync(path.join(d, '.git/refs/heads/main'))
     assert.equal(checkoutCommit(d), A, 'a ref that is not there is the packed one')
+    fs.mkdirSync(path.join(d, '.git/refs/heads/main'))
+    assert.equal(checkoutCommit(d), A, 'an empty directory holds no value, as git reads it')
+  })
+})
+
+describe('packed-refs', () => {
+  it('does not shorten a longer hash of another object format', () => {
+    const d = dir()
+    put(path.join(d, '.git/HEAD'), 'ref: refs/heads/main\n')
+    put(path.join(d, '.git/packed-refs'), `${'c'.repeat(64)} refs/heads/main\n`)
+    assert.equal(checkoutCommit(d), null)
+  })
+  it('reads a record with a line end of CRLF', () => {
+    const d = dir()
+    put(path.join(d, '.git/HEAD'), 'ref: refs/heads/main\n')
+    put(path.join(d, '.git/packed-refs'), `${A} refs/heads/main\r\n`)
+    assert.equal(checkoutCommit(d), A)
   })
 })
 
@@ -118,7 +135,7 @@ describe('nodeLiveCommitFs', () => {
     put(path.join(d, 'f'), 'text')
     assert.deepEqual(nodeLiveCommitFs.read(path.join(d, 'f')), { text: 'text' })
     assert.deepEqual(nodeLiveCommitFs.read(path.join(d, 'missing')), { missing: true })
-    assert.deepEqual(nodeLiveCommitFs.read(d), { unreadable: true })
+    assert.deepEqual(nodeLiveCommitFs.read(d), { missing: true })
   })
 })
 

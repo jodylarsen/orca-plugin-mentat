@@ -25,6 +25,12 @@ export const nodeLiveCommitFs: LiveCommitFs = {
   read(file) {
     let fd: number | undefined
     try {
+      // A link is not followed: a dangling one would read as a missing file and let an older packed ref stand in.
+      const link = fs.lstatSync(file, { throwIfNoEntry: false })
+      if (link === undefined) return { missing: true }
+      // A directory where a loose ref would be holds no value (git tolerates an empty one and looks in `packed-refs`).
+      if (link.isDirectory()) return { missing: true }
+      if (!link.isFile()) return { unreadable: true }
       // Not blocking: a FIFO in place of a file must not hold the worker's start-up.
       fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
       const stat = fs.fstatSync(fd)
@@ -32,12 +38,21 @@ export const nodeLiveCommitFs: LiveCommitFs = {
       const buffer = Buffer.alloc(stat.size)
       const read = fs.readSync(fd, buffer, 0, stat.size, 0)
       return { text: buffer.toString('utf8', 0, read) }
-    } catch (err: unknown) {
-      // A file that is not there is told from one that cannot be used: a damaged loose ref must not fall back to an older packed one.
-      return err instanceof Error && 'code' in err && err.code === 'ENOENT' ? { missing: true } : { unreadable: true }
+    } catch {
+      // Any failure means the file cannot be used. It never reaches the worker's start-up.
+      return { unreadable: true }
     } finally {
-      if (fd !== undefined) fs.closeSync(fd)
+      if (fd !== undefined) closeQuietly(fd)
     }
+  }
+}
+
+/** A failed close of a file that was read says nothing about what was read. */
+function closeQuietly(fd: number): void {
+  try {
+    fs.closeSync(fd)
+  } catch {
+    // The text was read or not before this; a close that fails changes neither.
   }
 }
 
@@ -86,7 +101,8 @@ function refCommit(ref: string, gitDir: string, common: string, io: LiveCommitFs
   }
   const packed = text(io.read(path.join(common, 'packed-refs')))
   if (packed === null || packed === 'unreadable') return null
-  const line = packed.split('\n').find((l) => l.replace(/\r$/, '').endsWith(` ${ref}`) && SHA.test(l.slice(0, 40)))
+  // The whole record: 40 hex characters, one space and the ref. A longer hash (another object format) is not shortened.
+  const line = packed.split('\n').map((l) => l.replace(/\r$/, '')).find((l) => l.length === 41 + ref.length && l.endsWith(` ${ref}`) && SHA.test(l.slice(0, 40)))
   return line ? line.slice(0, 40) : null
 }
 
