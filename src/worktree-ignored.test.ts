@@ -39,6 +39,10 @@ describe('parseRegenerable', () => {
     assert.deepEqual(parseRegenerable(text), ['ok/'])
   })
 
+  it('reads every path that fits the byte limit', () => {
+    assert.equal(parseRegenerable(Array.from({ length: 1000 }, (_, i) => `g${i}/`).join('\n')).length, 1000)
+  })
+
   it('counts the size of the declaration in bytes, not characters', () => {
     assert.deepEqual(parseRegenerable(`gen/\n# ${'\u20ac'.repeat(3000)}\n`), [])
     assert.deepEqual(parseRegenerable(`gen/\n# ${'a'.repeat(3000)}\n`), ['gen/'])
@@ -153,6 +157,19 @@ describe('expandIgnored', () => {
     assert.deepEqual(expandIgnored(root, ['a/b/build/']).opaque.map((o) => o.entry), ['a/b/build/'], 'the target has it')
     assert.deepEqual(expandIgnored(root, ['c/b/build/']).opaque.map((o) => o.entry), ['c/b/build/'], 'the target lacks it')
     assert.deepEqual(expandIgnored(root, ['elsewhere/b/missing/build/']), { entries: ['elsewhere/b/missing/build/'], opaque: [] }, 'gone below real folders')
+  })
+
+  it('looks at every part of a plain entry and of an ordinary folder, and at `.Git` in any case', () => {
+    fs.mkdirSync(path.join(root, 'real'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'real', 'notes.local'), 'n')
+    fs.mkdirSync(path.join(root, 'real', 'folder'))
+    fs.writeFileSync(path.join(root, 'real', 'folder', 'f.txt'), 'f')
+    fs.symlinkSync(path.join(root, 'real'), path.join(root, 'viaLink'))
+    assert.deepEqual(expandIgnored(root, ['viaLink/notes.local']).opaque.map((o) => o.entry), ['viaLink/notes.local'])
+    assert.deepEqual(expandIgnored(root, ['viaLink/folder/']).opaque.map((o) => o.entry), ['viaLink/folder/'])
+    assert.deepEqual(expandIgnored(root, ['real/notes.local']), { entries: ['real/notes.local'], opaque: [] })
+    fs.mkdirSync(path.join(root, 'upper', 'repo', '.Git'), { recursive: true })
+    assert.match(expandIgnored(root, ['upper/']).opaque[0].why, /another checkout/)
   })
 
   it('refuses a listed build folder that is a link now, and accepts one that is gone', () => {

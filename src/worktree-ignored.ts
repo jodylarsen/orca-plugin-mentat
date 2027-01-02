@@ -20,7 +20,7 @@ export const REGENERABLE_FILE = '.mentat-regenerable'
 /** What a name with a byte that is no UTF-8 decodes to: the name cannot be told apart from another, so it is never judged. */
 const BAD_BYTE = '\uFFFD'
 export const MAX_REGENERABLE_BYTES = 8192
-const MAX_REGENERABLE_PATHS = 200
+const MAX_REGENERABLE_PATHS = 2000
 /** How many paths one worktree's ignored folders may hold before they cannot be judged (`ignored-unread`). */
 export const MAX_EXPANDED = 5000
 
@@ -68,7 +68,8 @@ function eachEntry(dir: string, budget: { left: number }, visit: (d: fs.Dirent) 
       budget.left -= 1
       if (budget.left < 0) return 'it holds too many paths to look at'
       // Another checkout inside an ignored folder is someone's work in progress: never moved or discarded unseen.
-      if (d.name === '.git') return 'it holds another checkout'
+      // Compared without regard to case: on a case-insensitive file system `.Git` is the same entry.
+      if (d.name.toLowerCase() === '.git') return 'it holds another checkout'
       const why = visit(d)
       if (why !== null) return why
     }
@@ -101,37 +102,38 @@ function walk(root: string, rel: string, into: string[], budget: { left: number 
   return why
 }
 
-/**
- * Why a listed build folder is not one to discard unseen. Each prefix of the path is looked at from the top (`lstat` does not follow
- * only the last part, so a link earlier in the path would be followed): the first part that is not a real folder refuses it, and a part
- * that is gone is accepted only below folders that were verified.
- */
-const buildFolderProblem = (root: string, entry: string): string | null => {
+/** What is at a listed path, looked at part by part from the top: `lstat` does not follow only the last part, so a link earlier in the path would be followed. */
+type Look = { state: 'bad'; why: string } | { state: 'gone' } | { state: 'ok'; last: fs.Stats }
+
+function look(root: string, entry: string): Look {
   const parts = entry.split('/').filter(Boolean)
+  let last: fs.Stats | undefined
   for (let n = 1; n <= parts.length; n++) {
     try {
-      if (!fs.lstatSync(path.join(root, ...parts.slice(0, n))).isDirectory()) return 'it, or a folder above it, is not a folder any more, or is a link'
+      last = fs.lstatSync(path.join(root, ...parts.slice(0, n)))
     } catch (err: unknown) {
-      return (err as NodeJS.ErrnoException).code === 'ENOENT' ? null : 'it could not be read'
+      return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'gone' } : { state: 'bad', why: 'it could not be read' }
     }
+    if (n < parts.length && !last.isDirectory()) return { state: 'bad', why: 'a folder above it is not a folder any more, or is a link' }
   }
-  return null
+  return last === undefined ? { state: 'gone' } : { state: 'ok', last }
+}
+
+/** Why a listed build folder is not one to discard unseen: only a real folder, or one that is gone below real folders, is accepted. */
+const buildFolderProblem = (root: string, entry: string): string | null => {
+  const found = look(root, entry)
+  if (found.state === 'bad') return found.why
+  return found.state === 'ok' && !found.last.isDirectory() ? 'it is not a folder any more, or is a link' : null
 }
 
 const isRealFolder = (root: string, entry: string): boolean => {
-  try {
-    return fs.lstatSync(path.join(root, ...entry.split('/').filter(Boolean))).isDirectory()
-  } catch {
-    return false
-  }
+  const found = look(root, entry)
+  return found.state === 'ok' && found.last.isDirectory()
 }
 
 const isRegularFile = (root: string, entry: string): boolean => {
-  try {
-    return fs.lstatSync(path.join(root, ...entry.split('/'))).isFile()
-  } catch {
-    return false
-  }
+  const found = look(root, entry)
+  return found.state === 'ok' && found.last.isFile()
 }
 
 /** What `expandIgnored` made of git's listing: the paths to judge one by one, and the folders that could not be judged (with why). */
