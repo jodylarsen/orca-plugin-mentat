@@ -14,11 +14,12 @@ function redacted(text: string, secrets: readonly string[]): string {
   return secrets.reduce((t, s) => (s.length >= MIN_SECRET_CHARS ? t.split(s).join('[redacted]') : t), text)
 }
 
-const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]/g
+const OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
+const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[@-_]/g
 const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g
 
 /** Terminal sequences and control characters taken out (line breaks and tabs stay), before anything is checked: a secret split by an escape must be whole when it is looked for. */
-const sanitized = (text: string): string => text.replace(ANSI_RE, '').replace(/\r\n/g, '\n').replace(CONTROL_RE, ' ')
+const sanitized = (text: string): string => text.replace(OSC_RE, '').replace(ANSI_RE, '').replace(/\r\n/g, '\n').replace(/\r/g, ' ').replace(CONTROL_RE, '')
 
 /** Stderr safe to write: plain text, known secrets replaced, and the whole text withheld when it still looks like a credential. */
 function safeStderr(stderr: string, secrets: readonly string[]): string {
@@ -34,7 +35,7 @@ export function failureRecord(failure: ProcessFailure, secrets: readonly string[
   return `exit code: ${failure.exitCode ?? 'none'}\n--- stderr ---\n${kept}\n`
 }
 
-const CAUSE_WORDS_RE = /error|fail|limit|quota|exceed|exhaust|denied|refus|unavailable|timeout|\brate\b/i
+const CAUSE_WORDS_RE = /^\W*(?:error|fatal|panic)\s*[:!-]|quota|exceed|exhaust|limit|denied|unauthori[sz]ed|refused|unavailable|timed? ?out|\bfailed\b|\brate\b/i
 
 /** A line of already sanitized stderr. */
 const plainLine = (line: string): string => line.trim()

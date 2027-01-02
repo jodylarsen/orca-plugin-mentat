@@ -38,6 +38,17 @@ describe('reviewer failure record', () => {
     assert.match(rec, /red\nnext OVER/)
   })
 
+  it('strips colon colours, charset escapes, OSC payloads and NULs before looking for a secret', () => {
+    for (const stderr of [`Error: ${TOKEN.slice(0, 9)}\x1b(B${TOKEN.slice(9)}`, `Error: ${TOKEN.slice(0, 9)}\x00${TOKEN.slice(9)}`, `\x1b]0;title ${TOKEN}\x07Error: x`, `\x1b[38:2::255:0:0mError: quota exceeded ${TOKEN.slice(0, 9)}\x1b[0m${TOKEN.slice(9)}`]) {
+      assert.doesNotMatch(causeNote({ exitCode: 1, stderr }, [TOKEN]), /forge-tok|38:2/)
+      assert.doesNotMatch(failureRecord({ exitCode: 1, stderr }, [TOKEN]), /forge-tok|38:2/)
+    }
+  })
+
+  it('prefers an error diagnostic over a later status line that only contains the word', () => {
+    assert.match(causeNote({ exitCode: 1, stderr: 'Error: authentication failed\nError reporting enabled\n' }, []), /authentication failed/)
+  })
+
   it('does not take a word that only contains "rate" for a reason', () => {
     assert.match(causeNote({ exitCode: 1, stderr: 'Error: unauthorized\nRun codex login to generate a new session\n' }, []), /unauthorized/)
   })
