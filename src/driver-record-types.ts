@@ -1,6 +1,7 @@
 /**
  * The record the session driver keeps of one session (docs/session-driver.md, section 6), as it is on
  * disk. Types only; import them from `driver-types.ts`, which exports them too.
+import type { IdleTurns } from './driver-idle-turns'
  */
 import type { AgentState } from './protocol'
 import type { MergeRead, UnreadStretch } from './driver-forge-types'
@@ -141,6 +142,8 @@ export interface DriverRecord {
   /** The pull request those heads were in: the newest one. Its merge ends both counts, an earlier one's says nothing. Absent without such heads. */
   roundsPr?: number
   nudges: NudgeRecord[]
+  /** Turns that followed a message and changed nothing (`src/driver-idle-turns.ts`). Absent before the first pass that looked. */
+  idleTurns?: IdleTurns
   intent: DriverIntent | null
   /** A run of advisory gates alone. Beside `intent`, because it holds no message back. */
   advisoryRun?: DriverIntent
