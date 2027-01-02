@@ -39,7 +39,7 @@ describe('ownerWaitNews', () => {
     assert.equal(ownerWaitNews({ rule: 'working', session: working, idleMinutes: 10, now: NOW + 60 * MIN }), null)
   })
   it('is no news for the supervisor, a question session or a paused session', () => {
-    for (const rule of ['role', 'paused']) assert.equal(ownerWaitNews({ rule, session: s, idleMinutes: 10, now: NOW + 60 * MIN }), null, rule)
+    for (const rule of ['role', 'paused'] as const) assert.equal(ownerWaitNews({ rule, session: s, idleMinutes: 10, now: NOW + 60 * MIN }), null, rule)
   })
   it('is no news for a wait whose start was not read', () => {
     for (const statusSince of [0, Number.NaN]) {
