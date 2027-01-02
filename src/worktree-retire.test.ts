@@ -4,6 +4,7 @@ import {
   PROTECTED_REPOS,
   backlogLine,
   judgeWorktree,
+  moveEntriesOf,
   parseTerminals,
   parseWorktrees,
   entryMatches,
@@ -196,6 +197,16 @@ describe('judgeWorktree', () => {
       assert.ok(codes({ moveProblem: null }).includes('unmovable'), 'the git folder is not known')
       assert.ok(codes({ ...movable, moveProblem: 'x is a symbolic link' }).includes('unmovable'))
       assert.ok(!codes(movable).includes('unmovable'))
+    })
+
+    it('keeps it while an ignored folder could not be looked through, whatever the repository declares', () => {
+      const v = judged({ ignoredEntries: [], regenerable: ['gen/'], ignoredOpaque: ['gen/: gen/link is a link or a special file'] })
+      assert.equal(v.verdict, 'keep')
+      assert.ok(v.reasons.some((r) => r.code === 'ignored-unread'))
+    })
+
+    it('applies none of this to a detached review worktree: its agent files and declared paths are moved like any other file', () => {
+      assert.deepEqual(moveEntriesOf({ ...git({ branch: '', ignoredEntries: ['.claude/settings.local.json', 'reports/', 'target/'], regenerable: ['reports/'] }) }).sort(), ['.claude/settings.local.json', 'reports/'])
     })
 
     it('still keeps a worktree with untracked files, whatever is ignored', () => {

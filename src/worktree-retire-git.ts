@@ -12,7 +12,7 @@ import type { GitFact, PrFact } from './driver-types'
 import { collectGitFact, gitEnvironment, type GitRunner } from './driver-git'
 import { INTEGRATION_BRANCHES, isIntegrationBranch } from './integration-branch'
 import { outermost, type GitView } from './worktree-retire'
-import { expandIgnored, keptIgnoredEntries, parseRegenerable, REGENERABLE_FILE } from './worktree-ignored'
+import { expandIgnored, keptIgnoredEntries, keptNotBuildOutput, parseRegenerable, REGENERABLE_FILE } from './worktree-ignored'
 import { moveProblem, newestChangeMs } from './worktree-review-move'
 import { MARKER_FILE } from './worktree-review-record'
 import { readRegularText } from './worktree-safe-read'
@@ -369,11 +369,14 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
   const before = await refTip()
   const ignored = await out(git, worktreePath, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'])
   if (ignored === null) return { error: 'the ignored files could not be listed' }
-  // Git shows a wholly ignored folder as one entry; the files in it are named, so that each is judged by itself.
-  const ignoredEntries = expandIgnored(worktreePath, ignored.split('\0').filter(Boolean))
-  // The repository's own declaration, read from the commit under judgement (never the work tree, where an ignored file could stand in for it).
-  const regenerable = parseRegenerable((await out(git, worktreePath, ['cat-file', 'blob', `${f.tip}:${REGENERABLE_FILE}`])) ?? '')
-  const kept = keptIgnoredEntries(ignoredEntries, regenerable)
+  const listed = ignored.split('\0').filter(Boolean)
+  // A detached worktree is a review of a pull request head, which the author controls: it declares nothing, its folders are not walked,
+  // and only build output goes with it. A branch worktree is merged work: a wholly ignored folder is walked so that each file is
+  // judged by itself, and the declaration is read from the commit under judgement (never the work tree, where an ignored file could stand in for it).
+  const review = f.branch === ''
+  const expanded = review ? { entries: listed, opaque: [] } : expandIgnored(worktreePath, listed)
+  const regenerable = review ? [] : parseRegenerable((await out(git, worktreePath, ['cat-file', 'blob', `${f.tip}:${REGENERABLE_FILE}`])) ?? '')
+  const kept = review ? keptNotBuildOutput(listed) : keptIgnoredEntries(expanded.entries, regenerable)
   // Merge evidence is computed here against that one commit, never taken from a name that can move.
   let merged: boolean | null = null
   let ahead: number | null = null
@@ -406,10 +409,11 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
     mainCheckout: f.mainCheckout,
     liveBaseTip: live,
     baseRefTip: before !== null && before === after ? before : null,
-    ignoredEntries,
+    ignoredEntries: expanded.entries,
     regenerable,
+    ...(expanded.opaque.length > 0 ? { ignoredOpaque: expanded.opaque.map((o) => `${o.entry}: ${o.why}`) } : {}),
     hasOwnWork: ownWork,
     // A review worktree is detached; only its facts are read for it, and the move is judged on the paths the plan would move.
-    ...(f.branch === '' ? await reviewFacts(git, list, worktreePath, f.tip, kept) : await branchMoveFacts(git, worktreePath, kept))
+    ...(review ? await reviewFacts(git, list, worktreePath, f.tip, kept) : await branchMoveFacts(git, worktreePath, kept))
   }
 }

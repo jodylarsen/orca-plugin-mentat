@@ -14,7 +14,7 @@ import { cleanText } from './driver-scrub'
 import type { SessionIdentity } from './driver-types'
 import { isIntegrationBranch } from './integration-branch'
 import { quoteName } from './work-item'
-import { BUILD_OUTPUT_NAMES, keptIgnoredEntries } from './worktree-ignored'
+import { BUILD_OUTPUT_NAMES, keptIgnoredEntries, keptNotBuildOutput } from './worktree-ignored'
 
 /** Repositories never retired without an explicit override (Jody's list). Compared without regard to case. */
 export const PROTECTED_REPOS: readonly string[] = ['ITMC', 'ITMCOld', 'NASDTEC', 'mars_demo']
@@ -87,6 +87,8 @@ export interface GitView {
   ignoredEntries: string[]
   /** The ignored paths the repository declares regenerable at this commit (`.mentat-regenerable`). */
   regenerable?: string[]
+  /** Ignored folders of a branch worktree that could not be judged (another checkout, a link, too many paths, unreadable), each with why. They keep it. */
+  ignoredOpaque?: string[]
   /** The branch's own log records a commit, merge or rebase of the worker's; null when the log could not say. A new, unused worktree has none. */
   hasOwnWork: boolean | null
   /** Read only for a detached HEAD. HEAD is reachable from a ref of origin (a branch or a pull request head), asked of the remote just now; null when it could not be told. */
@@ -219,7 +221,7 @@ export const entryMatches = (kind: 'holds' | 'finished', entry: string, worktree
 const isLiveAgent = (a: AgentRow): boolean => a.state !== 'done'
 
 /** The ignored paths that are not regenerable: what removal would discard, and so what is moved aside first. */
-const keptIgnored = (g: GitView): string[] => keptIgnoredEntries(g.ignoredEntries, g.regenerable ?? [])
+const keptIgnored = (g: GitView): string[] => (g.branch === '' ? keptNotBuildOutput(g.ignoredEntries) : keptIgnoredEntries(g.ignoredEntries, g.regenerable ?? []))
 
 /** A detached worktree is review work when its record still fits its HEAD, or the request names it. */
 export function reviewKind(facts: RetireFacts, w: WorktreeRow, g: GitView, finished: boolean): 'record' | 'named' | null {
@@ -300,6 +302,7 @@ function gitReasons(facts: RetireFacts, w: WorktreeRow, g: GitView, finished: bo
   if (g.dirty > 0) out.push({ code: 'dirty', text: `${g.dirty} tracked file(s) changed` })
   if (g.untracked > 0) out.push({ code: 'untracked', text: `${g.untracked} untracked file(s)` })
   // Ignored files are no reason to keep a merged worktree: regenerable ones go with it, the rest are moved aside first.
+  if (g.ignoredOpaque !== undefined && g.ignoredOpaque.length > 0) out.push({ code: 'ignored-unread', text: `ignored folders that could not be looked through: ${g.ignoredOpaque.slice(0, 3).join('; ')}` })
   if (keptIgnored(g).length > 0) out.push(...queueReasons(facts, w, g))
   return out
 }

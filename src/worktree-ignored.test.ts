@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
-import { AGENT_FILES, expandIgnored, keptIgnoredEntries, parseRegenerable } from './worktree-ignored'
+import { AGENT_FILES, expandIgnored, keptIgnoredEntries, keptNotBuildOutput, parseRegenerable } from './worktree-ignored'
 
 describe('keptIgnoredEntries', () => {
   // The shapes are those `git ls-files -z --others --ignored --exclude-standard --directory` printed on 2027-01-01.
@@ -20,6 +20,12 @@ describe('keptIgnoredEntries', () => {
   it('drops what the repository declares, whole folders and single files, and nothing above them', () => {
     const declared = ['scripts/ci-k8s/schemas/', 'gen/out.json']
     assert.deepEqual(keptIgnoredEntries(['scripts/ci-k8s/schemas/a.json', 'scripts/ci-k8s/schemas/', 'gen/out.json', 'scripts/ci-k8s/', 'scripts/ci-k8s/schemas-old/x', 'gen/out.json.bak'], declared), ['scripts/ci-k8s/', 'scripts/ci-k8s/schemas-old/x', 'gen/out.json.bak'])
+  })
+})
+
+describe('keptNotBuildOutput', () => {
+  it('is what a review worktree keeps: the agent files and declared paths are moved like any other file', () => {
+    assert.deepEqual(keptNotBuildOutput(['.claude/settings.local.json', 'reports/', 'target/', 'packages/x/node_modules/', 'build']), ['.claude/settings.local.json', 'reports/', 'build'])
   })
 })
 
@@ -53,23 +59,36 @@ describe('expandIgnored', () => {
     fs.mkdirSync(path.join(root, 'target'))
     fs.mkdirSync(path.join(root, 'loop'))
     fs.symlinkSync('/etc', path.join(root, 'loop', 'out'))
+    fs.mkdirSync(path.join(root, '.worktrees', 'x'), { recursive: true })
+    fs.writeFileSync(path.join(root, '.worktrees', 'x', '.git'), 'gitdir: /elsewhere')
+    fs.mkdirSync(path.join(root, 'empties', 'a', 'b', 'c'), { recursive: true })
   })
   after(() => fs.rmSync(root, { recursive: true, force: true }))
 
   it('names the files of a whole ignored folder, so an agent file is not hidden behind `.claude/`', () => {
-    assert.deepEqual(expandIgnored(root, ['.claude/']), ['.claude/notes.md', '.claude/settings.local.json'])
+    assert.deepEqual(expandIgnored(root, ['.claude/']), { entries: ['.claude/notes.md', '.claude/settings.local.json'], opaque: [] })
   })
 
   it('takes the nested repeats of git\'s listing once, and leaves build output as a folder', () => {
-    assert.deepEqual(expandIgnored(root, ['scripts/', 'scripts/ci-k8s/', 'scripts/ci-k8s/schemas/', 'target/']), ['scripts/ci-k8s/schemas/a.json', 'scripts/node_modules/', 'target/'])
+    assert.deepEqual(expandIgnored(root, ['scripts/', 'scripts/ci-k8s/', 'scripts/ci-k8s/schemas/', 'target/']), { entries: ['scripts/ci-k8s/schemas/a.json', 'scripts/node_modules/', 'target/'], opaque: [] })
   })
 
-  it('leaves a file entry as it is and a link as an entry of its own, so moving it is refused later', () => {
-    assert.deepEqual(expandIgnored(root, ['x.log', 'loop/']), ['loop/out', 'x.log'])
+  it('leaves a file entry as it is', () => {
+    assert.deepEqual(expandIgnored(root, ['x.log']), { entries: ['x.log'], opaque: [] })
   })
 
-  it('keeps the folder whole when it holds more than the limit, or cannot be read', () => {
-    assert.deepEqual(expandIgnored(root, ['.claude/'], { maxEntries: 1 }), ['.claude/'])
-    assert.deepEqual(expandIgnored(root, ['missing/']), ['missing/'])
+  it('cannot judge a folder with a link, another checkout, too many paths or no read: it is opaque, never a plain entry', () => {
+    const opaque = (e: string, limits?: { maxEntries?: number }): string[] => expandIgnored(root, [e], limits).opaque.map((o) => o.entry)
+    assert.deepEqual(opaque('loop/'), ['loop/'])
+    assert.deepEqual(opaque('.worktrees/'), ['.worktrees/'])
+    assert.deepEqual(opaque('.claude/', { maxEntries: 1 }), ['.claude/'])
+    assert.deepEqual(opaque('missing/'), ['missing/'])
+    assert.deepEqual(expandIgnored(root, ['loop/']).entries, [])
+  })
+
+  it('charges every path looked at to one budget, empty folders and failed walks included', () => {
+    assert.deepEqual(expandIgnored(root, ['empties/'], { maxEntries: 2 }).opaque.map((o) => o.entry), ['empties/'])
+    const two = expandIgnored(root, ['.claude/', 'scripts/'], { maxEntries: 3 })
+    assert.deepEqual(two.opaque.map((o) => o.entry), ['scripts/'], 'the second folder finds the budget of the first spent')
   })
 })

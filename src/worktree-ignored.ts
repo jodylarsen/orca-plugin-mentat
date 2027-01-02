@@ -19,7 +19,7 @@ export const REGENERABLE_FILE = '.mentat-regenerable'
 
 const MAX_REGENERABLE_CHARS = 8192
 const MAX_REGENERABLE_PATHS = 200
-/** How many paths one worktree's ignored folders may expand to before the folders are kept whole (and moved whole). */
+/** How many paths one worktree's ignored folders may expand to before the folders are kept whole . */
 export const MAX_EXPANDED = 5000
 
 const lastSegment = (entry: string): string => entry.split('/').filter(Boolean).pop() ?? ''
@@ -44,40 +44,57 @@ export function parseRegenerable(text: string): string[] {
 const declaredCovers = (declared: readonly string[], entry: string): boolean =>
   declared.some((d) => (d.endsWith('/') ? entry === d || entry.startsWith(d) : entry === d))
 
+/** What a review worktree keeps: everything but build-output folders. A review's tip is a pull request head, so it declares nothing and its agent files are moved like any other. */
+export const keptNotBuildOutput = (entries: readonly string[]): string[] => entries.filter((e) => !isBuildOutput(e))
+
 /** The ignored entries that removal would discard and that nothing marks as regenerable: what is moved aside first. */
 export const keptIgnoredEntries = (entries: readonly string[], declared: readonly string[] = []): string[] =>
   entries.filter((e) => !(isBuildOutput(e) || AGENT_FILES.has(e) || declaredCovers(declared, e)))
 
-/** The files of a folder, build-output folders and links as entries of their own; null past the limit or when a folder cannot be read. */
-function walk(root: string, rel: string, into: string[], limit: number): boolean {
+/** The files of a folder, build-output folders as entries of their own. Returns why it cannot be judged, or null. */
+function walk(root: string, rel: string, into: string[], budget: { left: number }): string | null {
   let names: fs.Dirent[]
   try {
     names = fs.readdirSync(path.join(root, ...rel.split('/').filter(Boolean)), { withFileTypes: true })
   } catch {
-    return false
+    return `${rel} could not be read`
   }
+  // Another checkout inside an ignored folder is someone's work in progress: never moved or discarded unseen.
+  if (names.some((d) => d.name === '.git')) return `${rel} holds another checkout`
   for (const d of names) {
+    budget.left -= 1
+    if (budget.left < 0) return 'it holds too many paths to look at'
     const child = `${rel}${d.name}`
     if (d.isDirectory()) {
       if (BUILD_OUTPUT_NAMES.has(d.name)) into.push(`${child}/`)
-      else if (!walk(root, `${child}/`, into, limit)) return false
-    } else into.push(child)
-    if (into.length > limit) return false
+      else {
+        const why = walk(root, `${child}/`, into, budget)
+        if (why !== null) return why
+      }
+    } else if (d.isFile()) into.push(child)
+    else return `${child} is a link or a special file`
   }
-  return true
+  return null
+}
+
+/** What `expandIgnored` made of git's listing: the paths to judge one by one, and the folders that could not be judged (with why). */
+export interface ExpandedIgnored {
+  entries: string[]
+  opaque: Array<{ entry: string; why: string }>
 }
 
 /**
  * Git lists a wholly ignored folder as one entry (`.claude/`), which hides the files in it. This names the
  * files instead, so that each can be judged, and takes the nested repeats of git's listing once. A folder
- * that cannot be read or is too large stays one entry, and is then moved whole.
+ * that cannot be read, holds another checkout, a link or a special file, or is too large is `opaque`: it is
+ * never discarded or moved, and the worktree is kept.
  */
-export function expandIgnored(root: string, entries: readonly string[], limits: { maxEntries?: number } = {}): string[] {
-  const limit = limits.maxEntries ?? MAX_EXPANDED
+export function expandIgnored(root: string, entries: readonly string[], limits: { maxEntries?: number } = {}): ExpandedIgnored {
+  const budget = { left: limits.maxEntries ?? MAX_EXPANDED }
   const folders = entries.filter((e) => e.endsWith('/'))
   const under = (e: string): boolean => folders.some((f) => f !== e && e.startsWith(f))
   const out = new Set<string>()
-  let used = 0
+  const opaque: Array<{ entry: string; why: string }> = []
   for (const e of entries) {
     if (under(e)) continue
     if (!e.endsWith('/') || isBuildOutput(e)) {
@@ -85,10 +102,9 @@ export function expandIgnored(root: string, entries: readonly string[], limits: 
       continue
     }
     const found: string[] = []
-    if (used + 1 <= limit && walk(root, e, found, Math.min(limit - used, limit))) {
-      used += found.length
-      for (const f of found) out.add(f)
-    } else out.add(e)
+    const why = walk(root, e, found, budget)
+    if (why === null) for (const f of found) out.add(f)
+    else opaque.push({ entry: e, why })
   }
-  return [...out].sort()
+  return { entries: [...out].sort(), opaque }
 }
