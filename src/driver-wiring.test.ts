@@ -617,4 +617,9 @@ describe('the mail of news to the supervisor', () => {
     const open = await sendDriverNews({ cli: (async () => { throw new OrcaCliError('socket hang up', 'ECONNRESET') }) as never, supervisorHandle: () => 'term_sup' }, mail)
     assert.deepEqual([refused.result, open.result], ['failed', 'unknown'])
   })
+  it('fails, with the cli never called, when the supervisor handle cannot be read', async () => {
+    let calls = 0
+    const res = await sendDriverNews({ cli: (async () => void calls++) as never, supervisorHandle: () => { throw new Error('lookup failed') } }, mail)
+    assert.deepEqual([res.result, calls], ['failed', 0])
+  })
 })

@@ -316,9 +316,15 @@ export async function sendDriverNudge(deps: Pick<DriverWiringDeps, 'cli' | 'supe
  * briefing agent mails a task. The same outcomes as a nudge: `failed` when Orca refused, else `unknown`.
  */
 export async function sendDriverNews(deps: Pick<DriverWiringDeps, 'cli' | 'supervisorHandle'>, mail: { subject: string; body: string }): Promise<NudgeSendResult> {
+  let supervisor: string | null
   try {
-    const supervisor = deps.supervisorHandle()
-    if (!supervisor) return { result: 'failed', detail: NO_SENDER }
+    supervisor = deps.supervisorHandle()
+  } catch (err: unknown) {
+    // Nothing was sent, so the lines stay queued.
+    return { result: 'failed', detail: shortText(err) }
+  }
+  if (!supervisor) return { result: 'failed', detail: NO_SENDER }
+  try {
     const args = ['orchestration', 'send', '--environment', 'local', '--from', supervisor, '--to', supervisor, '--type', 'dispatch', '--subject', mail.subject, '--body-file', '-']
     const requestId = requestIdOf(await deps.cli(args, { stdin: mail.body }))
     return { result: 'sent', ...(requestId ? { requestId } : {}) }

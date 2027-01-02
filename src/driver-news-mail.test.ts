@@ -181,6 +181,21 @@ describe('mail of the driver\'s news to the supervisor', () => {
     assert.equal(world.mails.length, 2, 'the first batch and the batch behind it were both tried')
     assert.equal(deps.memory.unmailed.size, 11)
   })
+  it('finds the one line Orca refuses by halving the batch, and mails every other line', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-news-'))
+    dirs.push(dir)
+    const world = new FakeWorld()
+    for (let i = 0; i < 10; i++) world.add([session(`n${String(i).padStart(2, '0')}`), tree({ dirty: 1 })])
+    const deps = passDeps(world, dir, { settings: actSettings() })
+    await runDriverPass(deps)
+    world.sessions = []
+    world.mailRefuses = (body) => body.includes('n03')
+    world.now += 2 * HOUR
+    for (let pass = 0; pass < 6; pass++) await runDriverPass(deps)
+    const delivered = world.mails.filter((m) => !m.body.includes('n03')).map((m) => m.body).join('\n')
+    for (let i = 0; i < 10; i++) if (i !== 3) assert.match(delivered, new RegExp(`n0${i}`))
+    assert.equal(deps.memory.unmailed.size, 1)
+  })
   it('does not stop the pass when the sender lookup throws', async () => {
     const { world, pass, deps } = await gone()
     world.noSender = 'there is no supervisor session'

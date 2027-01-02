@@ -93,6 +93,8 @@ export interface DriverMemory {
   untold: Map<string, (record: DriverRecord) => DriverRecord>
   /** By session key and line: news that no mail carried yet, with the project it is about. In memory only: a line still queued at a restart is not mailed (a scheduled check's block may still carry it). */
   unmailed: Map<string, { line: string; project: string; at: number }>
+  /** How many lines the next mail carries: halved after a refusal, so that a line Orca cannot take is found, and back to the most after a mail that was taken. */
+  mailBatch?: number
   /** The ends of the messages that were read from the conversations: the chats' whole last ones, and those before the last one. */
   chats: ChatMemory
 }

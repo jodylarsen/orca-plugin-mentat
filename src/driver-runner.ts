@@ -431,12 +431,20 @@ async function mailQueued(run: PassRun, sendNews: NonNullable<DriverPassDeps['se
   for (const outcome of sessionsWithNews(run, { observed: false })) {
     for (const line of newsLinesOf(outcome)) unmailed.set(`${outcome.target.identity.key}\n${line}`, { line, project: outcome.target.identity.project, at: now })
   }
-  for (const [key, item] of unmailed) if (now - item.at > MAIL_KEPT_MS || isObserved(deps.settings, item.project)) unmailed.delete(key)
+  let expired = 0
+  for (const [key, item] of unmailed) {
+    if (isObserved(deps.settings, item.project)) unmailed.delete(key)
+    else if (now - item.at > MAIL_KEPT_MS) {
+      unmailed.delete(key)
+      expired++
+    }
+  }
+  if (expired > 0) deps.logError?.('driver', `${expired} news lines were not mailed to the supervisor within a day and were dropped; the Driver tab has them`)
   if (unmailed.size === 0 || deps.senderProblem()) return
   // A batch that Orca refused goes behind the others and is not tried again in this pass, so that one line it cannot take does not hold up the rest.
   const refused = new Set<string>()
   for (let sent = 0; sent < MAX_MAILS_PER_PASS; sent++) {
-    const due = [...unmailed].filter(([key, item]) => !refused.has(key) && deps.mayAct(item.project) === null).slice(0, MAX_MAIL_LINES)
+    const due = [...unmailed].filter(([key, item]) => !refused.has(key) && deps.mayAct(item.project) === null).slice(0, deps.memory.mailBatch ?? MAX_MAIL_LINES)
     const mail = newsMail(due.map(([, item]) => datedLine(item.line, item.at)))
     if (!mail) return
     let res: NudgeSendResult
@@ -449,6 +457,7 @@ async function mailQueued(run: PassRun, sendNews: NonNullable<DriverPassDeps['se
     }
     if (res.result === 'failed') {
       deps.logError?.('driver', `the mail of news to the supervisor was refused: ${cleanText(res.detail ?? '')}`)
+      deps.memory.mailBatch = Math.max(1, Math.floor(due.length / 2))
       for (const [key, item] of due) {
         unmailed.delete(key)
         unmailed.set(key, item)
@@ -457,6 +466,7 @@ async function mailQueued(run: PassRun, sendNews: NonNullable<DriverPassDeps['se
       continue
     }
     for (const [key] of due) unmailed.delete(key)
+    if (res.result === 'sent') deps.memory.mailBatch = undefined
     if (res.result === 'unknown') {
       // It may have arrived, so it is not repeated; the owner is told it is uncertain, and the rest waits for the next pass.
       deps.logError?.('driver', `the mail of ${due.length} news lines to the supervisor may not have arrived: ${cleanText(res.detail ?? '')}`)
