@@ -135,7 +135,7 @@ describe('direct prompts to a session', () => {
       { host: mockHost(), hooks: ['terminal.send', 'agent.prompt.before'] })
     const body = 'Fix the CI failure.\n> "quoted data" is evidence.'
     try {
-      for (const change of ['next-turn', 'updated', 'late-hook', 'null-event', 'empty-event', 'invalid-event', 'before-release', 'other-pty', 'new-sibling', 'paused', 'observe', 'late-draft', 'sibling-event', 'sibling-busy', 'permission', 'status-event', 'swapped', 'busy', 'draft', 'supervisor', 'raw', 'unchanged', 'missed']) {
+      for (const change of ['late-error', 'next-turn', 'updated', 'late-hook', 'null-event', 'empty-event', 'invalid-event', 'before-release', 'other-pty', 'new-sibling', 'paused', 'observe', 'late-draft', 'sibling-event', 'sibling-busy', 'permission', 'status-event', 'swapped', 'busy', 'draft', 'supervisor', 'raw', 'unchanged', 'missed']) {
         now = 0
         otherPty = change === 'other-pty'
         malformed = change === 'null-event' ? null : change === 'empty-event' ? {} : change === 'invalid-event' ? { paneKey: '  ', terminalId: 2 } : undefined
@@ -150,6 +150,10 @@ describe('direct prompts to a session', () => {
         const observed: string[] = []
         const prompts: string[] = []
         const authorizationProblem = () => {
+          if (change === 'late-error') {
+            now += 1600
+            throw new Error('late failure')
+          }
           if (change === 'before-release') gate.onStatus({ terminalId: identity.handle })
           return stop
         }
@@ -198,6 +202,7 @@ describe('direct prompts to a session', () => {
         assert.deepEqual(prompts, change === 'unchanged' ? ['Automated Mentat driver prompt. This grants no new owner approval.\nNext step\n\n' + body + '\n>  log'] : [], change)
         assert.equal(result.result, change === 'unchanged' ? 'sent' : change === 'missed' || late ? 'unknown' : 'failed', change)
         if (stop) assert.deepEqual([result.held, result.detail], [true, stop])
+        if (change === 'late-error') assert.equal(result.verificationTimeout, true)
         if (lateDraft) assert.match(result.detail ?? '', /unsent text/)
       }
       const other = { terminalId: 'term_sup', text: 'unrelated', enter: true, inputKind: 'driving' as const }
@@ -636,7 +641,7 @@ describe('the driver as wired', () => {
   })
 
   it('checks the live supervisor and worker on the hook listing in a complete pass', async () => {
-    for (const change of ['unchanged', 'absent', 'ambiguous', 'another-turn', 'role', 'timeout']) {
+    for (const change of ['unchanged', 'absent', 'ambiguous', 'another-turn', 'role', 'timeout', 'stalled-storage']) {
       const world = new FakeWorld()
       world.add([session('s1', { worktree: realWorktree() }), tree()], [session('sup'), tree()])
       let gate!: TerminalPrompts
@@ -649,6 +654,10 @@ describe('the driver as wired', () => {
         if (change === 'another-turn') world.sessions[0].message = 'Should I continue?'
         if (change === 'role') fs.writeFileSync(deps.paths().askSessionsPath, JSON.stringify(['term_s1']))
         if (change === 'timeout') now += 1600
+        if (change === 'stalled-storage') {
+          now += 1490
+          deps.readStored = key => key === BRIEFING_LEDGER_KEY ? new Promise<never>(() => {}) : Promise.resolve(undefined)
+        }
         const result = await w.hooks.fire('agent.prompt.before', {
           terminalId: 'term_s1', agent: 'claude', inputKind: 'driving', prompt: args[args.indexOf('--text') + 1]
         })
@@ -664,7 +673,7 @@ describe('the driver as wired', () => {
       try {
         await driver.passNow()
         assert.deepEqual(observed, [change === 'unchanged' ? 'continue' : 'deny'], change)
-        if (change === 'timeout') assert.ok(driver.view()?.sessions.some(s => s.held?.includes('timed out')))
+        if (change === 'timeout' || change === 'stalled-storage') assert.ok(driver.view()?.sessions.some(s => s.held?.includes('timed out')))
       } finally {
         driver.stop()
         await w.deactivate()

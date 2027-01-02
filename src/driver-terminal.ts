@@ -7,6 +7,7 @@ import { busyAgents } from './driver-pass-facts'
 import { canonicalPath, LOCAL_HOST } from './driver-place'
 import type { CliRunner } from './supervisor-state'
 
+const TIMEOUT = 'terminal verification timed out'
 const PREFIX = 'mentat-driver-input-'
 const denied = { deny: 'Mentat could not verify the idle worker for this prompt' }
 
@@ -14,8 +15,12 @@ const denied = { deny: 'Mentat could not verify the idle worker for this prompt'
 async function inputProblem(cli: CliRunner, pending: Pending, now: () => number): Promise<string | null> {
   const { identity, processIncarnation } = pending.request
   const { deadline } = pending
-  if (now() >= deadline) return 'terminal verification timed out'
-  const bounded: CliRunner = args => cli(args, { timeoutMs: Math.max(1, Math.floor(deadline - now())) })
+  if (now() >= deadline) return TIMEOUT
+  const bounded: CliRunner = args => {
+    const remaining = deadline - now()
+    if (remaining <= 0 || pending.hold === TIMEOUT) return Promise.reject(new Error(TIMEOUT))
+    return cli(args, { timeoutMs: Math.max(1, Math.floor(remaining)) })
+  }
   const list = await listSessions(bounded)
   if (!list.ok || list.ambiguous?.has(identity.sessionId) || !identity.handle) return 'the worker terminal changed or could not be verified'
   const terminal = list.terminals.find(t => (t as { handle?: unknown })?.handle === identity.handle)
@@ -100,18 +105,30 @@ export function createTerminalPrompts(hooks: OrcaWorkerApi['hooks'], cli: CliRun
     if (event.terminalId !== identity.handle || event.agent !== identity.agent) return denied
     current.claimed = true
     // Budget starts before the CLI call. A delayed hook must not confirm a bare reference.
+    // Role verification also awaits plugin storage, which has no CLI timeout. Only this
+    // hook can release input, so a read that finishes after the timer cannot send anything.
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      const problem = await inputProblem(cli, current, now)
+      const expiry = new Promise<string>(resolve => {
+        timer = setTimeout(() => resolve(TIMEOUT), Math.max(0, Math.ceil(current.deadline - now())))
+      })
+      const problem = await Promise.race([inputProblem(cli, current, now), expiry])
+      if (problem === TIMEOUT || now() >= current.deadline) {
+        current.hold = TIMEOUT
+        return denied
+      }
       const supervisor = current.protectedHandle()
       const reason = problem ?? (!supervisor || supervisor !== current.supervisor || supervisor === event.terminalId ? 'the supervisor is protected' : current.request.authorizationProblem())
-      if (now() >= current.deadline) current.hold = 'terminal verification timed out'
+      if (now() >= current.deadline) current.hold = TIMEOUT
       else if (reason !== null) current.hold = reason
       // No await between checking these events and handing the prompt to the host.
       if (current.hold === undefined && [...current.changed].some(key => !current.elsewhere?.has(key))) current.hold = 'a session changed during terminal verification'
       if (current.hold !== undefined || pending.get(event.prompt) !== current) return denied
     } catch {
-      current.hold = 'terminal authorization could not be checked'
+      current.hold = now() >= current.deadline ? TIMEOUT : 'terminal authorization could not be checked'
       return denied
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
     }
     current.released = true
     return next({ ...event, prompt: current.prompt })
@@ -139,7 +156,7 @@ export function createTerminalPrompts(hooks: OrcaWorkerApi['hooks'], cli: CliRun
       const marker = PREFIX + randomUUID()
       const entry: Pending = { request, prompt, protectedHandle, supervisor, verifyRoles, deadline: now() + 1500, changed: new Set(), claimed: false, released: false }
       pending.set(marker, entry)
-      return { marker, hold: () => entry.hold, timedOut: () => entry.hold === 'terminal verification timed out', released: () => entry.released, close: () => close(marker) }
+      return { marker, hold: () => entry.hold, timedOut: () => entry.hold === TIMEOUT, released: () => entry.released, close: () => close(marker) }
     }
   }
 }
