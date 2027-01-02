@@ -841,6 +841,19 @@ describe('the driver retires a finished session\'s worktree itself', () => {
     assert.match(String(await retireDirectly(d, who, 'a', TIP, () => false)), /no longer/)
     assert.equal(rmCalls(calls).length, 0)
   })
+  it('asks again before closing anything and before the removal, and stops when it is no longer allowed', async () => {
+    for (const allowedCalls of [1, 2, 3]) {
+      const { d, calls } = deps({ ps: ps([owned]), terminals: [LIVE_A] })
+      let asked = 0
+      assert.match(String(await retireDirectly(d, who, 'a', TIP, () => ++asked <= allowedCalls)), /no longer/)
+      assert.equal(rmCalls(calls).length, 0, `after ${allowedCalls}`)
+    }
+  })
+  it('refuses a listed session that is not the one the driver judged', async () => {
+    const { d, calls } = deps({ ps: ps([{ ...WT_A, agents: [{ ...OWNER, orcaSessionId: 'someone-else' }] }]), terminals: [LIVE_A] })
+    assert.match(String(await retireDirectly(d, who, 'a', TIP)), /not the one the driver judged/)
+    assert.equal(rmCalls(calls).length, 0)
+  })
   it('does not take a worktree another tip or host names', async () => {
     const { d } = deps({ ps: ps([owned]), terminals: [LIVE_A] })
     assert.ok(await retireDirectly(d, { ...who, host: 'remote' }, 'a', TIP))

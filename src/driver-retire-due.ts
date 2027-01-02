@@ -37,3 +37,6 @@ export function retireDueTarget({ settings, project, decision, record, facts, no
   if (now - Math.max(session.statusSince, session.lastTurnEndedAt ?? 0) < settings.idleMinutes * MINUTE_MS) return null
   return { branch: git.branch, tip: git.tip }
 }
+
+/** What `retireNow` answers while another retirement run is in progress: nothing was tried. */
+export const RETIRE_BUSY = 'another retirement run is in progress'

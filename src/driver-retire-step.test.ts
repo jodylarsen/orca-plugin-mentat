@@ -73,6 +73,12 @@ describe('the retirement step of a pass', () => {
     assert.ok(!failing.calls.slice(3).some((c) => (c[0] as { key: string }).key === 'local:s0'))
     assert.ok(failing.calls.slice(3).some((c) => (c[0] as { key: string }).key === 'local:s3'))
   })
+  it('counts, journals and waits for nothing when another retirement run was busy', async () => {
+    const busy = world(2, { retireNow: async () => 'another retirement run is in progress' })
+    await retireDue(busy.run as never)
+    assert.equal(busy.journal().length, 0)
+    assert.equal(busy.run.deps.memory.retireTried.size, 0)
+  })
   it('never throws when the retirement does', async () => {
     const thrown = world(1, { retireNow: async () => { throw new Error('boom') } })
     await retireDue(thrown.run as never)

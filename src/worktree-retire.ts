@@ -179,6 +179,8 @@ export interface Verdict {
   review: 'record' | 'named' | null
   /** Untracked and ignored paths to move out before removal (a review worktree only); empty for a keep. */
   moveEntries: string[]
+  /** A direct retirement: the one session whose worktree it is, as it was found. Nothing is handed to it. */
+  directSession?: CleanupSession
 }
 
 export interface Plan {
@@ -413,7 +415,7 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow, finishedAddres
   const cleanup = disconnected || direct ? undefined : owner
   const disconnectedOwner = disconnected ? owner : undefined
   const keep = reasons.length > 0
-  return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close.filter((h) => h !== disconnectedOwner?.address), closeConnected: keep ? [] : closeConnected, connected, review, moveEntries: keep || reviewGit === null ? [] : moveEntriesOf(reviewGit), ...(!keep && cleanup ? { cleanup } : {}), ...(!keep && disconnectedOwner ? { disconnectedOwner } : {}) }
+  return { path: w.path, repo: w.repo, name: w.name, branch: w.branch, verdict: keep ? 'keep' : 'retire', reasons, closeTerminals: keep ? [] : close.filter((h) => h !== disconnectedOwner?.address), closeConnected: keep ? [] : closeConnected, connected, review, moveEntries: keep || reviewGit === null ? [] : moveEntriesOf(reviewGit), ...(!keep && cleanup ? { cleanup } : {}), ...(!keep && disconnectedOwner ? { disconnectedOwner } : {}), ...(!keep && direct && owner ? { directSession: owner } : {}) }
 }
 
 /** The folder a terminal title names when it is a workspace folder (`user@host:~/…/workspaces/<repo>/<name>`), as `<repo>/<name>`; null for any other title. */

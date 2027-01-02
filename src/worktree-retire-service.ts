@@ -16,6 +16,7 @@ import path from 'node:path'
 import type { FactDeps } from './driver-pass-facts'
 import { nodeGitRunner, type GitRunner } from './driver-git'
 import { errorText } from './driver-scrub'
+import { RETIRE_BUSY } from './driver-retire-due'
 import { callerProblem } from './setting-change'
 import { readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
 import { DEFAULT_QUIET_MS, parseWorktrees } from './worktree-retire'
@@ -219,7 +220,7 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
     return running ? 'another retirement run is in progress' : problem
   }
   const retireNow: RetireHandler['retireNow'] = async (who, branch, tip, stillAllowed) => {
-    if (running) return 'another retirement run is in progress'
+    if (running) return RETIRE_BUSY
     running = true
     try {
       return await retireDirectly(run, who, branch, tip, stillAllowed)
