@@ -54,13 +54,24 @@ function recordedReviews(runsDir: string, repo: string, number: number): (WholeV
 
 /**
  * Whether the pull request's record reaches back from `head` to a whole review with no gap: each link is a review
- * of the head asked for, measured from `baseSha`, the pull request's base now, and a delta review leads to its own
- * `fromHead`. A chain that is cut, has a cycle, or was measured from another base is no chain.
+ * of the head asked for, measured from the same base (`sameBase`), and a delta review leads to its own
+ * `fromHead`. A chain that is cut, has a cycle, or was measured from another base is no chain. A link counts as measured from
+ * the same base when it has the pull request's base commit now, or when the merge base of its own base and its head is the
+ * merge base this review started from: the target branch may have moved on without any reviewed change being left out.
  */
-function chainReaches(reviews: readonly (WholeVerdictFile | DeltaVerdictFile)[], head: string, baseSha: string, seen: ReadonlySet<string> = new Set()): boolean {
+async function chainReaches(
+  reviews: readonly (WholeVerdictFile | DeltaVerdictFile)[],
+  head: string,
+  sameBase: (review: WholeVerdictFile | DeltaVerdictFile) => Promise<boolean>,
+  seen: ReadonlySet<string> = new Set()
+): Promise<boolean> {
   if (seen.has(head)) return false
   const next = new Set([...seen, head])
-  return reviews.some((v) => v.head === head && v.base === baseSha && (v.kind === 'whole' || chainReaches(reviews, v.fromHead, baseSha, next)))
+  for (const v of reviews) {
+    if (v.head !== head || !(await sameBase(v))) continue
+    if (v.kind === 'whole' || (await chainReaches(reviews, v.fromHead, sameBase, next))) return true
+  }
+  return false
 }
 
 /** The name of a folder that holds `name` in any letter case, else null. Readers compare these names without case. */
@@ -117,7 +128,15 @@ export async function mirrorWorkReview(result: WorkRunResult, number: number, de
   } catch (err) {
     return refuse(`CI on the head could not be read: ${messageOf(err)}`)
   }
-  const fromHeadRecorded = deltaFields ? chainReaches(recordedReviews(deps.runsDir, saved.repo, number), deltaFields.fromHead, pull.baseSha) : undefined
+  const sameBase = async (v: WholeVerdictFile | DeltaVerdictFile): Promise<boolean> => {
+    if (v.base === pull.baseSha) return true
+    try {
+      return await deps.mergeBaseIs(root, v.base, v.head, saved.base)
+    } catch {
+      return false
+    }
+  }
+  const fromHeadRecorded = deltaFields ? await chainReaches(recordedReviews(deps.runsDir, saved.repo, number), deltaFields.fromHead, sameBase) : undefined
   const plan = planMirror({ work: saved, number, pull, baseCovered, ci, ...(deltaFields ? { delta: deltaFields, fromHeadRecorded } : {}) })
   if (!plan.ok) return refuse(plan.reason)
   const dir = path.join(deps.runsDir, plan.dirName)

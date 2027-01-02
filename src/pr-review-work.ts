@@ -43,7 +43,6 @@ import {
   workHistory,
   workRunDirName,
   reviewedRuns,
-  wholeRound,
   lastReviewedHead,
   workRuns
 } from './pr-review-process.ts'
@@ -177,7 +176,12 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
   const fromHead = scope.kind === 'delta' ? scope.fromHead : null
   // A review given for a pull request counts with the pull request's own rounds: the whole rounds it already had, reviewed here or by the pull request flow, are spent.
   if (args.forPr !== undefined && scope.kind === 'whole' && config.process) {
-    const round = wholeRound(runsDir, repo, args.forPr, head)
+    // The whole reviews of both histories, each head once: those of the pull request flow and copies, and those this work had here.
+    const wholeHeads = new Set([
+      ...reviewedRuns(runsDir, repo, args.forPr).filter((r) => r.fromHead === null && r.head !== head).map((r) => r.head),
+      ...runs.filter((r) => r.base === base && r.fromHead === null && r.head !== head && (r.verdict === 'clean' || r.verdict === 'findings')).map((r) => r.head)
+    ])
+    const round = wholeHeads.size + 1
     if (round > config.process.wholeRoundCap) {
       const last = lastReviewedHead(runsDir, repo, args.forPr, head)
       throw new WorkError(

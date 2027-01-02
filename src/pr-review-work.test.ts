@@ -880,6 +880,25 @@ describe('work mode: one review', () => {
       assert.match(allowed.next ?? '', /Recorded for pull request #7/)
     })
 
+    it('counts the whole rounds of both histories together, each head once', async () => {
+      const repo = makeRepo()
+      const { s, head } = forged(repo, open, { cap: 3 })
+      assert.equal((await s.review(repo, { forPr: 7 })).exitCode, EXIT.clean, s.out()) // round 1: both histories
+      repo.put('src/a.ts', 'export const a = 3\n')
+      repo.commitAll('second')
+      assert.equal((await s.review(repo)).exitCode, EXIT.clean, s.out()) // round 2: this work only
+      const h = '9'.repeat(40)
+      const real = path.join(folder(s, `o__r-7-${head.slice(0, 12)}`), 'verdict.json')
+      prReview.writeVerdictFile(folder(s, `o__r-7-${h.slice(0, 12)}`), { ...JSON.parse(fs.readFileSync(real, 'utf8')), head: h }) // round 3: the pull request flow only
+      repo.put('src/a.ts', 'export const a = 4\n')
+      repo.commitAll('third')
+      const before = s.prompts.length
+      const r = await s.review(repo, { forPr: 7 })
+      assert.equal(r.exitCode, EXIT.cannotRun, s.out())
+      assert.match(r.detail ?? '', /has had 3 whole-PR reviews and whole rounds stop at 3, so this would be round 4/)
+      assert.equal(s.prompts.length, before)
+    })
+
     it('counts the delta reviews of both histories together, each head once', async () => {
       const repo = makeRepo()
       const { s, head } = forged(repo, open, { cap: 1, deltaCap: 3 })

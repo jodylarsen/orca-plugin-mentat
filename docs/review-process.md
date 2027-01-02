@@ -332,7 +332,7 @@ has ended as `clean` or `findings`, the tool also writes a verdict of kind `whol
 request itself would use. Those folders are what `wholeRound`, the delta cap import and the driver read, so a
 local whole round and a pull request round are counted together.
 
-The copy is an addition and never a condition of the review. It is made only when the forge, read once with
+The copy is an addition to the review, not a condition of it: the only thing that can stop a review before it starts is the pull request's own record, whose whole rounds and delta reviews are counted together with this work's own (each head once), and the limits of the process then apply as they do to a review of the pull request. It is made only when the forge, read once with
 the configured token, says that pull request N of the repository `origin` names is open, that its head is the
 commit reviewed, that CI on that head has passed (or the head has no CI; a red or still running head is not recorded), and when the merge base of the pull request's base and that head is the base the review
 started from (`planMirror` in `src/pr-review-mirror.ts`; the run is `src/pr-review-mirror-run.ts`). A review
