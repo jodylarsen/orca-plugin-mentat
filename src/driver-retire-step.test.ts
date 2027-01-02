@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { MAX_RETIREMENTS_PER_PASS, retireDue } from './driver-retire-step'
-import { driverPaths, readJournalTail } from './driver-store'
+import { driverPaths, readJournalTail, writeRecord } from './driver-store'
 import type { JournalEntry } from './driver-types'
 import { MIN, NOW, TIP, facts, git, identity, session, settings } from './session-driver-fixtures'
 import { initialRecord } from './session-driver'
@@ -15,7 +15,7 @@ function outcome(n: number) {
     target: { identity: who, entry: {} },
     decision: { state: 'merged', rule: 'exit-routine', factsKey: 'k' },
     facts: { ...facts({ session: session({ statusSince: NOW - 30 * MIN }) }), git: git() },
-    record: { ...initialRecord(who, NOW - 100 * MIN), work: { key: 'w', exitAskedTip: TIP }, nudges: [{ at: NOW - 30 * MIN, rule: 'exit-routine', factsKey: 'k', result: 'sent' }] },
+    record: { ...initialRecord(who, NOW - 100 * MIN), work: { key: 'w', worktreePath: '/work/repo', branch: 'fix-x', base: 'main', project: 'example', criteria: [], exitAskedTip: TIP }, nudges: [{ at: NOW - 30 * MIN, rule: 'exit-routine', factsKey: 'k', result: 'sent' }] },
     recovered: false
   }
 }
@@ -78,6 +78,14 @@ describe('the retirement step of a pass', () => {
     await retireDue(busy.run as never)
     assert.equal(busy.journal().length, 0)
     assert.equal(busy.run.deps.memory.retireTried.size, 0)
+  })
+  it('leaves a session alone whose cleanup was asked again in this very pass', async () => {
+    const { run, calls } = world(1)
+    const o = [...run.outcomes.values()][0]
+    // The stored record is the one the pass wrote after it sent the message.
+    writeRecord(run.deps.paths, { ...o.record, nudges: [{ at: NOW, rule: 'exit-routine', factsKey: 'k', result: 'sent' }] } as never, 0)
+    await retireDue(run as never)
+    assert.equal(calls.length, 0)
   })
   it('never throws when the retirement does', async () => {
     const thrown = world(1, { retireNow: async () => { throw new Error('boom') } })

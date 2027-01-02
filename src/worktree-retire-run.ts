@@ -329,6 +329,7 @@ export async function retireDirectly(deps: RetireDeps, who: SessionIdentity, bra
   if (verdict.verdict !== 'retire') return `retirement held: ${verdict.reasons.map((r) => r.code).join(', ')}`
   // The driver may have been stopped, or the setting turned off, while Orca, git and the forge were read.
   if (!stillAllowed()) return NO_LONGER_ALLOWED
+  if (verdict.review !== null) return 'a review worktree is left to the scheduled retirement'
   const session = verdict.directSession
   if (!session || session.sessionId !== who.sessionId || (who.paneKey !== undefined && who.paneKey !== '' && session.paneKey !== who.paneKey)) return 'the listed session is not the one the driver judged'
   const done = await retireOne(deps, request, { ...verdict, row, tip, direct: { address, stillAllowed } })
@@ -412,6 +413,7 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
     if (first.verdict.cleanup) return await sendCleanup(deps, first.row, first.view.tip, first.verdict.cleanup)
     if (planned.direct && !planned.direct.stillAllowed()) return { worktree: label, ok: false, closed, error: NO_LONGER_ALLOWED }
     for (const handle of first.verdict.closeTerminals) {
+      if (planned.direct && !planned.direct.stillAllowed()) return { worktree: label, ok: false, closed, error: NO_LONGER_ALLOWED }
       await deps.cli(['terminal', 'close', '--terminal', handle, '--environment', 'local'])
       closed.push(handle)
     }

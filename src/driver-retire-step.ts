@@ -4,6 +4,7 @@
  * check of a retirement. At most `MAX_RETIREMENTS_PER_PASS` a pass; each is one journal line. Never throws.
  */
 import { cleanText } from './driver-scrub'
+import { readRecord } from './driver-store'
 import { entryFor, errorText, journal, type Outcome, type PassRun } from './driver-pass-run'
 import { RETIRE_BUSY, retireDueTarget } from './driver-retire-due'
 
@@ -42,8 +43,10 @@ export async function retireDue(run: PassRun): Promise<void> {
 
 function dueTarget(run: PassRun, o: Outcome, now: number): { branch: string; tip: string } | null {
   if (o.recovered || o.retirementHold !== undefined || !o.target.entry) return null
+  // The record as it is now: a message this pass sent to the session has made the cleanup request new.
+  const { record } = readRecord(run.deps.paths, o.target.identity.key, now)
   return retireDueTarget({
-    settings: run.deps.settings, project: o.target.identity.project, decision: o.decision, record: o.record,
+    settings: run.deps.settings, project: o.target.identity.project, decision: o.decision, record: record ?? o.record,
     facts: { session: o.facts.session, holds: o.facts.holds, git: o.facts.git }, now
   })
 }
