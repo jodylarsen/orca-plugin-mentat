@@ -614,6 +614,8 @@ export interface DriverSettings {
   retireWhenDue?: boolean
   /** Kinds of nudge the owner switched off, by the rule that sends them. Their states, alarms and escalations stay. */
   disabledRules?: ReadonlySet<RuleId>
+  /** Also close finished sessions the owner started by hand (`driverCloseHandStarted`). Off: only agent-launched ones. */
+  closeHandStarted?: boolean
 }
 
 /** What can keep a due action back, by name, so that the journal can be counted. In the order they are asked, the budgets last. */
@@ -723,7 +725,7 @@ export interface JournalEntry {
   to: WorkState
   rule: RuleId
   /** `state`: a state change. `stop`: a session stopped with work left, or without a work item. `owner`: something the owner did in the panel. `forge`: a forge stopped or began to answer. `folder`: the driver closed its folder to others. Otherwise the action kind or `alarm`. */
-  event: 'state' | 'forge' | 'folder' | 'nudge' | 'run-gates' | 'escalate' | 'alarm' | 'gate-result' | 'owner' | 'stop' | 'retire'
+  event: 'state' | 'forge' | 'folder' | 'nudge' | 'run-gates' | 'escalate' | 'alarm' | 'gate-result' | 'owner' | 'stop' | 'retire' | 'close'
   /** `would`: observe mode, or an action a guard held back. */
   result: 'done' | 'would' | 'failed' | 'unknown'
   mode: DriverMode

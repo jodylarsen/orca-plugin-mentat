@@ -221,6 +221,7 @@ const EVENT_TEXT = {
   nudge: { done: 'sent a message', would: 'would send a message', held: 'held a message back', failed: 'could not send a message', unknown: 'may have sent a message' },
   'run-gates': { done: 'ran the quality gates', would: 'would run the quality gates', held: 'held a gate run back', failed: 'could not run the quality gates', unknown: 'may have run the quality gates' },
   escalate: { done: 'put on the decision list', would: 'would put it on the decision list', held: 'held back from the decision list', failed: 'could not put it on the decision list', unknown: 'may have put it on the decision list' },
+  close: { done: 'closed the session', would: 'would close the session', held: 'held the session close back', failed: 'did not close the session', unknown: 'not known whether the session closed' },
   'gate-result': { done: 'gate result', would: 'gate result', held: 'gate result', failed: 'gate failed', unknown: 'gate result not known' },
   retire: { done: 'removed the worktree of finished work', would: 'would remove the worktree of finished work', held: 'held the worktree removal back', failed: 'did not remove the worktree', unknown: 'may have removed the worktree' },
   owner: { done: 'recorded your action', would: 'would record your action', held: 'did not take your action', failed: 'could not record your action', unknown: 'may have recorded your action' }
