@@ -12,6 +12,7 @@ import type { ChatReadCounts } from './driver-chat-types'
 import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
 import { MAX_MAIL_LINES, causeLines, datedLine, newsMail } from './driver-news-mail'
+import { appendNews, newsEntries } from './driver-news-file'
 import { cleanText } from './driver-scrub'
 import { storedSender, storedStretch, trackSender, trackStandstill, type SenderHealth, type Stretch } from './driver-sender'
 import { shownClosing, trackFolder, type FolderHealth, type FolderState } from './driver-folder-health'
@@ -402,6 +403,25 @@ function notifyNews(run: PassRun): void {
   for (const body of shown) tell(run, body)
 }
 
+/**
+ * Writes the news of this pass to the news file, whatever mail and notifications do: the file is the copy the
+ * supervisor reads at every mail check. Each cause is raised once, so each is written once. A failed write is
+ * reported and is never a reason for the pass to stop.
+ */
+function writeNewsFile(run: PassRun): void {
+  try {
+    const entries = sessionsWithNews(run, { observed: false }).flatMap((outcome) => {
+      const { identity } = outcome.target
+      const { decision } = outcome
+      const causes = causeLines('', decision.alarms, decision.actions.some((a) => a.kind === 'escalate') ? decision.reason : '').map((c) => c.slice(1))
+      return newsEntries({ at: run.now, host: identity.host, session: identity.key, label: sessionLabel(identity), rule: decision.rule, causes, step: decision.next })
+    })
+    appendNews(run.deps.paths.dir, entries)
+  } catch (err: unknown) {
+    run.errors.push(`the news file: ${errorText(err)}`)
+  }
+}
+
 /** News that waited longer than this for a supervisor session is dropped: the scheduled check and the Driver tab still have it. */
 const MAIL_KEPT_MS = 24 * 60 * 60_000
 /** Mails of one pass at most: a long outage ends in a few batches, not in a flood. */
@@ -627,6 +647,7 @@ async function passUnderLock(given: DriverPassDeps, policy: PolicyState, first: 
   const chats = await judgeSessions(run, bench)
   const folder = lookAgain(run, first)
   notifyNews(run)
+  writeNewsFile(run)
   await mailNews(run)
   deps.onStep?.('sending messages and starting gate runs')
   await carryOut(run)
