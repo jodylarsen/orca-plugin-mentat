@@ -17,6 +17,8 @@ export const AGENT_FILES: ReadonlySet<string> = new Set(['.claude/settings.local
 /** The tracked file, at the top of a repository, in which it declares regenerable ignored paths: one relative path a line, a folder with a trailing slash. */
 export const REGENERABLE_FILE = '.mentat-regenerable'
 
+/** What a name with a byte that is no UTF-8 decodes to: the name cannot be told apart from another, so it is never judged. */
+const BAD_BYTE = '\uFFFD'
 const MAX_REGENERABLE_BYTES = 8192
 const MAX_REGENERABLE_PATHS = 200
 /** How many paths one worktree's ignored folders may hold before they cannot be judged (`ignored-unread`). */
@@ -85,8 +87,12 @@ function scanBuild(root: string, rel: string, budget: { left: number }): string 
 
 /** The files of a folder, build-output folders as entries of their own. Returns why it cannot be judged, or null. */
 function walk(root: string, rel: string, into: string[], budget: { left: number }): string | null {
+  const before = into.length
+  let seen = 0
   const why = eachEntry(path.join(root, ...rel.split('/').filter(Boolean)), budget, (d) => {
+    seen += 1
     const child = `${rel}${d.name}`
+    if (d.name.includes(BAD_BYTE)) return `${child} has a name that is not valid text`
     if (d.isDirectory()) {
       if (!BUILD_OUTPUT_NAMES.has(d.name)) return walk(root, `${child}/`, into, budget)
       const inside = scanBuild(root, `${child}/`, { left: MAX_BUILD_SCAN })
@@ -98,6 +104,8 @@ function walk(root: string, rel: string, into: string[], budget: { left: number 
     into.push(child)
     return null
   })
+  // An empty folder holds nothing to lose, but it is the owner's layout: it is moved like a file, never dropped unseen.
+  if (why === null && seen === 0 && into.length === before) into.push(rel)
   return why
 }
 
@@ -129,6 +137,10 @@ export function expandIgnored(root: string, entries: readonly string[], limits: 
   const opaque: Array<{ entry: string; why: string }> = []
   for (const e of entries) {
     if (under(e)) continue
+    if (e.includes(BAD_BYTE)) {
+      opaque.push({ entry: e, why: 'its name is not valid text' })
+      continue
+    }
     if (isBuildOutput(e)) {
       out.add(e)
       continue

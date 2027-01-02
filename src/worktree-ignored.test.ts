@@ -110,6 +110,15 @@ describe('expandIgnored', () => {
     assert.deepEqual(expandIgnored(root, ['linked.json']).entries, ['linked.json'])
   })
 
+  it('keeps an empty folder as an entry to move, and a name with a byte that is no text opaque', () => {
+    fs.mkdirSync(path.join(root, 'hollow', 'inner'), { recursive: true })
+    assert.deepEqual(expandIgnored(root, ['hollow/']), { entries: ['hollow/inner/'], opaque: [] })
+    fs.mkdirSync(path.join(root, 'odd'))
+    fs.writeFileSync(Buffer.concat([Buffer.from(`${root}/odd/`), Buffer.from([0xff])]), 'x')
+    assert.equal(expandIgnored(root, ['odd/']).opaque.length, 1)
+    assert.equal(expandIgnored(root, ['odd/\uFFFD']).opaque.length, 1)
+  })
+
   it('charges every path looked at to one budget, empty folders and failed walks included', () => {
     assert.deepEqual(expandIgnored(root, ['empties/'], { maxEntries: 2 }).opaque.map((o) => o.entry), ['empties/'])
     const two = expandIgnored(root, ['.claude/', 'scripts/'], { maxEntries: 3 })
