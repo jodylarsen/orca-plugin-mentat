@@ -70,3 +70,15 @@ describe('a pull request into the branch the repository integrates on', () => {
     assert.equal(run({ pr: pr({ base: 'parent' }), git: git({ integrationBranch: 'develop' }) }).decision.rule, 'pr-base-mismatch')
   })
 })
+
+describe('a branch with no pull request whose work is in the branch the repository integrates on', () => {
+  it('is not asked to open a pull request into the base', () => {
+    const d = run({ pr: 'none', git: git({ mergedIntoBase: false, contentInBase: true, integrationBranch: 'develop' }) })
+    assert.notEqual(d.decision.rule, 'open-pr')
+    assert.notEqual(d.decision.state, 'needs_pr')
+  })
+  it('is still asked when the work is not there', () => {
+    assert.equal(run({ pr: 'none', git: git({ mergedIntoBase: false, integrationBranch: 'develop' }) }).decision.rule, 'open-pr')
+    assert.equal(run({ pr: 'none', git: git({ mergedIntoBase: false, contentInBase: true }) }).decision.rule, 'open-pr')
+  })
+})

@@ -51,7 +51,7 @@ import {
 } from './session-driver-nudges'
 import { newsAbout, type Verdict } from './session-driver-verdict'
 import { chatReading, wordRules } from './session-driver-words'
-import { blockedMerge, checkUnread, couldNotRun, findingsStand, landedElsewhere, restsOnWholeReview, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, undecidedMerge, oneLine, unreadRemote } from './work-item'
+import { blockedMerge, checkUnread, couldNotRun, findingsStand, isInIntegration, landedElsewhere, restsOnWholeReview, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, undecidedMerge, oneLine, unreadRemote } from './work-item'
 
 export { newsAbout } from './session-driver-verdict'
 export type { Verdict } from './session-driver-verdict'
@@ -582,6 +582,7 @@ function pullRules(ctx: WorkContext): Verdict | null {
     if (prSource === 'unconfigured') return unverifiable(newsAbout('no-forge', ctx.work, ctx.git), 'No forge is set up for this repository, so its pull request cannot be checked.', 'set up the forge or drop the criteria')
     return pullNotKnown(ctx.input.facts)
   }
+  if (pr === 'none' && isInIntegration(ctx.input.facts)) return null
   if (pr === 'none') return nudge('needs_pr', 'open-pr', 'The branch has no pull request.', openPrStep(ctx.work.base))
   if (targetsOtherBase(pr, ctx.work, ctx.input.facts.git) && (pr.merged || !pr.closed)) return baseMismatch(pr, ctx)
   // Closed, and the work is on the base through another pull request: nothing is left to do on this one.

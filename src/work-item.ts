@@ -552,10 +552,15 @@ function gatesPass(facts: SessionFacts, work: WorkItem, runGates: boolean): Find
   return found[0] === 'met' && !merged && git.dirty + git.untracked > 0 ? ['unmet', 'the worktree has changes no gate has seen'] : found
 }
 
+/** A branch with no pull request whose work is already in the branch the repository integrates on: there is nothing to open a pull request for. */
+export function isInIntegration({ pr, git }: SessionFacts): boolean {
+  return pr === 'none' && git?.contentInBase === true && git.integrationBranch !== undefined
+}
+
 /** The finding every pull-request criterion shares when no pull request into the base can meet it. */
 function noPr(facts: SessionFacts, work: WorkItem): Finding | null {
   const { pr } = facts
-  if (pr === 'none') return ['unmet', 'the branch has no pull request']
+  if (pr === 'none') return isInIntegration(facts) ? ['met', `the work is already in ${quoteName(facts.git?.integrationBranch ?? '')}, the branch this repository integrates on`] : ['unmet', 'the branch has no pull request']
   if (!pr) return ['unknown', facts.prSource === 'unconfigured' ? 'no forge is set up for this repository' : forgeSilence(facts)]
   if (targetsOtherBase(pr, work, facts.git)) return ['unmet', `PR #${pr.number} targets ${quoteName(pr.base)}, not ${quoteName(work.base)}`]
   return pr.merged && !facts.git ? NO_GIT : leftBehind(facts, work)

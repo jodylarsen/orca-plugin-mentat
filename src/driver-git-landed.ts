@@ -71,7 +71,9 @@ export async function landedFacts(git: GitCall, baseRef: string, tip: string, me
       mergeBase ? sameFiles(git, baseRef, tip, mergeBase).then((same) => same || allPatchesThere(git, baseRef, tip)) : allPatchesThere(git, baseRef, tip),
       integrationOf(git, baseRef, tip)
     ])
-    return { ...(content ? { contentInBase: true as const } : {}), ...(integrationBranch ? { integrationBranch } : {}) }
+    // Work that is already in the branch the repository integrates on is landed too, whatever the base the driver resolved.
+    const inIntegration = integrationBranch !== undefined && (await isAncestor(git, tip, `${REMOTE_PREFIX}${integrationBranch}`))
+    return { ...(content || inIntegration ? { contentInBase: true as const } : {}), ...(integrationBranch ? { integrationBranch } : {}) }
   } catch {
     return {}
   }

@@ -107,6 +107,12 @@ describe('work that landed on the base by content', { skip: hasGit ? false : 'gi
       const { dir } = gitflow('develop')
       assert.equal((await fact(dir))?.integrationBranch, 'develop')
     })
+    it('says the work is landed when it is already in develop', async () => {
+      const { dir, git } = gitflow('develop')
+      git('update-ref', 'refs/remotes/origin/develop', 'fix-x')
+      const got = await fact(dir)
+      assert.deepEqual([got?.integrationBranch, got?.contentInBase], ['develop', true])
+    })
     it('names nothing for work cut from the base', async () => {
       const { dir } = gitflow('main')
       assert.equal((await fact(dir))?.integrationBranch, undefined)
