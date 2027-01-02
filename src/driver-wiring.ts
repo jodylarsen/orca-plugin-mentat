@@ -44,6 +44,7 @@ const MAX_DETAIL_CHARS = 200
 
 export interface DriverWiringDeps {
   retirementProblem?: FactDeps['retirementProblem']
+  retireNow?: FactDeps['retireNow']
   settings: () => PluginSettings
   paths: () => SupervisorPaths
   cli: CliRunner
@@ -372,6 +373,8 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       coordinators: () => readCoordinators(deps),
       holds: (lists, repoNames) => readHolds(deps, lists, repoNames),
       retirementProblem: deps.retirementProblem,
+      retireNow: deps.retireNow,
+      worktreeExists: (worktreePath) => !isFolderGone(worktreePath),
       excluded: (project, repoNames) => isRepoExcluded(project, { repoNames, excludedProjects: deps.settings().excludedProjects })
     },
     sendNudge: (request) => sendDriverNudge({ cli: deps.cli, supervisorHandle: supervisor.sender }, request),

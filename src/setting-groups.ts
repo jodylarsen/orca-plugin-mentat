@@ -112,6 +112,7 @@ export const SETTING_GROUPS: readonly SettingGroup[] = [
       { key: 'driverAnswerNextStep', guard: CHANGES_DRIVER },
       { key: 'driverDriveChats', guard: CHANGES_DRIVER },
       { key: 'driverVerifyRetirement', guard: CHANGES_DRIVER },
+      { key: 'driverRetireWhenDue', guard: CHANGES_DRIVER },
       { key: 'driverPairedHosts', guard: CHANGES_DRIVER },
       { key: 'driverDisabledRules', guard: CHANGES_DRIVER },
       { key: 'driverNudgeMerge', guard: CHANGES_DRIVER },
@@ -166,6 +167,6 @@ export const guardFor = (key: string): string | null => entries.get(key)?.guard 
 
 // Types of the toggles and numbers, so that `controlFor` needs no type from the caller. Checked against each setting's manifest type by the test.
 const BY_NAME_TYPE: ReadonlyMap<string, Control> = new Map<string, Control>([
-  ...['clockEnabled', 'askDigestEnabled', 'askPolicyForCustomPrompts', 'agentPluginsAutoInstall', 'includePairedHosts', 'driverRunGates', 'driverAnswerNextStep', 'driverDriveChats', 'driverPairedHosts', 'driverVerifyRetirement', 'driverNudgeMerge', 'driverCloseHandStarted', 'retireReviewEnabled'].map((key): [string, Control] => [key, { kind: 'toggle' }]),
+  ...['clockEnabled', 'askDigestEnabled', 'askPolicyForCustomPrompts', 'agentPluginsAutoInstall', 'includePairedHosts', 'driverRunGates', 'driverAnswerNextStep', 'driverDriveChats', 'driverPairedHosts', 'driverVerifyRetirement', 'driverRetireWhenDue', 'driverNudgeMerge', 'driverCloseHandStarted', 'retireReviewEnabled'].map((key): [string, Control] => [key, { kind: 'toggle' }]),
   ...['intervalSeconds', 'selfReviewEveryWakes', 'checkTimeoutMinutes', 'supervisorBusyWarnMinutes', 'askDigestIntervalMinutes', 'promptMaxChars', 'briefingEveryHours', 'refreshSeconds', 'driverIntervalSeconds', 'driverIdleMinutes', 'driverMaxNudgesPerDay', 'prReviewSlots', 'prReviewCiWaitMinutes', 'prReviewNoCiGraceMinutes', 'prReviewCiPollSeconds', 'prReviewReviewerTimeoutMinutes', 'prReviewMaxDiffKb', 'prOpenMaxOpenPrs', 'retireReviewQuietHours'].map((key): [string, Control] => [key, { kind: 'number' }])
 ])

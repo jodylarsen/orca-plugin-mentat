@@ -475,6 +475,13 @@
         "default": false
       },
       {
+        "key": "driverRetireWhenDue",
+        "title": "Session driver: remove the worktree of finished work itself",
+        "description": "When finished work was asked to clean up, and its session is done and has been idle for the idle time with nothing unsent, remove the worktree and its merged branch directly, with every check of the retirement tool (clean tree, merged, pushed, no open question or hold). Off by default.",
+        "type": "boolean",
+        "default": false
+      },
+      {
         "key": "driverPairedHosts",
         "title": "Session driver: check paired worktrees",
         "description": "With paired hosts included, show idle worktrees on the Driver tab. In act mode, include those of enabled projects in supervisor checks for verification on their own host.",
