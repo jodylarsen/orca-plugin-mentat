@@ -1919,6 +1919,7 @@ describe('branch review: round 2 prompt size cap', () => {
 // A whole-PR run is unchanged by branch mode
 // ---------------------------------------------------------------------------
 
+// A failed reviewer now also leaves <reviewer>.stderr.txt (reviewerEmptyAnswer, reviewerQuota, reviewerTimeout changed for that reason only).
 // SHA-256 of the canonical JSON that `runWholeScenarios` (src/fixtures/whole-run-scenarios.ts)
 // observes: printed lines, the run folder's files, exit codes and the slot arguments. They were
 // recorded by running that same file against `git archive 25c709f` (main after the --tdd-red and
@@ -1931,9 +1932,9 @@ const GOLDEN_WHOLE_SCENARIOS: Record<string, string> = {
   secondRound: 'a407a5fc3f74be23c0b5787cd2ced0910127d56512fb6483f1abf1007b01a088',
   outDirStale: '13b4ca074663fbe2d58a4282032443ac5e094f8accd138c7b7de3504fec7a97a',
   outDirReview: 'b4b18f6e7bfc0c6385d6fe8ab3e83ddf64498fcfd52d29bc6054a2d03fdd9f8a',
-  reviewerEmptyAnswer: 'd7efb1cc87f0f7966cdcfe0d0d6739cefc205f19713425e3a5c1a732ed9f3ee4',
-  reviewerQuota: '29741580cf833d8dcba0ee7a2b36f098e4375c2fb4c6b58ae02e5c58ae5211fa',
-  reviewerTimeout: '9c48288ccdafe028d96ad65516b552d213360f1568243dbfa63b0c49e08497a3',
+  reviewerEmptyAnswer: '2677bd6595bced1f083b3cdbc08b487b215e3c47e5dbd06d78d6092f1d50a616',
+  reviewerQuota: '6714a5cf38597389f865e4d53b210440f050f6398a0c015f66cfbea1655a79e7',
+  reviewerTimeout: '11dca30f90823f8aca5b11eaef952c945b1fa6bbdbd393c8afd97cef3934f669',
   tooLarge: 'c10f1a997afa956880d0d56148b256f92dbf8e7a35f33090a65950658e985818',
   ciOnly: '12590b9b2bf35a7638b2cb01c10b17651ce804aba46a3cad82d33a7eaef6bdc7'
 }

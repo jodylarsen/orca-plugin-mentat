@@ -64,6 +64,7 @@ import { duplicateArtifact, MAX_ARTIFACTS, parseArtifactSpec, runBranchReview, t
 import { applyTddFlag, buildTddDiff, collectTddChecked, finishTddFlags, newTddFlags, renderTdd, type TddArgs, type TddChecked, type TddFlags } from './pr-review-tdd.ts'
 import { fastFindings, fastFolder, refusedWrite, fastPrKey, phaseTwo, publishMediums, screenChange, writeFollowUpText } from './pr-review-fast.ts'
 import { buildPrompt } from './pr-review-prompt.ts'
+import { causeNote, failureRecord } from './pr-review-stderr.ts'
 
 export { buildPrompt, buildWorkPrompt } from './pr-review-prompt.ts'
 
@@ -306,7 +307,9 @@ async function attemptReview(spec: ReviewerSpec, prompt: string, deps: RunDeps, 
   try {
     const outcome = await (deps.runReviewer ?? defaultRunReviewer)(inv, cwd, timeoutMs)
     // A timeout or a reviewer that cannot start would fail the same way again.
-    return { result: parseReviewerOutput(spec.name, outcome), retryable: !outcome.timedOut && !outcome.spawnError }
+    const parsed = parseReviewerOutput(spec.name, outcome)
+    const result = parsed.verdict === 'error' ? { ...parsed, failure: { exitCode: outcome.code, stderr: outcome.stderr } } : parsed
+    return { result, retryable: !outcome.timedOut && !outcome.spawnError }
   } catch (err: any) {
     return { result: { name: spec.name, verdict: 'error', text: '', detail: `${spec.name} failed: ${err?.message || err}` }, retryable: false }
   }
@@ -368,6 +371,14 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
   if (shortfall) throw new CannotRun(`${shortfall}; see the Review tab in Mentat`)
   const stanced = withStance(prompt, config)
   fs.mkdirSync(outDir, { recursive: true, mode: 0o700 })
+  // An earlier run's stderr files are not this run's, whoever fails now.
+  for (const spec of config.reviewers) {
+    try {
+      fs.rmSync(path.join(outDir, `${spec.name}.stderr.txt`), { force: true })
+    } catch (err: any) {
+      print(`warning: could not remove an old ${spec.name}.stderr.txt: ${describeError(err)}`)
+    }
+  }
   const release = await (deps.acquireSlot ?? ((d, s) => acquireSlot(d, s, deps.sleep, () => print('waiting for a free review slot'))))(runsDir, config.slots)
   const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
   let results: ReviewerResult[]
@@ -378,6 +389,8 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
     fs.rmSync(workRoot, { recursive: true, force: true })
   }
 
+  results.forEach((r) => saveFailure(r, outDir, secrets, print))
+  results = results.map((r) => withCause(r, secrets))
   for (const r of results) {
     const file = path.join(outDir, `${r.name}.md`)
     const text = withoutSecrets(r.text, secrets)
@@ -387,6 +400,26 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
     print(`\n===== ${r.name}: ${label} (${file})\n${text}`)
   }
   return results
+}
+
+/** An error result whose detail also names the exit code and the error line of stderr (redacted). The raw `failure` never goes on: only the redacted file and detail do. */
+function withCause(r: ReviewerResult, secrets: readonly string[]): ReviewerResult {
+  const { failure, ...rest } = r
+  // A reviewer that never started, timed out, or exited 0 without saying anything has a detail that says so already.
+  if (r.verdict !== 'error' || !failure || failure.exitCode === 0 || (failure.exitCode === null && !failure.stderr.trim())) return rest
+  return { ...rest, detail: `${r.detail ?? `${r.name} failed`} (${causeNote(failure, secrets)})` }
+}
+
+/** Keep `<reviewer>.stderr.txt` in the run folder so the cause of a failure is on record. A write failure is reported, never fatal. */
+function saveFailure(r: ReviewerResult, outDir: string, secrets: readonly string[], print: (line: string) => void): void {
+  const file = path.join(outDir, `${r.name}.stderr.txt`)
+  try {
+    // An earlier run's file (another mode, or a link) is never written through or kept beside a later success.
+    fs.rmSync(file, { force: true })
+    if (r.verdict === 'error' && r.failure) fs.writeFileSync(file, failureRecord(r.failure, secrets), { mode: 0o600, flag: 'wx' })
+  } catch (err: any) {
+    print(`warning: could not save ${r.name}'s stderr: ${describeError(err)}`)
+  }
 }
 
 /** Everything in a verdict.json that does not depend on how the run ended. */

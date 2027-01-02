@@ -466,6 +466,33 @@ describe('pr-review run', () => {
     assert.match(fs.readFileSync(path.join(r.outDir!, 'claude.md'), 'utf8'), /review error/)
   })
 
+  it('saves a failed reviewer\'s exit code and stderr, redacted, and names the cause in the detail', async () => {
+    const failing = { code: 3, stdout: '', stderr: `limit reached, token ${TOKEN}\nsecond line`, timedOut: false }
+    const s = setup({ ...allClean, agy: failing })
+    const r = await runPrReview(args, s.deps)
+    assert.equal(r.exitCode, EXIT.reviewerError)
+    const saved = fs.readFileSync(path.join(r.outDir!, 'google.stderr.txt'), 'utf8')
+    assert.match(saved, /exit code: 3/)
+    assert.match(saved, /limit reached/)
+    assert.ok(!saved.includes(TOKEN))
+    assert.equal(fs.statSync(path.join(r.outDir!, 'google.stderr.txt')).mode & 0o777, 0o600)
+    assert.match(r.detail ?? '', /exit code 3, stderr: limit reached/)
+    assert.ok(!(r.detail ?? '').includes(TOKEN))
+    assert.ok(!fs.existsSync(path.join(r.outDir!, 'codex.stderr.txt')))
+  })
+
+  it('returns no raw stderr, and leaves no old stderr file beside a later success', async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'stderr-out-'))
+    const failing = { code: 3, stdout: '', stderr: `token ${TOKEN}`, timedOut: false }
+    const r = await runPrReview({ ...args, outDir: out }, setup({ ...allClean, agy: failing }).deps)
+    assert.ok(!JSON.stringify(r).includes(TOKEN))
+    assert.ok(fs.existsSync(path.join(out, 'google.stderr.txt')))
+    const again = await runPrReview({ ...args, outDir: out }, setup(allClean).deps)
+    assert.equal(again.exitCode, EXIT.clean)
+    assert.ok(!fs.existsSync(path.join(out, 'google.stderr.txt')))
+    fs.rmSync(out, { recursive: true, force: true })
+  })
+
   it('exits 3, not 1, when Claude answers only with pseudo tool calls (#353 live run)', async () => {
     const s = setup({ ...allClean, claude: claudeOut(PSEUDO_TOOL_FIXTURE) })
     const r = await runPrReview(args, s.deps)
