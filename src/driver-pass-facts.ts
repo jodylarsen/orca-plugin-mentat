@@ -297,11 +297,11 @@ function unreadRoles(roles: RoleSources): string[] {
 function pruneMemory(memory: DriverMemory, agents: readonly unknown[], known: { sessions: ReadonlySet<string>; panes: ReadonlySet<string> }, unread: HostsRead['unread']): void {
   // The sessions of a host that was not listed keep what is known of them.
   const ofUnread = (k: string): boolean => (unread.all ? !k.startsWith(`${LOCAL_HOST}:`) : unread.hosts.some((h) => k.startsWith(`${h}:`)))
-  const keep = (map: Map<string, unknown>, before: ReadonlySet<string>, present: readonly string[]): void =>
-    pruneSessionTimes(map, new Set([...present, ...[...map.keys()].filter((k) => !before.has(k) || ofUnread(k))]))
+  const keep = (map: Map<string, unknown>, before: ReadonlySet<string>, present: readonly string[], byHost = false): void =>
+    pruneSessionTimes(map, new Set([...present, ...[...map.keys()].filter((k) => !before.has(k) || (byHost && ofUnread(k)))]))
   const sessions = agents.flatMap((a) => (typeof field(a, 'orcaSessionId') === 'string' ? [`${field(a, 'hostId') ?? LOCAL_HOST}:${field(a, 'orcaSessionId')}`] : []))
-  keep(memory.statusSince, known.sessions, sessions)
-  keep(memory.simulated, known.sessions, sessions)
+  keep(memory.statusSince, known.sessions, sessions, true)
+  keep(memory.simulated, known.sessions, sessions, true)
   // Turn outcomes come from this machine's events and chats are read here only: what a paired host lists adds to neither.
   const here = agents.filter((a) => (field(a, 'hostId') ?? LOCAL_HOST) === LOCAL_HOST)
   const hereListed = (key: string): string[] => here.flatMap((a) => (typeof field(a, key) === 'string' ? [field(a, key) as string] : []))
@@ -322,10 +322,11 @@ export async function readWorld(deps: FactDeps & { settings?: { hostsOff?: Reado
   const hosts = await readHostWorlds(deps.cli, deps.settings?.hostsOff, onlyHosts)
   // Only a read of every host says what they are called; a look at one session leaves the names as they were.
   if (onlyHosts === undefined) deps.memory.hostLabels = new Map(hosts.worlds.map((w) => [w.host.host, w.host.label]))
-  pruneMemory(deps.memory, [...listing.agents, ...hosts.worlds.flatMap((w) => w.agents)], known, hosts.unread)
+  pruneMemory(deps.memory, [...listing.agents, ...hosts.worlds.flatMap((w) => [...w.agents, ...w.doubled])], known, hosts.unread)
   const [roles, waits, links] = await Promise.all([deps.roles(listing), readPermissionWaits(deps.cli, listing.terminals), deps.coordinators?.()])
   // A handle is a host's own: the waits of a host are kept under `<host>:<handle>`, a local one under the handle.
-  const allWaits = waits && new Map([...waits, ...hosts.worlds.flatMap((w) => [...w.waits].map(([handle, wait]): [string, boolean] => [`${w.host.host}:${handle}`, wait]))])
+  // A host's prompts stay known when this machine's could not be read; that failure is a problem of its own below.
+  const allWaits = !waits && hosts.worlds.length === 0 ? null : new Map([...(waits ?? []), ...hosts.worlds.flatMap((w) => [...w.waits].map(([handle, wait]): [string, boolean] => [`${w.host.host}:${handle}`, wait]))])
   const unread = unreadRoles(roles)
   if (unread.length > 0) {
     const why = roles.supervisorHandles === null && roles.supervisorProblem ? `: ${cleanText(roles.supervisorProblem)}` : ''

@@ -184,4 +184,30 @@ describe('a pass over a paired host', () => {
     assert.equal(later.fact.statusSince, host.fact.statusSince, 'the wait clock does not restart')
     assert.ok(deps.memory.statusSince.has(`${ADMIN}:r1`) && deps.memory.statusSince.has('local:l1'))
   })
+
+  it('prunes local panes when the list of hosts fails or a look reads one session', async () => {
+    const { world, pass, deps } = setup()
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1'), remote('r1', { state: 'working' })] }]
+    await pass()
+    deps.memory.turnOutcomes.set('gone-pane', { outcome: 'success', at: T0 })
+    const look = await readWorld(deps, T0, new Set())
+    assert.ok(look.ok)
+    assert.equal(deps.memory.turnOutcomes.has('gone-pane'), false, 'a targeted look prunes local panes')
+    deps.memory.turnOutcomes.set('gone-pane', { outcome: 'success', at: T0 })
+    world.onCli = (args) => {
+      if (args[0] === 'environment') throw new Error('no answer')
+    }
+    await pass()
+    assert.equal(deps.memory.turnOutcomes.has('gone-pane'), false, 'so does a pass that cannot list the hosts')
+  })
+
+  it('knows the prompt of a host session when this machine prompts cannot be read', async () => {
+    const { world, deps } = setup()
+    world.waitsFail = true
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1', { waiting: true })] }]
+    const read = await readWorld(deps, T0)
+    assert.ok(read.ok)
+    assert.equal(read.world.waits?.get(`${ADMIN}:term_r1`), true)
+    assert.ok(read.world.problems.some((p) => p.includes('permission prompts')), 'and nothing is sent, as before')
+  })
 })
