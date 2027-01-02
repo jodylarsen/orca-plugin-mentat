@@ -49,6 +49,17 @@ describe('reviewer failure record', () => {
     assert.match(causeNote({ exitCode: 1, stderr: 'Error: authentication failed\nError reporting enabled\n' }, []), /authentication failed/)
   })
 
+  it('redacts a token that whitespace splits, and an 8-bit CSI inside one', () => {
+    for (const stderr of [`Error: ${TOKEN.slice(0, 9)}\t${TOKEN.slice(9)}`, `Error: ${TOKEN.slice(0, 9)} \n ${TOKEN.slice(9)}`, `Error: ${TOKEN.slice(0, 9)}\u009b0m${TOKEN.slice(9)}`]) {
+      assert.doesNotMatch(causeNote({ exitCode: 1, stderr }, [TOKEN]), /forge-tok|n-0123/)
+      assert.doesNotMatch(failureRecord({ exitCode: 1, stderr }, [TOKEN]), /forge-tok|n-0123/)
+    }
+  })
+
+  it('takes an explicit Error line over a later line with a loose keyword', () => {
+    assert.match(causeNote({ exitCode: 1, stderr: 'Error: authentication failed\nSee docs about rate limits\n' }, []), /authentication failed/)
+  })
+
   it('does not take a word that only contains "rate" for a reason', () => {
     assert.match(causeNote({ exitCode: 1, stderr: 'Error: unauthorized\nRun codex login to generate a new session\n' }, []), /unauthorized/)
   })

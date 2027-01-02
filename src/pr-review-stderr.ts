@@ -10,12 +10,19 @@ export interface ProcessFailure {
   stderr: string
 }
 
+const escapeRe = (c: string): string => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** Each known secret replaced, also when whitespace was put between its characters. */
 function redacted(text: string, secrets: readonly string[]): string {
-  return secrets.reduce((t, s) => (s.length >= MIN_SECRET_CHARS ? t.split(s).join('[redacted]') : t), text)
+  return secrets.reduce((t, s) => {
+    if (s.length < MIN_SECRET_CHARS) return t
+    const spread = new RegExp([...s].map(escapeRe).join('[ \\t\\n]*'), 'g')
+    return t.replace(spread, '[redacted]')
+  }, text)
 }
 
 const OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
-const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[@-_]/g
+const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[@-_]|\u009b[0-?]*[ -/]*[@-~]/g
 const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g
 
 /** Terminal sequences and control characters taken out (line breaks and tabs stay), before anything is checked: a secret split by an escape must be whole when it is looked for. */
@@ -35,7 +42,8 @@ export function failureRecord(failure: ProcessFailure, secrets: readonly string[
   return `exit code: ${failure.exitCode ?? 'none'}\n--- stderr ---\n${kept}\n`
 }
 
-const CAUSE_WORDS_RE = /^\W*(?:error|fatal|panic)\s*[:!-]|quota|exceed|exhaust|limit|denied|unauthori[sz]ed|refused|unavailable|timed? ?out|\bfailed\b|\brate\b/i
+const EXPLICIT_ERROR_RE = /^\W*(?:error|fatal|panic)\s*[:!-]/i
+const CAUSE_WORDS_RE = /quota|exceed|exhaust|limit|denied|unauthori[sz]ed|refused|unavailable|timed? ?out|\bfailed\b|\brate\b/i
 
 /** A line of already sanitized stderr. */
 const plainLine = (line: string): string => line.trim()
@@ -44,7 +52,8 @@ const plainLine = (line: string): string => line.trim()
 export function causeNote(failure: ProcessFailure, secrets: readonly string[]): string {
   const code = failure.exitCode === null ? 'no exit code' : `exit code ${failure.exitCode}`
   const lines = safeStderr(failure.stderr, secrets).split(/\r?\n/).map(plainLine).filter(Boolean)
-  const line = [...lines].reverse().find((l) => CAUSE_WORDS_RE.test(l)) ?? lines.at(-1)
+  const reversed = [...lines].reverse()
+  const line = reversed.find((l) => EXPLICIT_ERROR_RE.test(l)) ?? reversed.find((l) => CAUSE_WORDS_RE.test(l)) ?? lines.at(-1)
   if (!line) return `${code}, no stderr`
   return `${code}, stderr: ${line.length > STDERR_DETAIL_CHARS ? `${line.slice(0, STDERR_DETAIL_CHARS)}...` : line}`
 }
