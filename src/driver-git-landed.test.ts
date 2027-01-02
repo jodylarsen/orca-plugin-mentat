@@ -134,7 +134,7 @@ describe('work that landed on the base by content', { skip: hasGit ? false : 'gi
       const { dir } = gitflow('develop')
       assert.equal((await fact(dir))?.integrationBranch, 'develop')
     })
-    it('names nothing when the tip is already in develop: its history cannot tell it from a hotfix that was merged there', async () => {
+    it('says the work is in develop, and not in the base, when it is already in develop', async () => {
       const { dir, git, write } = gitflow('develop')
       git('checkout', '-q', 'develop')
       git('merge', '-q', '--ff-only', 'fix-x')
@@ -142,7 +142,13 @@ describe('work that landed on the base by content', { skip: hasGit ? false : 'gi
       git('update-ref', 'refs/remotes/origin/develop', 'develop')
       git('checkout', '-q', 'fix-x')
       const got = await fact(dir)
-      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration, got?.contentInBase], [undefined, undefined, undefined])
+      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration, got?.contentInBase], ['develop', true, undefined])
+    })
+    it('names develop for a session that is on it, level with origin', async () => {
+      const { dir, git } = gitflow('develop')
+      git('checkout', '-q', 'develop')
+      const got = await fact(dir)
+      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration], ['develop', undefined])
     })
     it('says the work is in develop after a squash there', async () => {
       const { dir, git, write } = gitflow('develop')
@@ -163,20 +169,9 @@ describe('work that landed on the base by content', { skip: hasGit ? false : 'gi
       git('checkout', '-q', 'fix-x')
       assert.equal((await fact(dir))?.integrationBranch, 'develop')
     })
-    it('names nothing for work cut from the base, a hotfix that must not be excused for going into develop', async () => {
+    it('names develop for work cut from the base too: the repository integrates there', async () => {
       const { dir } = gitflow('main')
-      const got = await fact(dir)
-      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration], [undefined, undefined])
-    })
-    it('names nothing for a hotfix cut from the base that was merged into develop', async () => {
-      const { dir, git, write } = gitflow('main')
-      git('checkout', '-q', 'develop')
-      git('merge', '-q', '--no-ff', '-m', 'merge hotfix', 'fix-x')
-      write('later.txt', 'l\n')
-      git('update-ref', 'refs/remotes/origin/develop', 'develop')
-      git('checkout', '-q', 'fix-x')
-      const got = await fact(dir)
-      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration], [undefined, undefined])
+      assert.equal((await fact(dir))?.integrationBranch, 'develop')
     })
     it('compares only what the branch changed, not the unreleased work develop had when it was cut', async () => {
       const { dir, git, write } = gitflow('develop')
@@ -201,11 +196,11 @@ describe('work that landed on the base by content', { skip: hasGit ? false : 'gi
       const got = await fact(dir)
       assert.deepEqual([got?.integrationBranch, got?.contentInIntegration], ['develop', undefined])
     })
-    it('names nothing when git cannot say whether the fork point is in the base', async () => {
-      const { dir } = gitflow('develop')
-      const failing = async (cwd: string, args: string[]) => (args.includes('--is-ancestor') ? { code: 128, stdout: '', stderr: '' } : nodeGitRunner(cwd, args))
-      const got = await collectGitFact(failing as typeof nodeGitRunner, dir, 'main')
-      assert.equal(got?.fact.integrationBranch, undefined)
+    it('says nothing is in develop for a branch that was only cut at its tip', async () => {
+      const { dir, git } = gitflow('develop')
+      git('checkout', '-q', '-B', 'fix-x', 'develop')
+      const got = await fact(dir)
+      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration], ['develop', undefined])
     })
     it('names nothing when there is no develop, and when the base is develop itself', async () => {
       const { dir, git, write } = repo()

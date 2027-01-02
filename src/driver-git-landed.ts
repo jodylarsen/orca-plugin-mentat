@@ -37,24 +37,17 @@ async function sameFiles(git: GitCall, target: string, tip: string, mergeBase: s
   return same.code === 0
 }
 
-/** `true` or `false` only when git said so (exit 0 or 1); any other answer is unknown, and unknown is never a reason to name a branch. */
-async function isAncestor(git: GitCall, older: string, newer: string): Promise<boolean | null> {
-  const res = await git('merge-base', '--is-ancestor', older, newer)
-  return res.code === 0 ? true : res.code === 1 ? false : null
-}
-
 async function mergeBaseOf(git: GitCall, a: string, b: string): Promise<string | null> {
   const res = await git('merge-base', a, b)
   return res.code === 0 ? res.stdout.trim() || null : null
 }
 
 /**
- * The branch the repository integrates on, when the work was cut from it: `origin/<name>` exists, differs from the
- * base, and the tip's common commit with it is not already in the base (a hotfix cut from the base is no work of the
- * integration branch, and must not be excused for going into it). After a release that puts the whole of it in the
- * base, a branch cut from it reads as cut from the base: the driver then asks, and the owner answers. A tip that is
- * already in the integration branch gives no answer: its history cannot tell a branch cut from there from a hotfix
- * cut from the base that was merged there, so nothing is excused.
+ * The branch the repository integrates on: `origin/<name>` exists, differs from the base, and shares history with
+ * the tip. A repository that keeps such a branch apart from its base integrates on it, so a pull request into it is
+ * no mismatch, whether the work was cut from it or from the base, and whatever the base has done since (a release, a
+ * hotfix); the branch is only ever used to excuse a pull request that goes into it, to say the work is in it, and to
+ * say a session on it has no work of its own.
  */
 async function integrationOf(git: GitCall, baseRef: string, tip: string): Promise<{ name: string; mergeBase: string; tip: string } | undefined> {
   const listed = await git('for-each-ref', '--format=%(refname)', ...INTEGRATION_BRANCHES.map((name) => `${REMOTE_PREFIX}${name}`))
@@ -63,7 +56,7 @@ async function integrationOf(git: GitCall, baseRef: string, tip: string): Promis
     const ref = `${REMOTE_PREFIX}${name}`
     if (baseRef === ref || !there.has(ref)) continue
     const [fromIntegration, head] = await Promise.all([mergeBaseOf(git, tip, ref), git('rev-parse', '--verify', '--quiet', `${ref}^{commit}`)])
-    if (fromIntegration && head.code === 0 && fromIntegration !== tip && (await isAncestor(git, fromIntegration, baseRef)) === false) return { name, mergeBase: fromIntegration, tip: head.stdout.trim() }
+    if (fromIntegration && head.code === 0) return { name, mergeBase: fromIntegration, tip: head.stdout.trim() }
   }
   return undefined
 }
@@ -77,9 +70,12 @@ export async function landedFacts(git: GitCall, baseRef: string, tip: string, me
     const integration = await integrationOf(git, baseRef, tip)
     const contentInBase = !mergedIntoBase && mergeBase !== null && (await sameFiles(git, baseRef, tip, mergeBase))
     const integrationRef = integration ? `${REMOTE_PREFIX}${integration.name}` : null
-    // The files are those the branch changed since it was cut from the integration branch (not the unreleased work
-    // that was there already), read in the integration branch as it is now, so that a merge that was reverted there is not landed.
-    const contentInIntegration = integration !== undefined && integrationRef !== null && (await sameFiles(git, integrationRef, tip, integration.mergeBase))
+    // A branch at the very tip of the integration branch has no work of its own in it: it was only cut there.
+    // The files are those changed since the branch was cut from the integration branch (not the unreleased work that
+    // was there already), or since the base's history when the tip is already in it, read in the integration branch as
+    // it is now, so that a merge that was reverted there is not landed.
+    const since = integration && integration.mergeBase !== tip ? integration.mergeBase : mergeBase
+    const contentInIntegration = integration !== undefined && integrationRef !== null && since !== null && tip !== integration.tip && (await sameFiles(git, integrationRef, tip, since))
     return { ...(contentInBase ? { contentInBase: true as const } : {}), ...(integration ? { integrationBranch: integration.name } : {}), ...(contentInIntegration ? { contentInIntegration: true as const } : {}) }
   } catch {
     return {}
