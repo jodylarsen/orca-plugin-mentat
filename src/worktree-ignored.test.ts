@@ -81,8 +81,8 @@ describe('expandIgnored', () => {
     assert.deepEqual(expandIgnored(root, ['.claude/']), { entries: ['.claude/notes.md', '.claude/settings.local.json'], opaque: [] })
   })
 
-  it('takes the nested repeats of git\'s listing once, and leaves build output as a folder', () => {
-    assert.deepEqual(expandIgnored(root, ['scripts/', 'scripts/ci-k8s/', 'scripts/ci-k8s/schemas/', 'target/']), { entries: ['scripts/ci-k8s/schemas/a.json', 'scripts/node_modules/', 'target/'], opaque: [] })
+  it('takes the nested repeats of git\'s listing once, and leaves a listed build folder as it is', () => {
+    assert.deepEqual(expandIgnored(root, ['scripts/', 'scripts/ci-k8s/', 'scripts/ci-k8s/schemas/', 'target/']), { entries: ['scripts/ci-k8s/schemas/a.json', 'scripts/node_modules/big', 'target/'], opaque: [] })
   })
 
   it('leaves a file entry as it is', () => {
@@ -98,11 +98,12 @@ describe('expandIgnored', () => {
     assert.deepEqual(expandIgnored(root, ['loop/']).entries, [])
   })
 
-  it('searches a build-output folder inside a walked folder for another checkout before it counts as discardable', () => {
-    assert.deepEqual(expandIgnored(root, ['scratch/']).opaque.map((o) => o.entry), ['scratch/'])
+  it('walks a build-named folder inside a walked folder like any other: its files are judged, a checkout makes it opaque', () => {
+    assert.deepEqual(expandIgnored(root, ['okscratch/']).opaque.map((o) => o.entry), ['okscratch/'], 'a link inside node_modules is a link')
     assert.match(expandIgnored(root, ['scratch/']).opaque[0].why, /another checkout/)
-    // links inside build output are normal and go with it
-    assert.deepEqual(expandIgnored(root, ['okscratch/']), { entries: ['okscratch/node_modules/'], opaque: [] })
+    fs.mkdirSync(path.join(root, 'bare', 'build', 'repo.git', 'objects'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'bare', 'build', 'repo.git', 'HEAD'), 'ref: refs/heads/main')
+    assert.deepEqual(expandIgnored(root, ['bare/']), { entries: ['bare/build/repo.git/HEAD'], opaque: [] })
   })
 
   it('judges a plain entry by its name only when it is a regular file: a link is opaque', () => {
@@ -110,27 +111,17 @@ describe('expandIgnored', () => {
     assert.deepEqual(expandIgnored(root, ['linked.json']).entries, ['linked.json'])
   })
 
-  it('keeps an empty folder as an entry to move, and a name with a byte that is no text opaque', () => {
+  it('leaves an empty folder out (it holds nothing, and a move would leave one behind), and a name with a byte that is no text opaque', () => {
     fs.mkdirSync(path.join(root, 'hollow', 'inner'), { recursive: true })
-    assert.deepEqual(expandIgnored(root, ['hollow/']), { entries: ['hollow/inner/'], opaque: [] })
+    assert.deepEqual(expandIgnored(root, ['hollow/']), { entries: [], opaque: [] })
     fs.mkdirSync(path.join(root, 'odd'))
     fs.writeFileSync(Buffer.concat([Buffer.from(`${root}/odd/`), Buffer.from([0xff])]), 'x')
     assert.equal(expandIgnored(root, ['odd/']).opaque.length, 1)
     assert.equal(expandIgnored(root, ['odd/\uFFFD']).opaque.length, 1)
   })
 
-  it('searches a build folder by names that cannot read alike: a raw byte beside a real U+FFFD is opaque', () => {
-    fs.mkdirSync(path.join(root, 'twin', 'build'), { recursive: true })
-    fs.mkdirSync(Buffer.concat([Buffer.from(`${root}/twin/build/`), Buffer.from([0xff])]))
-    assert.equal(expandIgnored(root, ['twin/']).opaque.length, 1)
-  })
-
-  it('looks a few levels into a build folder that git lists by itself, and reads a huge one only so far', () => {
-    fs.mkdirSync(path.join(root, 'build', 'repo'), { recursive: true })
-    fs.writeFileSync(path.join(root, 'build', 'repo', '.git'), 'gitdir: /elsewhere')
-    assert.deepEqual(expandIgnored(root, ['build/']).opaque.map((o) => o.entry), ['build/'])
-    assert.deepEqual(expandIgnored(root, ['target/']), { entries: ['target/'], opaque: [] })
-    assert.deepEqual(expandIgnored(root, ['okscratch/node_modules/']), { entries: ['okscratch/node_modules/'], opaque: [] })
+  it('takes a build folder that git lists by itself as build output, unopened', () => {
+    assert.deepEqual(expandIgnored(root, ['target/', 'build/']), { entries: ['build/', 'target/'], opaque: [] })
   })
 
   it('charges every path looked at to one budget, empty folders and failed walks included', () => {

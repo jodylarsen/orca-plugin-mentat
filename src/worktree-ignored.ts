@@ -19,12 +19,10 @@ export const REGENERABLE_FILE = '.mentat-regenerable'
 
 /** What a name with a byte that is no UTF-8 decodes to: the name cannot be told apart from another, so it is never judged. */
 const BAD_BYTE = '\uFFFD'
-const MAX_REGENERABLE_BYTES = 8192
+export const MAX_REGENERABLE_BYTES = 8192
 const MAX_REGENERABLE_PATHS = 200
 /** How many paths one worktree's ignored folders may hold before they cannot be judged (`ignored-unread`). */
 export const MAX_EXPANDED = 5000
-/** How many paths a build-output folder inside a walked folder is searched for another checkout. */
-const MAX_BUILD_SCAN = 20000
 
 const lastSegment = (entry: string): string => entry.split('/').filter(Boolean).pop() ?? ''
 const isBuildOutput = (entry: string): boolean => entry.endsWith('/') && BUILD_OUTPUT_NAMES.has(lastSegment(entry))
@@ -80,51 +78,18 @@ function eachEntry(dir: string, budget: { left: number }, visit: (d: fs.Dirent) 
   }
 }
 
-/** A build-output folder inside a walked folder is discarded, so it is searched for another checkout first (links there are normal: they go with it). */
-function scanBuild(root: string, rel: string, budget: { left: number }): string | null {
-  return eachEntry(path.join(root, ...rel.split('/').filter(Boolean)), budget, (d) => {
-    // Two names that differ in a byte that is no text read alike: a checkout could hide behind the other one.
-    if (d.name.includes(BAD_BYTE)) return `${rel}${d.name} has a name that is not valid text`
-    return d.isDirectory() ? scanBuild(root, `${rel}${d.name}/`, budget) : null
-  })
-}
-
-/** How deep, and through how many paths, a build folder listed by git is searched for another checkout. Past the limit it counts as build output. */
-const SHALLOW_DEPTH = 3
-const SHALLOW_BUDGET = 2000
-
-/** Why a build folder holds another checkout within the first levels; null when none was seen within the limit. */
-function shallowCheckout(root: string, rel: string): string | null {
-  const budget = { left: SHALLOW_BUDGET }
-  const look = (at: string, depth: number): string | null => {
-    const why = eachEntry(path.join(root, ...at.split('/').filter(Boolean)), budget, (d) => (d.isDirectory() && depth < SHALLOW_DEPTH ? look(`${at}${d.name}/`, depth + 1) : null))
-    // Running out of budget or an unreadable folder is no proof of a checkout: the folder is build output, as it always was.
-    return why === 'it holds another checkout' || (why !== null && why.includes('checkout')) ? why : null
-  }
-  return look(rel, 0)
-}
-
-/** The files of a folder, build-output folders as entries of their own. Returns why it cannot be judged, or null. */
+/** The files of a folder, every one named (a build-named folder inside it is walked like any other: only git's own listing makes build output). Returns why it cannot be judged, or null. */
 function walk(root: string, rel: string, into: string[], budget: { left: number }): string | null {
-  const before = into.length
-  let seen = 0
   const why = eachEntry(path.join(root, ...rel.split('/').filter(Boolean)), budget, (d) => {
-    seen += 1
     const child = `${rel}${d.name}`
     if (d.name.includes(BAD_BYTE)) return `${child} has a name that is not valid text`
     if (d.isDirectory()) {
-      if (!BUILD_OUTPUT_NAMES.has(d.name)) return walk(root, `${child}/`, into, budget)
-      const inside = scanBuild(root, `${child}/`, { left: MAX_BUILD_SCAN })
-      if (inside !== null) return `${child}/ ${inside}`
-      into.push(`${child}/`)
-      return null
+      return walk(root, `${child}/`, into, budget)
     }
     if (!d.isFile()) return `${child} is a link or a special file`
     into.push(child)
     return null
   })
-  // An empty folder holds nothing to lose, but it is the owner's layout: it is moved like a file, never dropped unseen.
-  if (why === null && seen === 0 && into.length === before) into.push(rel)
   return why
 }
 
@@ -161,10 +126,8 @@ export function expandIgnored(root: string, entries: readonly string[], limits: 
       continue
     }
     if (isBuildOutput(e)) {
-      // Git lists a build folder without opening it. A checkout a few levels down is looked for; a huge folder (`target/`) is not read to its end.
-      const nested = shallowCheckout(root, e)
-      if (nested === null) out.add(e)
-      else opaque.push({ entry: e, why: nested })
+      // A build folder that git lists by itself is build output, as it always was; it is not opened.
+      out.add(e)
       continue
     }
     if (!e.endsWith('/')) {

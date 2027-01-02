@@ -119,6 +119,21 @@ describe('readGitView on real repositories', () => {
     assert.deepEqual(v.regenerable, [])
   })
 
+  it('lists no emptied folder after its files were moved out, so the re-read finds nothing new', async () => {
+    const w = wt('emptied')
+    g(main, 'worktree', 'add', '-b', 'emptied', w, 'main')
+    fs.appendFileSync(path.join(main, '.git', 'info', 'exclude'), 'scratchdir/\n')
+    fs.mkdirSync(path.join(w, 'scratchdir', 'nested'), { recursive: true })
+    fs.writeFileSync(path.join(w, 'scratchdir', 'nested', 'n.txt'), 'n')
+    const before = await readGitView(nodeGitRunner, w)
+    assert.ok(!('error' in before))
+    assert.deepEqual(before.ignoredEntries, ['scratchdir/nested/n.txt'])
+    fs.rmSync(path.join(w, 'scratchdir', 'nested', 'n.txt'))
+    const after = await readGitView(nodeGitRunner, w)
+    assert.ok(!('error' in after))
+    assert.deepEqual(after.ignoredEntries, [])
+  })
+
   it('cannot look through an ignored folder that holds another checkout, and reads no declaration for a detached review', async () => {
     const w = wt('nested')
     g(main, 'worktree', 'add', '-b', 'nested', w, 'main')
