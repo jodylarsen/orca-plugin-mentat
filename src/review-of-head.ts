@@ -171,6 +171,9 @@ export async function reviewOfHead(stateDir: string, repository: string | null, 
   const newest = lastOf(clean.filter((r) => !hasFindings || r.result.scope === 'whole'), -Infinity)
   if (blocking && (!newest || (newest.finishedAt ?? -Infinity) <= (blocking.finishedAt ?? Infinity))) {
     const isOnlyDelta = hasFindings && clean.some((r) => r.result.scope !== 'whole')
+    // A review that ended because one reviewer is out of quota says which one and when it is back: that is what the caller waits for.
+    const waiting = blocking.result.verdict === 'error' ? /waiting for reviewer [a-z, ]{1,40}, expected back \d{4}-\d{2}-\d{2}T[0-9:.]+Z/.exec(blocking.result.detail ?? '') : null
+    if (waiting) return owed(`${waiting[0]} (run ${blocking.runId}); the other reviewers' answers do not make a clean review`)
     return owed(`the newest review of this commit (run ${blocking.runId}) ended with ${blocking.result.verdict}${isOnlyDelta ? '; a clean review of only the later changes does not outweigh findings on the same commit' : ''}`)
   }
   const inDoubt = unknown.find((r) => !r.isOfHead || (newest?.finishedAt ?? -Infinity) <= r.endedAt)

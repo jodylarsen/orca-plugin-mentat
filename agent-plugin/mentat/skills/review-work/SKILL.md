@@ -37,7 +37,7 @@ It returns at once with `{ "run_id": "...", "status": "started" }`.
 
 ## 3. Wait for the result
 
-Call `review_result` with the `run_id` and `wait_seconds` (0 to 50). While it answers `{ "status": "running" }`, call it again: a review takes minutes. Do not start a second run for the same head, and do not treat a run that is still running as a result. When it is done it returns:
+Call `review_result` with the `run_id` and `wait_seconds` (0 to 50). While it answers `{ "status": "running" }` or `{ "status": "waiting-for-reviewer", "reviewer": "...", "expected_back": "<time>", ... }`, call it again: a review takes minutes. The second means one reviewer is out of quota: the run keeps the other answers, waits for that reviewer (at most an hour in all) and finishes it alone. It is no verdict, and a review without all three reviewers is never clean. Do not start a second run for the same head, and do not treat a run that is still running as a result. When it is done it returns:
 
 ```json
 { "status": "done", "verdict": "clean | findings | error | ci-failed | cannot-run", "round": 1, "next": "...", "head": "<commit>", "base": "<commit>", "base_ref": "origin/main", "from_head": null, "scope": "whole | delta", "answers": [{ "reviewer": "...", "verdict": "...", "text": "..." }], "detail": "..." }

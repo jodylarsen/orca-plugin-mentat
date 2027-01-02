@@ -98,7 +98,7 @@ function setup(options: { origin?: string; foreign?: string; intercept?: (args: 
     return dir
   }
   /** Leaves what a finished review leaves. */
-  const reviewed = (verdict: ResultVerdict, { repository = 'github.com/acme/app', mode = 'work', ...rest }: { mode?: ReviewMode;  head?: string; base?: string; startedAt?: number; finishedAt?: number | null; fromHead?: string; outDir?: string; repository?: string | null } = {}): string => {
+  const reviewed = (verdict: ResultVerdict, { repository = 'github.com/acme/app', mode = 'work', ...rest }: { mode?: ReviewMode;  head?: string; base?: string; startedAt?: number; finishedAt?: number | null; fromHead?: string; outDir?: string; repository?: string | null; detail?: string } = {}): string => {
     const of = { ...rest, repository }
     runs += 1
     const runId = String(runs).padStart(32, '0')
@@ -107,7 +107,7 @@ function setup(options: { origin?: string; foreign?: string; intercept?: (args: 
     fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ runId, repoDir: root, pid: 1, startedAt: of.startedAt ?? runs, mode, repository: of.repository }))
     writeReviewedHead(path.join(dir, 'result.json'), of.head ?? head)
     const finishedAt = of.finishedAt === undefined ? (of.startedAt ?? runs) : of.finishedAt
-    writeResultFile(path.join(dir, 'result.json'), { ...(finishedAt === null ? {} : { finishedAt }), ...resultOf({ exitCode: EXIT[verdict], round: 1, outDir: of.outDir, reviewed: { head: of.head ?? head, base: of.base ?? base, baseRef: 'origin/main', fromHead: of.fromHead ?? null, scope: of.fromHead ? 'delta' : 'whole', mode } }) })
+    writeResultFile(path.join(dir, 'result.json'), { ...(finishedAt === null ? {} : { finishedAt }), ...resultOf({ exitCode: EXIT[verdict], round: 1, outDir: of.outDir, ...(of.detail ? { detail: of.detail } : {}), reviewed: { head: of.head ?? head, base: of.base ?? base, baseRef: 'origin/main', fromHead: of.fromHead ?? null, scope: of.fromHead ? 'delta' : 'whole', mode } }) })
     return runId
   }
   const build = (more: Record<string, unknown> = {}): Promise<any> => tools.call('pr_body', sections(more))
@@ -140,6 +140,14 @@ describe('pr_body', () => {
     assert.match(made.body, new RegExp(`verdict clean for commit ${s.head}, measured from ${s.base} \\(whole review, round 1, run ${runId}\\)`))
     s.commit('c.ts', '4\n')
     assert.match((await s.build()).review, /^owed: no finished review/, 'a new commit is unreviewed')
+  })
+
+  it('says which reviewer a review waits for and when it is back, not only that a review is owed', async () => {
+    const s = setup()
+    s.reviewed('error', { detail: 'google exited 3; waiting for reviewer google, expected back 2027-01-02T08:43:28.000Z (its usage limit is used up)' })
+    const made = await s.build()
+    assert.match(made.review, /^owed: waiting for reviewer google, expected back 2027-01-02T08:43:28\.000Z \(run 0+1\); the other reviewers' answers do not make a clean review$/)
+    await assert.rejects(s.open(), /waiting for reviewer google, expected back 2027-01-02T08:43:28\.000Z/)
   })
 
   it('takes the newest review of the commit, whatever came before', async () => {

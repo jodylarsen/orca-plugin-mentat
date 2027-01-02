@@ -26,6 +26,7 @@ import {
   type McpIo
 } from './pr-review-mcp'
 import { execFileSync } from 'node:child_process'
+import { writeWaitNote } from './pr-review-wait'
 import { HEARTBEAT_SUFFIX, cannotRunResult, resultOf, writeResultFile, type RunResultFile } from './pr-review-result'
 
 const tempDirs: string[] = []
@@ -620,6 +621,17 @@ describe('mentat MCP server: review_result', () => {
     assert.deepEqual((await tool(server, 'review_result', { run_id: id, wait_seconds: 50 })).value, { status: 'running' })
     assert.equal(f.clock.now - START, 50_000)
     assert.equal(f.slept.every((ms) => ms <= 1000), true)
+  })
+
+  it('says waiting-for-reviewer, with the reviewer and the time, while the run waits', async () => {
+    const f = fake()
+    const server = createMcpServer(f.io)
+    const id = await startWork(f, server)
+    const note = { reviewer: 'google', expectedBack: '2027-01-02T08:43:28.000Z', since: '2027-01-02T05:30:00.000Z', reason: 'its usage limit is used up' }
+    writeWaitNote(path.join(f.runDir(id), 'result.json'), note)
+    assert.deepEqual((await tool(server, 'review_result', { run_id: id })).value, { status: 'waiting-for-reviewer', reviewer: 'google', expected_back: note.expectedBack, since: note.since, reason: note.reason })
+    fs.writeFileSync(path.join(f.runDir(id), 'result.json.waiting'), '{"reviewer": 3}')
+    assert.deepEqual((await tool(server, 'review_result', { run_id: id })).value, { status: 'running' })
   })
 
   it('returns as soon as the result is there', async () => {
