@@ -37,6 +37,7 @@ function world(count: number, over: { retireNow?: (...a: unknown[]) => Promise<s
       paths, memory: { retireTried: new Map() }
     }
   }
+  for (const o of run.outcomes.values()) writeRecord(paths, o.record as never, 0)
   return { run, calls, journal: (): JournalEntry[] => readJournalTail(paths, 20) }
 }
 
@@ -83,7 +84,7 @@ describe('the retirement step of a pass', () => {
     const { run, calls } = world(1)
     const o = [...run.outcomes.values()][0]
     // The stored record is the one the pass wrote after it sent the message.
-    writeRecord(run.deps.paths, { ...o.record, nudges: [{ at: NOW, rule: 'exit-routine', factsKey: 'k', result: 'sent' }] } as never, 0)
+    writeRecord(run.deps.paths, { ...o.record, rev: 1, nudges: [{ at: NOW, rule: 'exit-routine', factsKey: 'k', result: 'sent' }] } as never, 1)
     await retireDue(run as never)
     assert.equal(calls.length, 0)
   })

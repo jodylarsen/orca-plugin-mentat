@@ -45,8 +45,9 @@ function dueTarget(run: PassRun, o: Outcome, now: number): { branch: string; tip
   if (o.recovered || o.retirementHold !== undefined || !o.target.entry) return null
   // The record as it is now: a message this pass sent to the session has made the cleanup request new.
   const { record } = readRecord(run.deps.paths, o.target.identity.key, now)
+  if (!record) return null
   return retireDueTarget({
-    settings: run.deps.settings, project: o.target.identity.project, decision: o.decision, record: record ?? o.record,
+    settings: run.deps.settings, project: o.target.identity.project, decision: o.decision, record,
     facts: { session: o.facts.session, holds: o.facts.holds, git: o.facts.git }, now
   })
 }

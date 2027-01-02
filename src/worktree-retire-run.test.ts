@@ -858,6 +858,15 @@ describe('the driver retires a finished session\'s worktree itself', () => {
     assert.match(String(await retireDirectly(gone.d, who, 'a', TIP)), /cleanup-session/)
     assert.equal(rmCalls(gone.calls).length, 0)
   })
+  it('stops closing terminals once it is no longer allowed', async () => {
+    const shells = [{ ...TERM_A, handle: 'term_s1' }, { ...TERM_A, handle: 'term_s2' }]
+    const { d, calls } = deps({ ps: ps([owned]), terminals: [LIVE_A, ...shells] })
+    // Allowed for the first look, the check before the closes and the first close only.
+    let asked = 0
+    assert.match(String(await retireDirectly(d, who, 'a', TIP, () => ++asked <= 3)), /no longer/)
+    assert.deepEqual(closeCalls(calls).map((c) => c[3]), ['term_s1'])
+    assert.equal(rmCalls(calls).length, 0)
+  })
   it('refuses a listed session that is not the one the driver judged', async () => {
     const { d, calls } = deps({ ps: ps([{ ...WT_A, agents: [{ ...OWNER, orcaSessionId: 'someone-else' }] }]), terminals: [LIVE_A] })
     assert.match(String(await retireDirectly(d, who, 'a', TIP)), /not the one the driver judged/)
