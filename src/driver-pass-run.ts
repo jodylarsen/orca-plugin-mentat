@@ -95,7 +95,7 @@ export interface DriverPassDeps extends FactDeps {
   /** Writes a fault of the driver to the error log; optional so that a test needs none. */
   logError?: (source: string, message: string) => void
   /** Why nothing may be sent or run in this project any more (stopped, lock lost, switched off meanwhile), or null. */
-  mayAct: (project: string) => string | null
+  mayAct: (project: string, hostNames?: readonly string[]) => string | null
   requestKey: () => string
   previousView?: DriverView
   /** Told what the pass does next, in words that follow "it is". */

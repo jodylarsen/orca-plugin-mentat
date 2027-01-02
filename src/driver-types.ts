@@ -614,6 +614,10 @@ export interface DriverSettings {
   retireWhenDue?: boolean
   /** Kinds of nudge the owner switched off, by the rule that sends them. Their states, alarms and escalations stay. */
   disabledRules?: ReadonlySet<RuleId>
+  /** Paired hosts (by environment name or ID) whose sessions the driver does not read. Empty: every paired host is read. */
+  hostsOff?: ReadonlySet<string>
+  /** Paired hosts it may act on, by environment name or ID. Empty: a paired host's sessions are only observed. */
+  actHosts?: ReadonlySet<string>
   /** Also close finished sessions the owner started by hand (`driverCloseHandStarted`). Off: only agent-launched ones. */
   closeHandStarted?: boolean
 }

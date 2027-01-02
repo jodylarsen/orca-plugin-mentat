@@ -493,6 +493,22 @@
         "default": false
       },
       {
+        "key": "driverHostsOff",
+        "title": "Session driver: paired hosts it does not read",
+        "description": "Comma-separated names or IDs of paired Orca environments (as orca environment list shows them; a name with a comma in it is written as its ID) whose sessions the driver leaves out. Empty: the sessions of every paired host are read, judged by the same rules as local ones and shown with their host. Git and forge facts are not read across hosts, so those sessions are judged on what they say and do.",
+        "type": "string",
+        "default": "",
+        "maxLength": 300
+      },
+      {
+        "key": "driverActHosts",
+        "title": "Session driver: paired hosts it may act on",
+        "description": "Comma-separated names or IDs of paired Orca environments (a name with a comma in it is written as its ID) where the driver may send messages, besides the project and mode settings. Empty: the sessions of a paired host are only observed, which is how a new host starts. Git and the forge are not read across hosts, so no nudge that needs them is due for such a session yet. Naming a host does let its sessions appear in the supervisor's check and in the driver's news mail. The driver's direct prompt goes to this machine's terminals only, so no prompt is sent to such a session yet.",
+        "type": "string",
+        "default": "",
+        "maxLength": 300
+      },
+      {
         "key": "driverNudgeMerge",
         "title": "Session driver: ask for merges",
         "description": "Off: the driver never asks a session to merge, and does not say yes when one offers to. Work that is ready to merge is listed on the Driver tab as waiting for a merge. On: it asks the session to merge once every criterion before the merge is met. A review counts only when review-clean is among the criteria, and the default criteria do not have it.",

@@ -5,6 +5,7 @@
  * the messages act mode would have sent.
  */
 import { holdFact, holdReason, listSessions, readOwnerDraft, sessionIdentity, terminalOf } from './driver-facts'
+import { hostNamesOf } from './driver-host-names'
 import { doubleHold } from './driver-double-holds'
 import { canonicalPath } from './driver-place'
 import { LOCAL_HOST, collectRemoteFacts, completeFacts, createGitReader, drivenByWorktree, mergesOfOthers, pinProblemOf, readChatNow, readWorld, rulesFor, shadowOf, type FactContext, type FactDeps, type RemoteFacts, type SessionEntry, type Target, type World } from './driver-pass-facts'
@@ -30,10 +31,13 @@ export interface Plan {
 }
 
 /** The settings with the driver switched on for this project, and nothing else changed. */
-function asIfAllowed(settings: DriverRuntimeSettings, project: string): DriverRuntimeSettings {
+function asIfAllowed(settings: DriverRuntimeSettings, project: string, hostNames?: readonly string[]): DriverRuntimeSettings {
   const { repoNames: _names, ...rest } = settings
-  return { ...rest, mode: 'act', actProjects: new Set([...settings.actProjects, project]) }
+  return { ...rest, mode: 'act', actProjects: new Set([...settings.actProjects, project]), actHosts: new Set([...(settings.actHosts ?? []), ...(hostNames ?? [])]) }
 }
+
+/** The hosts a look right before an act reads: that of its session, and for a local session none. */
+const onlyHostOf = ({ host }: SessionIdentity): ReadonlySet<string> => new Set(host === LOCAL_HOST ? [] : [host])
 
 /** The record as it would be, had the messages gone out. */
 function withSimulated(run: PassRun, record: DriverRecord): DriverRecord {
@@ -58,10 +62,10 @@ export function rememberSimulated(run: PassRun, record: DriverRecord, nudge: Nud
 export function planFor(run: PassRun, o: Outcome): Plan {
   const { settings } = run.deps
   const { identity, shadowedBy } = o.target
-  const real = !isObserved(settings, identity.project)
+  const real = !isObserved(settings, identity.project, hostNamesOf(identity))
   if (real) return { o, real, decision: o.decision, record: o.record }
   const record = withSimulated(run, o.record)
-  const { decision } = decideSession({ record, identity, facts: o.facts, policy: o.remote.policy, settings: asIfAllowed(settings, identity.project), now: run.now, worktreeMerges: o.worktreeMerges, ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
+  const { decision } = decideSession({ record, identity, facts: o.facts, policy: o.remote.policy, settings: asIfAllowed(settings, identity.project, hostNamesOf(identity)), now: run.now, worktreeMerges: o.worktreeMerges, ...(shadowedBy !== undefined ? { shadowedBy } : {}) })
   return { o, real, decision, record }
 }
 
@@ -78,9 +82,9 @@ export interface SecondLook {
   policySha256: string
 }
 
-export async function draftProblem(run: PassRun, { kind, handle = '' }: SessionIdentity): Promise<string | null> {
+export async function draftProblem(run: PassRun, { kind, handle = '', host }: SessionIdentity): Promise<string | null> {
   if (kind !== 'terminal') return null
-  const draft = await readOwnerDraft(run.deps.cli, handle)
+  const draft = await readOwnerDraft(run.deps.cli, handle, host)
   if (draft === false) return null
   return draft ? 'the owner has unsent text in the session' : 'could not tell whether the owner has unsent text in the session'
 }
@@ -127,7 +131,8 @@ function contextNow(run: PassRun): { ctx: FactContext; policySha256: string } | 
 async function lookAgain(run: PassRun, { o, real, decision: planned }: Plan): Promise<SecondLook | string> {
   const { deps } = run
   const judged = o.target.identity
-  const moved = await relist(run, judged)
+  // A paired host's session is looked at again with the whole world below: git is not asked there, and its list is not this machine's.
+  const moved = judged.host === LOCAL_HOST ? await relist(run, judged) : null
   if (moved) return moved
   const context = contextNow(run)
   if (typeof context === 'string') return context
@@ -149,7 +154,7 @@ async function lookAgain(run: PassRun, { o, real, decision: planned }: Plan): Pr
       return problem
     }
   }
-  const read = await readWorld(deps, deps.now())
+  const read = await readWorld(deps, deps.now(), onlyHostOf(judged))
   if (!read.ok) return read.reason
   // After the list, so that both show the same message: one written meanwhile is not the listed one.
   const listedNow = read.world.entries.find((e) => e.identity.key === judged.key)
@@ -167,7 +172,7 @@ async function lookAgain(run: PassRun, { o, real, decision: planned }: Plan): Pr
   const movedNow = movedProblem(judged, entry?.identity)
   if (movedNow || !entry) return movedNow ?? 'Orca no longer lists the session'
   if (planned.rule === 'exit-routine' && entry.identity.paneKey !== judged.paneKey) return 'the cleanup session moved to another pane'
-  const settings = real ? deps.settingsNow() : asIfAllowed(deps.settingsNow(), judged.project)
+  const settings = real ? deps.settingsNow() : asIfAllowed(deps.settingsNow(), judged.project, hostNamesOf(judged))
   if (deps.readPolicy().approvedSha256 !== context.policySha256) return 'the approved project rules changed'
   // The facts were read by the rules that the names before this look gave.
   const { rules, settings: before } = context.ctx
@@ -186,7 +191,7 @@ async function lookAgain(run: PassRun, { o, real, decision: planned }: Plan): Pr
   if (shadowedBy !== undefined) return `the work is carried by another session now: ${shadowedBy}`
   // The same step may come out for other words, and they were not what the plan was made on.
   if (isOtherMessage(o.facts.session, facts.session)) return "the chat's last message changed since it was judged"
-  return (real ? deps.mayAct(target.identity.project) : null) ?? { target, facts, decision, record, remote, policySha256: context.policySha256 }
+  return (real ? deps.mayAct(target.identity.project, hostNamesOf(target.identity)) : null) ?? { target, facts, decision, record, remote, policySha256: context.policySha256 }
 }
 
 /**
@@ -197,7 +202,7 @@ export async function gatePlaceProblem(deps: Pick<DriverPassDeps, keyof FactDeps
   const git = await createGitReader(deps.git)(worktreePath, '')
   if (!git) return 'git could not be read in the worktree'
   if ('configChanged' in git) return git.configChanged
-  const read = await readWorld(deps, deps.now())
+  const read = await readWorld(deps, deps.now(), new Set())
   if (!read.ok) return read.reason
   if (read.world.problems[0]) return read.world.problems[0]
   // From here to the gate nothing is waited for.

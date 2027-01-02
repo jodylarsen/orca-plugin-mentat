@@ -16,6 +16,7 @@ import type { DriverAction, DriverDecision, DriverRecord, GateBinding, GateDef, 
 import { dueAdvisoryGates, gateCommandHash, isDiffGuardsGate } from './quality-gates'
 import { currentStop, hasOpenWork, noWorkCode, noWorkNote, stopNote, stopText, withStop } from './driver-stops'
 import { recordNudge, withAdvisoryRun, withIntent } from './session-driver'
+import { hostNamesOf } from './driver-host-names'
 import { isTimeWait, waitsForMerge } from './session-driver-guards'
 import { baseNotFound } from './work-item'
 
@@ -126,7 +127,7 @@ function sendingStopped(run: PassRun, plan: Plan): string | null {
   if (refused >= MAX_REFUSED_PER_PASS) return `Orca refused ${refused} messages in this pass`
   if (lastHour >= MAX_NUDGES_PER_HOUR) return `${lastHour} messages went out in the last hour (limit ${MAX_NUDGES_PER_HOUR})`
   if (refusedLately(plan, deps.now())) return 'Orca refused this message a short time ago'
-  return plan.real ? deps.mayAct(plan.o.target.identity.project) : null
+  return plan.real ? deps.mayAct(plan.o.target.identity.project, hostNamesOf(plan.o.target.identity)) : null
 }
 
 interface ConfirmedNudge {
@@ -382,7 +383,7 @@ function startStopped(run: PassRun, { o, real }: Plan, { tip, advisory = false }
   // The session may go on while its advisory gates run, so that a run of those is given up is no fault.
   if (givenUp && !advisory) run.errors.push(`${sessionLabel(identity)}: the last gate run was given up: ${givenUp}`)
   const taken = deps.gateJob() || (!real && simulated.started > 0) ? 'another gate run is in progress' : null
-  return run.blocked ?? (real ? deps.mayAct(identity.project) : null) ?? deps.readPolicy().refused ?? givenUp ?? taken
+  return run.blocked ?? (real ? deps.mayAct(identity.project, hostNamesOf(identity)) : null) ?? deps.readPolicy().refused ?? givenUp ?? taken
 }
 
 /** Start one gate job, required gates first, then for the session idle longest. The others wait: one runs on the machine at a time. */

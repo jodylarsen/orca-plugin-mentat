@@ -4,6 +4,9 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
+import { closeFinishedSessions } from './driver-close-pass'
+import type { PassRun } from './driver-pass-run'
+import { hostList } from './driver-host-names'
 import { runDriverPass } from './driver-runner'
 import { driverPaths, readJournalTail } from './driver-store'
 import { FakeWorld, actSettings, passDeps, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
@@ -120,5 +123,31 @@ describe('a pass closes finished sessions', () => {
     const t = setup([[session('a'), MAIN]], 'cli')
     await t.pass(actSettings({ driverMode: 'observe' }))
     assert.deepEqual(t.closed, [])
+  })
+
+  /** An outcome every close condition holds for, whatever host it is said to be on. */
+  const closeable = (host: string) => ({
+    target: { identity: { key: `${host}:h1`, host, kind: 'terminal', handle: 'term_h1', sessionId: 'h1', project: 'example', worktreePath: '/srv/app', hostLabel: 'admin-01' }, entry: {} },
+    facts: {
+      session: { present: true, kind: 'terminal', rawState: 'done', status: 'done', statusSince: 0, permissionWait: false, ownerDraft: false, lastMessage: '' },
+      role: { supervisor: false, question: false, briefing: false, unknown: false },
+      holds: { projectExcluded: false, projectPaused: false, agentPaused: false, ownerQuestionOpen: false },
+      git: null,
+      noRepository: true
+    },
+    decision: { rule: 'no-work' }
+  }) as never
+  const runWith = (host: string, calls: string[][]) => {
+    const settings = { ...actSettings(), actHosts: hostList('admin-01,d1bd0bf4') }
+    const deps = { settings, settingsNow: () => settings, cli: async (args: string[]) => { calls.push(args); return { worktrees: [] } }, memory: {}, excluded: () => false, now: () => 10 ** 12, git: async () => ({ code: 1, stdout: '', stderr: '' }) }
+    return { deps, now: 10 ** 12, errors: [] as string[], outcomes: new Map([[`${host}:h1`, closeable(host)]]), world: {} } as unknown as PassRun
+  }
+  it('calls nothing for a session of a paired host, though the host is named and every other close condition holds', async () => {
+    const hostCalls: string[][] = []
+    await closeFinishedSessions(runWith('d1bd0bf4', hostCalls))
+    assert.deepEqual(hostCalls, [], 'no list, read or close is made for it')
+    const localCalls: string[][] = []
+    await closeFinishedSessions(runWith('local', localCalls))
+    assert.ok(localCalls.length > 0, 'the same outcome on this machine does go on to read, so the test can see the filter')
   })
 })
