@@ -16,6 +16,7 @@ export const MAX_CLOSED_PER_PASS = 10
 
 /** A session whose close failed is not tried again for this long; a close that failed journals once. */
 const RETRY_AFTER_MS = 30 * 60_000
+/** By driver folder and session: one driver's failures say nothing of another's. */
 const failedAt = new Map<string, number>()
 
 const PLACEHOLDER: Pick<CloseCandidate, 'provenance' | 'stashes' | 'coordinator'> = { provenance: 'agent', stashes: 0, coordinator: false }
@@ -59,7 +60,7 @@ export async function closeFinishedSessions(run: PassRun): Promise<void> {
     for (const o of maybe) {
       if (closed >= MAX_CLOSED_PER_PASS) break
       const { identity } = o.target
-      if (run.now - (failedAt.get(identity.key) ?? -RETRY_AFTER_MS) < RETRY_AFTER_MS) continue
+      if (run.now - (failedAt.get(`${run.deps.paths.dir}|${identity.key}`) ?? -RETRY_AFTER_MS) < RETRY_AFTER_MS) continue
       // Read for each session: another shell may have saved one since the last.
       const stashes = o.facts.git === null ? 0 : await stashCount(run, identity.worktreePath)
       const candidate = candidateOf(o, {
@@ -78,8 +79,8 @@ export async function closeFinishedSessions(run: PassRun): Promise<void> {
         project: identity.project, worktreePath: identity.worktreePath, reason: verdict.reason, idleSince: idleSince(o.facts.session)
       })
       if (result.closed) closed += 1
-      else failedAt.set(identity.key, run.now)
-      journal(run, [entryFor(run, o, { event: 'close', result: result.closed ? 'done' : 'failed', detail: result.closed ? `closed: ${verdict.reason === 'duplicate' ? 'another session of its worktree carries the work' : 'it has no work item and nothing left to do'}` : `not closed: ${result.why}` })])
+      else failedAt.set(`${run.deps.paths.dir}|${identity.key}`, run.now)
+      journal(run, [entryFor(run, o, { event: 'close', result: result.closed ? 'done' : result.unknown ? 'unknown' : 'failed', detail: result.closed ? `closed: ${verdict.reason === 'duplicate' ? 'another session of its worktree carries the work' : 'it has no work item and nothing left to do'}` : `not closed: ${result.why}` })])
     }
   } catch (err: unknown) {
     run.errors.push(`closing finished sessions: ${errorText(err)}`)

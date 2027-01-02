@@ -5,7 +5,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { runDriverPass } from './driver-runner'
-import { driverPaths } from './driver-store'
+import { driverPaths, readJournalTail } from './driver-store'
 import { FakeWorld, actSettings, passDeps, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
 
 const dirs: string[] = []
@@ -83,11 +83,11 @@ describe('a pass closes finished sessions', () => {
   })
   it('does not try a session again right after a failed close', async () => {
     const t = setup([[session('a', { screen: 'stream' }), MAIN]], 'cli')
+    const attempts = (): number => readJournalTail(driverPaths(t.dir), 100).filter((e) => e.event === 'close').length
     await t.pass()
-    const asked = t.world.gitCwds.length
+    assert.equal(attempts(), 1, 'the first pass tried and journalled the failure')
     await t.pass()
-    assert.deepEqual(t.closed, [])
-    assert.ok(t.world.gitCwds.length - asked < asked + 5)
+    assert.equal(attempts(), 1, 'the second pass did not try again')
   })
   it('closes nothing in observe mode', async () => {
     const t = setup([[session('a'), MAIN]], 'cli')

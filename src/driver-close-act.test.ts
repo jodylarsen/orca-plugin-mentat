@@ -18,17 +18,27 @@ const ROW = { orcaSessionId: 'sess-1', state: 'done', terminalHandle: 'term_a', 
 const TARGET = { host: 'local', sessionId: 'sess-1', handle: 'term_a', agent: 'claude', label: 'one-off', project: 'proj', worktreePath: '/w/main', reason: 'no-work' as const }
 
 /** A fake Orca: the calls it got, in order, and what the reads return. */
-function fake(over: { row?: unknown; screen?: unknown; closeFails?: boolean } = {}) {
+function fake(over: { row?: unknown; screen?: unknown; closeFails?: boolean; closeFailsAfterClosing?: boolean; secondListFails?: boolean } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-close-'))
   dirs.push(dir)
   const calls: string[] = []
   const recordsAtClose: string[][] = []
+  let lists = 0
+  let closedOnce = false
   const cli = async (args: string[]): Promise<unknown> => {
     calls.push(args.slice(0, 2).join(' '))
-    if (args[0] === 'agent' && args[1] === 'list') return { agents: [over.row ?? ROW] }
+    if (args[0] === 'agent' && args[1] === 'list') {
+      lists += 1
+      if (over.secondListFails && lists === 2) throw new Error('list failed')
+      return { agents: over.closeFailsAfterClosing && closedOnce ? [] : [over.row ?? ROW] }
+    }
     if (args[0] === 'terminal' && args[1] === 'read') return { terminal: over.screen ?? { source: 'screen', tail: [] } }
     if (args[0] === 'terminal' && args[1] === 'close') {
       recordsAtClose.push(fs.existsSync(path.join(dir, 'closed-sessions')) ? fs.readdirSync(path.join(dir, 'closed-sessions')) : [])
+      if (over.closeFailsAfterClosing) {
+        closedOnce = true
+        throw new Error('timed out')
+      }
       if (over.closeFails) throw new Error('refused')
       return { close: { handle: 'term_a' } }
     }
@@ -99,6 +109,25 @@ describe('closeFinishedSession', () => {
     await closeFinishedSession(f.deps, TARGET)
     const file = path.join(f.dir, 'closed-sessions', fs.readdirSync(path.join(f.dir, 'closed-sessions'))[0]!)
     assert.ok(!JSON.parse(fs.readFileSync(file, 'utf8')).lastMessage.includes('a'.repeat(16)))
+  })
+  it('leaves no record when the second look fails before anything is closed', async () => {
+    const f = fake({ secondListFails: true })
+    assert.equal((await closeFinishedSession(f.deps, TARGET)).closed, false)
+    assert.deepEqual(fs.readdirSync(path.join(f.dir, 'closed-sessions')), [])
+  })
+  it('keeps the record, and says unknown, when the close call failed but the session is gone', async () => {
+    const f = fake({ closeFailsAfterClosing: true })
+    const res = await closeFinishedSession(f.deps, TARGET)
+    assert.equal(res.closed, false)
+    assert.equal((res as { unknown?: true }).unknown, true)
+    assert.equal(fs.readdirSync(path.join(f.dir, 'closed-sessions')).length, 1)
+  })
+  it('says the screen could not be read, not that text appeared, when the second read is unreadable', async () => {
+    const f = fake()
+    let reads = 0
+    const inner = f.deps.cli
+    const res = await closeFinishedSession({ ...f.deps, cli: async (args: string[]) => (args[0] === 'terminal' && args[1] === 'read' && ++reads === 2 ? { terminal: { source: 'stream' } } : inner(args)) }, TARGET)
+    assert.deepEqual(res, { closed: false, why: 'unsent text could not be looked for' })
   })
   it('reports a refused close and leaves no record that says it closed', async () => {
     const f = fake({ closeFails: true })

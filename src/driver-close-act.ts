@@ -34,9 +34,16 @@ export interface CloseTarget {
   idleSince?: number
 }
 
-export type CloseResult = { closed: true } | { closed: false; why: string }
+/** `unknown`: the close was sent and may have happened; its record stays. */
+export type CloseResult = { closed: true } | { closed: false; why: string; unknown?: true }
 
 const fail = (why: string): CloseResult => ({ closed: false, why })
+
+/** Nothing was closed: the record that says it would is removed. */
+function dropRecord(file: string, why: string): CloseResult {
+  fs.rmSync(file, { force: true })
+  return fail(why)
+}
 
 function row(answer: unknown, sessionId: string): Record<string, unknown> | undefined {
   const agents = (answer as { agents?: unknown } | null)?.agents
@@ -99,20 +106,23 @@ export async function closeFinishedSession(deps: CloseActDeps, t: CloseTarget): 
     if (typeof written === 'string') return fail(written)
     // Looked at once more right before the close, so that the window for text typed meanwhile is as short as Orca allows:
     // Orca has no close that checks the draft itself.
-    const last = await freshRow(deps, t)
-    const draftAgain = typeof last === 'string' ? false : await readOwnerDraft(deps.cli, t.handle)
-    if (typeof last === 'string' || draftAgain !== false) {
-      // Nothing was closed, so the record would say otherwise.
-      fs.rmSync(written.file, { force: true })
-      return fail(typeof last === 'string' ? last : 'unsent text appeared in the terminal')
-    }
+    let closeSent = false
     try {
+      const last = await freshRow(deps, t)
+      if (typeof last === 'string') return dropRecord(written.file, last)
+      const draftAgain = await readOwnerDraft(deps.cli, t.handle)
+      if (draftAgain !== false) return dropRecord(written.file, draftAgain === true ? 'unsent text appeared in the terminal' : 'unsent text could not be looked for')
+      closeSent = true
       await deps.cli(['terminal', 'close', '--environment', 'local', '--terminal', t.handle])
+      return { closed: true }
     } catch (err: unknown) {
-      fs.rmSync(written.file, { force: true })
-      throw err
+      // Before the close was sent nothing closed, so the record would say otherwise.
+      if (!closeSent) return dropRecord(written.file, errorText(err))
+      // After it, the call may have got through (a timeout, a lost answer): the record stays unless a fresh listing shows the session still there.
+      const still = await freshRow(deps, t).catch(() => null)
+      if (still !== null && typeof still !== 'string') return dropRecord(written.file, errorText(err))
+      return { closed: false, why: `it is not known whether the terminal closed: ${errorText(err)}`, unknown: true }
     }
-    return { closed: true }
   } catch (err: unknown) {
     return fail(errorText(err))
   }
