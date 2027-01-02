@@ -14,14 +14,15 @@ function outcome(n: number) {
   return {
     target: { identity: who, entry: {} },
     decision: { state: 'merged', rule: 'exit-routine', factsKey: 'k' },
-    facts: { ...facts({ session: session({ statusSince: NOW - 30 * MIN }) }), git: git() },
+    // A pass never reads the draft into its facts (it is read only when a message is due): null, as a real pass has it.
+    facts: { ...facts({ session: session({ statusSince: NOW - 30 * MIN, ownerDraft: null }) }), git: git() },
     record: { ...initialRecord(who, NOW - 100 * MIN), work: { key: 'w', worktreePath: '/work/repo', branch: 'fix-x', base: 'main', project: 'example', criteria: [], exitAskedTip: TIP }, nudges: [{ at: NOW - 30 * MIN, rule: 'exit-routine', factsKey: 'k', result: 'sent' }] },
     recovered: false
   }
 }
 const dirs: string[] = []
 after(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }) })
-function world(count: number, over: { retireNow?: (...a: unknown[]) => Promise<string | null>; on?: boolean; mayAct?: () => string | null } = {}) {
+function world(count: number, over: { retireNow?: (...a: unknown[]) => Promise<string | null>; on?: boolean; mayAct?: () => string | null; cli?: (args: string[]) => Promise<unknown>; kind?: 'terminal' | 'chat' } = {}) {
   const calls: unknown[][] = []
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-retire-'))
   dirs.push(dir)
@@ -34,9 +35,11 @@ function world(count: number, over: { retireNow?: (...a: unknown[]) => Promise<s
     deps: {
       now: () => NOW, settings: { ...settings({ idleMinutes: 10 }), retireWhenDue: over.on ?? true }, settingsNow: () => ({ retireWhenDue: over.on ?? true }), mayAct: over.mayAct ?? (() => null),
       retireNow: over.retireNow ?? (async (...a: unknown[]) => { calls.push(a); return null }),
+      cli: over.cli ?? (async () => ({ terminal: { source: 'screen' } })),
       paths, memory: { retireTried: new Map() }
     }
   }
+  if (over.kind) for (const o of run.outcomes.values()) (o.target.identity as { kind: string }).kind = over.kind
   for (const o of run.outcomes.values()) writeRecord(paths, o.record as never, 0)
   return { run, calls, journal: (): JournalEntry[] => readJournalTail(paths, 20) }
 }
@@ -51,6 +54,30 @@ describe('the retirement step of a pass', () => {
     assert.deepEqual(calls[0].slice(1, 3), ['fix-x', TIP])
     assert.equal(journal.length, MAX_RETIREMENTS_PER_PASS)
     assert.ok(journal.every((l) => l.event === 'retire' && l.result === 'done'))
+  })
+  it('retires a done terminal session although the pass never read its draft, once the draft is read and empty', async () => {
+    const reads: string[][] = []
+    const { run, calls } = world(1, { cli: async (args) => { reads.push(args); return { terminal: { source: 'screen' } } } })
+    await retireDue(run as never)
+    assert.equal(calls.length, 1)
+    assert.equal(reads.length, 1)
+    assert.ok(reads[0].includes('--screen'))
+  })
+  it('leaves a session alone whose draft has text or could not be read, and tries it again next pass', async () => {
+    for (const cli of [async () => ({ terminal: { source: 'screen', draft: 'half a sentence' } }), async () => ({ terminal: { source: 'raw' } }), async (): Promise<unknown> => { throw new Error('no answer') }]) {
+      const { run, calls, journal: read } = world(1, { cli })
+      await retireDue(run as never)
+      assert.equal(calls.length, 0)
+      assert.equal(read().length, 0, 'nothing was tried, so nothing is journaled')
+      assert.equal(run.deps.memory.retireTried.size, 0)
+    }
+  })
+  it('reads no draft of a chat, which has none', async () => {
+    let reads = 0
+    const { run, calls } = world(1, { kind: 'chat', cli: async () => { reads++; return {} } })
+    await retireDue(run as never)
+    assert.equal(calls.length, 1)
+    assert.equal(reads, 0)
   })
   it('does nothing with the setting off, or where the driver may not act, and tells what failed', async () => {
     const off = world(1, { on: false })

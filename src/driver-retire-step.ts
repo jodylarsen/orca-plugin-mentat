@@ -5,6 +5,7 @@
  */
 import { cleanText } from './driver-scrub'
 import { readRecord } from './driver-store'
+import { draftProblem } from './driver-pass-look'
 import { entryFor, errorText, journal, type Outcome, type PassRun } from './driver-pass-run'
 import { RETIRE_BUSY, retireDueTarget } from './driver-retire-due'
 
@@ -23,6 +24,8 @@ export async function retireDue(run: PassRun): Promise<void> {
     if (!target || deps.mayAct(o.target.identity.project) !== null) continue
     const tried = deps.memory.retireTried.get(o.target.identity.key)
     if (tried && tried.tip === target.tip && now - tried.at < RETRY_AFTER_MS) continue
+    // The owner's draft is read now, live: text in it, or not knowing, means the session is left for the next pass, with nothing counted or journaled.
+    if ((await draftProblem(run, o.target.identity)) !== null) continue
     done++
     let problem: string | null
     try {

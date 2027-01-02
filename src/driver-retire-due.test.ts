@@ -25,6 +25,10 @@ describe('when the driver retires a worktree itself', () => {
   it('retires when cleanup was asked for this tip, the session is done and an idle window has passed', () => {
     assert.deepEqual(retireDueTarget(input()), { branch: 'fix-x', tip: TIP })
   })
+  it('does not ask the facts for the draft: a pass never reads it, and the runner reads it live right before retiring', () => {
+    const base = facts({ session: session({ statusSince: NOW - 30 * MIN, ownerDraft: null }) })
+    assert.deepEqual(retireDueTarget(input({ facts: { ...base, git: git() } })), { branch: 'fix-x', tip: TIP })
+  })
   it('does nothing while the setting is off, in observe mode and in a project it does not act in', () => {
     assert.equal(retireDueTarget(input({ settings: { ...settings(), retireWhenDue: false } })), null)
     assert.equal(retireDueTarget(input({ settings: { ...settings({ mode: 'observe' }), retireWhenDue: true } })), null)
@@ -43,7 +47,7 @@ describe('when the driver retires a worktree itself', () => {
     const base = facts({ session: session({ statusSince: NOW - 30 * MIN }) })
     for (const over of [
       { status: 'working' as const }, { status: 'idle' as const }, { present: false }, { permissionWait: null }, { permissionWait: true },
-      { ownerDraft: null }, { ownerDraft: true }, { siblingBusy: true }, { statusSince: NOW - 3 * MIN }
+      { ownerDraft: true }, { siblingBusy: true }, { statusSince: NOW - 3 * MIN }
     ]) {
       assert.equal(retireDueTarget(input({ facts: { ...base, session: session({ statusSince: NOW - 30 * MIN, ...over }), git: git() } })), null, JSON.stringify(over))
     }
