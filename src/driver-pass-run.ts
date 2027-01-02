@@ -15,6 +15,12 @@ import type { WorktreeMerge } from './session-driver-merge'
 import { appendJournal, readRecord, writeRecord, type DriverPaths } from './driver-store'
 
 export interface NudgeRequest {
+  /** Last synchronous check at the point of release, after all asynchronous reads. */
+  authorizationProblem: () => string | null
+  /** The live terminal process from both lists. Chats have no terminal. */
+  sameTurn?: (fresh: unknown) => boolean
+  processIncarnation?: string
+  ptyId?: string
   identity: SessionIdentity
   subject: string
   body: string
@@ -23,6 +29,9 @@ export interface NudgeRequest {
 
 /** `failed`: Orca refused it and delivered nothing. `unknown`: it may have been delivered. */
 export interface NudgeSendResult {
+  /** The host confirmed our own pre-write cancellation. No nudge was attempted. */
+  held?: boolean
+  verificationTimeout?: boolean
   result: NudgeRecord['result']
   requestId?: string
   detail?: string
@@ -66,6 +75,9 @@ export interface DriverPassDeps extends FactDeps {
   takeLock: () => { ok: true; release: () => void } | { ok: false; reason: string }
   readPolicy: () => PolicyState
   worktreeExists: (worktreePath: string) => boolean
+  /** If the transport cannot submit to native chats, hold before recording an intent. */
+  inputVersion?: (identity: SessionIdentity) => number
+  chatNudgeProblem?: string
   sendNudge: (request: NudgeRequest) => Promise<NudgeSendResult>
   /** Mails what the driver raised to the supervisor session. Absent: nothing is mailed. `failed` is tried again, `unknown` never. */
   sendNews?: (mail: { subject: string; body: string }) => Promise<NudgeSendResult>
@@ -83,7 +95,7 @@ export interface DriverPassDeps extends FactDeps {
   /** Writes a fault of the driver to the error log; optional so that a test needs none. */
   logError?: (source: string, message: string) => void
   /** Why nothing may be sent or run in this project any more (stopped, lock lost, switched off meanwhile), or null. */
-  mayAct: (project: string) => string | null
+  mayAct: (project: string, hostNames?: readonly string[]) => string | null
   requestKey: () => string
   previousView?: DriverView
   /** Told what the pass does next, in words that follow "it is". */
@@ -103,6 +115,7 @@ export interface Outcome {
   recovered: boolean
   /** A runner check that may hold the exit routine after the decision. */
   retirementHold?: string
+  inputHold?: string
   /** Merges other sessions made in this worktree that wait for the owner. */
   worktreeMerges: WorktreeMerge[]
 }
@@ -119,6 +132,9 @@ export interface PassRun {
   readonly errors: string[]
   /** Why this pass sends and runs nothing, or null. */
   blocked: string | null
+  /** No local terminal had a live process binding when a prompt was due. */
+  missingBindings?: string
+  verificationProblem?: string
   readonly outcomes: Map<string, Outcome>
   /** The records the sessions were judged with. */
   readonly judgedWith: Map<string, DriverRecord | null>
@@ -128,7 +144,7 @@ export interface PassRun {
   /** Messages Orca refused. */
   refused: number
   started: number
-  /** Messages that were due and waited, because there is no session to send them as. */
+  /** Messages that were due and waited, because there is no known supervisor session. */
   waitingForSender: number
   /** The same counts for what would have been done where the driver may not act. */
   readonly simulated: { sent: number; refused: number; started: number }

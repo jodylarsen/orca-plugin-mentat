@@ -195,7 +195,7 @@ export interface DriverView {
   chats?: string
   /** For how many sessions whose last message Orca lists whole the last pass read the agent's messages before it: the line that says so. None of them is held. */
   earlierMessages?: string
-  /** Messages of the last pass wait because there is no supervisor session to send them as: the line that says so. */
+  /** Messages of the last pass wait because there is no known supervisor session: the line that says so. */
   noSender?: string
   /** The driver closed its own folder, which others could write in, in the last days: the line that says so. */
   folder?: string

@@ -1,5 +1,10 @@
 # Deterministic supervisor
 
+> **Driver delivery update.** The owner subsequently requested direct terminal input for
+> session driver nudges. [Session driver §10](session-driver.md#10-safety) describes
+> the current terminal and native chat routes and supersedes the delivery assumptions for
+> driver nudges in this proposal. Supervisor mail and wakes remain separate.
+
 Status: implementation plan, 2026-12-30, tenth draft: after a five-lens review, a review by three
 models from three providers, and seven reviews by the same three of what had changed since (§12).
 Nothing in it is built. Written against `main` at `8872efa` and read again at `f91d02d` (§12). It

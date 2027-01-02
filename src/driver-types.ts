@@ -388,6 +388,8 @@ export interface SessionFacts {
   worktreeGone?: boolean
   /** The worktree's folder does not exist, whether or not the session is still listed (a worktree retired after its work merged). What was finished before stays finished. */
   folderGone?: true
+  /** The folder is gone and Orca's list of worktrees, read whole, no longer has it: removed, not unreadable. */
+  worktreeUnlisted?: true
   /** The folder is gone but Orca has not confirmed its removal. */
   retirementProblem?: string
   /** The session is gone and its worktree is on this branch now, not on that of the work; empty: on none. `git` then says what was last seen of the work's own branch, or is null. */
@@ -608,8 +610,16 @@ export interface DriverSettings {
   driveChats?: boolean
   /** Keep a merged worktree pending until retirement is verified. */
   verifyRetirement?: boolean
+  /** Retire the worktree of finished work itself once its session, asked to clean up, is done and idle. */
+  retireWhenDue?: boolean
   /** Kinds of nudge the owner switched off, by the rule that sends them. Their states, alarms and escalations stay. */
   disabledRules?: ReadonlySet<RuleId>
+  /** Paired hosts (by environment name or ID) whose sessions the driver does not read. Empty: every paired host is read. */
+  hostsOff?: ReadonlySet<string>
+  /** Paired hosts it may act on, by environment name or ID. Empty: a paired host's sessions are only observed. */
+  actHosts?: ReadonlySet<string>
+  /** Also close finished sessions the owner started by hand (`driverCloseHandStarted`). Off: only agent-launched ones. */
+  closeHandStarted?: boolean
 }
 
 /** What can keep a due action back, by name, so that the journal can be counted. In the order they are asked, the budgets last. */
@@ -658,7 +668,7 @@ export type DriverAction =
   | { kind: 'escalate'; rule: RuleId; summary: string }
 
 export interface DriverAlarm {
-  /** `stuck`, `stall`, `owner-wait`, `nudge-cap`, `round-cap`, `send-refused`, `no-gates`, `gates-unapproved`, `criterion-unverifiable`, `pr-base-mismatch`, `merged-unverified`, `gate-slot`, `git-config-changed`, `reopened`. */
+  /** `stuck`, `stall`, `idle-turns`, `owner-wait`, `nudge-cap`, `round-cap`, `send-refused`, `no-gates`, `gates-unapproved`, `criterion-unverifiable`, `pr-base-mismatch`, `merged-unverified`, `gate-slot`, `git-config-changed`, `reopened`. */
   kind: string
   detail: string
 }
@@ -719,7 +729,7 @@ export interface JournalEntry {
   to: WorkState
   rule: RuleId
   /** `state`: a state change. `stop`: a session stopped with work left, or without a work item. `owner`: something the owner did in the panel. `forge`: a forge stopped or began to answer. `folder`: the driver closed its folder to others. Otherwise the action kind or `alarm`. */
-  event: 'state' | 'forge' | 'folder' | 'nudge' | 'run-gates' | 'escalate' | 'alarm' | 'gate-result' | 'owner' | 'stop'
+  event: 'state' | 'forge' | 'folder' | 'nudge' | 'run-gates' | 'escalate' | 'alarm' | 'gate-result' | 'owner' | 'stop' | 'retire' | 'close'
   /** `would`: observe mode, or an action a guard held back. */
   result: 'done' | 'would' | 'failed' | 'unknown'
   mode: DriverMode
