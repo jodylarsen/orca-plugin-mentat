@@ -159,14 +159,55 @@ describe('judgeWorktree', () => {
     assert.ok(reasonsOf(f).includes('tree-unknown'))
     f.git.set('/w/agentic-dev/done-one', git({ untracked: 3 }))
     assert.ok(reasonsOf(f).includes('untracked'))
-    f.git.set('/w/agentic-dev/done-one', git({ ignoredEntries: ['notes.local.md'] }))
-    assert.ok(reasonsOf(f).includes('ignored-files'))
     f.git.set('/w/agentic-dev/done-one', git({ ignoredEntries: ['node_modules/', 'target/', 'packages/x/node_modules/'] }))
     assert.equal(reasonsOf(f).length, 0, 'disposable build output directories do not block, nested or not')
-    f.git.set('/w/agentic-dev/done-one', git({ ignoredEntries: ['build'] }))
-    assert.ok(reasonsOf(f).includes('ignored-files'), 'a file called build is not build output')
-    f.git.set('/w/agentic-dev/done-one', git({ ignoredEntries: ['node_modules'] }))
-    assert.ok(reasonsOf(f).includes('ignored-files'), 'a file or link called node_modules is not a directory')
+  })
+
+  describe('ignored files of a merged worktree', () => {
+    const PATH = '/w/agentic-dev/done-one'
+    const movable = { gitDir: '/repo/.git/worktrees/done-one', moveProblem: null }
+    const judged = (view: Partial<GitView>, over: Partial<RetireFacts> = {}) => {
+      const f = facts({ queueRoot: '/home/u/reports/orca-review-queue', ...over })
+      f.git.set(PATH, git(view))
+      return judgeWorktree(f, f.worktrees[0])
+    }
+
+    // Shapes recorded on 2027-01-01 from the three worktrees that were kept only for ignored files.
+    it('is not kept for the settings file the agent tool wrote, nor for a folder the repository declares regenerable', () => {
+      const a = judged({ ignoredEntries: ['.claude/settings.local.json'] })
+      assert.equal(a.verdict, 'retire')
+      assert.deepEqual(a.moveEntries, [])
+      const b = judged({ ignoredEntries: ['scripts/ci-k8s/schemas/a.json', 'scripts/ci-k8s/schemas/b.json', 'target/'], regenerable: ['scripts/ci-k8s/schemas/'] })
+      assert.equal(b.verdict, 'retire')
+      assert.deepEqual(b.moveEntries, [])
+    })
+
+    it('moves any other ignored file aside instead of keeping the worktree', () => {
+      const v = judged({ ignoredEntries: ['notes.local.md', '.claude/settings.local.json', 'out/a', 'out/b'], ...movable })
+      assert.equal(v.verdict, 'retire')
+      assert.deepEqual([...v.moveEntries].sort(), ['notes.local.md', 'out/a', 'out/b'])
+    })
+
+    it('keeps it when its files cannot be moved: no queue, no git folder, a link, a queue inside it', () => {
+      const entries = { ignoredEntries: ['notes.local.md'] }
+      const codes = (view: Partial<GitView>, over: Partial<RetireFacts> = {}): string[] => judged({ ...entries, ...view }, over).reasons.map((r) => r.code)
+      assert.ok(codes(movable, { queueRoot: undefined }).includes('unmovable'))
+      assert.ok(codes(movable, { queueRoot: `${PATH}/q` }).includes('unmovable'))
+      assert.ok(codes({ moveProblem: null }).includes('unmovable'), 'the git folder is not known')
+      assert.ok(codes({ ...movable, moveProblem: 'x is a symbolic link' }).includes('unmovable'))
+      assert.ok(!codes(movable).includes('unmovable'))
+    })
+
+    it('still keeps a worktree with untracked files, whatever is ignored', () => {
+      assert.ok(judged({ untracked: 1, ignoredEntries: ['.claude/settings.local.json'] }).reasons.some((r) => r.code === 'untracked'))
+    })
+
+    it('binds the moved files to the plan, so a new ignored file after the plan is a change', () => {
+      const base = { ...movable, ignoredEntries: ['a.local'] }
+      const one = planFingerprint({ verdicts: [judged(base)], orphans: [] }, new Map())
+      const two = planFingerprint({ verdicts: [judged({ ...base, ignoredEntries: ['a.local', 'b.local'] })], orphans: [] }, new Map())
+      assert.notEqual(one, two)
+    })
   })
 
   it('refuses a live agent that is working or waiting, with or without an allowlist', () => {

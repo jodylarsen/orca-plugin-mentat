@@ -14,11 +14,12 @@ import { cleanText } from './driver-scrub'
 import type { SessionIdentity } from './driver-types'
 import { isIntegrationBranch } from './integration-branch'
 import { quoteName } from './work-item'
+import { BUILD_OUTPUT_NAMES, keptIgnoredEntries } from './worktree-ignored'
 
 /** Repositories never retired without an explicit override (Jody's list). Compared without regard to case. */
 export const PROTECTED_REPOS: readonly string[] = ['ITMC', 'ITMCOld', 'NASDTEC', 'mars_demo']
-/** Ignored top-level entries that are regenerated build output and never block a retirement. */
-export const DISPOSABLE_IGNORED: ReadonlySet<string> = new Set(['node_modules', 'target', 'dist', 'build', '.next', 'coverage', '__pycache__', '.venv', '.pytest_cache', '.mypy_cache'])
+/** Ignored directory names that are regenerated build output and never block a retirement (see `src/worktree-ignored.ts`). */
+export const DISPOSABLE_IGNORED: ReadonlySet<string> = BUILD_OUTPUT_NAMES
 /** The title of the terminal Orca opens to run a worktree's setup script. */
 export const SETUP_TITLE = 'Setup'
 /** How long a review worktree must be unchanged before it is retired, unless the setting says otherwise. */
@@ -82,8 +83,10 @@ export interface GitView {
   liveBaseTip: string | null
   /** The tip of `origin/<base>` as this checkout has it. */
   baseRefTip: string | null
-  /** Top-level ignored paths. */
+  /** Ignored paths, the files of a wholly ignored folder named one by one. */
   ignoredEntries: string[]
+  /** The ignored paths the repository declares regenerable at this commit (`.mentat-regenerable`). */
+  regenerable?: string[]
   /** The branch's own log records a commit, merge or rebase of the worker's; null when the log could not say. A new, unused worktree has none. */
   hasOwnWork: boolean | null
   /** Read only for a detached HEAD. HEAD is reachable from a ref of origin (a branch or a pull request head), asked of the remote just now; null when it could not be told. */
@@ -215,14 +218,8 @@ export const entryMatches = (kind: 'holds' | 'finished', entry: string, worktree
 /** Any state but `done` may be a worker at work or at a prompt: blocked, working, waiting or one not known yet. */
 const isLiveAgent = (a: AgentRow): boolean => a.state !== 'done'
 
-function lastSegment(entry: string): string {
-  const parts = entry.split('/').filter(Boolean)
-  return parts[parts.length - 1] ?? ''
-}
-
-/** The ignored paths that are not regenerated build output: what removal would discard. */
-export const keptIgnoredEntries = (entries: readonly string[]): string[] => entries.filter((e) => !(e.endsWith('/') && DISPOSABLE_IGNORED.has(lastSegment(e))))
-const keptIgnored = (g: GitView): string[] => keptIgnoredEntries(g.ignoredEntries)
+/** The ignored paths that are not regenerable: what removal would discard, and so what is moved aside first. */
+const keptIgnored = (g: GitView): string[] => keptIgnoredEntries(g.ignoredEntries, g.regenerable ?? [])
 
 /** A detached worktree is review work when its record still fits its HEAD, or the request names it. */
 export function reviewKind(facts: RetireFacts, w: WorktreeRow, g: GitView, finished: boolean): 'record' | 'named' | null {
@@ -253,11 +250,8 @@ export function outermost(entries: readonly string[]): string[] {
   return out
 }
 
-/**
- * A review worktree has no branch to merge. It is done when its HEAD is on a ref of origin (so no commit is
- * only here), nothing tracked changed, it has been quiet, and what it holds besides can be moved out safely.
- */
-function reviewReasons(facts: RetireFacts, w: WorktreeRow, g: GitView, record: ReviewRecord | undefined): Reason[] {
+/** Why the files to move aside cannot go to the review queue: no queue, a queue inside the worktree or its private git folder, or a path that is unsafe to move. */
+function queueReasons(facts: RetireFacts, w: WorktreeRow, g: GitView): Reason[] {
   const out: Reason[] = []
   if (facts.queueRoot === undefined) out.push({ code: 'unmovable', text: 'there is no review queue to move its files to' })
   else if (path.resolve(facts.queueRoot) === path.resolve(w.path) || path.resolve(facts.queueRoot).startsWith(path.resolve(w.path) + path.sep)) out.push({ code: 'unmovable', text: 'the review queue lies inside this worktree' })
@@ -265,6 +259,16 @@ function reviewReasons(facts: RetireFacts, w: WorktreeRow, g: GitView, record: R
   const gitFolder = typeof g.gitDir === 'string' ? g.gitDir : ''
   if (gitFolder === '') out.push({ code: 'unmovable', text: 'the private git folder of this worktree is not known' })
   else if (facts.queueRoot !== undefined && (path.resolve(facts.queueRoot) === path.resolve(gitFolder) || path.resolve(facts.queueRoot).startsWith(path.resolve(gitFolder) + path.sep))) out.push({ code: 'unmovable', text: 'the review queue lies inside the private git folder of this worktree' })
+  if (g.moveProblem) out.push({ code: 'unmovable', text: g.moveProblem })
+  return out
+}
+
+/**
+ * A review worktree has no branch to merge. It is done when its HEAD is on a ref of origin (so no commit is
+ * only here), nothing tracked changed, it has been quiet, and what it holds besides can be moved out safely.
+ */
+function reviewReasons(facts: RetireFacts, w: WorktreeRow, g: GitView, record: ReviewRecord | undefined): Reason[] {
+  const out: Reason[] = queueReasons(facts, w, g)
   if (g.mainCheckout) out.push({ code: 'main-checkout', text: 'git says this is the main checkout' })
   if (g.headOnOrigin === false) out.push({ code: 'not-on-origin', text: `HEAD ${g.tip.slice(0, 8)} is not on any branch or pull request head of origin` })
   else if (g.headOnOrigin !== true) out.push({ code: 'origin-unknown', text: `whether HEAD ${g.tip.slice(0, 8)} is on origin could not be told (origin did not answer, or no commit of it is known here)` })
@@ -273,7 +277,6 @@ function reviewReasons(facts: RetireFacts, w: WorktreeRow, g: GitView, record: R
   if (g.treeUnknown !== undefined) out.push({ code: 'tree-unknown', text: `whether the tree is clean is unknown: ${g.treeUnknown}` })
   if (g.dirty > 0) out.push({ code: 'dirty', text: `${g.dirty} tracked file(s) changed` })
   if (g.untracked > 0 && (g.untrackedEntries === undefined || g.untrackedEntries.length === 0)) out.push({ code: 'unmovable', text: 'untracked files could not be listed, so they cannot be moved out' })
-  if (g.moveProblem) out.push({ code: 'unmovable', text: g.moveProblem })
   if (record !== undefined) {
     const quietMs = facts.quietMs ?? DEFAULT_QUIET_MS
     const last = g.lastChangeMs === undefined || g.lastChangeMs === null ? null : Math.max(g.lastChangeMs, record.recordedAtMs)
@@ -283,7 +286,7 @@ function reviewReasons(facts: RetireFacts, w: WorktreeRow, g: GitView, record: R
   return out
 }
 
-function gitReasons(w: WorktreeRow, g: GitView, finished: boolean): Reason[] {
+function gitReasons(facts: RetireFacts, w: WorktreeRow, g: GitView, finished: boolean): Reason[] {
   const out: Reason[] = []
   if (g.mainCheckout) out.push({ code: 'main-checkout', text: 'git says this is the main checkout' })
   if (g.branch === '') out.push({ code: 'no-branch', text: 'HEAD is detached' })
@@ -296,9 +299,8 @@ function gitReasons(w: WorktreeRow, g: GitView, finished: boolean): Reason[] {
   if (g.treeUnknown !== undefined) out.push({ code: 'tree-unknown', text: `whether the tree is clean is unknown: ${g.treeUnknown}` })
   if (g.dirty > 0) out.push({ code: 'dirty', text: `${g.dirty} tracked file(s) changed` })
   if (g.untracked > 0) out.push({ code: 'untracked', text: `${g.untracked} untracked file(s)` })
-  // Only a directory (git prints it with a trailing slash) of a known build-output name is disposable; a file called `build` is not.
-  const kept = g.ignoredEntries.filter((e) => !(e.endsWith('/') && DISPOSABLE_IGNORED.has(lastSegment(e))))
-  if (kept.length > 0) out.push({ code: 'ignored-files', text: `ignored files that removal would discard: ${kept.slice(0, 5).join(', ')}` })
+  // Ignored files are no reason to keep a merged worktree: regenerable ones go with it, the rest are moved aside first.
+  if (keptIgnored(g).length > 0) out.push(...queueReasons(facts, w, g))
   return out
 }
 
@@ -363,7 +365,8 @@ export function judgeWorktree(facts: RetireFacts, w: WorktreeRow, finishedAddres
       // A fast-forward to a verified owner's commit can put the branch exactly at the base tip.
       const fastForward = !!finishedAddress && w.agents.length === 1 && w.agents[0].address === finishedAddress &&
         g.hasOwnWork === true && g.tip === g.liveBaseTip
-      for (const r of gitReasons(w, g, finished || fastForward)) add(r.code, r.text)
+      for (const r of gitReasons(facts, w, g, finished || fastForward)) add(r.code, r.text)
+      reviewGit = g
     } else {
       // A recorded worktree the request names too is the owner's decision: no quiet time.
       const quiet = review === 'record' && !finished
