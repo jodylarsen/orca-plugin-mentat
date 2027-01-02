@@ -880,7 +880,7 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
       }
     }
     const unlinkedBlockedAgents = agentNodes.filter(
-      (n) => n.state === 'blocked' && !(n.terminalHandle && linkedAgentHandles.has(n.terminalHandle))
+      (n) => (n.leadState ?? n.state) === 'blocked' && !(n.terminalHandle && linkedAgentHandles.has(n.terminalHandle))
     ).length
     const activeBlockers = briefings.reduce((acc, b) => acc + b.activeBlockers.length, 0) + unlinkedBlockedAgents
 

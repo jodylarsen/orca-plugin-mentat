@@ -40,3 +40,16 @@ it('distinguishes ordinary sessions and verified zero from missing or malformed 
     assert.equal(result.counts.has('s'), false)
   }
 })
+
+it('checks normalized parent states, legacy membership and nested lists for the listed sessions only', () => {
+  const worktrees = [{ agents: [row] }]
+  const parent = { ...session, state: 'running', mainAgentState: 'done' }
+  assert.equal(subagentsBySession([parent], { worktrees: [{ agents: [session] }] }).incomplete, true)
+  assert.equal(subagentsBySession([{ ...parent, mainAgentState: 'unknown' }], { worktrees }).incomplete, true)
+  assert.equal(subagentsBySession([parent], { worktrees }).incomplete, false)
+  assert.equal(subagentsBySession([], { worktrees }).incomplete, false)
+  for (const tree of [null, { agents: 'invalid' }, { agents: [null] }]) {
+    assert.equal(subagentsBySession([session], { worktrees: [tree] }).incomplete, true)
+  }
+  assert.equal(counts([{ ...row, subagents: [{ ...active, kind: 'command' }, { ...active, membership: 'settled' }] }]), 0)
+})

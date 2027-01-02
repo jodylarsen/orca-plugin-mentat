@@ -874,6 +874,19 @@ describe('running subagents in the Agents tab', () => {
     }
   })
 
+  it('includes working children of folder sessions and applies the session rules to a finished parent', async () => {
+    for (const [lastAssistantMessage, expected] of [['Which option?', 'done'], ['Blocked on approval', 'blocked']]) {
+      const { cli } = fakeCli({
+        agents: [agentRow(1, { worktreeId: 'folder:notes', mainAgentState: 'done', lastAssistantMessage })],
+        rosters: { local: [roster(1)] }
+      })
+      const result = await collectOrcaMindMap(SETTINGS, [], 1, cli)
+      assert.equal(result.nodes['project:folder-agents'].metrics?.totalChildren, 2)
+      assert.equal(result.nodes['project:folder-agents'].metrics?.workingChildren, 1)
+      assert.equal(agentNodes(result)[0].leadState, expected)
+    }
+  })
+
   it('joins rosters within each host and combines the project copies', async () => {
     const { cli } = fakeCli({
       projects: [{ ...PROJECT, gitRemoteIdentity: { canonicalKey: 'host/owner/alpha' } }],

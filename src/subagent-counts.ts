@@ -15,10 +15,9 @@ function runningChildren(row: Row): number | undefined {
   const ids = new Set<string>()
   for (const child of children) {
     if (!child || typeof child !== 'object') return undefined
-    if (current) {
-      if (child.kind === 'command' || child.membership === 'settled') continue
-      if (child.kind !== 'agent' || child.membership !== 'live') return undefined
-    }
+    if (child.kind === 'command' || child.membership === 'settled') continue
+    if ((current || child.kind !== undefined) && child.kind !== 'agent') return undefined
+    if ((current || child.membership !== undefined) && child.membership !== 'live') return undefined
     if (!named(child.id) || !named(child.state)) return undefined
     const state = normalizeAgentState(child.state)
     if (state === 'unknown') return undefined
@@ -37,16 +36,36 @@ export function subagentsBySession(agents: readonly unknown[], report: unknown) 
   // Ordinary sessions do not advertise a roster. A folded working state or an
   // advertised observation does require a verifiable match, including zero.
   const expected = new Set<unknown>()
+  const unknownLead = new Set<unknown>()
+  let incomplete = false
   for (const { orcaSessionId: id, paneKey, state, mainAgentState } of rows(agents)) {
-    if (state === 'working' && named(mainAgentState) && mainAgentState !== state) expected.add(id)
+    if (named(state) && normalizeAgentState(state) === 'working' && mainAgentState !== undefined) {
+      const lead = normalizeAgentState(named(mainAgentState) ? mainAgentState : undefined)
+      if (lead !== 'working') expected.add(id)
+      if (lead === 'unknown') unknownLead.add(id)
+    }
     if (named(id)) panes.set(id, panes.has(id) ? undefined : paneKey)
   }
   const seen = new Set<string>()
-  for (const tree of rows(report.worktrees)) {
-    for (const row of rows(tree.agents)) {
+  for (const tree of report.worktrees) {
+    if (!tree || !Array.isArray(tree.agents)) {
+      incomplete = true
+      continue
+    }
+    for (const row of tree.agents) {
+      if (!row || typeof row !== 'object') {
+        incomplete = true
+        continue
+      }
       const id = row.orcaSessionId
-      if (row.subagentObservation !== undefined || row.children !== undefined || row.subagents !== undefined) expected.add(id)
-      if (!named(id)) continue
+      const advertised = row.subagentObservation !== undefined || row.children !== undefined || row.subagents !== undefined
+      if (!named(id)) {
+        if (advertised) incomplete = true
+        continue
+      }
+      // The roster can include sessions that closed between the two reads.
+      if (!panes.has(id)) continue
+      if (advertised) expected.add(id)
       if (seen.has(id)) {
         counts.delete(id)
         continue
@@ -54,10 +73,13 @@ export function subagentsBySession(agents: readonly unknown[], report: unknown) 
       seen.add(id)
       if (!named(row.paneKey) || panes.get(id) !== row.paneKey) continue
       const count = runningChildren(row)
-      if (count !== undefined) counts.set(id, count)
+      if (count !== undefined) {
+        if (count > 0 && unknownLead.has(id)) incomplete = true
+        counts.set(id, count)
+      }
     }
   }
-  return { counts, incomplete: [...expected].some(id => !named(id) || !counts.has(id)) }
+  return { counts, incomplete: incomplete || [...expected].some(id => !named(id) || !counts.has(id)) }
 }
 
 /** Orca folds child activity into the session state. Count an idle lead only once, in the idle column. */

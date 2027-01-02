@@ -518,7 +518,7 @@ export async function collectOrcaMindMap(
 
     const state = deriveSessionState(a.state, a.lastAssistantMessage)
     const running = a._runningSubagents
-    const lead = normalizeAgentState(a.mainAgentState)
+    const lead = deriveSessionState(a.mainAgentState, a.lastAssistantMessage)
     // The main agent can be idle or waiting while the aggregate is working, even if
     // its last child finished between agent list and worktree ps (a verified zero).
     const leadKnown = running !== undefined && state === 'working' && lead !== 'unknown' && lead !== state
