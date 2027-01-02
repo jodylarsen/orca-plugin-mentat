@@ -23,6 +23,8 @@ export interface LandedFacts {
   integrationBranch?: string
   /** The tip is in that branch, or it has the tip's version of every file the branch changed. Absent when not shown. */
   contentInIntegration?: true
+  /** The tip is the integration branch's own tip: a closed pull request at it went in by another route, and a branch with no pull request was only cut there. */
+  atIntegrationTip?: true
   /** The tip is the integration branch's own tip: a pull request at it went in by another route, and a branch that was only cut there has no work of its own. */
 }
 
@@ -75,8 +77,8 @@ export async function landedFacts(git: GitCall, baseRef: string, tip: string, me
     // was there already), or since the base's history when the tip is already in it, read in the integration branch as
     // it is now, so that a merge that was reverted there is not landed.
     const since = integration && integration.mergeBase !== tip ? integration.mergeBase : mergeBase
-    const contentInIntegration = integration !== undefined && integrationRef !== null && since !== null && tip !== integration.tip && (await sameFiles(git, integrationRef, tip, since))
-    return { ...(contentInBase ? { contentInBase: true as const } : {}), ...(integration ? { integrationBranch: integration.name } : {}), ...(contentInIntegration ? { contentInIntegration: true as const } : {}) }
+    const contentInIntegration = integration !== undefined && integrationRef !== null && since !== null && (tip === integration.tip || (await sameFiles(git, integrationRef, tip, since)))
+    return { ...(contentInBase ? { contentInBase: true as const } : {}), ...(integration ? { integrationBranch: integration.name } : {}), ...(contentInIntegration ? { contentInIntegration: true as const } : {}), ...(integration && tip === integration.tip ? { atIntegrationTip: true as const } : {}) }
   } catch {
     return {}
   }

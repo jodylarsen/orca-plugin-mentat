@@ -148,7 +148,7 @@ describe('work that landed on the base by content', { skip: hasGit ? false : 'gi
       const { dir, git } = gitflow('develop')
       git('checkout', '-q', 'develop')
       const got = await fact(dir)
-      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration], ['develop', undefined])
+      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration], ['develop', true])
     })
     it('says the work is in develop after a squash there', async () => {
       const { dir, git, write } = gitflow('develop')
@@ -200,7 +200,7 @@ describe('work that landed on the base by content', { skip: hasGit ? false : 'gi
       const { dir, git } = gitflow('develop')
       git('checkout', '-q', '-B', 'fix-x', 'develop')
       const got = await fact(dir)
-      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration], ['develop', undefined])
+      assert.deepEqual([got?.integrationBranch, got?.atIntegrationTip], ['develop', true])
     })
     it('names nothing when there is no develop, and when the base is develop itself', async () => {
       const { dir, git, write } = repo()

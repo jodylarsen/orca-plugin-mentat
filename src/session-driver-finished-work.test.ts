@@ -86,6 +86,10 @@ describe('a branch with no pull request whose work is in the branch the reposito
     assert.notEqual(d.decision.rule, 'open-pr')
     assert.notEqual(d.decision.state, 'needs_pr')
   })
+  it('is still asked when the branch has no pull request and was only cut at the tip of the integration branch', () => {
+    const d = run({ pr: 'none', git: git({ mergedIntoBase: false, contentInIntegration: true, atIntegrationTip: true, integrationBranch: 'develop' }) })
+    assert.equal(d.decision.rule, 'open-pr')
+  })
   it('is still asked when the work is not there', () => {
     assert.equal(run({ pr: 'none', git: git({ mergedIntoBase: false, integrationBranch: 'develop' }) }).decision.rule, 'open-pr')
     assert.equal(run({ pr: 'none', git: git({ mergedIntoBase: false, contentInBase: true, integrationBranch: 'develop' }) }).decision.rule, 'open-pr')

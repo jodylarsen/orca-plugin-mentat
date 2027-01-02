@@ -559,7 +559,7 @@ function gatesPass(facts: SessionFacts, work: WorkItem, runGates: boolean): Find
 
 /** A branch with no pull request whose work is already in the branch the repository integrates on: there is nothing to open a pull request for. */
 export function isInIntegration({ pr, git }: SessionFacts): boolean {
-  return pr === 'none' && git?.contentInIntegration === true
+  return pr === 'none' && git?.contentInIntegration === true && git.atIntegrationTip !== true
 }
 
 /** The finding every pull-request criterion shares when no pull request into the base can meet it. */
