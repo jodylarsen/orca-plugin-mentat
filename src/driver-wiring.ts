@@ -19,7 +19,7 @@ import { nodeGitRunner } from './driver-git'
 import { heldWithoutMemory, withHeldSessions, type HeldNow } from './driver-held-sessions'
 import { collectHoldSources } from './driver-hold-sources'
 import type { FactDeps } from './driver-pass-facts'
-import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
+import { NO_SENDER, sendDriverNudge } from './driver-delivery'
 import { canonicalPath, LOCAL_HOST } from './driver-place'
 import { isRepoExcluded, readRepoNames } from './driver-project-names'
 import { splitExclusions } from './driver-shared-names'
@@ -36,7 +36,7 @@ import { runTestCommand } from './pr-lifecycle-test'
 import { configProblems, PR_REVIEW_CONFIG_FILE, readPrReviewConfig, readTokenFile, type FetchFn, type PrReviewConfig } from './pr-review'
 import type { PluginSettings } from './protocol'
 import { parseSupervisorTarget } from './supervisor-target'
-import { getBriefingStatuses, sendRefused, readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
+import { getBriefingStatuses, readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
 
 /** Where `mentat-pr-review` writes its runs, inside the state folder. */
 const REVIEW_RUNS_DIR = 'pr-review'
@@ -65,7 +65,7 @@ export interface DriverWiringDeps {
 /** Where the driver remembers which sessions have a role of their own, by session ID. */
 export const protectedSessionsFile = (stateDir: string): string => path.join(driverPaths(stateDir).dir, 'protected-sessions.json')
 
-/** Who has a role of its own among the sessions of `lists`, a complete listing. `onSupervisor` is told the terminal to send as. */
+/** Who has a role of its own among the sessions of `lists`, a complete listing. `onSupervisor` is told the terminal protected as supervisor. */
 type RoleDeps = Pick<DriverWiringDeps, 'paths' | 'settings' | 'supervisorHandle' | 'cli' | 'readStored'> & Partial<Pick<DriverWiringDeps, 'logError'>>
 export function readRoles(deps: RoleDeps, lists: SessionLists, onSupervisor: (sender: string, why?: string) => void = () => {}, preview = false): Promise<RoleSources> {
   const file = protectedSessionsFile(deps.paths().stateDir)
@@ -90,7 +90,7 @@ export function readRoles(deps: RoleDeps, lists: SessionLists, onSupervisor: (se
 }
 
 /**
- * The roles, and the supervisor to send as. A picked project or session is the sender only as the last
+ * The roles and the protected supervisor. A picked project or session is known only as the last
  * reading of the roles found it for this very target; the supervisor home's session is the one the
  * worker resolved.
  */
@@ -275,41 +275,7 @@ export function reviewRunsDir(stateDir: string): string | null {
   return config && configProblems(config).length === 0 ? path.join(stateDir, REVIEW_RUNS_DIR) : null
 }
 
-// ---------------------------------------------------------------------------
-// Messages
-// ---------------------------------------------------------------------------
-
-const NO_SENDER = 'there is no supervisor session to send the message as'
-
 const shortText = (err: unknown): string => errorText(err).replace(/\s+/g, ' ').slice(0, MAX_DETAIL_CHARS)
-
-const requestIdOf = (reply: unknown): string | undefined => {
-  const { requestId, messageId } = (reply ?? {}) as { requestId?: unknown; messageId?: unknown }
-  return [requestId, messageId].find((id): id is string => typeof id === 'string' && id !== '')
-}
-
-/**
- * Mails one message to a session, as the hand-out of owner questions does. `failed` means Orca
- * refused it. Everything else that is not a success is `unknown`: it may have arrived, so it counts
- * as sent and is not repeated.
- */
-export async function sendDriverNudge(deps: Pick<DriverWiringDeps, 'cli' | 'supervisorHandle'>, request: NudgeRequest): Promise<NudgeSendResult> {
-  const to = addressOf(request.identity)
-  if (!to) return { result: 'failed', detail: 'the session has no address' }
-  // Without --from, Orca takes the terminal Orca itself was started from as the sender.
-  const from = deps.supervisorHandle()
-  if (!from) return { result: 'failed', detail: NO_SENDER }
-  // Never to the supervisor itself, whatever was read about the session before.
-  if (to === from) return { result: 'failed', detail: 'the session is the supervisor' }
-  const args = ['orchestration', 'send', '--environment', 'local', '--from', from, '--to', to, '--type', 'question', '--subject', request.subject, '--body-file', '-']
-  try {
-    const requestId = requestIdOf(await deps.cli(args, { stdin: request.body }))
-    return { result: 'sent', ...(requestId ? { requestId } : {}) }
-  } catch (err: unknown) {
-    const refused = sendRefused(err)
-    return { result: refused ? 'failed' : 'unknown', detail: shortText(err) }
-  }
-}
 
 // ---------------------------------------------------------------------------
 // The service

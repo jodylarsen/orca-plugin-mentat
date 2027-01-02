@@ -7,6 +7,7 @@
  */
 import { isDeepStrictEqual } from 'node:util'
 import { HOUR_MS, MAX_NUDGES_PER_HOUR, type DeliveryLedger } from './driver-deliveries'
+import { promptIncarnation } from './driver-facts'
 import { sessionLabel, type RemoteFacts, type Target } from './driver-pass-facts'
 import { canonicalPath } from './driver-place'
 import { changedReason, draftProblem, planFor, rememberSimulated, secondLook, type Plan, type SecondLook } from './driver-pass-look'
@@ -159,7 +160,17 @@ async function confirmNudge(run: PassRun, plan: Plan): Promise<{ look: SecondLoo
   const nudge = nudgeOf(look.decision)
   const { factsKey, progressKey } = plan.decision
   const isSame = nudge?.rule === nudgeOf(plan.decision)?.rule && look.decision.factsKey === factsKey && look.decision.progressKey === progressKey
-  return nudge && isSame ? { look, nudge } : changedReason(look.decision)
+  if (!nudge || !isSame) return changedReason(look.decision)
+  if (look.target.identity.kind === 'terminal') {
+    const first = plan.o.target.entry
+    const last = look.target.entry
+    const incarnation = first && promptIncarnation(first.agent, first.terminal)
+    if (!incarnation || !last || incarnation !== promptIncarnation(last.agent, last.terminal) ||
+        first.identity.paneKey !== last.identity.paneKey || first.identity.agent !== last.identity.agent) {
+      return 'could not confirm the same live agent in the worker terminal'
+    }
+  }
+  return { look, nudge }
 }
 
 const nudgeRecord = ({ decision }: Plan, rule: NudgeRecord['rule'], at: number, result: NudgeRecord['result']): NudgeRecord => ({
@@ -170,7 +181,7 @@ const nudgeRecord = ({ decision }: Plan, rule: NudgeRecord['rule'], at: number, 
   result
 })
 
-/** The message waits for a session to send it as (the guard `no-sender`). It was not sent and not refused: nothing is counted against the work. */
+/** The prompt waits for the supervisor to be identified (the guard `no-sender`). It was not sent and not refused: nothing is counted against the work. */
 function waitForSender(run: PassRun, plan: Plan, why: string): void {
   if (plan.real) run.waitingForSender += 1
   noteHold(run, plan, 'nudge', why)

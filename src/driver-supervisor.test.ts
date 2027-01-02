@@ -38,7 +38,7 @@ function setup(plugin: Partial<PluginSettings>, handle: string | null, ...list: 
   const watch = createSupervisorWatch(wiring)
   const settings = actSettings({ driverRunGates: true })
   const pass = async (over: Partial<DriverPassDeps> = {}): Promise<DriverPassResult> => {
-    const res = await runDriverPass(passDeps(world, home, { settings, roles: watch.roles, senderProblem: () => (watch.sender() ? null : `there is no supervisor session to send the message as${watch.why() ? ` (${watch.why()})` : ''}`), ...over }))
+    const res = await runDriverPass(passDeps(world, home, { settings, roles: watch.roles, senderProblem: () => (watch.sender() ? null : `there is no supervisor session to protect from driver input${watch.why() ? ` (${watch.why()})` : ''}`), ...over }))
     world.now += 2 * MINUTE
     return res
   }
@@ -201,7 +201,7 @@ describe('a restart that gives the picked session another handle', () => {
     world.add(NEW('s1'))
     const res = await pass()
     assert.equal(watch.sender(), '')
-    assert.match(res.view.noSender ?? '', /no supervisor session to send the message as \(the picked session term_sup is not listed any more/)
+    assert.match(res.view.noSender ?? '', /no supervisor session to protect from driver input \(the picked session term_sup is not listed any more/)
   })
 
   it('with none alarms once and clears when the session is back', async () => {

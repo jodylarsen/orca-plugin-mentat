@@ -90,8 +90,7 @@ target changes, a question session of the target before is known only by the lis
 holds the newest 50 and every older one whose terminal Orca still lists. When a project
 is picked and its supervisor cannot be told (the project or its worktree is not listed, a list could not be
 read, several sessions could be it), roles are unknown: the pass does nothing, and the heartbeat says why. A
-`mentat` worktree with no session in it has no supervisor, which is known. Messages are sent as the session
-found this way.
+`mentat` worktree with no session in it has no supervisor, which is known. The driver protects the supervisor it finds this way.
 
 ## 3. Work items and completion criteria
 
@@ -519,8 +518,8 @@ reason and, once per facts key, the journal gets a `would` entry.
     resume nudge names the step after it, so that step's switch holds it too. Only rules that send a
     nudge have a switch. A session that offers a step whose kind is off gets no answer; its question
     stays with the owner.
-12. There is a supervisor session to send as (`no-sender`). Without one the message waits: Orca is not asked,
-    so it is no refusal, nothing is counted, and it goes in the first pass that has a sender, after the usual
+12. The supervisor session is known (`no-sender`). Without one the message waits: Orca is not asked,
+    so it is no refusal, nothing is counted, and it goes in the first pass that has a known supervisor, after the usual
     second look (§7).
 
 13. The worktree is known to be clean, for a message that asks for a merge or the exit routine, or for a
@@ -1135,7 +1134,7 @@ written before anything is sent, in both modes (`src/driver-stops.ts`). It has t
 its progress key, every guard that kept it back by its name (`idle-time`, `chat`, `dirty`, ...), or the
 rule that came before the step (a question, a prompt, a blocker), the idle time still to pass, and how
 the agent's last messages were read, which is the class of the one that decides (§4.3): `none`, `question`, `offer`, `waiting-owner`, `blocker` or `not-read` (also when only the start of a chat's message is known). It
-quotes no message. A message that is due and has no session to be sent as names the guard `no-sender`. A restart, or a stop that only gets another name, writes no second line. The owner's
+quotes no message. A message that is due and has no known supervisor names the guard `no-sender`. A restart, or a stop that only gets another name, writes no second line. The owner's
 draft and the caps per hour and per pass are looked at only right before sending, so they are not in
 it: the `would` or `nudge` line has them. A stop of paused work names the rule `paused` and no step, because
 the step is not looked for; lifting the pause writes no second line for the same stop. A session without a work item gets the line of §3.
@@ -1176,7 +1175,7 @@ up is no outage. The count of silent passes and whether the owner was told are k
 does to a decision is in §4. A failed request for the CI state takes nothing from the pull request that was read
 before it: only the CI state is unknown.
 
-**No session to send as.** This is a fault of the driver, not a "would". While messages wait for a supervisor
+**Supervisor unavailable.** This is a fault of the driver, not a "would". While messages wait for a supervisor
 session in `act` mode, the heartbeat (`noSender`) and the Driver tab show a fault line with the number of
 messages withheld and since when (`since`, `total`), and why the picked session was not found. The first
 pass of an outage writes the line to the error log, once (`src/driver-sender.ts`). After three passes in a row in which messages waited, one notification goes out; the
@@ -1243,7 +1242,7 @@ repository, and the names in the setting and the approved rules that no project 
 
 ## 9. Panel
 
-A **Driver** tab: mode switch; heartbeat; a line for each forge that does not answer and one for messages without a session to send them as (§7); how many long chat messages were read whole and how many chats are held, and in a line of its own for how many other sessions the agent's earlier messages were read, came from memory or were not read (§4.3); the kinds of nudge that are switched off, and whether merges are asked for; counts per state;
+A **Driver** tab: mode switch; heartbeat; a line for each forge that does not answer and one for prompts waiting for a known supervisor (§7); how many long chat messages were read whole and how many chats are held, and in a line of its own for how many other sessions the agent's earlier messages were read, came from memory or were not read (§4.3); the kinds of nudge that are switched off, and whether merges are asked for; counts per state;
 the sessions without a work item that stopped in the last day (§3); the escalation list, with
 **Acknowledge the merge** for a merge without its checks; the driven
 sessions with state, reason, next step, criteria marks and why an action is held (a session whose state
@@ -1357,10 +1356,16 @@ and from files in the state folder, and the worker runs as the same user as the 
     two more when commits are missing or a changed file may be under a filter. Sessions in one worktree
     share the read, and the look before an act reads once more.
 
-- The driver never sends keys to a terminal, never answers a permission prompt, never interrupts
-  a turn, never launches or closes a session, never merges, approves, pushes or edits a file in a
-  worktree. Its only outward acts are a mail to a session and a gate command in that session's
-  worktree.
+- The driver submits a single automated prompt directly to the idle worker with
+  `orca terminal send --text … --enter --wait-submit 5`. The agent must still match the live
+  terminal by handle, pane, provider and process incarnation. A pane match alone cannot authorize
+  input. The prompt is one quoted JSON string so embedded line breaks and control characters
+  remain data even if the agent exits during submission. Only a matching receipt with
+  `turn_started` confirms delivery. Input acceptance alone is an unknown delivery (§4.2).
+- An enabled native chat gets `orca agent send` by session ID. A matching receipt confirms
+  admission to that chat. Neither route uses orchestration mail, retries an uncertain send,
+  steers a running turn or answers a permission prompt. The driver can also run approved gates.
+  It never launches or closes sessions, merges, approves, pushes or edits worktree files.
 - It never nudges the supervisor, a question session or a briefing session, and does nothing
   while it cannot tell which sessions those are.
 - In every mode but `off` the driver reads the newest entries of the conversation of each session it judges by its words,
@@ -1382,8 +1387,8 @@ and from files in the state folder, and the worker runs as the same user as the 
   Only act projects are included in the supervisor check, subject to the chat switch.
   These entries need verification on their host. A branch name cannot establish whether a tree is
   clean, a pull request has merged or cleanup is safe. No remote path is passed to local git.
-- A nudge is sent as the supervisor session, as every mail from Mentat is. With no supervisor session
-  nothing is sent, and the journal, the heartbeat and the Driver tab say so (§7).
+- Prompts identify Mentat as their source. With no known supervisor session, nudges wait
+  and the journal, heartbeat and Driver tab say so (§7).
 - The Forgejo or Gitea address and token file are the ones in the `prReview*` settings. The GitHub
   token is the environment variable `GH_TOKEN` or `GITHUB_TOKEN` of the Orca process; with neither,
   GitHub pull requests count as not set up. A token is read when a request needs it and is never
@@ -1402,7 +1407,7 @@ reviews are read only when the forge is set up (`prReview*` settings, or `GH_TOK
    Keep `gates-pass` out of any project's `criteria` until stage 4 for the same reason: with gate runs off it
    is `blocked` as `unverifiable`. Acknowledge the merges the list shows from before the driver.
 2. **Nudges in one project.** `driverMode` = `act`, `driverActProjects` = that project, a live supervisor
-   session to send as. Start with the kinds of nudge that proved right in stage 1 and switch the others
+   session. Start with the kinds of nudge that proved right in stage 1 and switch the others
    off with `driverDisabledRules`, for example `undraft,exit-routine`; take one out of the list at a time.
    Merges are not asked for until `driverNudgeMerge` is on. Before that, add `review-clean` to the criteria
    of each project that wants a review before a merge.

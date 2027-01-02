@@ -1,4 +1,4 @@
-/** With no supervisor session to send as, messages wait; it is no refusal by Orca (docs/session-driver.md section 4.2). */
+/** With no known supervisor session, messages wait; it is no refusal by Orca (docs/session-driver.md section 4.2). */
 import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
@@ -15,7 +15,7 @@ afterEach(() => {
   while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true })
 })
 
-const NOBODY = 'there is no supervisor session to send the message as'
+const NOBODY = 'there is no supervisor session to protect from driver input'
 
 function setup(sessions = 1) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-sender-'))
@@ -35,7 +35,7 @@ function setup(sessions = 1) {
   return { dir, world, pass, journal, beat }
 }
 
-describe('without a session to send as', () => {
+describe('without a known supervisor session', () => {
   it('a message waits, uncounted, and goes in the first pass that has one', async () => {
     const { dir, world, pass, journal } = setup()
     world.noSender = NOBODY

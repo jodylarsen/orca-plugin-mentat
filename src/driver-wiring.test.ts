@@ -6,12 +6,13 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { mockHost, mountWorker } from 'orca/testing'
 import { BRIEFING_LEDGER_KEY } from './briefing-runner'
+import { sendDriverNudge } from './driver-delivery'
 import { holdFact } from './driver-facts'
 import { runDriverPass } from './driver-runner'
 import type { NudgeRequest } from './driver-pass-run'
 import { driverPaths, readJournalTail } from './driver-store'
 import type { SessionIdentity } from './driver-types'
-import { createForgeLookup, protectedSessionsFile, readHolds, readRoles, retirementHolds, reviewRunsDir, sendDriverNudge, setupDriver, type DriverWiringDeps } from './driver-wiring'
+import { createForgeLookup, protectedSessionsFile, readHolds, readRoles, retirementHolds, reviewRunsDir, setupDriver, type DriverWiringDeps } from './driver-wiring'
 import { FakeWorld, passDeps, pluginSettings, pullRequest, TIP, session, tree, type FakeSession } from './fixtures/driver-fakes'
 import { PR_REVIEW_CONFIG_FILE } from './pr-review'
 import { policySha256 } from './quality-gates'
@@ -65,12 +66,15 @@ function wiring(over: Partial<DriverWiringDeps> = {}): DriverWiringDeps {
   }
 }
 
-const TERMINAL = { key: 'local:s1', kind: 'terminal', handle: 'term_s1', sessionId: 's1' } as SessionIdentity
-const CHAT = { key: 'local:s2', kind: 'chat', sessionId: 's2' } as SessionIdentity
+const TERMINAL = { key: 'local:s1', host: 'local', agent: 'claude', kind: 'terminal', handle: 'term_s1', sessionId: 's1' } as SessionIdentity
+const CHAT = { key: 'local:s2', host: 'local', kind: 'chat', sessionId: 's2' } as SessionIdentity
 const nudge = (identity: SessionIdentity): NudgeRequest => ({ identity, subject: 'Next step', body: 'Commit your work.', requestKey: 'key-1' })
 
-describe('a message to a session', () => {
-  const sendTo = async (identity: SessionIdentity, answer: () => unknown = () => ({ messageId: 'msg_1' }), supervisor: string | null = 'term_sup') => {
+describe('direct prompts to a session', () => {
+  const receipt = { requestId: 'req_1', provider: 'claude', observation: 'supported', stages: ['input_accepted', 'turn_started'] }
+  const started = { send: { handle: 'term_s1', accepted: true, prompt: receipt } }
+  const accepted = { status: 'accepted', receipt: { kind: 'chat', orcaSessionId: 's2', requestId: 'req_2', delivery: 'admitted_submitted' } }
+  const sendTo = async (identity: SessionIdentity, answer: () => unknown = () => started, supervisor: string | null = 'term_sup') => {
     const calls: Array<{ args: string[]; stdin?: string }> = []
     const cli = async (args: string[], options?: { stdin?: string }) => {
       calls.push({ args, stdin: options?.stdin })
@@ -82,24 +86,58 @@ describe('a message to a session', () => {
     throw err
   }
 
-  it('is mailed as a question from the supervisor, with the text on stdin', async () => {
+  it('submits one literal prompt to the worker terminal and observes the turn without interrupting', async () => {
     const { calls, res } = await sendTo(TERMINAL)
-    assert.deepEqual(res, { result: 'sent', requestId: 'msg_1' })
-    assert.deepEqual(calls, [
-      {
-        args: ['orchestration', 'send', '--environment', 'local', '--from', 'term_sup', '--to', 'term_s1', '--type', 'question', '--subject', 'Next step', '--body-file', '-'],
-        stdin: 'Commit your work.'
-      }
-    ])
+    assert.deepEqual(res, { result: 'sent', requestId: 'req_1' })
+    assert.equal(calls.length, 1)
+    const [{ args, stdin }] = calls
+    assert.equal(stdin, undefined)
+    assert.deepEqual(args, ['terminal', 'send', '--environment', 'local', '--terminal', 'term_s1', '--text', args[7], '--enter', '--wait-submit', '5'])
+    assert.match(JSON.parse(args[7]), /^Automated Mentat driver.*\nNext step\n\nCommit your work\.$/)
   })
 
-  it('goes to a chat by its session ID', async () => {
-    const { calls } = await sendTo(CHAT)
-    assert.equal(calls[0].args[calls[0].args.indexOf('--to') + 1], 'orca_session_id:s2')
+  it('keeps data and line boundaries in one inert argument even if the agent exits during submission', async () => {
+    const body = 'test\n> "quoted" \u001b\r\t$HOME ! %x% ' + String.fromCharCode(96) + ' \\path\n> data'
+    const calls: string[][] = []
+    await sendDriverNudge({ cli: async args => { calls.push(args); return started }, supervisorHandle: () => 'term_sup' }, { ...nudge(TERMINAL), body })
+    const input = calls[0][7]
+    assert.match(input, /^"[^"$!\x60%\p{Cc}]+"$/u)
+    assert.equal(JSON.parse(input).endsWith(body), true)
+  })
+
+  it('treats an unproven turn as unknown and never tries a second input or mail', async () => {
+    for (const prompt of [
+      undefined, { ...receipt, stages: ['input_accepted'] }, { ...receipt, observation: 'incarnation_replaced' },
+      { ...receipt, submit: { withheldFor: 'permission' } }, { ...receipt, provider: 'old-host' },
+      { ...receipt, requestId: '' }, { ...receipt, stages: 'turn_started' }
+    ]) {
+      const { calls, res } = await sendTo(TERMINAL, () => ({ send: { ...started.send, prompt } }))
+      assert.equal(calls.length, 1)
+      assert.equal(res.result, 'unknown')
+    }
+    assert.equal((await sendTo(TERMINAL, () => ({ send: { ...started.send, handle: 'term_other' } }))).res.result, 'unknown')
+    assert.equal((await sendTo(TERMINAL, () => ({ send: { accepted: false, refusedReason: 'no-agent', bytesWritten: 0 } }))).res.result, 'failed')
+  })
+
+  it('submits directly to an enabled chat and checks its admission receipt without steering', async () => {
+    const { calls, res } = await sendTo(CHAT, () => accepted)
+    assert.deepEqual(res, { result: 'sent', requestId: 'req_2' })
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0].args.slice(0, 5), ['agent', 'send', '--environment', 'local', 'orca_session_id:s2'])
+    assert.equal(calls[0].args.length, 6)
+    assert.match(calls[0].args[5], /^Automated Mentat driver.*\nNext step\n\nCommit your work\.$/)
+    for (const receipt of [undefined, { ...accepted.receipt, orcaSessionId: 'other' }, { ...accepted.receipt, delivery: 'unknown' }]) {
+      assert.equal((await sendTo(CHAT, () => ({ ...accepted, receipt }))).res.result, 'unknown')
+    }
+  })
+
+  it('never sends a remote address to the local host', async () => {
+    for (const id of [TERMINAL, CHAT]) assert.equal((await sendTo({ ...id, host: 'another' })).calls.length, 0)
   })
 
   it('failed when Orca refused it, and is unknown after anything that leaves the delivery open', async () => {
     const cases: Array<[unknown, string]> = [
+      [new OrcaCliError('Permission menu', 'agent_prompt_blocked'), 'failed'],
       [new OrcaCliError('No such terminal', 'not_found'), 'failed'],
       [new OrcaCliError('socket hang up', 'ECONNRESET'), 'unknown'],
       [new OrcaCliError('The runtime timed out', 'runtime_timeout'), 'unknown'],
@@ -107,7 +145,13 @@ describe('a message to a session', () => {
       [new Error('Command failed: SIGTERM'), 'unknown'],
       ['odd', 'unknown']
     ]
-    for (const [err, want] of cases) assert.equal((await sendTo(TERMINAL, fail(err))).res.result, want, String(err))
+    for (const [err, want] of cases) {
+      const { calls, res } = await sendTo(TERMINAL, fail(err))
+      assert.equal(res.result, want, String(err))
+      assert.equal(calls.length, 1)
+    }
+    const { res } = await sendTo(TERMINAL, fail(new Error('Command failed: --text private evidence')))
+    assert.doesNotMatch(res.detail ?? '', /private evidence/)
   })
 
   it('is never sent to the supervisor itself', async () => {
@@ -425,7 +469,7 @@ describe('the forges', () => {
 })
 
 describe('the driver as wired', () => {
-  it('waits without a supervisor session, asks Orca for nothing, and sends as the one that comes', async () => {
+  it('waits until it can protect the supervisor and submits directly to the worker once', async () => {
     const world = new FakeWorld()
     world.add([session('s1', { worktree: realWorktree() }), tree()])
     const sends: string[][] = []
@@ -433,7 +477,7 @@ describe('the driver as wired', () => {
     const cli: DriverWiringDeps['cli'] = async (args, options) => {
       if (args[1] !== 'send') return world.cli(args, options)
       sends.push(args)
-      return { messageId: 'msg_1' }
+      return { send: { handle: 'term_s1', accepted: true, prompt: { requestId: 'req_3', stages: ['input_accepted'] } } }
     }
     const driver = setupDriver(wiring({ cli, supervisorHandle: () => supervisor, settings: () => pluginSettings({ driverMode: 'act', driverActProjects: 'example' }) }))
     for (let i = 0; i < 4; i++) assert.deepEqual(await driver.passNow(), { ok: true })
@@ -441,9 +485,31 @@ describe('the driver as wired', () => {
     assert.match(driver.view()?.noSender ?? '', /^1 message waits: there is no supervisor session/)
     supervisor = 'term_sup'
     await driver.passNow()
+    await driver.passNow()
     driver.stop()
-    assert.deepEqual(sends.map((a) => a[a.indexOf('--from') + 1]), ['term_sup'])
+    assert.deepEqual(sends.map((a) => a.slice(0, 6)), [['terminal', 'send', '--environment', 'local', '--terminal', 'term_s1']])
+    assert.equal(sends[0].includes('--from'), false)
     assert.equal(driver.view()?.noSender, undefined)
+  })
+
+  it('holds a terminal whose process changed, is a shell or is no longer bound to the worker', async () => {
+    for (const change of [{ agentIdentity: undefined }, { agentIdentity: 'codex' }, { orphaned: true }, { incarnationId: 'replacement' }, { leafId: 'other' }]) {
+      const world = new FakeWorld()
+      world.add([session('s1', { worktree: realWorktree() }), tree()])
+      const sends: string[][] = []
+      let lists = 0
+      const cli: DriverWiringDeps['cli'] = async (args, options) => {
+        if (args[1] === 'send') sends.push(args)
+        const reply = await world.cli(args, options)
+        if (args[0] === 'terminal' && args[1] === 'list' && ++lists > 1) Object.assign(reply.terminals[0], change)
+        return reply
+      }
+      const driver = setupDriver(wiring({ cli, settings: () => pluginSettings({ driverMode: 'act', driverActProjects: 'example' }) }))
+      await driver.passNow()
+      driver.stop()
+      assert.ok(lists > 1)
+      assert.deepEqual(sends, [])
+    }
   })
 
   it('judges by the default criteria the owner wrote, also after a reload, when the list lacks one that others need', async () => {
