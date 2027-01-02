@@ -19,7 +19,9 @@ import { nodeGitRunner } from './driver-git'
 import { heldWithoutMemory, withHeldSessions, type HeldNow } from './driver-held-sessions'
 import { collectHoldSources } from './driver-hold-sources'
 import type { FactDeps } from './driver-pass-facts'
-import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
+import type { NudgeSendResult } from './driver-pass-run'
+import type { TerminalPrompts } from './driver-terminal'
+import { NO_CHAT_TERMINAL, NO_SENDER, sendDriverNudge } from './driver-delivery'
 import { canonicalPath, LOCAL_HOST } from './driver-place'
 import { isRepoExcluded, readRepoNames } from './driver-project-names'
 import { splitExclusions } from './driver-shared-names'
@@ -43,6 +45,7 @@ const REVIEW_RUNS_DIR = 'pr-review'
 const MAX_DETAIL_CHARS = 200
 
 export interface DriverWiringDeps {
+  prompts: TerminalPrompts
   retirementProblem?: FactDeps['retirementProblem']
   retireNow?: FactDeps['retireNow']
   settings: () => PluginSettings
@@ -66,7 +69,7 @@ export interface DriverWiringDeps {
 /** Where the driver remembers which sessions have a role of their own, by session ID. */
 export const protectedSessionsFile = (stateDir: string): string => path.join(driverPaths(stateDir).dir, 'protected-sessions.json')
 
-/** Who has a role of its own among the sessions of `lists`, a complete listing. `onSupervisor` is told the terminal to send as. */
+/** Who has a role of its own among the sessions of `lists`, a complete listing. `onSupervisor` is told the terminal protected as supervisor. */
 type RoleDeps = Pick<DriverWiringDeps, 'paths' | 'settings' | 'supervisorHandle' | 'cli' | 'readStored'> & Partial<Pick<DriverWiringDeps, 'logError'>>
 export function readRoles(deps: RoleDeps, lists: SessionLists, onSupervisor: (sender: string, why?: string) => void = () => {}, preview = false): Promise<RoleSources> {
   const file = protectedSessionsFile(deps.paths().stateDir)
@@ -91,7 +94,7 @@ export function readRoles(deps: RoleDeps, lists: SessionLists, onSupervisor: (se
 }
 
 /**
- * The roles, and the supervisor to send as. A picked project or session is the sender only as the last
+ * The roles and the protected supervisor. A picked project or session is known only as the last
  * reading of the roles found it for this very target; the supervisor home's session is the one the
  * worker resolved.
  */
@@ -276,50 +279,11 @@ export function reviewRunsDir(stateDir: string): string | null {
   return config && configProblems(config).length === 0 ? path.join(stateDir, REVIEW_RUNS_DIR) : null
 }
 
-// ---------------------------------------------------------------------------
-// Messages
-// ---------------------------------------------------------------------------
-
-/**
- * The supervisor's terminal handle means nothing on a paired host, which has no such terminal: a session there
- * can only answer this message. The same words end every message to a paired host's session.
- */
-export const REPLY_HOW = "Reply with: orca orchestration reply --id <the ID in the header of this message> --body '<your answer>'. The supervisor is on another host, so a message sent to it by handle cannot arrive."
-
-const withReplyHow = (body: string, host: string): string => (host === LOCAL_HOST ? body : `${body}\n\n${REPLY_HOW}`)
-
-const NO_SENDER = 'there is no supervisor session to send the message as'
-
 const shortText = (err: unknown): string => errorText(err).replace(/\s+/g, ' ').slice(0, MAX_DETAIL_CHARS)
 
 const requestIdOf = (reply: unknown): string | undefined => {
   const { requestId, messageId } = (reply ?? {}) as { requestId?: unknown; messageId?: unknown }
   return [requestId, messageId].find((id): id is string => typeof id === 'string' && id !== '')
-}
-
-/**
- * Mails one message to a session, as the hand-out of owner questions does. `failed` means Orca
- * refused it. Everything else that is not a success is `unknown`: it may have arrived, so it counts
- * as sent and is not repeated.
- */
-export async function sendDriverNudge(deps: Pick<DriverWiringDeps, 'cli' | 'supervisorHandle'>, request: NudgeRequest): Promise<NudgeSendResult> {
-  const to = addressOf(request.identity)
-  if (!to) return { result: 'failed', detail: 'the session has no address' }
-  // Without --from, Orca takes the terminal Orca itself was started from as the sender.
-  const from = deps.supervisorHandle()
-  if (!from) return { result: 'failed', detail: NO_SENDER }
-  // Never to the supervisor itself, whatever was read about the session before.
-  if (request.identity.host === LOCAL_HOST && to === from) return { result: 'failed', detail: 'the session is the supervisor' }
-  // A session of a paired host is mailed by this machine's Orca with `--on`; the handle is that host's own.
-  const where = request.identity.host === LOCAL_HOST ? [] : ['--on', request.identity.host]
-  const args = ['orchestration', 'send', '--environment', 'local', ...where, '--from', from, '--to', to, '--type', 'question', '--subject', request.subject, '--body-file', '-']
-  try {
-    const requestId = requestIdOf(await deps.cli(args, { stdin: withReplyHow(request.body, request.identity.host) }))
-    return { result: 'sent', ...(requestId ? { requestId } : {}) }
-  } catch (err: unknown) {
-    const refused = sendRefused(err)
-    return { result: refused ? 'failed' : 'unknown', detail: shortText(err) }
-  }
 }
 
 /**
@@ -387,7 +351,21 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       worktreeExists: (worktreePath) => !isFolderGone(worktreePath),
       excluded: (project, repoNames) => isRepoExcluded(project, { repoNames, excludedProjects: deps.settings().excludedProjects })
     },
-    sendNudge: (request) => sendDriverNudge({ cli: deps.cli, supervisorHandle: supervisor.sender }, request),
+    inputVersion: deps.prompts.version,
+    chatNudgeProblem: NO_CHAT_TERMINAL,
+    sendNudge: request => sendDriverNudge({
+      prompts: deps.prompts, cli: deps.cli, supervisorHandle: supervisor.sender,
+      verifyRoles: async (lists, cli, expected) => {
+        const matching = lists.terminals.filter(t => (t as { handle?: unknown })?.handle === expected)
+        if (matching.length !== 1 || !(matching[0] as { connected?: boolean }).connected) return false
+        const supervisors = lists.agents.filter(a => terminalOf(a, lists.terminals) === matching[0])
+        if (supervisors.length !== 1 || lists.ambiguous?.has((supervisors[0] as { orcaSessionId: string }).orcaSessionId)) return false
+        let sender = ''
+        const roles = await readRoles({ ...deps, cli }, lists, handle => { sender = handle }, true)
+        const role = roleFact(request.identity, roles)
+        return expected === sender && !role.unknown && !role.supervisor && !role.question && !role.briefing
+      }
+    }, request),
     sendNews: (mail) => sendDriverNews({ cli: deps.cli, supervisorHandle: supervisor.sender }, mail),
     senderProblem: () => (supervisor.sender() ? null : supervisor.why() ? `${NO_SENDER} (${supervisor.why()})` : NO_SENDER),
     worktreeExists: (worktreePath) => !isFolderGone(worktreePath),

@@ -13,6 +13,10 @@
   "pluginApi": 1,
   "main": "src/worker.ts",
   "contributes": {
+    "hooks": [
+      { "event": "agent.prompt.before" },
+      { "event": "terminal.send" }
+    ],
     "panels": [
       {
         "id": "mentat",
@@ -454,8 +458,8 @@
       },
       {
         "key": "driverDriveChats",
-        "title": "Session driver: act on chats",
-        "description": "Off: chats are only observed. The driver shows the state of their work, sends them nothing and runs no gates for them, because it cannot see whether you have unsent text in a chat. On: chats are treated like terminals, but a chat whose whole last message could not be read gets no message and no gate run. A message can arrive while you are typing there. This setting does not decide what is read. In every mode but off the driver reads the newest entries of the conversation of each session it judges, terminal or chat: a session is judged by the agent's last four messages, back to what you last wrote, and of a chat with a long last message Orca lists only the start. It keeps only the ends of those messages, in memory, and in its records at most the words of a blocker the agent reports. Excluding or pausing the project stops the reading.",
+        "title": "Session driver: allow approved gates for chats",
+        "description": "Native chats have no terminal and receive no driver prompts. When enabled, approved gates can run for chats whose whole last message the driver could read. When disabled, chats are only observed. This setting does not decide what is read. In every mode but off the driver reads the newest entries of the conversation of each session it judges, terminal or chat: a session is judged by the agent's last four messages, back to what you last wrote, and of a chat with a long last message Orca lists only the start. It keeps only the ends of those messages, in memory, and in its records at most the words of a blocker the agent reports. Excluding or pausing the project stops the reading.",
         "type": "boolean",
         "default": false
       },
@@ -499,7 +503,7 @@
       {
         "key": "driverActHosts",
         "title": "Session driver: paired hosts it may act on",
-        "description": "Comma-separated names or IDs of paired Orca environments (a name with a comma in it is written as its ID) where the driver may send messages, besides the project and mode settings. Empty: the sessions of a paired host are only observed, which is how a new host starts. Git and the forge are not read across hosts, so no nudge that needs them is due for such a session yet. Naming a host does let its sessions appear in the supervisor's check and in the driver's news mail. A message to such a session ends with how to reply from that host.",
+        "description": "Comma-separated names or IDs of paired Orca environments (a name with a comma in it is written as its ID) where the driver may send messages, besides the project and mode settings. Empty: the sessions of a paired host are only observed, which is how a new host starts. Git and the forge are not read across hosts, so no nudge that needs them is due for such a session yet. Naming a host does let its sessions appear in the supervisor's check and in the driver's news mail. The driver's direct prompt goes to this machine's terminals only, so no prompt is sent to such a session yet.",
         "type": "string",
         "default": "",
         "maxLength": 300
@@ -508,6 +512,13 @@
         "key": "driverNudgeMerge",
         "title": "Session driver: ask for merges",
         "description": "Off: the driver never asks a session to merge, and does not say yes when one offers to. Work that is ready to merge is listed on the Driver tab as waiting for a merge. On: it asks the session to merge once every criterion before the merge is met. A review counts only when review-clean is among the criteria, and the default criteria do not have it.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "driverCloseHandStarted",
+        "title": "Session driver: also close finished sessions I started by hand",
+        "description": "The driver closes a finished session that has no work item (idle past the idle time, nothing typed and unsent, no open question, a clean tree with nothing unpushed and no saved stash) when an agent launched it. Off: sessions in main checkouts and in worktrees without a CLI or orchestration record are never closed, duplicates included. On: those close too. Orca records who made a worktree, not who started a session, so any session in a worktree the CLI or orchestration created counts as agent-launched, also one you opened there by hand. Sessions in main checkouts, and any without that record, count as started by hand: with this off, most of them stay open. Every close is recorded first, with the session ID and last message, under closed-sessions in the driver's folder.",
         "type": "boolean",
         "default": false
       }

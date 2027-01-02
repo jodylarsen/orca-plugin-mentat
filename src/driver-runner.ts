@@ -18,6 +18,7 @@ import { shownClosing, trackFolder, type FolderHealth, type FolderState } from '
 import { bootTimeMs, orcaRuntimeId, readList, listSessions } from './driver-facts'
 import { judge, type Bench, type LastLook } from './driver-judge'
 import { carryOut } from './driver-pass-actions'
+import { closeFinishedSessions } from './driver-close-pass'
 import { retireDue } from './driver-retire-step'
 import {
   LOCAL_HOST,
@@ -523,7 +524,7 @@ function noteStandstill(deps: DriverPassDeps, { run, error, folder }: Work, stor
   // The owner was told of that at once. The stretch goes on when the folder is safe again.
   if (folder?.unsafe) return storedStretch(deps.memory.standstill ?? stored)
   const hasActed = run !== undefined && run.sent + run.started > 0
-  const problem = hasActed ? null : (error ?? run?.blocked ?? null)
+  const problem = hasActed ? null : (error ?? run?.blocked ?? run?.missingBindings ?? run?.verificationProblem ?? null)
   const { standstill, notify } = trackStandstill(deps.memory.standstill ?? stored, problem)
   if (notify) tell({ deps, errors }, notify)
   return standstill
@@ -638,6 +639,7 @@ async function passUnderLock(given: DriverPassDeps, policy: PolicyState, first: 
   await mailNews(run)
   deps.onStep?.('sending messages and starting gate runs')
   await carryOut(run)
+  await closeFinishedSessions(run)
   await retireDue(run)
   const forges = noteForges(run, lastBeat?.forges)
   const projectProblems = projectNameProblems({ settings: deps.settings, rules: policy.config, repos: world.repos })

@@ -461,6 +461,8 @@ export interface PluginSettings {
   driverHostsOff: string
   /** Paired hosts the driver may act on, separated by commas; empty: their sessions are only observed. */
   driverActHosts: string
+  /** Also close finished sessions that were started by hand. Off by default. */
+  driverCloseHandStarted: boolean
 }
 
 export type BriefingRunStatus = 'running' | 'completed' | 'failed' | 'timed-out'

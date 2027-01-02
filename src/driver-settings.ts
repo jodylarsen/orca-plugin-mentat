@@ -32,7 +32,8 @@ export const DRIVER_SETTING_DEFAULTS: Readonly<Pick<PluginSettings, DriverSettin
   driverDisabledRules: '',
   driverNudgeMerge: false,
   driverHostsOff: '',
-  driverActHosts: ''
+  driverActHosts: '',
+  driverCloseHandStarted: false
 }
 
 /** Smallest and largest value of the number settings, as in orca-plugin.json. */
@@ -91,7 +92,7 @@ function readNumber(settings: PluginSettings, key: keyof typeof DRIVER_SETTING_R
 }
 
 type TextKey = 'driverActProjects' | 'driverDefaultCriteria' | 'driverPolicyFile' | 'driverDisabledRules' | 'driverHostsOff' | 'driverActHosts'
-type FlagKey = 'driverRunGates' | 'driverAnswerNextStep' | 'driverDriveChats' | 'driverPairedHosts' | 'driverVerifyRetirement' | 'driverRetireWhenDue' | 'driverNudgeMerge'
+type FlagKey = 'driverRunGates' | 'driverAnswerNextStep' | 'driverDriveChats' | 'driverPairedHosts' | 'driverVerifyRetirement' | 'driverRetireWhenDue' | 'driverNudgeMerge' | 'driverCloseHandStarted'
 
 /** The text of a setting, read further by `read`; another type is the default and a problem. */
 function readText<T>(settings: PluginSettings, key: TextKey, read: (text: string) => Read<T>): Read<T> {
@@ -202,6 +203,7 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
   const nudgeMerge = readFlag(settings, 'driverNudgeMerge')
   const hostsOff = readText(settings, 'driverHostsOff', (text) => ({ value: hostList(text), problems: [] }))
   const actHosts = readText(settings, 'driverActHosts', (text) => ({ value: hostList(text), problems: [] }))
+  const closeHandStarted = readFlag(settings, 'driverCloseHandStarted')
   return {
     ...DEFAULT_DRIVER_SETTINGS,
     mode: mode.value,
@@ -214,6 +216,7 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
     driveChats: driveChats.value,
     verifyRetirement: retirement.value,
     retireWhenDue: retireWhenDue.value,
+    closeHandStarted: closeHandStarted.value,
     pairedHosts: settings.includePairedHosts === true && paired.value,
     disabledRules: switchedOffRules(disabled.value, nudgeMerge.value),
     hostsOff: hostsOff.value,
@@ -221,6 +224,6 @@ export function driverSettingsFrom(settings: PluginSettings, home: string, pathA
     intervalSeconds: interval.value,
     policyFile: policy.value,
     excludedProjects: settings.excludedProjects,
-    problems: [mode, interval, projects, criteria, idle, perDay, policy, runGates, answerNextStep, driveChats, paired, retirement, retireWhenDue, disabled, nudgeMerge, hostsOff, actHosts].flatMap((r) => r.problems)
+    problems: [mode, interval, projects, criteria, idle, perDay, policy, runGates, answerNextStep, driveChats, paired, retirement, retireWhenDue, disabled, nudgeMerge, closeHandStarted, hostsOff, actHosts].flatMap((r) => r.problems)
   }
 }

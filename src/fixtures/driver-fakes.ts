@@ -305,7 +305,10 @@ export function agentRow(s: FakeSession): Record<string, unknown> {
 
 export function terminalRow(s: FakeSession): Record<string, unknown> {
   const [tabId, leafId] = paneKey(s).split(':')
-  return { handle: s.handle, tabId, leafId, title: s.title, worktreePath: s.worktree, connected: s.connected, writable: s.connected }
+  return {
+    handle: s.handle, tabId, leafId, title: s.title, worktreePath: s.worktree, connected: s.connected, writable: s.connected,
+    agentIdentity: 'claude', ptyId: 'pty-' + s.id, incarnationId: 'inc-' + s.id, orphaned: false, executionHostId: 'local', verdict: s.connected ? 'live' : 'exited'
+  }
 }
 
 const tracksOf = (t: FakeTree): string | null => (t.tracks === undefined ? t.upstream : t.tracks)

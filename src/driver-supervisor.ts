@@ -29,7 +29,7 @@ export interface SupervisorFound {
   handles: string[]
   /** Session IDs of everybody in the supervisor's worktree, the supervisor among them: none is driven. */
   sessionsThere: ReadonlySet<string>
-  /** The terminal messages are sent as; '' when no supervisor session runs. */
+  /** The protected terminal, or '' when no supervisor session runs. */
   sender: string
   /** Why there is no sender, when a picked session could not be found; the owner is shown it. */
   why?: string
