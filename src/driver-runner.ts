@@ -450,8 +450,11 @@ async function mailQueued(run: PassRun, sendNews: NonNullable<DriverPassDeps['se
     for (const entry of unmailed) {
       if (due.length >= limit) break
       if (refused.has(entry[0]) || deps.mayAct(entry[1].project) !== null) continue
+      const own = entry[1].batch ?? MAX_MAIL_LINES
+      // A line that was isolated waits for a mail of its own size, never behind lines that would make it larger.
+      if (due.length >= own) continue
       due.push(entry)
-      limit = Math.min(limit, entry[1].batch ?? MAX_MAIL_LINES)
+      limit = Math.min(limit, own)
     }
     const mail = newsMail(due.map(([, item]) => datedLine(item.line, item.at)))
     if (!mail) return
@@ -468,7 +471,7 @@ async function mailQueued(run: PassRun, sendNews: NonNullable<DriverPassDeps['se
       const batch = Math.max(1, Math.floor(due.length / 2))
       for (const [key, item] of due) {
         unmailed.delete(key)
-        unmailed.set(key, { ...item, batch })
+        unmailed.set(key, { ...item, batch: Math.min(item.batch ?? MAX_MAIL_LINES, batch) })
         refused.add(key)
       }
       continue
