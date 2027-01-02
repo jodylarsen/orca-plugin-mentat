@@ -68,18 +68,18 @@ export function newsEntries({ causes, step, at, host, session, label, rule }: Ne
 
 const lineOf = (entry: NewsEntry): string => `${JSON.stringify(entry)}\n`
 
-/** The `at` of the last complete entry of a file's text, 0 when there is none. */
+/** The greatest `at` of the complete entries of a file's text, 0 when there is none (a file from before the ordering may not be in order). */
 function newestAt(text: string): number {
-  const lines = text.split('\n')
-  for (let i = lines.length - 1; i >= 0; i--) {
+  let newest = 0
+  for (const line of text.split('\n')) {
     try {
-      const at = (JSON.parse(lines[i]) as { at?: unknown }).at
-      if (typeof at === 'number' && Number.isFinite(at)) return at
+      const at = (JSON.parse(line) as { at?: unknown }).at
+      if (typeof at === 'number' && Number.isFinite(at)) newest = Math.max(newest, at)
     } catch {
-      // An empty or cut-off line: look at the one before it.
+      // An empty or cut-off line has no time.
     }
   }
-  return 0
+  return newest
 }
 
 function readIfPresent(file: string): string | null {
@@ -145,12 +145,8 @@ function tailOf(old: string, maxBytes: number): string {
 
 /** An archive name that is not taken: the time, or the next number after the newest archive when two rotations share one. */
 function freeArchive(dir: string, now: number): string {
-  let taken: string[] = []
-  try {
-    taken = fs.readdirSync(dir).filter((name) => /^news\.jsonl\.\d{15}$/.test(name)).sort()
-  } catch {
-    // A folder that cannot be listed gets the time as the name; the exclusive create below still refuses a name that is taken.
-  }
+  // A folder that cannot be listed fails the rotation: without the names there is no order, and pruning could take the new archive.
+  const taken = fs.readdirSync(dir).filter((name) => /^news\.jsonl\.\d{15}$/.test(name)).sort()
   const newest = taken.length > 0 ? Number(taken[taken.length - 1].slice(NEWS_FILE.length + 1)) : 0
   return path.join(dir, `${NEWS_FILE}.${String(Math.max(now, newest + 1)).padStart(15, '0')}`)
 }
@@ -169,8 +165,13 @@ function rotate(dir: string, file: string, old: string, entries: readonly NewsEn
     } catch (err: unknown) {
       // A name that is taken is the one thing never to get past; a file system with no hard links gets an exclusive copy.
       if (err instanceof Error && 'code' in err && err.code === 'EEXIST') throw err
-      archived = true
-      fs.copyFileSync(archiveTmp, archive, fs.constants.COPYFILE_EXCL)
+      try {
+        fs.copyFileSync(archiveTmp, archive, fs.constants.COPYFILE_EXCL)
+      } catch (copyErr: unknown) {
+        // Only a name this attempt made is its own to remove: an exclusive copy that found the name taken made nothing.
+        archived = !(copyErr instanceof Error && 'code' in copyErr && copyErr.code === 'EEXIST')
+        throw copyErr
+      }
     }
     archived = true
     fs.unlinkSync(archiveTmp)
@@ -253,7 +254,8 @@ export function appendNewsWithBacklog(owner: object, dir: string, entries: reado
   const pending = [...(before?.entries ?? []), ...entries]
   const marker = before?.dropped ? [droppedEntry(before.dropped, uniqueAt(Date.now()))] : []
   try {
-    const result = appendNews(dir, [...marker, ...pending], maxBytes)
+    // The marker goes last: the entries that waited keep the times they were raised at.
+    const result = appendNews(dir, [...pending, ...marker], maxBytes)
     backlogs.delete(owner)
     return result
   } catch (err: unknown) {

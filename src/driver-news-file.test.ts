@@ -4,6 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
+import realFs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
@@ -148,19 +149,56 @@ describe('appendNews', () => {
     const ats = lines(path.join(dir, NEWS_FILE)).map((l) => JSON.parse(l).at)
     assert.deepEqual(ats, [1_000_000, 1_000_001, 1_000_002])
   })
-  it('gives the dropped marker a time like any entry', () => {
+  it('writes the dropped marker after the entries that waited, which keep their times', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
     dirs.push(dir)
     const owner = {}
     fs.mkdirSync(path.join(dir, NEWS_FILE))
-    const many = Array.from({ length: BACKLOG_KEPT + 1 }, (_, i) => newsEntries({ ...base, at: i, causes: [`n${i}`] })[0])
+    const many = Array.from({ length: BACKLOG_KEPT + 1 }, (_, i) => newsEntries({ ...base, at: 1000 + i * 10, causes: [`n${i}`] })[0])
     assert.throws(() => appendNewsWithBacklog(owner, dir, many))
     fs.rmSync(path.join(dir, NEWS_FILE), { recursive: true })
-    const fresh = newsEntries({ ...base, at: 1, causes: ['fresh'] })
-    appendNewsWithBacklog(owner, dir, fresh)
-    const ats = lines(path.join(dir, NEWS_FILE)).map((l) => JSON.parse(l).at)
-    assert.deepEqual(ats, [...ats].sort((a, b) => a - b))
-    assert.equal(new Set(ats).size, ats.length)
+    appendNewsWithBacklog(owner, dir, [])
+    const written = lines(path.join(dir, NEWS_FILE)).map((l) => JSON.parse(l))
+    assert.equal(written.length, BACKLOG_KEPT + 1)
+    assert.equal(written[0].at, many[1].at, 'the times of the entries that waited are kept')
+    const marker = written.at(-1)
+    assert.equal(marker.rule, 'news-file')
+    assert.match(marker.text, /^1 news lines could not be written/)
+    assert.ok(marker.at > written.at(-2).at)
+  })
+  it('finds the greatest time in a file that is not in order', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    const e = (at: number, text: string) => ({ at, host: 'local', session: 's', label: 'l', rule: 'r', text, step: '' })
+    fs.writeFileSync(path.join(dir, NEWS_FILE), `${JSON.stringify(e(1_000_000, 'a'))}\n${JSON.stringify(e(500, 'b'))}\n`)
+    appendNews(dir, [e(600, 'c')])
+    assert.equal(lines(path.join(dir, NEWS_FILE)).map((l) => JSON.parse(l).at).at(-1), 1_000_001)
+  })
+  it('keeps an archive it did not make when the copy finds the name taken, and leaves the file as it was', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    appendNews(dir, newsEntries({ ...base, causes: ['first'] }))
+    const name = `${NEWS_FILE}.${String(5000).padStart(15, '0')}`
+    const realLink = realFs.linkSync
+    const realCopy = realFs.copyFileSync
+    let hit = false
+    ;(realFs as unknown as { linkSync: unknown }).linkSync = () => {
+      throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
+    }
+    ;(realFs as unknown as { copyFileSync: unknown }).copyFileSync = () => {
+      fs.writeFileSync(path.join(dir, name), 'theirs')
+      hit = true
+      throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' })
+    }
+    try {
+      assert.throws(() => appendNews(dir, newsEntries({ ...base, causes: ['second'] }), 10, 5000))
+    } finally {
+      ;(realFs as unknown as { linkSync: unknown }).linkSync = realLink
+      ;(realFs as unknown as { copyFileSync: unknown }).copyFileSync = realCopy
+    }
+    assert.ok(hit)
+    assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), 'theirs')
+    assert.match(fs.readFileSync(path.join(dir, NEWS_FILE), 'utf8'), /first/)
   })
   it('never replaces an archive, when two rotations share a time', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
@@ -200,9 +238,9 @@ describe('appendNews', () => {
     fs.rmSync(path.join(dir, NEWS_FILE), { recursive: true })
     appendNewsWithBacklog(owner, dir, [])
     const texts = lines(path.join(dir, NEWS_FILE)).map((l) => JSON.parse(l).text)
-    assert.match(texts[0], /^3 news lines could not be written/)
+    assert.match(texts.at(-1) ?? '', /^3 news lines could not be written/)
     assert.equal(texts.length, BACKLOG_KEPT + 1)
-    assert.equal(texts[1], 'n3')
+    assert.equal(texts[0], 'n3')
   })
   it('starts a new line after a fragment that a cut-short write left', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
