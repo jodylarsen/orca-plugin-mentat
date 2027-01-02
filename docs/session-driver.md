@@ -510,6 +510,12 @@ Known limit: the key holds counts, not contents, so a session that edits files t
 
 Second limit: only the driver's own nudges are messages here. Mail that another session or the supervisor sends to the terminal is not in the driver's facts, so a session that is only ever mailed by them is not counted until the driver has a fact for it.
 
+### 4.1b A session that waits for a person
+
+Written 2027-01-01 from the hourly review: 15 sessions were in Orca state `waiting` (4 local, 11 on admin-01), two asking the owner with the question tool which identity to push as and one on a permission prompt, for hours, and the driver only journalled `permission-wait`.
+
+`src/driver-owner-wait.ts` (`ownerWaitNews`, called from `dueAlarms`): a session whose status is `waiting` (Orca's status for both a question tool and a permission prompt; a prompt flag on a session with another status is not timed and only chooses the wording) for longer than `driverIdleMinutes` raises the alarm `owner-wait` once for that wait (the key is when the session entered the state, so leaving it and waiting again is new news). It is on the news file and in the mail like any alarm, and mail groups many into one mail with a line each. It is judged from the session's own state, so a session with no work item is told of too; the supervisor, question and briefing sessions (`role`) and paused sessions are not. The line says what it waits for (a question in its message, a permission prompt, or input) and quotes the first line of what the agent said as a JSON string, so that it is data; options that follow the question on its line or in later lines are not passed on (a question that names its options inside the sentence is quoted whole) and the driver never answers. For a paired host the facts a pass reads are the same (`status`, `statusSince`, `permissionWait`, `lastMessage`, `quotable`; a `statusSince` that is missing, zero or not a number is no wait), so it works there once those are read with the host.
+
 ### 4.2 Guards on a nudge
 
 A due nudge is sent only when every guard passes. Otherwise the decision carries `held` with the

@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto'
 import type { UnreadStretch } from './driver-forge-types'
 import type { ChatReading, CriterionResult, DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
 import { IDLE_TURNS_AT, idleTurnsDetail, progressKeyOf, trackIdleTurns, type IdleTurns } from './driver-idle-turns'
+import { ownerWaitNews } from './driver-owner-wait'
 import { siblingNote } from './driver-listed-twice'
 import { MERGE_NOT_ASKED, afterTree, heldGuards, nudgeBudget, objectsIn, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
@@ -339,6 +340,10 @@ function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, raised: r
   // One key for ever: a configuration that keeps changing is told of once for the session.
   if (facts.gitConfigChanged && verdict.rule !== 'role' && shadowedBy === undefined) news.push({ alarm: { kind: 'git-config-changed', detail: GIT_CONFIG_CHANGED }, key: 'git-config-changed' })
   if (verdict.alarm) tell(verdict.alarm, verdict.reason, verdict.newsKey)
+  // A wait for a person is news after one idle window, once for each wait (`since` tells one from the next).
+  const waiting = shadowedBy === undefined ? ownerWaitNews({ rule: verdict.rule, session: facts.session, idleMinutes: settings.idleMinutes, now }) : null
+  // Its key is the wait alone (not the state of the work), so a change of verdict during one wait does not tell it again.
+  if (waiting) news.push({ alarm: { kind: 'owner-wait', detail: waiting.detail }, key: waiting.key })
   if (work) for (const { key, detail } of mergeNews(work, facts, criteria, raised)) news.push({ alarm: { kind: 'merged-unverified', detail }, key })
   if (verdict.state === 'working') {
     const since = Math.max(facts.session.statusSince, timing.lastProgressAt)
