@@ -3764,3 +3764,51 @@ it('keeps a grouped worker with a working child in the owning project’s alert,
     }
   }
 })
+
+it('resolves a commit from a grouped local folder worker even with a paired folder listed first', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const paths = makeTempPaths()
+  const repo = path.join(paths.home, 'worker')
+  fs.mkdirSync(repo)
+  const env = {
+    PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: paths.home, GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_DATE: '2001-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2001-01-01T00:00:00Z'
+  }
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Example', '-c', 'user.email=test@example.invalid', ...args], { cwd: repo, env, encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'main')
+  git('commit', '--allow-empty', '-q', '-m', 'Only in this folder')
+  const hash = git('rev-parse', 'HEAD').slice(0, 12)
+  const hand = { orcaSessionId: 'w', terminalHandle: 'term_w', paneKey: 'w:l', title: 'Check ' + hash, worktreeId: 'folder:notes', state: 'working' }
+  const manager = { orcaSessionId: 'c', terminalHandle: 'term_c', paneKey: 'c:l', worktreeId: 'r::/other', state: 'working' }
+  const remote = { ...hand, orcaSessionId: 'remote', title: 'Paired', paneKey: 'p:l', terminalHandle: 'term_remote' }
+  const cli = worldCli({
+    projects: [{ id: 'p', displayName: 'Other', kind: 'git', sourceRepoIds: ['r'] }],
+    agents: [hand, manager],
+    terminals: [{ handle: 'term_w', tabId: 'w', leafId: 'l', worktreePath: repo }],
+    override: args => {
+      const [a, b] = args
+      if (a === 'environment') return { environments: [{ id: 'paired', name: 'desk' }] }
+      if (a === 'orchestration' && b === 'worker-list') return { workers: [{ terminal: 'term_w', projection: { parent: 'term_c' } }] }
+      if (!args.includes('desk')) return
+      if (a === 'agent' && b === 'list') return { agents: [remote] }
+      if (a === 'project') return { projects: [] }
+      if (a === 'terminal') return { terminals: [{ handle: 'term_remote', tabId: 'p', leafId: 'l', worktreePath: paths.home }] }
+    }
+  }, [])
+  const { w } = await mountWith(paths, async (args, opts) => {
+    if (args[0] === 'agent' && args[1] === 'list' && args.includes('local')) await new Promise<void>(resolve => setImmediate(resolve))
+    return cli(args, opts)
+  }, { includePairedHosts: true })
+  try {
+    const snap: any = await w.request('supervisor.snapshot')
+    const folder = snap.nodes['project:folder-agents']
+    assert.equal(folder.worktreePath, undefined)
+    const agents = Object.values(snap.nodes).filter((a: any) => a.projectId === folder.id) as any[]
+    assert.deepEqual(agents.map(a => a.host), ['desk', 'local'])
+    assert.equal(snap.nodes[agents[1].parentId].terminalHandle, 'term_c')
+    const doc: any = await w.request('supervisor.openBlockerEditor', { project: 'workspace-folder-agents', open: false })
+    assert.match(doc.data.taskDescriptions[hash], /^Git commit .*Only in this folder/)
+  } finally {
+    await w.deactivate()
+  }
+})
