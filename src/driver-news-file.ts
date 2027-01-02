@@ -155,8 +155,20 @@ function freeArchive(dir: string, now: number, list: (dir: string) => string[]):
 /** Steps of a rotation that a test may replace to make one fail. */
 export interface RotateIo {
   rename: (from: string, to: string) => void
+  link: (from: string, to: string) => void
 }
-const REAL_ROTATE_IO: RotateIo = { rename: (from, to) => fs.renameSync(from, to) }
+const REAL_ROTATE_IO: RotateIo = { rename: (from, to) => fs.renameSync(from, to), link: (from, to) => fs.linkSync(from, to) }
+
+/** Write a file and have it on disk before it is linked or renamed into place. */
+function writeDurable(file: string, text: string): void {
+  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC, 0o600)
+  try {
+    fs.writeFileSync(fd, text)
+    fs.fsyncSync(fd)
+  } finally {
+    fs.closeSync(fd)
+  }
+}
 
 /** Staging files of a rotation that a crash left behind, older than this, are removed at the next rotation. */
 const STALE_STAGING_MS = 60 * 60 * 1000
@@ -179,7 +191,8 @@ function removeStaleStaging(dir: string, list: (dir: string) => string[], now: n
 }
 
 /** Errors of `link` that mean the file system has no hard links. */
-const NO_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EMLINK'])
+// EPERM is what file systems without hard links (exFAT, some network mounts) answer; a permission refusal would fail the exclusive create too.
+const NO_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'])
 
 /**
  * The archive is published whole: its content is written under a staging name first and then linked to the archive
@@ -187,9 +200,9 @@ const NO_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', '
  * create and written in place (a crash then leaves an incomplete archive, which the doc states). Returns whether the
  * archive name is this attempt's own.
  */
-function publishArchive(stage: string, archive: string, old: string, own: () => void): void {
+function publishArchive(stage: string, archive: string, old: string, own: () => void, link: (from: string, to: string) => void): void {
   try {
-    fs.linkSync(stage, archive)
+    link(stage, archive)
     own()
     return
   } catch (err: unknown) {
@@ -200,6 +213,7 @@ function publishArchive(stage: string, archive: string, old: string, own: () => 
   own()
   try {
     fs.writeFileSync(fd, old)
+    fs.fsyncSync(fd)
   } finally {
     fs.closeSync(fd)
   }
@@ -215,19 +229,19 @@ function rotate(dir: string, file: string, old: string, entries: readonly NewsEn
   const stage = `${file}.stage.${id}`
   let archived = false
   try {
-    fs.writeFileSync(next, tail + entries.map(lineOf).join(''), { mode: 0o600 })
-    fs.writeFileSync(stage, old, { mode: 0o600 })
+    writeDurable(next, tail + entries.map(lineOf).join(''))
+    writeDurable(stage, old)
     publishArchive(stage, archive, old, () => {
       archived = true
-    })
+    }, io.link)
     io.rename(next, file)
   } catch (err: unknown) {
     const failures = [next, stage, ...(archived ? [archive] : [])].map(unlinkQuietly).filter((f): f is string => f !== undefined)
     if (failures.length > 0 && err instanceof Error) err.message += ` (and could not remove: ${failures.join('; ')})`
     throw err
   }
-  unlinkQuietly(stage)
-  const warning = pruneArchives(dir, list)
+  const staged = unlinkQuietly(stage)
+  const warning = [staged ? `a staging file could not be removed: ${staged}` : undefined, pruneArchives(dir, list)].filter((w) => w !== undefined).join('; ')
   return warning ? { warning } : {}
 }
 

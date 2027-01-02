@@ -205,12 +205,46 @@ describe('appendNews', () => {
         appendNews(dir, newsEntries({ ...base, causes: ['second'] }), 10, 7000, undefined, {
           rename: () => {
             throw new Error('EIO')
-          }
+          },
+          link: (from, to) => fs.linkSync(from, to)
         }),
       /EIO/
     )
     assert.deepEqual(names(dir), before)
     assert.equal(fs.readFileSync(path.join(dir, NEWS_FILE), 'utf8'), beforeText)
+  })
+  const noLinks = (code: string) => ({
+    rename: (from: string, to: string) => fs.renameSync(from, to),
+    link: () => {
+      throw Object.assign(new Error(code), { code })
+    }
+  })
+  it('writes the archive in place where the file system has no hard links', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    appendNews(dir, newsEntries({ ...base, causes: ['first'] }))
+    appendNews(dir, newsEntries({ ...base, causes: ['second'] }), 10, 8000, undefined, noLinks('EPERM'))
+    const archive = names(dir).find((n) => /^news\.jsonl\.\d{15}$/.test(n))!
+    assert.match(fs.readFileSync(path.join(dir, archive), 'utf8'), /first/)
+    assert.match(fs.readFileSync(path.join(dir, NEWS_FILE), 'utf8'), /second/)
+    assert.deepEqual(names(dir).filter((n) => n.includes('.stage.') || n.includes('.next.')), [])
+  })
+  it('does not take another failure of the link for a file system without links', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    appendNews(dir, newsEntries({ ...base, causes: ['first'] }))
+    const before = names(dir)
+    assert.throws(() => appendNews(dir, newsEntries({ ...base, causes: ['second'] }), 10, 8000, undefined, noLinks('EIO')), /EIO/)
+    assert.deepEqual(names(dir), before)
+  })
+  it('removes the archive it made in place when the last step then fails', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    appendNews(dir, newsEntries({ ...base, causes: ['first'] }))
+    const before = names(dir)
+    const io = { ...noLinks('EPERM'), rename: () => { throw new Error('EIO') } }
+    assert.throws(() => appendNews(dir, newsEntries({ ...base, causes: ['second'] }), 10, 8000, undefined, io), /EIO/)
+    assert.deepEqual(names(dir), before)
   })
   it('removes staging files that a crash left behind, and only old ones', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
