@@ -73,11 +73,12 @@ describe('taking a slot in order', () => {
     const dir = tempDir()
     const { c, sleep } = clock()
     const p = pool(0)
-    joinQueue(dir, newOrder(1000), c.now, process.pid)
+    const ahead = newOrder(1000)
+    joinQueue(dir, ahead, c.now, process.pid)
     const notes: unknown[] = []
     const mine = newOrder(2000)
     let polls = 0
-    const run = acquireSlot(dir, 1, async (ms) => { await sleep(ms); if (++polls === 2) { leaveQueue(dir, [...fs.readdirSync(path.join(dir, 'queue'))][0].replace('.ticket', '')); p.state.free = 1 } }, undefined, 20_000, { order: mine, now: () => c.now, tryLock: p.tryLock, onQueued: (n) => notes.push(n) })
+    const run = acquireSlot(dir, 1, async (ms) => { await sleep(ms); if (++polls === 2) { leaveQueue(dir, ahead); p.state.free = 1 } }, undefined, 20_000, { order: mine, now: () => c.now, tryLock: p.tryLock, onQueued: (n) => notes.push(n) })
     await run
     assert.deepEqual(notes[0], { position: 2, waitedMs: 0 })
     assert.deepEqual(notes[1], { position: 2, waitedMs: 20_000 })
@@ -116,5 +117,29 @@ describe('taking a slot in order', () => {
     assert.equal(p.state.free, 0)
     release()
     assert.equal(p.state.free, 1)
+  })
+
+  it('leaves a waiter in the line when its ticket cannot be read, and when the line cannot be listed', () => {
+    const dir = tempDir()
+    const first = newOrder(1000)
+    joinQueue(dir, first, 10_000, process.pid)
+    const file = path.join(dir, 'queue', `${first}.ticket`)
+    fs.rmSync(file)
+    fs.mkdirSync(file)
+    assert.equal(waitingAhead(dir, newOrder(2000), 10_000), 1, 'a read that fails is no reason to drop a waiter')
+    assert.ok(fs.existsSync(file))
+    const other = tempDir()
+    fs.writeFileSync(path.join(other, 'queue'), 'not a folder')
+    assert.equal(waitingAhead(other, newOrder(2000), 10_000), 1)
+  })
+
+  it('keeps going when the note of the line cannot be written while it waits', async () => {
+    const dir = tempDir()
+    const { c, sleep } = clock()
+    const p = pool(0)
+    let polls = 0
+    const release = await acquireSlot(dir, 1, async (ms) => { await sleep(ms); if (++polls === 2) p.state.free = 1 }, undefined, 20_000, { order: newOrder(1), now: () => c.now, tryLock: p.tryLock, onQueued: () => { throw new Error('disk full') } })
+    assert.equal(p.state.free, 0)
+    release()
   })
 })

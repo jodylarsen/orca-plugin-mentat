@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { nodeGitRunner } from './driver-git'
+import { moveEntriesOf } from './worktree-retire'
 import { readGitView } from './worktree-retire-git'
 
 const ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false']
@@ -43,7 +44,7 @@ before(() => {
   for (const n of ['dirty', 'untracked', 'ignored', 'stale']) g(main, 'worktree', 'add', '-b', n, wt(n), 'main')
   fs.writeFileSync(path.join(wt('dirty'), 'a.txt'), 'changed\n')
   fs.writeFileSync(path.join(wt('untracked'), 'new.txt'), 'x\n')
-  fs.writeFileSync(path.join(main, '.git', 'info', 'exclude'), 'secret.local\nnode_modules/\n', { flag: 'a' })
+  fs.writeFileSync(path.join(main, '.git', 'info', 'exclude'), 'secret.local\nnode_modules/\n*.local\n', { flag: 'a' })
   fs.writeFileSync(path.join(wt('ignored'), 'secret.local'), 'x\n')
   fs.mkdirSync(path.join(wt('ignored'), 'node_modules'))
   fs.writeFileSync(path.join(wt('ignored'), 'node_modules', 'x'), 'x\n')
@@ -73,6 +74,108 @@ describe('readGitView on real repositories', () => {
     assert.ok(!('error' in i))
     assert.ok(i.ignoredEntries.includes('secret.local'))
     assert.ok(i.ignoredEntries.some((e) => e.startsWith('node_modules')))
+  })
+
+  it('names the files behind a wholly ignored folder, reads the declared regenerable paths and gets a branch worktree ready to move its leftovers', async () => {
+    g(main, 'worktree', 'add', '-b', 'agentfiles', wt('agentfiles'), 'main')
+    const w = wt('agentfiles')
+    fs.writeFileSync(path.join(w, '.mentat-regenerable'), '# fetched\ngen/\n')
+    g(w, 'add', '.mentat-regenerable')
+    g(w, 'commit', '-m', 'declare')
+    fs.appendFileSync(path.join(main, '.git', 'info', 'exclude'), '.claude/\ngen/\n')
+    fs.mkdirSync(path.join(w, '.claude'))
+    fs.writeFileSync(path.join(w, '.claude', 'settings.local.json'), '{}')
+    fs.mkdirSync(path.join(w, 'gen'))
+    fs.writeFileSync(path.join(w, 'gen', 'schema.json'), '1')
+    const v = await readGitView(nodeGitRunner, w)
+    assert.ok(!('error' in v), JSON.stringify(v))
+    assert.deepEqual([...v.ignoredEntries].sort(), ['.claude/settings.local.json', 'gen/schema.json'])
+    assert.deepEqual(v.regenerable, ['gen/'])
+    assert.equal(v.moveProblem, undefined, 'nothing is left to move, so nothing is looked at')
+    fs.writeFileSync(path.join(w, 'secret.local'), 'x')
+    const left = await readGitView(nodeGitRunner, w)
+    assert.ok(!('error' in left))
+    assert.equal(left.moveProblem, null)
+    assert.ok(typeof left.gitDir === 'string' && left.gitDir !== '')
+    // a link inside a declared folder is not discarded unseen: the folder cannot be judged, and keeps the worktree
+    fs.symlinkSync('/etc/hostname', path.join(w, 'gen', 'link'))
+    const linked = await readGitView(nodeGitRunner, w)
+    assert.ok(!('error' in linked))
+    assert.match((linked.ignoredOpaque ?? []).join(), /gen\/: gen\/link is a link/)
+    fs.rmSync(path.join(w, 'gen', 'link'))
+    fs.symlinkSync('/etc/hostname', path.join(w, 'odd.local'))
+    const bad = await readGitView(nodeGitRunner, w)
+    assert.ok(!('error' in bad))
+    assert.match((bad.ignoredOpaque ?? []).join(), /odd.local: it is a link/)
+  })
+
+  it('takes a declaration only when it is a regular file of the commit, not a link whose target reads like one', async () => {
+    const w = wt('linkdecl')
+    g(main, 'worktree', 'add', '-b', 'linkdecl', w, 'main')
+    fs.symlinkSync('gen/', path.join(w, '.mentat-regenerable'))
+    g(w, 'add', '.mentat-regenerable')
+    g(w, 'commit', '-m', 'declare by link')
+    const v = await readGitView(nodeGitRunner, w)
+    assert.ok(!('error' in v))
+    assert.deepEqual(v.regenerable, [])
+  })
+
+  it('lists no emptied folder after its files were moved out, so the re-read finds nothing new', async () => {
+    const w = wt('emptied')
+    g(main, 'worktree', 'add', '-b', 'emptied', w, 'main')
+    fs.appendFileSync(path.join(main, '.git', 'info', 'exclude'), 'scratchdir/\n')
+    fs.mkdirSync(path.join(w, 'scratchdir', 'nested'), { recursive: true })
+    fs.writeFileSync(path.join(w, 'scratchdir', 'nested', 'n.txt'), 'n')
+    const before = await readGitView(nodeGitRunner, w)
+    assert.ok(!('error' in before))
+    assert.deepEqual(before.ignoredEntries, ['scratchdir/nested/n.txt'])
+    fs.rmSync(path.join(w, 'scratchdir', 'nested', 'n.txt'))
+    const after = await readGitView(nodeGitRunner, w)
+    assert.ok(!('error' in after))
+    assert.deepEqual(after.ignoredEntries, [])
+  })
+
+  it('does not take a folder for build output only because of its name: git lists it when an ignored file is all that is in it', async () => {
+    const w = wt('collapsed')
+    g(main, 'worktree', 'add', '-b', 'collapsed', w, 'main')
+    fs.mkdirSync(path.join(w, 'build'))
+    fs.writeFileSync(path.join(w, 'build', 'notes.local'), 'n')
+    const v = await readGitView(nodeGitRunner, w)
+    assert.ok(!('error' in v))
+    assert.ok(v.ignoredEntries.includes('build/notes.local'), JSON.stringify(v.ignoredEntries))
+    assert.ok(!v.ignoredEntries.includes('build/'), 'kept for judgement as the file')
+  })
+
+  it('cannot look through an ignored folder that holds another checkout, and reads no declaration for a detached review', async () => {
+    const w = wt('nested')
+    g(main, 'worktree', 'add', '-b', 'nested', w, 'main')
+    fs.appendFileSync(path.join(main, '.git', 'info', 'exclude'), '.worktrees/\n')
+    fs.mkdirSync(path.join(w, '.worktrees', 'x'), { recursive: true })
+    fs.writeFileSync(path.join(w, '.worktrees', 'x', '.git'), 'gitdir: /elsewhere\n')
+    const v = await readGitView(nodeGitRunner, w)
+    assert.ok(!('error' in v))
+    assert.match((v.ignoredOpaque ?? []).join(), /another checkout/)
+    // a review of a pull request head: the head declares `reports/` regenerable and ignores it, and none of that counts
+    const r = wt('rev')
+    g(main, 'worktree', 'add', '-b', 'rev-src', r, 'main')
+    fs.writeFileSync(path.join(r, '.mentat-regenerable'), 'reports/\n')
+    g(r, 'add', '.mentat-regenerable')
+    g(r, 'commit', '-m', 'declare')
+    g(r, 'checkout', '-q', '--detach')
+    fs.appendFileSync(path.join(main, '.git', 'info', 'exclude'), 'reports/\n')
+    fs.mkdirSync(path.join(r, 'reports'))
+    fs.writeFileSync(path.join(r, 'reports', 'findings.md'), 'f')
+    fs.appendFileSync(path.join(main, '.git', 'info', 'exclude'), '.claude/\n')
+    fs.mkdirSync(path.join(r, '.claude'))
+    fs.writeFileSync(path.join(r, '.claude', 'settings.local.json'), '{}')
+    const d = await readGitView(nodeGitRunner, r)
+    assert.ok(!('error' in d))
+    // the agent file is ignored here and is among the files a review moves, not discarded
+    assert.ok(d.ignoredEntries.includes('.claude/'))
+    assert.deepEqual(moveEntriesOf(d).sort(), ['.claude/', 'reports/'])
+    assert.deepEqual(d.regenerable, [])
+    assert.ok(d.ignoredEntries.includes('reports/'))
+    assert.equal(d.ignoredOpaque, undefined)
   })
 
   it('reports a branch with its own commit as not merged', async () => {

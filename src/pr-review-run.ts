@@ -62,7 +62,7 @@ import {
 } from './pr-review-delta.ts'
 import { duplicateArtifact, MAX_ARTIFACTS, parseArtifactSpec, runBranchReview, type ArtifactSpec } from './pr-review-branch.ts'
 import { applyTddFlag, buildTddDiff, collectTddChecked, finishTddFlags, newTddFlags, renderTdd, type TddArgs, type TddChecked, type TddFlags } from './pr-review-tdd.ts'
-import { fastFindings, refusedWrite, fastPrKey, phaseTwo, publishMediums, screenChange } from './pr-review-fast.ts'
+import { fastFindings, fastFolder, refusedWrite, fastPrKey, phaseTwo, publishMediums, screenChange, writeFollowUpText } from './pr-review-fast.ts'
 import { buildPrompt } from './pr-review-prompt.ts'
 import { causeNote, failureRecord } from './pr-review-stderr.ts'
 import { newOrder, type QueueNote } from './pr-review-queue.ts'
@@ -141,7 +141,7 @@ export interface RunDeps {
   /** Told at every poll while the run waits for a slot (place in line, time waited), and with null once it has one. */
   onQueued?: (note: QueueNote | null) => void
   /** What the run has spent waiting for reviewers that are out of quota, over both phases. Set by `runPrReview`. */
-  quotaWait?: { started: number | null; rounds: number }
+  quotaWait?: { spentMs: number; rounds: number }
   /** The longest the run waits for one reviewer, in ms. Default `QUOTA_WAIT_MAX_MS`. */
   quotaWaitMaxMs?: number
 }
@@ -330,7 +330,7 @@ async function attemptReview(spec: ReviewerSpec, prompt: string, deps: RunDeps, 
     const outcome = await (deps.runReviewer ?? defaultRunReviewer)(inv, cwd, timeoutMs)
     // A timeout or a reviewer that cannot start would fail the same way again.
     const parsed = parseReviewerOutput(spec.name, outcome)
-    const result = parsed.verdict === 'error' ? { ...parsed, failure: { exitCode: outcome.code, stderr: outcome.stderr } } : parsed
+    const result = parsed.verdict === 'error' ? { ...parsed, failure: { exitCode: outcome.code, stderr: outcome.stderr, ...(namesResetTime(outcome.stderr) ? { at: deps.now() } : {}) } } : parsed
     return { result, retryable: !outcome.timedOut && !outcome.spawnError }
   } catch (err: any) {
     return { result: { name: spec.name, verdict: 'error', text: '', detail: `${spec.name} failed: ${err?.message || err}` }, retryable: false }
@@ -380,6 +380,22 @@ function readContext(file: string | undefined, forbidden?: string): string {
   }
 }
 
+/** Write each answer and each failure record into `outDir` (and print the answers when `show`), with the secrets out. Returns the results with the cause in each error's detail. */
+function settle(results: ReviewerResult[], outDir: string, secrets: readonly string[], print: (line: string) => void, show: boolean): ReviewerResult[] {
+  results.forEach((r) => saveFailure(r, outDir, secrets, print))
+  const caused = results.map((r) => withCause(r, secrets))
+  for (const r of caused) {
+    const file = path.join(outDir, `${r.name}.md`)
+    const text = withoutSecrets(r.text, secrets)
+    const detail = withoutSecrets(r.detail ?? '', secrets)
+    fs.writeFileSync(file, r.verdict === 'error' ? `(review error: ${detail})\n${text}` : text, { mode: 0o600 })
+    if (!show) continue
+    const label = r.verdict === 'clean' ? 'NO FINDINGS' : r.verdict === 'findings' ? 'FINDINGS' : `ERROR: ${detail}`
+    print(`\n===== ${r.name}: ${label} (${file})\n${text}`)
+  }
+  return caused
+}
+
 /**
  * Run every configured reviewer on `prompt` under a review slot, then write each answer into
  * `outDir` and print it. Shared by every mode. What is written and printed has `secrets` (the
@@ -393,27 +409,29 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
   if (shortfall) throw new CannotRun(`${shortfall}; see the Review tab in Mentat`)
   const stanced = withStance(prompt, config)
   fs.mkdirSync(outDir, { recursive: true, mode: 0o700 })
+  // An earlier run's stderr files are not this run's, whoever fails now.
+  for (const spec of config.reviewers) {
+    try {
+      fs.rmSync(path.join(outDir, `${spec.name}.stderr.txt`), { force: true })
+    } catch (err: any) {
+      print(`warning: could not remove an old ${spec.name}.stderr.txt: ${describeError(err)}`)
+    }
+  }
   const release = await takeSlot(deps, runsDir)
-  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
   let results: ReviewerResult[]
+  let workRoot: string | null = null
   try {
-    results = await Promise.all(config.reviewers.map((spec) => runOneReviewer(spec, stanced, deps, workRoot, secrets)))
+    workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
+    const root = workRoot
+    results = await Promise.all(config.reviewers.map((spec) => runOneReviewer(spec, stanced, deps, root, secrets)))
   } finally {
     release()
-    fs.rmSync(workRoot, { recursive: true, force: true })
+    if (workRoot) fs.rmSync(workRoot, { recursive: true, force: true })
   }
 
-  results = await waitForReviewers(results, stanced, deps, runsDir, secrets)
-  results.forEach((r) => saveFailure(r, outDir, secrets, print))
-  results = results.map((r) => withCause(r, secrets))
-  for (const r of results) {
-    const file = path.join(outDir, `${r.name}.md`)
-    const text = withoutSecrets(r.text, secrets)
-    const detail = withoutSecrets(r.detail ?? '', secrets)
-    fs.writeFileSync(file, r.verdict === 'error' ? `(review error: ${detail})\n${text}` : text, { mode: 0o600 })
-    const label = r.verdict === 'clean' ? 'NO FINDINGS' : r.verdict === 'findings' ? 'FINDINGS' : `ERROR: ${detail}`
-    print(`\n===== ${r.name}: ${label} (${file})\n${text}`)
-  }
+  // The answers that are in are on disk before any wait for a reviewer, so a run that is stopped during it loses none.
+  results = await waitForReviewers(results, stanced, deps, runsDir, secrets, (settled) => { settle(settled, outDir, secrets, print, false) })
+  results = settle(results, outDir, secrets, print, true)
   return results
 }
 
@@ -429,9 +447,14 @@ async function defaultUsage(spec: ReviewerSpec): Promise<string> {
   return out.stdout
 }
 
+/** A failure that more quota would not mend. */
+const PERMANENT_WORDS = /unauthori[sz]ed|forbidden|permission denied|not logged in|log ?in required|invalid (?:api )?(?:key|token|credentials)|authentication|auth failed/i
+
 /** When the reviewer is back, or null when it failed for another reason. The provider's own table decides first (a reset already past is no answer); a quota refusal that names its own time is the fallback. */
 async function backAt(spec: ReviewerSpec, r: ReviewerResult, deps: RunDeps): Promise<{ at: number; reason: string } | null> {
   const group = GROUP_OF[spec.name]
+  const words = r.failure?.stderr ?? ''
+  if (PERMANENT_WORDS.test(words.slice(-4096))) return null
   // Tests that replace how reviewers run never start the real usage command.
   const usage = deps.reviewerUsage ?? (deps.runReviewer ? undefined : defaultUsage)
   if (group && usage && r.failure) {
@@ -442,26 +465,34 @@ async function backAt(spec: ReviewerSpec, r: ReviewerResult, deps: RunDeps): Pro
       // the table cannot be read: the reviewer's own words are next
     }
   }
-  const words = r.failure?.stderr ?? ''
   if (r.errorKind !== 'quota' && !QUOTA_WORDS.test(words.slice(-4096))) return null
-  // The clock is read only for a reviewer that names a time, so a run with none reads it as often as before.
-  const said = namesResetTime(words) ? resetFromText(words, deps.now()) : null
+  // A relative time is counted from when the refusal came, not from when the other reviewers finished.
+  const said = namesResetTime(words) ? resetFromText(words, r.failure?.at ?? deps.now()) : null
   return said === null ? null : { at: said, reason: 'it refused for quota' }
 }
 
 const withWaitSentence = (r: ReviewerResult, at: number, reason: string): ReviewerResult => ({ ...r, detail: `${r.detail ?? ''}; ${waitSentence(r.name, new Date(at).toISOString())} (${reason})` })
 
+/** Call a note hook; a note is help for the caller, so a failure of it is said and never ends the run. */
+function advise(deps: RunDeps, f: () => void): void {
+  try {
+    f()
+  } catch (err) {
+    deps.print(`warning: could not update a status note: ${describeError(err)}`)
+  }
+}
+
 /**
  * A reviewer that failed because its quota is used up is waited for: the slot is given back, the
  * run says so in a note `review_result` reads, and that reviewer alone is run again once it is back,
- * for at most `quotaWaitMaxMs` in all (counted over both phases of the run). The other answers are kept
- * as they are. A reset further off, a reviewer that stays out, or another reviewer that failed for a reason
- * that will not clear, ends the run as the error it was, with the time each reviewer is expected back in its detail.
+ * for at most `quotaWaitMaxMs` of waiting in all (counted over both phases of the run). The other answers are kept
+ * as they are, on disk before the wait. A reset further off, a reviewer that stays out, or another reviewer that failed for a reason
+ * that will not clear, ends the run as the error it was; the first two name the time each reviewer is expected back in its detail.
  */
-async function waitForReviewers(first: ReviewerResult[], prompt: string, deps: RunDeps, runsDir: string, secrets: readonly string[]): Promise<ReviewerResult[]> {
+async function waitForReviewers(first: ReviewerResult[], prompt: string, deps: RunDeps, runsDir: string, secrets: readonly string[], persist: (results: ReviewerResult[]) => void): Promise<ReviewerResult[]> {
   let results = [...first]
   const limit = deps.quotaWaitMaxMs ?? QUOTA_WAIT_MAX_MS
-  const budget = deps.quotaWait ?? { started: null, rounds: 0 }
+  const budget = deps.quotaWait ?? { spentMs: 0, rounds: 0 }
   for (;;) {
     const looked = await Promise.all(results.map(async (r, i) => {
       const spec = deps.config.reviewers.find((x) => x.name === r.name)
@@ -470,30 +501,35 @@ async function waitForReviewers(first: ReviewerResult[], prompt: string, deps: R
     }))
     const due = looked.filter((w): w is typeof w & { spec: ReviewerSpec; back: { at: number; reason: string } } => w.back !== null && w.spec !== undefined)
     if (!due.length) return results
-    const annotated = () => due.reduce((all, w) => all.map((r, i) => (i === w.i ? withWaitSentence(r, w.back.at, w.back.reason) : r)), results)
     // A reviewer that failed for a reason that will not clear makes the wait pointless: the error is said now, while it can be fixed.
-    if (looked.some((w) => w.r.verdict === 'error' && w.back === null)) return annotated()
-    budget.started ??= deps.now()
+    if (looked.some((w) => w.r.verdict === 'error' && w.back === null)) return results
+    const annotated = () => due.reduce((all, w) => all.map((r, i) => (i === w.i ? withWaitSentence(r, w.back.at, w.back.reason) : r)), results)
+    const started = deps.now()
     const until = Math.max(...due.map((w) => w.back.at))
-    if (until - budget.started > limit || budget.rounds >= QUOTA_WAIT_ROUNDS) return annotated()
+    const waitMs = Math.max(0, until - started) + 1000
+    if (budget.spentMs + waitMs > limit || budget.rounds >= QUOTA_WAIT_ROUNDS) return annotated()
     budget.rounds++
-    const note = { reviewer: due.map((w) => w.spec.name).join(', '), expectedBack: new Date(until).toISOString(), since: new Date(budget.started).toISOString(), reason: due[0].back.reason }
-    deps.onWaiting?.(note)
+    persist(results)
+    const note = { reviewer: due.map((w) => w.spec.name).join(', '), expectedBack: new Date(until).toISOString(), since: new Date(started).toISOString(), reason: due[0].back.reason }
+    advise(deps, () => deps.onWaiting?.(note))
     deps.print(`${waitSentence(note.reviewer, note.expectedBack)}; the other answers are kept`)
     try {
-      await deps.sleep(Math.max(0, until - deps.now()) + 1000)
+      await deps.sleep(waitMs)
     } finally {
+      budget.spentMs += Math.max(0, deps.now() - started)
       // Right after the sleep: what the caller sees next is the line for a slot or the reviewer at work, never a past time.
-      deps.onWaiting?.(null)
+      advise(deps, () => deps.onWaiting?.(null))
     }
     const release = await takeSlot(deps, runsDir)
-    const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
+    let workRoot: string | null = null
     try {
-      const again = await Promise.all(due.map((w) => runOneReviewer(w.spec, prompt, deps, workRoot, secrets)))
+      workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
+      const root = workRoot
+      const again = await Promise.all(due.map((w) => runOneReviewer(w.spec, prompt, deps, root, secrets)))
       results = results.map((r, i) => { const k = due.findIndex((w) => w.i === i); return k === -1 ? r : again[k] })
     } finally {
       release()
-      fs.rmSync(workRoot, { recursive: true, force: true })
+      if (workRoot) fs.rmSync(workRoot, { recursive: true, force: true })
     }
   }
 }
@@ -502,7 +538,7 @@ async function waitForReviewers(first: ReviewerResult[], prompt: string, deps: R
 function withCause(r: ReviewerResult, secrets: readonly string[]): ReviewerResult {
   const { failure, ...rest } = r
   // A reviewer that never started, timed out, or exited 0 without saying anything has a detail that says so already.
-  if (r.verdict !== 'error' || !failure || !failure.exitCode) return rest
+  if (r.verdict !== 'error' || !failure || failure.exitCode === 0 || (failure.exitCode === null && !failure.stderr.trim())) return rest
   return { ...rest, detail: `${r.detail ?? `${r.name} failed`} (${causeNote(failure, secrets)})` }
 }
 
@@ -749,6 +785,7 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
     throw new CannotRun(`not sending this PR to reviewers: ${reasons.join('; ')}. Ask the supervisor.`)
   }
 
+  let followUpNote: string | undefined
   deps.onReview?.(head)
   if (config.process && !reviewedRuns(runsDir, args.repo, args.number).length && (!delta || config.process.fastRounds)) {
     if (delta) throw new CannotRun('Phase 1 requires the whole PR before any delta review')
@@ -767,7 +804,15 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
         if (args.repoDir && await originRepository(deps.git ?? runGit, args.repoDir, () => config.forgeApiUrl) !== repository) {
           throw new CannotRun('The local origin does not match the PR forge and repository. No follow-ups were sent.')
         }
-        if (!deps.followUpApi) throw new CannotRun('Phase 1 Mediums are queued. Review from the matching Orca worktree or explicitly enable publication with MENTAT_REVIEW_PUBLISH=yes in the CLI')
+        if (!deps.followUpApi) {
+          // No write access here: the owner's rules ask for one grouped follow-up issue linked from the PR, so hand the text over and go on.
+          const file = await writeFollowUpText(dir, args.number, [token], {})
+          if (file) {
+            followUpNote = `File the grouped follow-up issue from ${file} and link it from the PR (or call pr_open, which files it).`
+            print('Phase 1 Medium follow-up issue text: ' + file)
+          }
+          return
+        }
         const api = deps.followUpApi(config.forgeApiUrl, token)
         const account = await api.call('GET', 'user')
         const login = (account.json as { login?: unknown } | null)?.login
@@ -812,9 +857,15 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
     ...(tddRed ? { tddRed } : {})
   }, deltaFields)
   print(`\nVERDICT ${verdict.toUpperCase()} ${args.repo}#${args.number} ${head}`)
-  const next = config.process
+  if (config.process && !followUpNote && !deps.followUpApi) {
+    // A later round skips phase 1, so the text an earlier run left for this PR is named again until it is filed.
+    const left = path.join(fastFolder(runsDir, fastPrKey(forgeRepositoryId(config.forgeApiUrl, args.repo), args.number)), 'follow-up-issue.md')
+    if (fs.existsSync(left)) followUpNote = `If not yet filed, file the grouped follow-up issue from ${left} and link it from the PR.`
+  }
+  const stepNext = config.process
     ? nextStep(config.process, { kind: delta ? 'delta' : 'whole', verdict, round: wholeRound(runsDir, args.repo, args.number, head), deltaRound, head, ...(args.autoDelta ? { flow: 'pr-auto' as const } : {}) })
     : undefined
+  const next = [stepNext, followUpNote].filter(Boolean).join(' ') || undefined
   if (next) print(`NEXT: ${next}`)
   const baseRef = typeof pull?.base?.ref === 'string' && pull.base.ref ? withoutSecret(pull.base.ref, token).slice(0, 255) : null
   const reviewed: ReviewedRange = { head, base, baseRef, fromHead: delta ? delta.fromHead : null, scope: delta ? 'delta' : 'whole', mode: 'pr', repository: forgeRepositoryId(config.forgeApiUrl, args.repo) }
@@ -902,7 +953,7 @@ export function describeError(err: unknown): string {
 /** Run one review. Never throws: every failure becomes a printed reason and exit code 4. */
 export async function runPrReview(args: RunArgs, given: RunDeps): Promise<RunResult> {
   // The run's place in the line for a review slot is taken here, once, and kept for every ask of this run (phase 1, then phase 2).
-  const deps: RunDeps = given.queueOrder ? given : { ...given, queueOrder: newOrder(Date.now()), quotaWait: { started: null, rounds: 0 } }
+  const deps: RunDeps = { ...given, queueOrder: given.queueOrder ?? newOrder(Date.now()), quotaWait: given.quotaWait ?? { spentMs: 0, rounds: 0 } }
   try {
     return args.work ? await runWork(args, deps) : args.branch !== undefined ? await runBranch(args, deps) : await runChecked(args, deps)
   } catch (err: any) {

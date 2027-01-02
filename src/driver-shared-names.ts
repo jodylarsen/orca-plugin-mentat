@@ -16,7 +16,7 @@ export interface RepoNames {
 }
 
 /** What decides whether the driver acts in a project. */
-export type ActSettings = Pick<DriverSettings, 'mode' | 'actProjects'> & RepoNames
+export type ActSettings = Pick<DriverSettings, 'mode' | 'actProjects' | 'actHosts'> & RepoNames
 
 /** The repositories that share this name; empty when at most one has it. */
 export function sharingName({ repoNames }: RepoNames, name: string): string[] {

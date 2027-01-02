@@ -14,6 +14,7 @@ import {
   holdFact,
   listSessions,
   readFileFacts,
+  readList,
   pruneSessionTimes,
   readPermissionWaits,
   roleFact,
@@ -33,6 +34,7 @@ import { readRepoNames, type RepoNamesRead } from './driver-project-names'
 import { entryMeaning, type RepoNames } from './driver-shared-names'
 import type { MergeRead, PinFact } from './driver-forge-types'
 import { doubleHold, doubleSessions, placesOf, type DoubleSession } from './driver-double-holds'
+import { readHostWorlds, type HostsRead, type HostWorld } from './driver-hosts'
 import { LOCAL_HOST, canonicalPath } from './driver-place'
 import { doubleListingProblems, type DoubleHold, type DoubleListing, type SiblingListing } from './driver-listed-twice'
 import { GitConfigChangedError, collectGitFact, gitFactProblem, type GitRunner } from './driver-git'
@@ -92,7 +94,11 @@ export interface DriverMemory {
   /** Per session key: takes the marks of news that was withheld out of its record, while that could not be done in the store. */
   untold: Map<string, (record: DriverRecord) => DriverRecord>
   /** By session key and line: news that no mail carried yet, with the project it is about. In memory only: a line still queued at a restart is not mailed (a scheduled check's block may still carry it). */
-  unmailed: Map<string, { line: string; project: string; at: number; batch?: number }>
+  /** The tip of each session whose worktree the driver tried to retire and could not, and when: not tried again for an hour. */
+  retireTried: Map<string, { tip: string; at: number }>
+  unmailed: Map<string, { line: string; project: string; at: number; batch?: number; hostNames?: readonly string[] }>
+  /** The names of the paired hosts as last read, by environment ID: a view row has an ID only, and a setting may name the host. */
+  hostLabels: Map<string, string>
   /** The ends of the messages that were read from the conversations: the chats' whole last ones, and those before the last one. */
   chats: ChatMemory
 }
@@ -105,18 +111,20 @@ export interface SimulatedNudges {
 }
 
 export function createDriverMemory(): DriverMemory {
-  return { statusSince: new Map(), turnOutcomes: new Map(), wouldSeen: new Set(), simulated: new Map(), simulatedTimes: [], gitConfigChanged: new Set(), repoNames: null, folder: {}, untold: new Map(), unmailed: new Map(), chats: createChatMemory() }
+  return { statusSince: new Map(), turnOutcomes: new Map(), wouldSeen: new Set(), simulated: new Map(), simulatedTimes: [], gitConfigChanged: new Set(), repoNames: null, hostLabels: new Map(), folder: {}, untold: new Map(), unmailed: new Map(), retireTried: new Map(), chats: createChatMemory() }
 }
 
 /** A copy that can be written to with no effect on the memory the passes and the events of the sessions share. */
 export function copyOfMemory(memory: DriverMemory): DriverMemory {
   const { statusSince, turnOutcomes, wouldSeen, simulated, simulatedTimes, gitConfigChanged } = memory
-  return { ...memory, statusSince: new Map(statusSince), turnOutcomes: new Map(turnOutcomes), wouldSeen: new Set(wouldSeen), simulated: new Map(simulated), simulatedTimes: [...simulatedTimes], gitConfigChanged: new Set(gitConfigChanged), untold: new Map(memory.untold), unmailed: new Map(memory.unmailed) }
+  return { ...memory, statusSince: new Map(statusSince), turnOutcomes: new Map(turnOutcomes), wouldSeen: new Set(wouldSeen), simulated: new Map(simulated), simulatedTimes: [...simulatedTimes], gitConfigChanged: new Set(gitConfigChanged), untold: new Map(memory.untold), unmailed: new Map(memory.unmailed), retireTried: new Map(memory.retireTried) }
 }
 
 export interface FactDeps {
   /** Read-only retirement checks for one exit routine, before the driver's final look. */
   retirementProblem?: (who: SessionIdentity, branch: string, tip: string) => Promise<string | null>
+  /** Retires the worktree of a finished session that no longer acts, after all the retirement tool's own checks: why not, or null when it was removed. */
+  retireNow?: (who: SessionIdentity, branch: string, tip: string, stillAllowed: () => boolean) => Promise<string | null>
   cli: CliRunner
   git: GitRunner
   prLookup: CachedPrLookup
@@ -206,6 +214,30 @@ function readEntry(agent: unknown, terminals: readonly unknown[], roles: RoleSou
   }
 }
 
+/**
+ * A session of a paired host. Its worktree is a folder of another machine: `place` carries the host, so that the
+ * same path on two machines is two worktrees, and nothing here opens the path. `hostLabel` is the host's name.
+ */
+function hostEntry({ host, agents: _agents, terminals }: HostWorld, agent: unknown, roles: RoleSources): SessionEntry | null {
+  const terminal = terminalOf(agent, terminals)
+  const read = sessionIdentity(agent, terminal, host.host)
+  if (!read) return null
+  const identity: SessionIdentity = { ...read, hostLabel: host.label, ...(read.label ? { label: cleanText(read.label) } : {}) }
+  const updatedAt = field(agent, 'updatedAt')
+  // The roles are those of this machine's sessions: a handle on a host may equal one of theirs.
+  const role = roleFact(identity, { ...roles, supervisorHandles: [], supervisorSessionIds: [], askSessions: [], briefingHandles: [], protectedSessions: undefined, besideSupervisor: undefined, ambiguousSessions: undefined })
+  return {
+    identity,
+    place: `${host.host}:${identity.worktreePath}`,
+    agent,
+    terminal,
+    updatedAt: typeof updatedAt === 'number' ? updatedAt : 0,
+    reachable: sessionFact(agent, terminal, { statusSince: 0, permissionWait: null, ownerDraft: null }).reachable,
+    // The ambiguous sessions of roles are of this machine's listing: a host session is none of them.
+    hasRole: role.supervisor || role.question || role.briefing
+  }
+}
+
 /** Statuses in which an agent neither works nor waits for anybody. */
 const AT_REST: ReadonlySet<AgentState> = new Set<AgentState>(['done', 'idle', 'error'])
 
@@ -232,7 +264,7 @@ function busyDoubles(doubles: readonly DoubleListing[], terminals: readonly unkn
   })
 }
 
-function busyAgents({ agents, terminals, doubles = [] }: SessionLists, waits: ReadonlyMap<string, boolean> | null): World['busy'] {
+export function busyAgents({ agents, terminals, doubles = [] }: SessionLists, waits: ReadonlyMap<string, boolean> | null): World['busy'] {
   const isDouble = new Set(doubles.map(({ agent }) => agent))
   const once = agents.filter((agent) => !isDouble.has(agent)).flatMap((agent) => {
     const host = field(agent, 'hostId') ?? LOCAL_HOST
@@ -241,6 +273,22 @@ function busyAgents({ agents, terminals, doubles = [] }: SessionLists, waits: Re
     return host === LOCAL_HOST && worktree && isBusy(agent, terminal, waits) ? [{ place: canonicalPath(worktree), agent }] : []
   })
   return [...once, ...busyDoubles(doubles, terminals, waits)]
+}
+
+/** The agents of the paired hosts that hold their worktree, by `host:path`. */
+function hostBusy(worlds: readonly HostWorld[]): World['busy'] {
+  return worlds.flatMap((w) => [
+    ...w.agents.flatMap((agent) => {
+      const terminal = terminalOf(agent, w.terminals)
+      const worktree = agentWorktree(agent, terminal)
+      return worktree && isBusy(agent, terminal, w.waits) ? [{ place: `${w.host.host}:${worktree}`, agent }] : []
+    }),
+    // A session listed twice may be in a turn: it holds every worktree a row names.
+    ...w.doubled.flatMap((agent) => {
+      const worktree = agentWorktree(agent, terminalOf(agent, w.terminals))
+      return worktree ? [{ place: `${w.host.host}:${worktree}`, agent, listedTwice: true as const }] : []
+    })
+  ])
 }
 
 function unreadRoles(roles: RoleSources): string[] {
@@ -255,48 +303,62 @@ function unreadRoles(roles: RoleSources): string[] {
 }
 
 /** Forget what is kept of sessions and panes that are gone. An event may name a pane newer than the list: only what was known before it goes. */
-function pruneMemory(memory: DriverMemory, agents: readonly unknown[], known: { sessions: ReadonlySet<string>; panes: ReadonlySet<string> }): void {
-  const listed = (key: string): string[] => agents.flatMap((a) => (typeof field(a, key) === 'string' ? [field(a, key) as string] : []))
-  const keep = (map: Map<string, unknown>, before: ReadonlySet<string>, present: readonly string[]): void =>
-    pruneSessionTimes(map, new Set([...present, ...[...map.keys()].filter((k) => !before.has(k))]))
-  const sessions = listed('orcaSessionId').map((id) => `${LOCAL_HOST}:${id}`)
-  keep(memory.statusSince, known.sessions, sessions)
-  keep(memory.simulated, known.sessions, sessions)
-  keep(memory.turnOutcomes, known.panes, listed('paneKey'))
-  pruneChats(memory.chats, new Set(listed('orcaSessionId')))
+function pruneMemory(memory: DriverMemory, agents: readonly unknown[], known: { sessions: ReadonlySet<string>; panes: ReadonlySet<string> }, unread: HostsRead['unread']): void {
+  // The sessions of a host that was not listed keep what is known of them.
+  const ofUnread = (k: string): boolean => (unread.all ? !k.startsWith(`${LOCAL_HOST}:`) : unread.hosts.some((h) => k.startsWith(`${h}:`)))
+  const keep = (map: Map<string, unknown>, before: ReadonlySet<string>, present: readonly string[], byHost = false): void =>
+    pruneSessionTimes(map, new Set([...present, ...[...map.keys()].filter((k) => !before.has(k) || (byHost && ofUnread(k)))]))
+  const sessions = agents.flatMap((a) => (typeof field(a, 'orcaSessionId') === 'string' ? [`${field(a, 'hostId') ?? LOCAL_HOST}:${field(a, 'orcaSessionId')}`] : []))
+  keep(memory.statusSince, known.sessions, sessions, true)
+  keep(memory.simulated, known.sessions, sessions, true)
+  // Turn outcomes come from this machine's events and chats are read here only: what a paired host lists adds to neither.
+  const here = agents.filter((a) => (field(a, 'hostId') ?? LOCAL_HOST) === LOCAL_HOST)
+  const hereListed = (key: string): string[] => here.flatMap((a) => (typeof field(a, key) === 'string' ? [field(a, key) as string] : []))
+  keep(memory.turnOutcomes, known.panes, hereListed('paneKey'))
+  pruneChats(memory.chats, new Set(hereListed('orcaSessionId')))
 }
 
 /**
  * Everything a pass reads once. Not ok when the sessions, or which of them have a role of their own,
  * are not known: then no session may be judged at all.
  */
-export async function readWorld(deps: FactDeps, now: number): Promise<{ ok: true; world: World } | { ok: false; reason: string }> {
+/** `settings`: those of the pass, as far as the paired hosts it reads are concerned. `onlyHosts`: the IDs of the only paired hosts to read; a look at a local session names none. */
+export async function readWorld(deps: FactDeps & { settings?: { hostsOff?: ReadonlySet<string> } }, now: number, onlyHosts?: ReadonlySet<string>): Promise<{ ok: true; world: World } | { ok: false; reason: string }> {
   const known = { sessions: new Set(deps.memory.statusSince.keys()), panes: new Set(deps.memory.turnOutcomes.keys()) }
   const listing = await listSessions(deps.cli)
   if (!listing.ok) return { ok: false, reason: cleanText(listing.reason) }
-  pruneMemory(deps.memory, listing.agents, known)
+  // The paired hosts, whole or left out: what goes wrong there never stops this machine's sessions.
+  const hosts = await readHostWorlds(deps.cli, deps.settings?.hostsOff, onlyHosts)
+  // Only a read of every host says what they are called; a look at one session leaves the names as they were.
+  if (onlyHosts === undefined && hosts.labels) deps.memory.hostLabels = new Map(hosts.labels)
+  pruneMemory(deps.memory, [...listing.agents, ...hosts.worlds.flatMap((w) => [...w.agents, ...w.doubled])], known, hosts.unread)
   const [roles, waits, links] = await Promise.all([deps.roles(listing), readPermissionWaits(deps.cli, listing.terminals), deps.coordinators?.()])
+  // A handle is a host's own: the waits of a host are kept under `<host>:<handle>`, a local one under the handle.
+  // A host's prompts stay known when this machine's could not be read; that failure is a problem of its own below.
+  const allWaits = !waits && hosts.worlds.length === 0 ? null : new Map([...(waits ?? []), ...hosts.worlds.flatMap((w) => [...w.waits].map(([handle, wait]): [string, boolean] => [`${w.host.host}:${handle}`, wait]))])
   const unread = unreadRoles(roles)
   if (unread.length > 0) {
     const why = roles.supervisorHandles === null && roles.supervisorProblem ? `: ${cleanText(roles.supervisorProblem)}` : ''
     return { ok: false, reason: `it is not known which are ${unread.join(' and ')}${why}` }
   }
   const read = (identityOf: typeof sessionIdentity): SessionEntry[] => listing.agents.flatMap((agent) => readEntry(agent, listing.terminals, roles, identityOf) ?? [])
-  const entries = read(sessionIdentity)
-  const repos = await readRepoNames(deps.cli, entries.map((e) => e.identity.project))
+  const local = read(sessionIdentity)
+  const entries = [...local, ...hosts.worlds.flatMap((w) => w.agents.flatMap((agent) => hostEntry(w, agent, roles) ?? []))]
+  const repos = await readRepoNames(deps.cli, local.map((e) => e.identity.project))
   // An earlier list says nothing of a repository added since: unread names are not known.
   deps.memory.repoNames = repos.ok ? repos.names : null
   // The supervisor's workers are not paused with it: its own pause is the clock's, not a session's.
   const supervisor = new Set(roles.supervisorHandles)
   const coordinators = links && new Map([...links].filter(([, handle]) => !supervisor.has(handle)))
-  const holds = deps.holds({ ...listing, ...(coordinators !== undefined ? { coordinators } : {}) }, deps.memory.repoNames ?? undefined)
+  const paired = entries.filter((e) => e.identity.host !== LOCAL_HOST).map((e) => e.identity)
+  const holds = deps.holds({ ...listing, ...(paired.length > 0 ? { paired } : {}), ...(coordinators !== undefined ? { coordinators } : {}) }, deps.memory.repoNames ?? undefined)
   const listed = new Set(listing.agents.map((a) => field(a, 'orcaSessionId')).filter((id): id is string => typeof id === 'string'))
   const problems = [
     ...('error' in holds ? [`what holds sessions back could not be read (${cleanText(holds.error)})`] : []),
     ...(repos.ok ? [] : [`the repositories could not be read, so which one a name means is not known (${repos.reason})`]),
     ...(waits ? [] : ['permission prompts could not be looked for'])
   ]
-  return { ok: true, world: { at: now, entries, repos, homeless: read(folderSessionIdentity), busy: busyAgents(listing, waits), doubles: doubleSessions(listing.doubles ?? [], listing.terminals), listed, waits, roles, ...('error' in holds ? { holds: null, ...(holds.remembered ? { rememberedHolds: holds.remembered } : {}), ...(holds.partly ? { holdsPartly: true as const } : {}) } : { holds: holds.sources }), problems, warnings: doubleListingProblems(listing.doubles?.length ?? 0) } }
+  return { ok: true, world: { at: now, entries, repos, homeless: read(folderSessionIdentity), busy: [...busyAgents(listing, waits), ...hostBusy(hosts.worlds)], doubles: doubleSessions(listing.doubles ?? [], listing.terminals), listed, waits: allWaits, roles, ...('error' in holds ? { holds: null, ...(holds.remembered ? { rememberedHolds: holds.remembered } : {}), ...(holds.partly ? { holdsPartly: true as const } : {}) } : { holds: holds.sources }), problems, warnings: [...doubleListingProblems(listing.doubles?.length ?? 0), ...hosts.warnings.map(cleanText)] } }
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +469,8 @@ export interface RemoteFacts {
   gitConfigChanged?: true
   /** As in `SessionFacts`. */
   folderGone?: true
+  /** The folder is gone and Orca's list of worktrees, read whole, no longer has it. */
+  worktreeUnlisted?: true
   worktreeOn?: string
   /** The rules are for another repository; `git` is null then too. */
   pinProblem?: string
@@ -521,9 +585,33 @@ async function movedAway(ctx: FactContext, identity: SessionIdentity, record: Dr
 }
 
 /** `fresh`: the forge is asked now, past the memory of its answers, as before an action. */
+/** The folders of the worktrees Orca lists on this machine, as paths; null when the list was not read whole. One read for a pass (its context). */
+const listedFolders = new WeakMap<FactContext, Promise<ReadonlySet<string> | null>>()
+function orcaListsFolders(ctx: FactContext): Promise<ReadonlySet<string> | null> {
+  const { deps } = ctx
+  const known = listedFolders.get(ctx)
+  if (known) return known
+  const read = (async (): Promise<ReadonlySet<string> | null> => {
+    const result = await readList(deps.cli, ['worktree', 'list', '--environment', 'local', '--limit', '2000'], 'worktrees')
+    if (!result.ok || result.items.length >= 2000) return null
+    const folders = new Set<string>()
+    for (const entry of result.items) {
+      if (!entry || typeof entry !== 'object' || !('hostId' in entry) || typeof entry.hostId !== 'string' || !entry.hostId) return null
+      if (!('path' in entry) || typeof entry.path !== 'string' || !entry.path) return null
+      if (entry.hostId !== LOCAL_HOST) continue
+      folders.add(canonicalPath(entry.path))
+    }
+    return folders
+  })().catch(() => null)
+  listedFolders.set(ctx, read)
+  return read
+}
+
 export async function collectRemoteFacts(ctx: FactContext, target: Target, record: DriverRecord | null, fresh = false): Promise<RemoteFacts> {
   const { identity } = target
   if (target.noRepository) return { git: null, mergeBase: null, policy: null, ...NOT_READ }
+  // The worktree of a paired host's session is a folder of another machine: git and the forge are not asked about it, and no path of it reaches a local git.
+  if (identity.host !== LOCAL_HOST) return { git: null, gitProblem: cleanText(`the worktree is on the paired host ${identity.hostLabel ?? identity.host}, where git and the forge are not read from here`), mergeBase: null, policy: null, ...NOT_READ }
   const isNameKnown = ctx.settings.repoNames !== null || projectPolicy(ctx.rules, identity.project) === null
   const policy = isNameKnown ? rulesFor(ctx.rules, identity.project, ctx.settings) : null
   const read = await ctx.readGit(identity.worktreePath, policy?.base ?? '')
@@ -531,7 +619,10 @@ export async function collectRemoteFacts(ctx: FactContext, target: Target, recor
   if (!read) {
     const gitProblem = await gitFactProblem(ctx.deps.git, identity.worktreePath).catch(() => null)
     const folderGone = !ctx.deps.worktreeExists(identity.worktreePath)
-    return { git: null, ...(gitProblem ? { gitProblem: cleanText(gitProblem) } : {}), ...(folderGone ? { folderGone: true as const } : {}), mergeBase: null, policy, ...NOT_READ }
+    // Gone from the disk and from Orca's list too (a list that was read whole): removed on purpose, nothing is left to read.
+    const listed = folderGone ? await orcaListsFolders(ctx) : null
+    const unlisted = folderGone && listed !== null && !listed.has(canonicalPath(identity.worktreePath))
+    return { git: null, ...(gitProblem ? { gitProblem: cleanText(gitProblem) } : {}), ...(folderGone ? { folderGone: true as const } : {}), ...(unlisted ? { worktreeUnlisted: true as const } : {}), mergeBase: null, policy, ...NOT_READ }
   }
   const { fact: git, mergeBase } = read
   // What somebody does in its worktree later is not the work of a session that is gone.
@@ -558,12 +649,13 @@ function statusSince(memory: DriverMemory, key: string, status: AgentState, upda
 /** What holds a session of this one's worktree that Orca lists twice, or undefined. */
 export const heldDoubleOf = ({ doubles, holds, rememberedHolds }: World, { place }: SessionEntry): DoubleHold | undefined => doubleHold(doubles, place, holds, rememberedHolds)
 
-function presentSession(entry: SessionEntry, world: World, memory: DriverMemory, ownerDraft: boolean | null, now: number): SessionFact & SiblingListing & CutMessage {
+export function presentSession(entry: SessionEntry, world: World, memory: DriverMemory, ownerDraft: boolean | null, now: number): SessionFact & SiblingListing & CutMessage {
   const { identity, agent, terminal, updatedAt } = entry
-  const permissionWait = identity.handle ? (world.waits?.get(identity.handle) ?? null) : null
-  const chat = world.chats?.get(identity.sessionId)
+  const permissionWait = identity.handle ? (world.waits?.get(identity.host === LOCAL_HOST ? identity.handle : `${identity.host}:${identity.handle}`) ?? null) : null
+  const chat = identity.host === LOCAL_HOST ? world.chats?.get(identity.sessionId) : undefined
   const read = sessionFact(agent, terminal, { statusSince: now, permissionWait, ownerDraft, ...(chat ? { chat } : {}) })
-  const { paneKey } = identity
+  // Turn outcomes are events of this machine, keyed by its pane keys: a pane key of a host may equal one of them.
+  const paneKey = identity.host === LOCAL_HOST ? identity.paneKey : undefined
   const message = field(agent, 'lastAssistantMessage')
   // Redacted whole and then cut: half a secret would no longer be recognised. What was kept of a chat has nothing to redact.
   const quotable = chat && 'message' in chat ? read.lastMessage : typeof message === 'string' ? cleanText(message).slice(-LAST_MESSAGE_MAX_CHARS) : ''
@@ -581,7 +673,8 @@ function presentSession(entry: SessionEntry, world: World, memory: DriverMemory,
  * owner keeps the driver out of is not read, and none is while nobody knows whom that is.
  */
 function isChatToRead({ identity, entry, shadowedBy, noRepository }: Target, world: World, deps: FactDeps): boolean {
-  if (!entry || !readsConversation(entry.agent) || entry.hasRole || shadowedBy !== undefined || noRepository || excludedNow(deps, identity.project)) return false
+  // The conversation of a paired host's chat is read on that host, which is not asked: the listed message stands.
+  if (!entry || entry.identity.host !== LOCAL_HOST || !readsConversation(entry.agent) || entry.hasRole || shadowedBy !== undefined || noRepository || excludedNow(deps, identity.project)) return false
   if (!knowsHolds(world)) return false
   const holds = world.holds ?? world.rememberedHolds
   const held = holds && holdFact(identity, holds)
@@ -598,7 +691,7 @@ export async function readChatMessages(deps: FactDeps, world: World, targets: re
 
 /** The conversation of this one session as Orca has it now, as before an action. */
 export async function readChatNow({ cli, memory }: FactDeps, { identity, agent }: SessionEntry): Promise<World['chats']> {
-  return readsConversation(agent) ? new Map([[identity.sessionId, await readChatAgain(cli, agent, memory.chats)]]) : undefined
+  return identity.host === LOCAL_HOST && readsConversation(agent) ? new Map([[identity.sessionId, await readChatAgain(cli, agent, memory.chats)]]) : undefined
 }
 
 /** What `completeFacts` puts together. */
@@ -694,13 +787,15 @@ export function completeFacts(input: FactInput): SessionFacts & PinFact {
   return {
     observedAt: now,
     session: entry ? presentSession(entry, world, ctx.deps.memory, ownerDraft, now) : goneSession(identity, record, now),
-    role: roleFact(identity, world.roles),
+    role: identity.host === LOCAL_HOST ? roleFact(identity, world.roles) : roleFact(identity, { ...world.roles, supervisorHandles: [], supervisorSessionIds: [], askSessions: [], briefingHandles: [], protectedSessions: undefined, besideSupervisor: undefined, ambiguousSessions: undefined }),
     holds: withDoubleHold(world.holds ? holdFact(identity, world.holds) : carriedHolds(identity, record, world, ctx.deps), entry ? heldDoubleOf(world, entry) : undefined),
-    bootAt: ctx.bootAt,
-    ...(ctx.orcaStartedAt !== undefined ? { orcaStartedAt: ctx.orcaStartedAt } : {}),
+    // This machine's boot and Orca start say nothing of another host's sessions: a turn there was not cut off by them.
+    ...(identity.host === LOCAL_HOST ? { bootAt: ctx.bootAt } : {}),
+    ...(identity.host === LOCAL_HOST && ctx.orcaStartedAt !== undefined ? { orcaStartedAt: ctx.orcaStartedAt } : {}),
     git,
     ...(remote.gitProblem ? { gitProblem: remote.gitProblem } : {}),
     ...(remote.folderGone ? { folderGone: true as const } : {}),
+    ...(remote.worktreeUnlisted ? { worktreeUnlisted: true as const } : {}),
     ...(remote.pinProblem ? { pinProblem: remote.pinProblem } : {}),
     ...(gitConfigChanged.has(identity.key) ? { gitConfigChanged: true } : {}),
     pr,
@@ -713,7 +808,7 @@ export function completeFacts(input: FactInput): SessionFacts & PinFact {
     ...(target.worktreeGone ? { worktreeGone: true } : {}),
     ...(remote.worktreeOn !== undefined ? { worktreeOn: remote.worktreeOn } : {}),
     ...(target.noRepository ? { noRepository: true } : {}),
-    files: record && remote.worktreeOn !== undefined ? lastSeenFiles(record) : files.length > 0 ? (ctx.deps.readFiles ?? readFileFacts)(identity.worktreePath, files) : {}
+    files: record && remote.worktreeOn !== undefined ? lastSeenFiles(record) : files.length > 0 && identity.host === LOCAL_HOST ? (ctx.deps.readFiles ?? readFileFacts)(identity.worktreePath, files) : {}
   }
 }
 

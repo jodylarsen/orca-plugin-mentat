@@ -60,6 +60,12 @@ describe('reset time in a reviewer message', () => {
     assert.equal(namesResetTime('429 too many requests'), false)
   })
 
+  it('reads compact and decimal durations', () => {
+    assert.equal(resetFromText('reset after 35m10s', NOW), NOW + (35 * 60 + 10) * 1000)
+    assert.equal(resetFromText('retry in 34.5s', NOW), NOW + 34_500)
+    assert.equal(resetFromText('try again in 1h 5m', NOW), NOW + 65 * 60_000)
+  })
+
   it('gives null when there is no time, or one in the past', () => {
     assert.equal(resetFromText('429 too many requests', NOW), null)
     assert.equal(resetFromText('resets at 2020-01-01T00:00:00Z', NOW), null)

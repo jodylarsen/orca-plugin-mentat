@@ -333,7 +333,7 @@ export interface ReviewerResult {
   /** Set exactly when `verdict` is 'error'. */
   errorKind?: ProviderErrorKind
   /** The reviewer process's exit code and stderr, set when it ran and failed (`null` code: killed or never started). Raw: redact before use. */
-  failure?: { exitCode: number | null; stderr: string }
+  failure?: { exitCode: number | null; stderr: string; /** When a refusal that names a relative time came (ms since the epoch). */ at?: number }
 }
 
 const ATX_HEADING_RE = /^\s{0,3}#{1,6}(?:\s|$)/
@@ -1467,7 +1467,7 @@ export async function acquireSlot(
           }
         }
       }
-      options.onQueued?.({ position: ahead + 1, waitedMs: now() - since })
+      quietly(() => options.onQueued?.({ position: ahead + 1, waitedMs: now() - since }))
       onWait?.()
       await sleep(pollMs)
     }

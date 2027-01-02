@@ -563,6 +563,35 @@ describe('pr-review run', () => {
       assert.ok(t.slept() >= 20 * MIN)
     })
 
+    it('does not take an authentication failure for a quota wait, whatever the usage table says', async () => {
+      const t = sequenced([{ code: 3, stdout: '', stderr: 'Error: unauthorized, please log in', timedOut: false }])
+      t.s.deps.reviewerUsage = async () => usageAt(10 * MIN)
+      const r = await runPrReview(args, t.s.deps)
+      assert.equal(r.exitCode, EXIT.reviewerError)
+      assert.equal(t.slept(), 0)
+      assert.doesNotMatch(r.detail ?? '', /waiting for reviewer/)
+    })
+
+    it('counts only the time spent waiting against the bound, and keeps the answers on disk before it waits', async () => {
+      const t = sequenced([failing, failing, allClean.agy])
+      const out = fs.mkdtempSync(path.join(os.tmpdir(), 'wait-out-'))
+      let sawFiles: string[] = []
+      t.s.deps.reviewerUsage = async () => usageAt(10 * MIN)
+      t.s.deps.onWaiting = (n) => { if (n) sawFiles = fs.readdirSync(out).sort() }
+      const r = await runPrReview({ ...args, outDir: out }, t.s.deps)
+      assert.equal(r.exitCode, EXIT.clean)
+      assert.ok(sawFiles.includes('codex.md') && sawFiles.includes('claude.md'), sawFiles.join(','))
+      fs.rmSync(out, { recursive: true, force: true })
+    })
+
+    it('goes on when a status note cannot be written', async () => {
+      const t = sequenced([failing, failing, allClean.agy])
+      t.s.deps.reviewerUsage = async () => usageAt(10 * MIN)
+      t.s.deps.onWaiting = () => { throw new Error('disk full') }
+      const r = await runPrReview(args, t.s.deps)
+      assert.equal(r.exitCode, EXIT.clean)
+    })
+
     it('waits for a quota refusal that names its own time, with no usage data', async () => {
       const t = sequenced([{ code: 1, stdout: '', stderr: '429 RESOURCE_EXHAUSTED. Please try again in 20 minutes.', timedOut: false }, { code: 1, stdout: '', stderr: '429 RESOURCE_EXHAUSTED. Please try again in 20 minutes.', timedOut: false }, allClean.agy])
       t.s.deps.reviewerUsage = async () => { throw new Error('agy usage failed') }
@@ -770,6 +799,51 @@ describe('pr-review run', () => {
       assert.equal(r.round, 1)
       assert.equal(calls.length, 4)
       assert.equal(s.invoked.length, 5)
+    })
+
+    it('without a publishing API it queues the Mediums as a grouped follow-up, tells the caller, and goes on to the whole round', async () => {
+      const s = setup({ ...allClean, claude: claudeOut('No findings.') })
+      const deps = withProcess(s, { fastRounds: 10 })
+      assert.equal(deps.followUpApi, undefined)
+      deps.runReviewer = async (inv, cwd, timeout) => inv.command === 'claude' && inv.args.includes('sonnet')
+        ? claudeOut('[Medium] edge case\n[Low] cosmetic') : s.deps.runReviewer!(inv, cwd, timeout)
+      const r = await runPrReview(args, deps)
+      assert.equal(r.verdict, 'clean', s.printed.join('\n'))
+      assert.equal(s.invoked.length, 5)
+      const note = s.printed.find((l) => /follow-up issue/i.test(l))
+      assert.ok(note, s.printed.join('\n'))
+      assert.doesNotMatch(s.printed.join('\n'), /MENTAT_REVIEW_PUBLISH/)
+      assert.match(r.next ?? '', /follow-up issue/i)
+      const file = /: (\S+follow-up-issue\.md)/.exec(note!)?.[1]
+      assert.ok(file, note)
+      const text = fs.readFileSync(file!, 'utf8')
+      assert.match(text, /- \[ \] Medium/)
+      assert.match(text, /edge case/)
+      assert.doesNotMatch(text, /cosmetic/)
+      assert.equal(fs.statSync(file!).mode & 0o777, 0o600)
+      assert.deepEqual(fs.readdirSync(path.dirname(file!)).filter((n) => n.includes('.tmp-')), [])
+    })
+
+    it('names the follow-up text again in a later round that skips phase 1', async () => {
+      const s = setup({ ...allClean, claude: claudeOut('No findings.') })
+      const first = withProcess(s, { fastRounds: 10 })
+      first.runReviewer = async (inv, cwd, timeout) => inv.command === 'claude' && inv.args.includes('sonnet')
+        ? claudeOut('[Medium] edge case') : s.deps.runReviewer!(inv, cwd, timeout)
+      await runPrReview(args, first)
+      const again = await runPrReview(args, withProcess(s, { fastRounds: 10 }))
+      assert.match(again.next ?? '', /follow-up-issue\.md/, s.printed.join('\n'))
+    })
+
+    it('writes no follow-up text when no Medium is queued', async () => {
+      const s = setup({ ...allClean, claude: claudeOut('No findings.') })
+      const r = await runPrReview(args, withProcess(s, { fastRounds: 10 }))
+      assert.equal(r.verdict, 'clean')
+      assert.equal(s.printed.some((l) => /follow-up issue/i.test(l)), false)
+      assert.doesNotMatch(r.next ?? '', /follow-up issue/i)
+      const found: string[] = []
+      const walk = (d: string) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) e.isDirectory() ? walk(path.join(d, e.name)) : e.name === 'follow-up-issue.md' && found.push(path.join(d, e.name)) }
+      walk(s.stateDir)
+      assert.deepEqual(found, [])
     })
 
     const earlier = (s: ReturnType<typeof setup>, head: string, finishedAt: string) =>

@@ -51,8 +51,9 @@ export function waitingAhead(dir: string, order: string, now: number, alive: (pi
   let names: string[]
   try {
     names = fs.readdirSync(folder(dir))
-  } catch {
-    return 0
+  } catch (err: any) {
+    // A line that cannot be listed is not an empty line: wait for it rather than pass every run in it.
+    return err?.code === 'ENOENT' ? 0 : 1
   }
   let ahead = 0
   for (const name of names) {
@@ -66,8 +67,10 @@ export function waitingAhead(dir: string, order: string, now: number, alive: (pi
       const gone = good && !alive(ticket.pid as number)
       live = good && !gone && now - (ticket.beat as number) <= QUEUE_STALE_MS
       remove = !good || gone || now - (ticket.beat as number) > QUEUE_REMOVE_MS
-    } catch {
-      remove = true
+    } catch (err: any) {
+      // Only a ticket that is gone or is no ticket is dropped; a read that failed for another reason leaves the waiter in the line.
+      if (err instanceof SyntaxError) remove = true
+      else if (err?.code !== 'ENOENT') live = true
     }
     if (live) ahead++
     else if (remove) fs.rmSync(path.join(folder(dir), name), { force: true })

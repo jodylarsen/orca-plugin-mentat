@@ -12,12 +12,15 @@ import type { ChatReadCounts } from './driver-chat-types'
 import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
 import { MAX_MAIL_LINES, causeLines, datedLine, newsMail } from './driver-news-mail'
+import { appendNewsWithBacklog, newsEntries } from './driver-news-file'
 import { cleanText } from './driver-scrub'
 import { storedSender, storedStretch, trackSender, trackStandstill, type SenderHealth, type Stretch } from './driver-sender'
 import { shownClosing, trackFolder, type FolderHealth, type FolderState } from './driver-folder-health'
 import { bootTimeMs, orcaRuntimeId, readList, listSessions } from './driver-facts'
 import { judge, type Bench, type LastLook } from './driver-judge'
 import { carryOut } from './driver-pass-actions'
+import { closeFinishedSessions } from './driver-close-pass'
+import { retireDue } from './driver-retire-step'
 import {
   LOCAL_HOST,
   collectRemoteFacts,
@@ -43,6 +46,7 @@ import type { DriverRuntimeSettings } from './driver-settings'
 import { appendJournal, archiveRecord, listRecords, readHeartbeat, readJournalTail, readRecord, writeHeartbeat, writeRecord, type DriverHeartbeat } from './driver-store'
 import type { DriverRecord, DriverSessionView, DriverView, JournalEntry, SessionIdentity, WorkState } from './driver-types'
 import { RECENT_ENTRIES, buildDriverView, checkRows } from './driver-view'
+import { hostNamesOf, isHostOff } from './driver-host-names'
 import { isObserved } from './session-driver-guards'
 import { mergeReadAt, openMerges } from './session-driver-merge'
 import { initialRecord, recordNudge, transferWork, withAdvisoryRun, withIntent } from './session-driver'
@@ -375,7 +379,7 @@ async function judgeSessions(run: PassRun, bench: Bench): Promise<ChatReadCounts
 const hasNews = ({ decision: { alarms, actions } }: Outcome): boolean => alarms.length > 0 || actions.some((a) => a.kind === 'escalate')
 
 const sessionsWithNews = (run: PassRun, { observed }: { observed: boolean }): Outcome[] =>
-  [...run.outcomes.values()].filter((o) => hasNews(o) && isObserved(run.deps.settings, o.target.identity.project) === observed)
+  [...run.outcomes.values()].filter((o) => hasNews(o) && isObserved(run.deps.settings, o.target.identity.project, hostNamesOf(o.target.identity)) === observed)
 
 function tell(run: Pick<PassRun, 'deps' | 'errors'>, body: string): void {
   try {
@@ -402,6 +406,26 @@ function notifyNews(run: PassRun): void {
   for (const body of shown) tell(run, body)
 }
 
+/**
+ * Writes the news of this pass to the news file, whatever mail and notifications do: the file is the copy the
+ * supervisor reads at every mail check. Each cause is raised once, so each is written once; what could not be
+ * written waits for the next pass. A failed write is reported and is never a reason for the pass to stop.
+ */
+function writeNewsFile(run: PassRun): void {
+  try {
+    const entries = sessionsWithNews(run, { observed: false }).flatMap((outcome) => {
+      const { identity } = outcome.target
+      const { decision } = outcome
+      const causes = causeLines('', decision.alarms, decision.actions.some((a) => a.kind === 'escalate') ? decision.reason : '').map((c) => c.slice(1))
+      return newsEntries({ at: run.now, host: identity.host, session: identity.key, label: sessionLabel(identity), rule: decision.rule, causes, step: decision.next })
+    })
+    const { warning } = appendNewsWithBacklog(run.deps.memory, run.deps.paths.dir, entries)
+    if (warning) run.errors.push(`the news file: ${warning}`)
+  } catch (err: unknown) {
+    run.errors.push(`the news file: ${errorText(err)}`)
+  }
+}
+
 /** News that waited longer than this for a supervisor session is dropped: the scheduled check and the Driver tab still have it. */
 const MAIL_KEPT_MS = 24 * 60 * 60_000
 /** Mails of one pass at most: a long outage ends in a few batches, not in a flood. */
@@ -425,15 +449,21 @@ async function mailNews(run: PassRun): Promise<void> {
   }
 }
 
+/** What a queued line remembers of its session's paired host, so that a line for a host that is only observed is not mailed. */
+const hostOf = (identity: SessionIdentity): { hostNames?: readonly string[] } => {
+  const hostNames = hostNamesOf(identity)
+  return hostNames ? { hostNames } : {}
+}
+
 async function mailQueued(run: PassRun, sendNews: NonNullable<DriverPassDeps['sendNews']>, now: number): Promise<void> {
   const { deps } = run
   const { unmailed } = deps.memory
   for (const outcome of sessionsWithNews(run, { observed: false })) {
-    for (const line of newsLinesOf(outcome)) unmailed.set(`${outcome.target.identity.key}\n${line}`, { line, project: outcome.target.identity.project, at: now })
+    for (const line of newsLinesOf(outcome)) unmailed.set(`${outcome.target.identity.key}\n${line}`, { line, project: outcome.target.identity.project, at: now, ...hostOf(outcome.target.identity) })
   }
   let expired = 0
   for (const [key, item] of unmailed) {
-    if (isObserved(deps.settings, item.project)) unmailed.delete(key)
+    if (isObserved(deps.settings, item.project, item.hostNames) || (item.hostNames && isHostOff(deps.settings.hostsOff, { host: item.hostNames[0], label: item.hostNames.at(-1) ?? item.hostNames[0] }))) unmailed.delete(key)
     else if (now - item.at > MAIL_KEPT_MS) {
       unmailed.delete(key)
       expired++
@@ -449,7 +479,7 @@ async function mailQueued(run: PassRun, sendNews: NonNullable<DriverPassDeps['se
     let limit = MAX_MAIL_LINES
     for (const entry of unmailed) {
       if (due.length >= limit) break
-      if (refused.has(entry[0]) || deps.mayAct(entry[1].project) !== null) continue
+      if (refused.has(entry[0]) || deps.mayAct(entry[1].project, entry[1].hostNames) !== null) continue
       const own = entry[1].batch ?? MAX_MAIL_LINES
       // A line that was isolated waits for a mail of its own size, never behind lines that would make it larger.
       if (due.length >= own) continue
@@ -515,7 +545,7 @@ function noteStandstill(deps: DriverPassDeps, { run, error, folder }: Work, stor
   // The owner was told of that at once. The stretch goes on when the folder is safe again.
   if (folder?.unsafe) return storedStretch(deps.memory.standstill ?? stored)
   const hasActed = run !== undefined && run.sent + run.started > 0
-  const problem = hasActed ? null : (error ?? run?.blocked ?? null)
+  const problem = hasActed ? null : (error ?? run?.blocked ?? run?.missingBindings ?? run?.verificationProblem ?? null)
   const { standstill, notify } = trackStandstill(deps.memory.standstill ?? stored, problem)
   if (notify) tell({ deps, errors }, notify)
   return standstill
@@ -627,9 +657,12 @@ async function passUnderLock(given: DriverPassDeps, policy: PolicyState, first: 
   const chats = await judgeSessions(run, bench)
   const folder = lookAgain(run, first)
   notifyNews(run)
+  writeNewsFile(run)
   await mailNews(run)
   deps.onStep?.('sending messages and starting gate runs')
   await carryOut(run)
+  await closeFinishedSessions(run)
+  await retireDue(run)
   const forges = noteForges(run, lastBeat?.forges)
   const projectProblems = projectNameProblems({ settings: deps.settings, rules: policy.config, repos: world.repos })
   const health = noteSender(run, lastBeat?.noSender)

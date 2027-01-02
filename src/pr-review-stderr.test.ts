@@ -64,7 +64,7 @@ describe('reviewer failure record', () => {
     const osc = `Error: ${TOKEN.slice(0, 9)}\u009dtitle\u009c${TOKEN.slice(9)}`
     assert.doesNotMatch(failureRecord({ exitCode: 1, stderr: osc }, [TOKEN]), /forge-tok|n-0123/)
     const started = Date.now()
-    failureRecord({ exitCode: 1, stderr: 'a'.repeat(300000) + ' '.repeat(300000) }, ['a'.repeat(10000) + 'b'])
+    failureRecord({ exitCode: 1, stderr: ' '.repeat(300000) + 'a'.repeat(65000) }, ['a'.repeat(100) + 'b'])
     assert.ok(Date.now() - started < 2000)
     assert.match(causeNote({ exitCode: 1, stderr: `Error: a ${TOKEN} b` }, [TOKEN]), /a \[redacted\] b/)
   })
@@ -106,5 +106,56 @@ describe('reviewer failure record', () => {
   it('keeps the end of a long stderr, where the reason usually is', () => {
     const rec = failureRecord({ exitCode: 1, stderr: 'start\n' + 'x'.repeat(STDERR_SAVE_CHARS * 2) + '\nREASON_AT_END' }, [])
     assert.match(rec, /REASON_AT_END/)
+  })
+
+  it('withholds stderr that holds a secret split by a character of its own alphabet', () => {
+    const rec = failureRecord({ exitCode: 3, stderr: 'Error: forge-tok o en-0123456789' }, [TOKEN])
+    assert.match(rec, /withheld/)
+    assert.ok(!causeNote({ exitCode: 3, stderr: 'Error: forge-tok o en-0123456789' }, [TOKEN]).includes('0123456789'))
+  })
+
+  it('does not leave the end of a secret that a cut of long stderr fell inside', () => {
+    const stderr = 'a'.repeat(5) + TOKEN + 'b'.repeat(65536 - Math.floor(TOKEN.length / 2))
+    const rec = failureRecord({ exitCode: 1, stderr }, [TOKEN])
+    assert.ok(!rec.includes(TOKEN.slice(Math.floor(TOKEN.length / 2))))
+  })
+
+  it('finds a secret whose first letters repeat inside the gap', () => {
+    assert.match(failureRecord({ exitCode: 1, stderr: 'Error: ab_______b_______cdefgh' }, ['abcdefgh']), /withheld/)
+  })
+
+  it('keeps the reason at the end of a long stderr that is mostly escape codes', () => {
+    const rec = failureRecord({ exitCode: 1, stderr: '\x1b[2K\x1b[1G'.repeat(10000) + 'Error: usage limit reached' }, [TOKEN])
+    assert.match(rec, /usage limit reached/)
+  })
+
+  it('withholds a split token on the first line even when more than 16K of text follows', () => {
+    const stderr = 'Error: forge-tok o en-0123456789\n' + 'x'.repeat(17000)
+    assert.match(causeNote({ exitCode: 1, stderr }, [TOKEN]), /withheld/)
+    assert.match(failureRecord({ exitCode: 1, stderr }, [TOKEN]), /withheld/)
+  })
+
+  it('drops the start of a cut stderr with a margin, so a key the cut fell inside leaves no tail', () => {
+    const key = 'AKIA' + 'ABCDEFGHIJKLMNOP'
+    const stderr = key + 'y'.repeat(65536 - 8) + 'Error: x'
+    assert.ok(!failureRecord({ exitCode: 1, stderr }, []).includes('IJKLMNOP'))
+  })
+
+  it('redacts a short configured secret where it stands', () => {
+    const note = causeNote({ exitCode: 1, stderr: 'Error: password s3cr3t' }, ['s3cr3t'])
+    assert.ok(!note.includes('s3cr3t'))
+    assert.ok(!failureRecord({ exitCode: 1, stderr: 'Error: password s3cr3t' }, ['s3cr3t']).includes('s3cr3t'))
+  })
+
+  it('withholds a secret split by a long stretch of text, such as an oversized escape sequence', () => {
+    const stderr = 'Error: ' + TOKEN.slice(0, 9) + '\x1b]0;' + 'x'.repeat(513) + '\x07' + TOKEN.slice(9)
+    assert.match(failureRecord({ exitCode: 1, stderr }, [TOKEN]), /withheld/)
+    assert.match(causeNote({ exitCode: 1, stderr }, [TOKEN]), /withheld/)
+  })
+
+  it('leaves no tail of a whole secret that a cut of a long stderr would have fallen inside', () => {
+    const stderr = 'a'.repeat(1020) + TOKEN + 'b'.repeat(65536 - 1020 - TOKEN.length + 10) + '\nError: x'
+    const rec = failureRecord({ exitCode: 1, stderr }, [TOKEN])
+    assert.ok(!rec.includes('-token-0123456789') && !rec.includes('n-0123456789'))
   })
 })

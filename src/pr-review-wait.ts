@@ -42,11 +42,11 @@ export function exhaustedUntil(windows: readonly UsageWindow[], group: RegExp): 
   return Math.max(...used.map((w) => w.resetsAt as number))
 }
 
-const UNIT_MS: Record<string, number> = { second: 1000, sec: 1000, minute: 60_000, min: 60_000, hour: 3_600_000, hr: 3_600_000 }
+const UNIT_MS: Record<string, number> = { s: 1000, m: 60_000, h: 3_600_000 }
 /** Only the end of a long stderr is read: the last refusal is the one that counts. */
 const TEXT_TAIL_CHARS = 20_000
 const LEAD = '(?:try again|retry|resets?)'
-const PART = '\\d{1,6}\\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)\\b'
+const PART = '\\d{1,6}(?:\\.\\d+)?\\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])'
 const AFTER_RE = new RegExp(`${LEAD}\\s+(?:in|after)\\s+((?:${PART}(?:\\s*(?:,|and)?\\s*)?)+)`, 'gi')
 const AT_RE = new RegExp(`${LEAD}\\s+at\\s+(\\d{4}-\\d{2}-\\d{2}T[0-9:.]+(?:Z|[+-]\\d{2}:\\d{2}))`, 'gi')
 
@@ -70,7 +70,7 @@ export function resetFromText(text: string, now: number): number | null {
   // The later of the two in the text is the current refusal.
   if (after && (!at || (after.index ?? 0) > (at.index ?? 0))) {
     let ms = 0
-    for (const part of after[1].matchAll(/(\d{1,6})\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)/gi)) ms += Number(part[1]) * (UNIT_MS[part[2].toLowerCase().replace(/s$/, '')] ?? 0)
+    for (const part of after[1].matchAll(/(\d{1,6}(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])/gi)) ms += Number(part[1]) * (UNIT_MS[part[2].toLowerCase().charAt(0)] ?? 0)
     return ms > 0 ? now + ms : null
   }
   if (at) {
