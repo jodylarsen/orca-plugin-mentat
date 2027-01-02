@@ -16,7 +16,7 @@ import { mergeNews, openMergesOf, shownUnverified, withKnownMerge, withMergesOfO
 import { applyRules, capIsPast, newsAbout, offersDueStep, waitsOnMergeOfOthers, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
 import { trackInterruption, type Interruption } from './session-driver-interruption'
 import { baseKept, resolveWork, type ResolvedWork, type Rounds } from './session-driver-work'
-import { couldNotRun, evaluateCriteria, isForgeRead, mergeCoverage, isWholeReview, mergedWithout, targetsOtherBase, tipInBase, oneLine, quoteName } from './work-item'
+import { couldNotRun, evaluateCriteria, isForgeRead, mergeCoverage, isWholeReview, mergedWithout, findingsStand, targetsOtherBase, tipInBase, oneLine, quoteName } from './work-item'
 import { stallKey, stallText, trackWait, type StallClock } from './session-driver-stall'
 import { transitionKind } from './work-states'
 
@@ -289,7 +289,7 @@ function trackReviewRounds(list: readonly string[], work: WorkItem | null, { fac
   const { pr, review } = facts
   if (!pr || pr === 'none' || pr.merged || !review || review === 'none' || review.head !== pr.head) return [...list]
   if (review.verdict === 'clean' && isWholeReview(review) && !list.includes(pr.head)) return []
-  const failed = review.verdict === 'findings' && work?.criteria.some((c) => c.kind === 'review-clean')
+  const failed = review.verdict === 'findings' && !findingsStand(review) && work?.criteria.some((c) => c.kind === 'review-clean')
   return failed ? addCapped(list, pr.head, Math.max(MAX_ROUND_ENTRIES, settings.maxReviewRounds + 1)) : [...list]
 }
 

@@ -19,6 +19,8 @@ import type {
   RoundCap,
   ProjectPolicy,
   RuleId,
+  ReviewFact,
+  ReviewStanding,
   RoleFact,
   SessionFact,
   SessionFacts,
@@ -49,7 +51,7 @@ import {
 } from './session-driver-nudges'
 import { newsAbout, type Verdict } from './session-driver-verdict'
 import { chatReading, wordRules } from './session-driver-words'
-import { blockedMerge, checkUnread, couldNotRun, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, undecidedMerge, oneLine, unreadRemote } from './work-item'
+import { blockedMerge, checkUnread, couldNotRun, findingsStand, forgeSilence, maybeDeletedAtMerge, mergeCoverage, nameList, pullUnread, quoteName, quotedNames, remoteBranch, shortSha, targetsOtherBase, tipInBase, undecidedMerge, oneLine, unreadRemote } from './work-item'
 
 export { newsAbout } from './session-driver-verdict'
 export type { Verdict } from './session-driver-verdict'
@@ -522,6 +524,16 @@ function ciRules(ctx: WorkContext, pr: PrFact): Verdict | null {
 }
 
 /** Rules 30 to 32. */
+/** A Critical or High finding in the last whole round or in a delta review: fix it while delta reviews are left, else the owner decides. */
+function blockingAfterCap(ctx: WorkContext, pr: PrFact, review: ReviewFact, standing: ReviewStanding): Verdict {
+  const { deltaNumber, deltaCap } = standing
+  if (standing.stage === 'delta' && deltaNumber !== undefined && deltaCap !== undefined && deltaNumber >= deltaCap) {
+    const reason = `Delta review ${deltaNumber} of ${deltaCap} on PR #${pr.number} still has a blocking finding in the changed lines. The owner decides: merge and file it as a follow-up, fix it and review once more, or hold the pull request.`
+    return { state: 'needs_owner', rule: 'delta-cap', reason, next: 'decide whether to merge, fix and review once more, or hold', alarm: 'delta-cap', escalate: true, newsKey: newsAbout('delta-cap', ctx.work, ctx.git, pr.number, review.head) }
+  }
+  return nudge('review_findings', 'fix-review', `The review of PR #${pr.number} at ${shortSha(pr.head)} has a finding that blocks at this stage.`, fixReviewStep(pr, review))
+}
+
 function reviewRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   if (!lacks(ctx, 'review-clean')) return null
   const { facts, settings } = ctx.input
@@ -537,6 +549,9 @@ function reviewRules(ctx: WorkContext, pr: PrFact): Verdict | null {
   if (review.verdict === 'clean') {
     return { ...nudge('review_due', 'run-review', `The clean review of ${where} covers only a delta that no whole-PR review leads up to.`, runReviewStep(pr, true)), wait: 'whole-review' }
   }
+  // The owner's merge rules (docs/review-process.md) cap the whole rounds and the delta reviews themselves; the cap below is for a verdict whose severities were not read.
+  const { standing } = review
+  if (standing && standing.stage !== 'before-cap' && standing.blocks) return blockingAfterCap(ctx, pr, review, standing)
   const { maxReviewRounds } = settings
   if (review.round >= maxReviewRounds) return roundCap(ctx, 'fix-review', `Review round ${review.round} of ${maxReviewRounds} on PR #${pr.number} still has findings.`)
   // The review tool counts whole reviews only.

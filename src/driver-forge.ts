@@ -27,7 +27,8 @@ import type { FactSource, ForgeFailure } from './driver-forge-types'
 import { MAX_FAILING_NAMES } from './driver-limits'
 import { cleanText } from './driver-scrub'
 import type { CiState, PrFact, ReviewFact } from './driver-types'
-import { deltaCounts, type ReviewedRun } from './pr-review-process'
+import { standingOf, type StandingRules } from './driver-review-standing'
+import { deltaCounts, defaultReviewProcess, type ReviewedRun } from './pr-review-process'
 import { GITHUB_API_URL, collectGithubPrFacts, githubClient, type CiFacts, type CiRollup, type PrFacts } from './pr-lifecycle-forge'
 import {
   VERDICT_FILE,
@@ -578,6 +579,13 @@ function wholeRound(verdict: VerdictFile, all: readonly VerdictFile[]): number {
   return new Set([...earlier.map((v) => v.head), ...(verdict.kind === 'whole' ? [verdict.head] : [])]).size
 }
 
+/** The place of a delta run among the delta reviews of the pull request: the distinct heads with a delta run that reached the reviewers and finished no later than it. */
+function deltaNumber(run: FoundVerdict, all: readonly FoundVerdict[]): number {
+  const end = finishedMs(run)
+  const earlier = all.filter((r) => r.verdict.kind === 'delta' && r.verdict.providers.length > 0 && finishedMs(r) <= end)
+  return new Set([...earlier.map((r) => r.verdict.head), run.verdict.head]).size
+}
+
 /**
  * The review tool's verdict for a pull request's exact head. `runsDir` is `<state dir>/pr-review`,
  * where a run writes `<owner>__<repo>-<number>-<first 12 of head>[-delta-<from>]/verdict.json`.
@@ -587,7 +595,7 @@ function wholeRound(verdict: VerdictFile, all: readonly VerdictFile[]): number {
  * The round is counted here, as the tool's own number includes delta runs. A run on a head replaces
  * the earlier run of the same kind and start in its folder, so a chain is judged by what is left.
  */
-export function reviewFactFor(runsDir: string | null, repo: string, number: number, head: string, now: number = Date.now(), minWhole: number = DEFAULT_MIN_WHOLE_ROUNDS): ReviewLookup {
+export function reviewFactFor(runsDir: string | null, repo: string, number: number, head: string, now: number = Date.now(), minWhole: number = DEFAULT_MIN_WHOLE_ROUNDS, rules: StandingRules = defaultReviewProcess()): ReviewLookup {
   if (runsDir === null) return { review: null, source: 'unconfigured' }
   const folders = runFolders(runsDir)
   if (!folders) return { review: null, source: 'error' }
@@ -610,14 +618,17 @@ export function reviewFactFor(runsDir: string | null, repo: string, number: numb
   const last = decidingRun(onHead)
   if (!last) return { review: 'none', source: 'ok' }
   const run = strongestRun(last, onHead, all, minWhole)
+  const wholeRounds = wholeRound(run.verdict, all.map((f) => f.verdict))
+  const standing = run.verdict.verdict === 'findings' ? standingOf(run.runDir, run.verdict, wholeRounds, deltaNumber(run, all), rules) : undefined
   const review: ReviewFact = {
     head,
     verdict: run.verdict.verdict,
-    round: wholeRound(run.verdict, all.map((f) => f.verdict)),
+    round: wholeRounds,
     scope: run.verdict.kind,
     ...(run.verdict.kind === 'delta' ? { fromHead: run.verdict.fromHead } : {}),
     basis: basisOf(run, all, minWhole),
-    runDir: run.runDir
+    runDir: run.runDir,
+    ...(standing ? { standing } : {})
   }
   return { review, source: 'ok' }
 }

@@ -342,7 +342,10 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       prLookup: createForgeLookup(deps, forgeMeter),
       forgeMeter,
       // The round cap of the owner's review process is also the number of whole-PR rounds a delta review needs before it.
-      reviewLookup: (repo, number, head) => reviewFactFor(reviewRunsDir(stateDir), repo, number, head, Date.now(), readReviewProcessFile(stateDir).process.wholeRoundCap),
+      reviewLookup: (repo, number, head) => {
+        const { process: reviewProcess } = readReviewProcessFile(stateDir)
+        return reviewFactFor(reviewRunsDir(stateDir), repo, number, head, Date.now(), reviewProcess.wholeRoundCap, reviewProcess)
+      },
       roles: supervisor.roles,
       coordinators: () => readCoordinators(deps),
       holds: (lists, repoNames) => readHolds(deps, lists, repoNames),
