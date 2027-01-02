@@ -61,8 +61,10 @@ function eachEntry(dir: string, budget: { left: number }, visit: (d: fs.Dirent) 
   } catch {
     return 'it could not be read'
   }
+  const bare = new Set<string>()
   try {
     for (let d = handle.readSync(); d !== null; d = handle.readSync()) {
+      if (d.name === 'HEAD' || d.name === 'objects' || d.name === 'refs') bare.add(d.name)
       budget.left -= 1
       if (budget.left < 0) return 'it holds too many paths to look at'
       // Another checkout inside an ignored folder is someone's work in progress: never moved or discarded unseen.
@@ -70,7 +72,8 @@ function eachEntry(dir: string, budget: { left: number }, visit: (d: fs.Dirent) 
       const why = visit(d)
       if (why !== null) return why
     }
-    return null
+    // A bare repository has empty folders (`refs/heads`) that git needs and that moving its files one by one would drop.
+    return bare.size === 3 ? 'it holds a bare repository' : null
   } catch {
     return 'it could not be read'
   } finally {
@@ -78,13 +81,18 @@ function eachEntry(dir: string, budget: { left: number }, visit: (d: fs.Dirent) 
   }
 }
 
-/** The files of a folder, every one named (a build-named folder inside it is walked like any other: only git's own listing makes build output). Returns why it cannot be judged, or null. */
-function walk(root: string, rel: string, into: string[], budget: { left: number }): string | null {
+/** The files of a folder, every one named (a build-named folder inside it is walked like any other, unless git listed it too: only git's own listing makes build output). Returns why it cannot be judged, or null. */
+function walk(root: string, rel: string, into: string[], budget: { left: number }, listedBuild: ReadonlySet<string>): string | null {
   const why = eachEntry(path.join(root, ...rel.split('/').filter(Boolean)), budget, (d) => {
     const child = `${rel}${d.name}`
     if (d.name.includes(BAD_BYTE)) return `${child} has a name that is not valid text`
     if (d.isDirectory()) {
-      return walk(root, `${child}/`, into, budget)
+      // A build folder that git itself listed (inside a listed parent) is build output, unopened.
+      if (listedBuild.has(`${child}/`)) {
+        into.push(`${child}/`)
+        return null
+      }
+      return walk(root, `${child}/`, into, budget, listedBuild)
     }
     if (!d.isFile()) return `${child} is a link or a special file`
     into.push(child)
@@ -114,9 +122,18 @@ export interface ExpandedIgnored {
  * never discarded or moved, and the worktree is kept.
  */
 export function expandIgnored(root: string, entries: readonly string[], limits: { maxEntries?: number } = {}): ExpandedIgnored {
-  const budget = { left: limits.maxEntries ?? MAX_EXPANDED }
-  const folders = entries.filter((e) => e.endsWith('/'))
-  const under = (e: string): boolean => folders.some((f) => f !== e && e.startsWith(f))
+  const limit = limits.maxEntries ?? MAX_EXPANDED
+  // What git hands in counts too: a listing past the limit cannot be looked through.
+  if (entries.length > limit) return { entries: [], opaque: [{ entry: '(the ignored files)', why: 'git lists too many ignored paths to look at' }] }
+  const budget = { left: limit }
+  const listed = new Set(entries)
+  const listedBuild = new Set(entries.filter(isBuildOutput))
+  // An entry lies under another listed folder when one of its ancestors is listed: a lookup for each ancestor, not a scan of the list.
+  const under = (e: string): boolean => {
+    const bare = e.replace(/\/$/, '')
+    for (let at = bare.lastIndexOf('/'); at > 0; at = bare.lastIndexOf('/', at - 1)) if (listed.has(bare.slice(0, at + 1))) return true
+    return false
+  }
   const out = new Set<string>()
   const opaque: Array<{ entry: string; why: string }> = []
   for (const e of entries) {
@@ -137,7 +154,7 @@ export function expandIgnored(root: string, entries: readonly string[], limits: 
       continue
     }
     const found: string[] = []
-    const why = walk(root, e, found, budget)
+    const why = walk(root, e, found, budget, listedBuild)
     if (why === null) for (const f of found) out.add(f)
     else opaque.push({ entry: e, why })
   }

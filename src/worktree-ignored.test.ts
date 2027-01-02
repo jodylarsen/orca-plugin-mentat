@@ -103,7 +103,10 @@ describe('expandIgnored', () => {
     assert.match(expandIgnored(root, ['scratch/']).opaque[0].why, /another checkout/)
     fs.mkdirSync(path.join(root, 'bare', 'build', 'repo.git', 'objects'), { recursive: true })
     fs.writeFileSync(path.join(root, 'bare', 'build', 'repo.git', 'HEAD'), 'ref: refs/heads/main')
-    assert.deepEqual(expandIgnored(root, ['bare/']), { entries: ['bare/build/repo.git/HEAD'], opaque: [] })
+    // a bare repository has empty folders git needs (refs/heads): it is never moved file by file
+    fs.mkdirSync(path.join(root, 'bare', 'build', 'repo.git', 'refs', 'heads'), { recursive: true })
+    assert.match(expandIgnored(root, ['bare/']).opaque[0].why, /bare repository/)
+    assert.deepEqual(expandIgnored(root, ['bare/']).entries, [])
   })
 
   it('judges a plain entry by its name only when it is a regular file: a link is opaque', () => {
@@ -122,6 +125,23 @@ describe('expandIgnored', () => {
 
   it('takes a build folder that git lists by itself as build output, unopened', () => {
     assert.deepEqual(expandIgnored(root, ['target/', 'build/']), { entries: ['build/', 'target/'], opaque: [] })
+  })
+
+  it('counts what git hands in against the limit, and does not scan the list for each entry', () => {
+    const many = Array.from({ length: 5001 }, (_, i) => `f${i}.log`)
+    assert.equal(expandIgnored(root, many).opaque.length, 1)
+    assert.deepEqual(expandIgnored(root, many).entries, [])
+    const deep = Array.from({ length: 4000 }, (_, i) => `d${i}/`)
+    const t0 = Date.now()
+    assert.equal(expandIgnored(root, deep).opaque.length, 4000, 'none of them exists: each cannot be read')
+    assert.ok(Date.now() - t0 < 5000)
+  })
+
+  it('leaves a build folder that git listed inside a listed parent unopened, links and all', () => {
+    fs.mkdirSync(path.join(root, 'leftover', 'node_modules', '.bin'), { recursive: true })
+    fs.symlinkSync('/etc/hostname', path.join(root, 'leftover', 'node_modules', '.bin', 'tool'))
+    fs.writeFileSync(path.join(root, 'leftover', 'note.md'), 'n')
+    assert.deepEqual(expandIgnored(root, ['leftover/', 'leftover/node_modules/']), { entries: ['leftover/node_modules/', 'leftover/note.md'], opaque: [] })
   })
 
   it('charges every path looked at to one budget, empty folders and failed walks included', () => {

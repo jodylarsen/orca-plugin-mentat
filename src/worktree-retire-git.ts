@@ -278,8 +278,8 @@ async function readDeclaration(git: GitRunner, worktreePath: string, tip: string
   const entry = await out(git, worktreePath, ['ls-tree', tip, '--', REGENERABLE_FILE])
   if (entry === null || !/^100(644|755) blob [0-9a-f]{40,64}\t/.test(entry)) return []
   // Its size first: a large blob is never read into memory.
-  const size = Number(((await out(git, worktreePath, ['cat-file', '-s', `${tip}:${REGENERABLE_FILE}`])) ?? '').trim())
-  if (!Number.isInteger(size) || size < 0 || size > MAX_REGENERABLE_BYTES) return []
+  const sized = ((await out(git, worktreePath, ['cat-file', '-s', `${tip}:${REGENERABLE_FILE}`])) ?? '').trim()
+  if (!/^[0-9]{1,9}$/.test(sized) || Number(sized) > MAX_REGENERABLE_BYTES) return []
   return parseRegenerable((await out(git, worktreePath, ['cat-file', 'blob', `${tip}:${REGENERABLE_FILE}`])) ?? '')
 }
 

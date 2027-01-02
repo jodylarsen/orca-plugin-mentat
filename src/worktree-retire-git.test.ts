@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { nodeGitRunner } from './driver-git'
+import { moveEntriesOf } from './worktree-retire'
 import { readGitView } from './worktree-retire-git'
 
 const ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false']
@@ -153,10 +154,14 @@ describe('readGitView on real repositories', () => {
     fs.appendFileSync(path.join(main, '.git', 'info', 'exclude'), 'reports/\n')
     fs.mkdirSync(path.join(r, 'reports'))
     fs.writeFileSync(path.join(r, 'reports', 'findings.md'), 'f')
+    fs.appendFileSync(path.join(main, '.git', 'info', 'exclude'), '.claude/\n')
     fs.mkdirSync(path.join(r, '.claude'))
     fs.writeFileSync(path.join(r, '.claude', 'settings.local.json'), '{}')
     const d = await readGitView(nodeGitRunner, r)
     assert.ok(!('error' in d))
+    // the agent file is ignored here and is among the files a review moves, not discarded
+    assert.ok(d.ignoredEntries.includes('.claude/'))
+    assert.deepEqual(moveEntriesOf(d).sort(), ['.claude/', 'reports/'])
     assert.deepEqual(d.regenerable, [])
     assert.ok(d.ignoredEntries.includes('reports/'))
     assert.equal(d.ignoredOpaque, undefined)
