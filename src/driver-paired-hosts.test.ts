@@ -3,7 +3,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { readWorld } from './driver-pass-facts'
+import { presentSession, readWorld } from './driver-pass-facts'
 import { runDriverPass } from './driver-runner'
 import { driverPaths, readJournalTail } from './driver-store'
 import { FakeWorld, T0, actSettings, conversation, passDeps, recordFiles, session, tree, type FakeSession } from './fixtures/driver-fakes'
@@ -157,5 +157,31 @@ describe('a pass over a paired host', () => {
     world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('x', { message: ASKS })] }]
     await pass()
     assert.match(journal().find((e) => e.key === `${ADMIN}:x` && e.event === 'stop')?.detail ?? '', /read as: question/)
+  })
+
+  it('gives a session of a host the same facts as a local one, and keeps its idle clock between passes', async () => {
+    const { world, deps } = setup()
+    const text = `${ASKS} token=ghp_abcdefghijklmnopqrstuvwxyz0123456789`
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1', { waiting: true, state: 'waiting', message: text, updatedAt: T0 - 3_600_000 }), remote('r2')] }]
+    world.add([session('l1', { waiting: true, state: 'waiting', message: text, updatedAt: T0 - 3_600_000, worktree: '/work/l1' }), tree()])
+    const read = await readWorld(deps, T0)
+    assert.ok(read.ok)
+    const factOf = (key: string, now: number) => {
+      const entry = read.world.entries.find((e) => e.identity.key === key)
+      assert.ok(entry, key)
+      return { entry, fact: presentSession(entry, read.world, deps.memory, null, now) }
+    }
+    const host = factOf(`${ADMIN}:r1`, T0)
+    const local = factOf('local:l1', T0)
+    assert.equal(host.entry.identity.host, ADMIN)
+    assert.deepEqual(Object.keys(host.fact).sort(), Object.keys(local.fact).sort())
+    for (const key of ['status', 'statusSince', 'permissionWait', 'quotable', 'kind', 'reachable'] as const) assert.deepEqual(host.fact[key], local.fact[key], key)
+    assert.equal(host.fact.status, 'waiting')
+    assert.equal(host.fact.permissionWait, true)
+    assert.equal(factOf(`${ADMIN}:r2`, T0).fact.permissionWait, false, 'read with the host: no prompt there')
+    assert.ok(!host.fact.quotable.includes('ghp_abcdefghijklmnopqrstuvwxyz'), 'scrubbed')
+    const later = factOf(`${ADMIN}:r1`, T0 + 600_000)
+    assert.equal(later.fact.statusSince, host.fact.statusSince, 'the wait clock does not restart')
+    assert.ok(deps.memory.statusSince.has(`${ADMIN}:r1`) && deps.memory.statusSince.has('local:l1'))
   })
 })

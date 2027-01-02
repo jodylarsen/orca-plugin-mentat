@@ -610,7 +610,7 @@ function statusSince(memory: DriverMemory, key: string, status: AgentState, upda
 /** What holds a session of this one's worktree that Orca lists twice, or undefined. */
 export const heldDoubleOf = ({ doubles, holds, rememberedHolds }: World, { place }: SessionEntry): DoubleHold | undefined => doubleHold(doubles, place, holds, rememberedHolds)
 
-function presentSession(entry: SessionEntry, world: World, memory: DriverMemory, ownerDraft: boolean | null, now: number): SessionFact & SiblingListing & CutMessage {
+export function presentSession(entry: SessionEntry, world: World, memory: DriverMemory, ownerDraft: boolean | null, now: number): SessionFact & SiblingListing & CutMessage {
   const { identity, agent, terminal, updatedAt } = entry
   const permissionWait = identity.handle ? (world.waits?.get(identity.host === LOCAL_HOST ? identity.handle : `${identity.host}:${identity.handle}`) ?? null) : null
   const chat = identity.host === LOCAL_HOST ? world.chats?.get(identity.sessionId) : undefined
