@@ -29,7 +29,7 @@ Call `review_work` of the `mentat` MCP server:
 - `base` (optional): the ref the work is measured against. Leave it out to use the default branch of the repository on `origin`; set it when the work is stacked on another branch.
 - `pr` (optional): `{ "repo": "OWNER/REPO", "number": N }` to review an open pull request on the forge instead. That review waits for CI first. `repo` must be the repository that `origin` of `repo_dir` names. What is reviewed is the head the forge has, so push first.
 - `context` (optional, up to 4000 characters): what the change is for and what was tested, as facts: the ticket, the completion criteria, the commands you ran and what they printed.
-- `for_pr` (optional, a review of committed work only): the number of this branch's open pull request. When the forge confirms the head and base, the verdict is also recorded for the pull request, where the supervisor and the driver read it, and the whole and delta rounds are counted together. The output says when it was not recorded and why.
+- `for_pr` (optional, a review of committed work only): the number of this branch's open pull request. When the forge confirms that the pull request is open, its head is the commit reviewed, CI on it has passed (or there is none) and the base matches, the verdict is also recorded for the pull request, where the supervisor and the driver read it, and the whole and delta rounds are counted together. The output says when it was not recorded and why.
 - `delta_after_cap` (optional): `true` only after the owner allowed one more review, when `next` or `detail` named this argument. Never set it by yourself.
 
 It returns at once with `{ "run_id": "...", "status": "started" }`.

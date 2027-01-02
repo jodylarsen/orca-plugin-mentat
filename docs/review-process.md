@@ -334,7 +334,7 @@ local whole round and a pull request round are counted together.
 
 The copy is an addition and never a condition of the review. It is made only when the forge, read once with
 the configured token, says that pull request N of the repository `origin` names is open, that its head is the
-commit reviewed, and when the merge base of the pull request's base and that head is the base the review
+commit reviewed, that CI on that head has passed (or the head has no CI; a red or still running head is not recorded), and when the merge base of the pull request's base and that head is the base the review
 started from (`planMirror` in `src/pr-review-mirror.ts`; the run is `src/pr-review-mirror-run.ts`). A review
 made against another base (for example `develop` for a pull request into `main`) is therefore not copied: the
 output says `not recorded for pull request #N` and why. Repeat the review with `base` set to the pull

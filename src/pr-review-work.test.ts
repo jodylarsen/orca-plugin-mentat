@@ -874,6 +874,10 @@ describe('work mode: one review', () => {
       assert.equal(r.exitCode, EXIT.cannotRun, s.out())
       assert.match(r.detail ?? '', /pull request #7 has had 3 delta reviews and the cap is 3: the decision is the owner's/)
       assert.equal(s.prompts.length, before)
+      // The owner allowed one more: the same run goes through, and is recorded.
+      const allowed = await s.review(repo, { forPr: 7, deltaAfterCap: true })
+      assert.equal(allowed.exitCode, EXIT.clean, s.out())
+      assert.match(allowed.next ?? '', /Recorded for pull request #7/)
     })
 
     it('follows the chain of recorded reviews back to a whole one: a delta whose predecessor lost its start is refused', async () => {

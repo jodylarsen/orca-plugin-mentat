@@ -186,10 +186,10 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
       )
     }
   }
-  if (args.forPr !== undefined && scope.kind === 'delta' && config.process) {
+  if (args.forPr !== undefined && scope.kind === 'delta' && config.process && !args.deltaAfterCap) {
     const counted = new Set(reviewedRuns(runsDir, repo, args.forPr).filter((r) => r.fromHead !== null && r.head !== head).map((r) => r.head))
     if (counted.size >= config.process.deltaReviewCap) {
-      throw new WorkError(`pull request #${args.forPr} has had ${counted.size} delta reviews and the cap is ${config.process.deltaReviewCap}: the decision is the owner's. Do not review another head until the owner has decided.`)
+      throw new WorkError(`pull request #${args.forPr} has had ${counted.size} delta reviews and the cap is ${config.process.deltaReviewCap}: the decision is the owner's. Do not review another head until the owner has decided; if the owner allows one more, repeat with delta_after_cap.`)
     }
   }
   if (scope.kind === 'whole' && scope.note) print(`note: ${scope.note}.`)
