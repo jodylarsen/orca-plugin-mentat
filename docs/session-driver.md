@@ -770,7 +770,13 @@ look unmerged.
 
 ### 4.5 The supervisor's part
 
-The driver mails the supervisor nothing. Work in `blocked` and `session_lost`, work in any state that
+The driver mails the supervisor no instruction; it mails the news (Jody, 2027-01-01, because escalations
+raised while the clock was off or a check had not finished reached nobody). When a pass raises an alarm or an
+escalation for a session that is not observed, one mail to the supervisor session (`newsMail` in
+`src/driver-news-mail.ts`, a dispatch from the supervisor to itself as the briefing agent does) lists those
+sessions, once for each cause, because the marks of the records raise a cause once. A mail Orca refused, or
+with no supervisor session to send as, waits in memory and is tried again in the next pass; one that may have
+arrived is never repeated. A restart loses the wait, and the scheduled check's block still has the news. Work in `blocked` and `session_lost`, work in any state that
 has stalled (§4), work merged without one of its checks (§3) and work held for a message that may or
 may not have arrived is on the **escalation list**: shown in the panel, raised once as an Orca
 notification, unless its session is only observed, and, for the projects the driver acts in, added to the next check as a

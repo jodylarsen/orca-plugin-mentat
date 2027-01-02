@@ -11,6 +11,8 @@ import { chatReadsText, earlierReadsText } from './driver-chat-message'
 import type { ChatReadCounts } from './driver-chat-types'
 import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
+import { newsMail } from './driver-news-mail'
+import { cleanText } from './driver-scrub'
 import { storedSender, storedStretch, trackSender, trackStandstill, type SenderHealth, type Stretch } from './driver-sender'
 import { shownClosing, trackFolder, type FolderHealth, type FolderState } from './driver-folder-health'
 import { bootTimeMs, orcaRuntimeId, readList, listSessions } from './driver-facts'
@@ -387,12 +389,35 @@ function tell(run: Pick<PassRun, 'deps' | 'errors'>, body: string): void {
  * One notification per session with news, at most five and one line for the rest. An observed session
  * raises none; the heartbeat counts those that were left out.
  */
+const newsLine = ({ target, decision }: Outcome): string => `${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}. ${decision.alarms[0]?.detail ?? decision.reason}`
+
 function notifyNews(run: PassRun): void {
-  const lines = sessionsWithNews(run, { observed: false })
-    .map(({ target, decision }) => `${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}. ${decision.alarms[0]?.detail ?? decision.reason}`)
+  const lines = sessionsWithNews(run, { observed: false }).map(newsLine)
   const more = lines.length - MAX_NOTIFICATIONS
   const shown = more > 0 ? [...lines.slice(0, MAX_NOTIFICATIONS - 1), `and ${more + 1} more; see the Driver tab.`] : lines
   for (const body of shown) tell(run, body)
+}
+
+/**
+ * Mails the news of this pass to the supervisor session, with what an earlier pass could not deliver. News is
+ * raised once for each cause (the marks of the records), so each line goes once: a mail Orca refused is tried
+ * again in the next pass, one that may have arrived is not. With no supervisor session to send as, the lines
+ * wait. The scheduled check's text carries the same news, but only while a check runs.
+ */
+async function mailNews(run: PassRun): Promise<void> {
+  const { deps } = run
+  if (!deps.sendNews) return
+  const { unmailed } = deps.memory
+  for (const outcome of sessionsWithNews(run, { observed: false })) unmailed.set(outcome.target.identity.key, newsLine(outcome))
+  const mail = newsMail([...unmailed.values()])
+  if (!mail || deps.senderProblem()) return
+  try {
+    const sent = await deps.sendNews(mail)
+    if (sent.result === 'failed') return void deps.logError?.('driver', `the mail of news to the supervisor was refused: ${cleanText(sent.detail ?? '')}`)
+  } catch (err: unknown) {
+    run.errors.push(`a mail of news: ${errorText(err)}`)
+  }
+  unmailed.clear()
 }
 
 /** A line about a forge, which is about no session. */
@@ -537,6 +562,7 @@ async function passUnderLock(given: DriverPassDeps, policy: PolicyState, first: 
   const chats = await judgeSessions(run, bench)
   const folder = lookAgain(run, first)
   notifyNews(run)
+  await mailNews(run)
   deps.onStep?.('sending messages and starting gate runs')
   await carryOut(run)
   const forges = noteForges(run, lastBeat?.forges)

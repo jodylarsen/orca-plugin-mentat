@@ -311,6 +311,22 @@ export async function sendDriverNudge(deps: Pick<DriverWiringDeps, 'cli' | 'supe
   }
 }
 
+/**
+ * Mails what the driver raised to the supervisor session, as a dispatch from the supervisor to itself, the way the
+ * briefing agent mails a task. The same outcomes as a nudge: `failed` when Orca refused, else `unknown`.
+ */
+export async function sendDriverNews(deps: Pick<DriverWiringDeps, 'cli' | 'supervisorHandle'>, mail: { subject: string; body: string }): Promise<NudgeSendResult> {
+  const supervisor = deps.supervisorHandle()
+  if (!supervisor) return { result: 'failed', detail: NO_SENDER }
+  const args = ['orchestration', 'send', '--environment', 'local', '--from', supervisor, '--to', supervisor, '--type', 'dispatch', '--subject', mail.subject, '--body-file', '-']
+  try {
+    const requestId = requestIdOf(await deps.cli(args, { stdin: mail.body }))
+    return { result: 'sent', ...(requestId ? { requestId } : {}) }
+  } catch (err: unknown) {
+    return { result: sendRefused(err) ? 'failed' : 'unknown', detail: shortText(err) }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The service
 // ---------------------------------------------------------------------------
@@ -353,6 +369,7 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       excluded: (project, repoNames) => isRepoExcluded(project, { repoNames, excludedProjects: deps.settings().excludedProjects })
     },
     sendNudge: (request) => sendDriverNudge({ cli: deps.cli, supervisorHandle: supervisor.sender }, request),
+    sendNews: (mail) => sendDriverNews({ cli: deps.cli, supervisorHandle: supervisor.sender }, mail),
     senderProblem: () => (supervisor.sender() ? null : supervisor.why() ? `${NO_SENDER} (${supervisor.why()})` : NO_SENDER),
     worktreeExists: (worktreePath) => !isFolderGone(worktreePath),
     runCommand: runTestCommand,
