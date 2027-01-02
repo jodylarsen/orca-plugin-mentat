@@ -764,13 +764,13 @@ function knownSecretsOf(deps: RunDeps): string[] {
 /** Work mode: no PR, no forge call, no CI wait. The token is read only to keep it out of what is sent and stored. See pr-review-work.ts. */
 async function runWork(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const secrets = knownSecretsOf(deps)
-  const r = await runWorkReview(
+  let r = await runWorkReview(
     { repoDir: args.repoDir ?? '', base: args.base, deltaAfterCap: args.deltaAfterCap, readContext: () => readContext(args.contextFile, deps.config.tokenFile), outDir: args.outDir },
     { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, knownSecrets: secrets, onReview: deps.onReview, review: (prompt, runsDir, outDir, config, fast) => runReviewers(prompt, { ...deps, config, fast }, runsDir, outDir, secrets) }
   )
   if (args.forPr !== undefined) {
     const client = () => createForgeClient(deps.config.forgeApiUrl, deps.readToken(), deps.fetch)
-    await mirrorWorkReview(r, args.forPr, {
+    const mirrored = await mirrorWorkReview(r, args.forPr, {
       readPull: async (repo, number) => {
         const pull = await client().json(`${repoPath(repo)}/pulls/${number}`)
         return { state: String(pull?.state ?? ''), headSha: String(pull?.head?.sha ?? ''), baseSha: String(pull?.base?.sha ?? '') }
@@ -779,6 +779,8 @@ async function runWork(args: RunArgs, deps: RunDeps): Promise<RunResult> {
       runsDir: path.join(deps.stateDir, 'pr-review'),
       print: deps.print
     })
+    const note = mirrored.recorded ? `Recorded for pull request #${args.forPr}.` : `NOT recorded for pull request #${args.forPr}: ${mirrored.reason}.`
+    r = { ...r, next: r.next ? `${r.next} ${note}` : note }
   }
   const reviewed: ReviewedRange = { head: r.head, base: r.base, baseRef: r.baseRef, fromHead: r.fromHead, scope: r.fromHead ? 'delta' : 'whole', mode: 'work' }
   return { exitCode: exitCodeOf(r.verdict), verdict: r.verdict, outDir: r.outDir, results: r.results, round: r.round, ...(r.next ? { next: r.next } : {}), ...(r.detail ? { detail: r.detail } : errorDetail(r.results, secrets)), reviewed, answers: answersOf(r.results, secrets) }

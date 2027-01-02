@@ -35,7 +35,7 @@ describe('planMirror', () => {
 
   it('turns a delta work review into a delta verdict with its delta fields', () => {
     const delta = { fromHead: FROM, deltaHash: 'e'.repeat(64), files: [], fullTextFiles: [], coverage: null }
-    const plan = planMirror(request({ work: work({ fromHead: FROM }), delta }))
+    const plan = planMirror(request({ work: work({ fromHead: FROM }), delta, fromHeadRecorded: true }))
     assert.ok(plan.ok)
     assert.equal(plan.verdict.kind, 'delta')
     assert.equal(plan.dirName, 'o__r-7-aaaaaaaaaaaa-delta-cccccccccccc')
@@ -49,6 +49,7 @@ describe('planMirror', () => {
     ['a repository that origin does not name', { work: work({ repo: 'local/folder' }) }, /not an OWNER\/REPO/],
     ['a delta review without its delta fields', { work: work({ fromHead: FROM }) }, /do not match the kind/],
     ['a whole review with delta fields', { delta: { fromHead: FROM, deltaHash: null, files: [], fullTextFiles: [], coverage: null } }, /do not match the kind/],
+    ['a delta review whose starting head has no recorded review', { work: work({ fromHead: FROM }), delta: { fromHead: FROM, deltaHash: null, files: [], fullTextFiles: [], coverage: null } }, /chain of reviews has a gap/],
     ['a number that is not a pull request', { number: 0 }, /not a positive whole number/]
   ]
   for (const [name, over, reason] of refused) {

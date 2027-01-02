@@ -806,6 +806,37 @@ describe('work mode: one review', () => {
       assert.equal(fs.readdirSync(path.join(s.stateDir, 'pr-review')).some((f) => f.startsWith('o__r-')), false)
     })
 
+    it('never replaces a verdict the pull request already has for the head', async () => {
+      const repo = makeRepo()
+      const { s, head, base } = forged(repo, (h, b) => ({ state: 'open', head: { sha: h }, base: { sha: b } }))
+      const dir = folder(s, `o__r-7-${head.slice(0, 12)}`)
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, 'verdict.json'), 'earlier findings')
+      const r = await s.review(repo, { forPr: 7 })
+      assert.equal(r.exitCode, EXIT.clean, s.out())
+      assert.equal(fs.readFileSync(path.join(dir, 'verdict.json'), 'utf8'), 'earlier findings')
+      assert.match(r.next ?? '', /NOT recorded for pull request #7: a review of this commit is already recorded/)
+      assert.ok(base)
+    })
+
+    it('says so in the result, and not "wrong base", when git cannot compute the merge base here', async () => {
+      const repo = makeRepo()
+      const { s } = forged(repo, (h) => ({ state: 'open', head: { sha: h }, base: { sha: 'e'.repeat(40) } }))
+      const r = await s.review(repo, { forPr: 7 })
+      assert.match(r.next ?? '', /NOT recorded for pull request #7: the merge base with the pull request's base eeeeeeeeeeee could not be computed here/)
+    })
+
+    it('asks the forge nothing for a repository that origin does not name', async () => {
+      const repo = makeRepo({ origin: true })
+      repo.put('src/a.ts', 'export const a = 2\n')
+      repo.commitAll('change')
+      const s = setup({ token: 'forge-token-value' })
+      s.deps.config = { ...s.deps.config, forgeApiUrl: 'https://forge.example/api/v1/' }
+      s.deps.fetch = async () => assert.fail('no forge call for a repository without an OWNER/REPO')
+      const r = await s.review(repo, { forPr: 7 })
+      assert.match(r.next ?? '', /NOT recorded for pull request #7: the repository "local\//)
+    })
+
     it('records nothing when the forge cannot be read', async () => {
       const repo = makeRepo()
       const { s } = forged(repo, () => ({}))
