@@ -6,6 +6,7 @@ import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { closeFinishedSession } from './driver-close-act'
 import { MIN, NOW } from './session-driver-fixtures'
+import { OrcaCliError } from './supervisor-state'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -39,7 +40,7 @@ function fake(over: { row?: unknown; screen?: unknown; closeFails?: boolean; clo
         closedOnce = true
         throw new Error('timed out')
       }
-      if (over.closeFails) throw new Error('refused')
+      if (over.closeFails) throw new OrcaCliError('refused', 'action_failed')
       return { close: { handle: 'term_a' } }
     }
     throw new Error(`unexpected ${args.join(' ')}`)
@@ -128,6 +129,20 @@ describe('closeFinishedSession', () => {
     const inner = f.deps.cli
     const res = await closeFinishedSession({ ...f.deps, cli: async (args: string[]) => (args[0] === 'terminal' && args[1] === 'read' && ++reads === 2 ? { terminal: { source: 'stream' } } : inner(args)) }, TARGET)
     assert.deepEqual(res, { closed: false, why: 'unsent text could not be looked for' })
+  })
+  it('keeps the record, and says unknown, when the close call timed out and the session is still listed', async () => {
+    const f = fake()
+    const inner = f.deps.cli
+    const res = await closeFinishedSession({ ...f.deps, cli: async (args: string[]) => { if (args[1] === 'close') throw new Error('timed out'); return inner(args) } }, TARGET)
+    assert.equal((res as { unknown?: true }).unknown, true)
+    assert.equal(fs.readdirSync(path.join(f.dir, 'closed-sessions')).length, 1)
+  })
+  it('does not close when the driver no longer may, and leaves no record', async () => {
+    const f = fake()
+    const res = await closeFinishedSession({ ...f.deps, stillAllowed: () => false }, TARGET)
+    assert.equal(res.closed, false)
+    assert.ok(!f.calls.includes('terminal close'))
+    assert.deepEqual(fs.readdirSync(path.join(f.dir, 'closed-sessions')), [])
   })
   it('reports a refused close and leaves no record that says it closed', async () => {
     const f = fake({ closeFails: true })

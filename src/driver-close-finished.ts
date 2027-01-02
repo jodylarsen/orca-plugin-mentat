@@ -10,7 +10,7 @@
  */
 import { classifyLastMessage } from './session-driver-messages'
 import { decidingMessage, messagesOf } from './session-driver-messages'
-import { idleSince } from './session-driver-guards'
+import { idleSince, type CutMessage } from './session-driver-guards'
 import type { Provenance } from './session-provenance'
 import type { DriverSettings, SessionFacts, SessionIdentity } from './driver-types'
 
@@ -72,7 +72,7 @@ export function judgeClose(c: CloseCandidate, settings: CloseSettings, now: numb
   if (session.ownerDraft === true) return keep('draft')
   if (session.permissionWait !== false) return keep('prompt')
   const message = decidingMessage(messagesOf(session))
-  if (holds.ownerQuestionOpen || (session as { messageMayBeCut?: true }).messageMayBeCut === true || message.kind !== 'none' || classifyLastMessage(session.lastMessage) !== 'none') return keep('question')
+  if (holds.ownerQuestionOpen || (session as SessionFacts['session'] & CutMessage).messageMayBeCut === true || message.kind !== 'none' || classifyLastMessage(session.lastMessage) !== 'none') return keep('question')
   const tree = treeProblem(c, c.stashes)
   if (tree) return keep(tree)
   if (c.provenance !== 'agent' && !settings.closeHandStarted) return keep('hand-started')

@@ -46,6 +46,12 @@ async function coordinatorHandles(run: PassRun): Promise<ReadonlySet<string> | n
   return links ? new Set(links.values()) : null
 }
 
+/** The owner may change the settings while the pass reads: the live ones decide at the moment of the close. */
+function stillAllowed(run: PassRun, candidate: CloseCandidate, project: string): boolean {
+  const live = run.deps.settingsNow()
+  return live.mode === 'act' && !isObserved(live, project) && judgeClose(candidate, closeSettingsOf(live), run.now).close
+}
+
 export async function closeFinishedSessions(run: PassRun): Promise<void> {
   try {
     const { settings } = run.deps
@@ -70,15 +76,13 @@ export async function closeFinishedSessions(run: PassRun): Promise<void> {
       }, isObserved(settings, identity.project))
       const verdict = judgeClose(candidate, rules, run.now)
       if (!verdict.close || !identity.handle) continue
-      // The owner may have changed the settings while the pass read: the live ones decide at the moment of the close.
-      const live = run.deps.settingsNow()
-      if (live.mode !== 'act' || isObserved(live, identity.project) || !judgeClose(candidate, closeSettingsOf(live), run.now).close) continue
-      const result = await closeFinishedSession({ cli: run.deps.cli, dir: run.deps.paths.dir, now: run.deps.now }, {
+      if (!stillAllowed(run, candidate, identity.project)) continue
+      const result = await closeFinishedSession({ cli: run.deps.cli, dir: run.deps.paths.dir, now: run.deps.now, stillAllowed: () => stillAllowed(run, candidate, identity.project) }, {
         host: identity.host, sessionId: identity.sessionId, handle: identity.handle,
         ...(identity.agent ? { agent: identity.agent } : {}), ...(identity.label ? { label: identity.label } : {}),
         project: identity.project, worktreePath: identity.worktreePath, reason: verdict.reason, idleSince: idleSince(o.facts.session)
       })
-      if (result.closed) closed += 1
+      if (result.closed || result.unknown) closed += 1
       else failedAt.set(`${run.deps.paths.dir}|${identity.key}`, run.now)
       journal(run, [entryFor(run, o, { event: 'close', result: result.closed ? 'done' : result.unknown ? 'unknown' : 'failed', detail: result.closed ? `closed: ${verdict.reason === 'duplicate' ? 'another session of its worktree carries the work' : 'it has no work item and nothing left to do'}` : `not closed: ${result.why}` })])
     }

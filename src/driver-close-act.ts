@@ -9,7 +9,7 @@ import path from 'node:path'
 import { readOwnerDraft } from './driver-facts'
 import { cleanText, errorText } from './driver-scrub'
 import { writeJsonAtomic } from './driver-store'
-import type { CliRunner } from './supervisor-state'
+import { OrcaCliError, type CliRunner } from './supervisor-state'
 
 export const CLOSED_DIR = 'closed-sessions'
 const LAST_MESSAGE_KEPT = 2_000
@@ -19,6 +19,8 @@ export interface CloseActDeps {
   /** The driver's private folder; records go to `<dir>/closed-sessions/`. */
   dir: string
   now: () => number
+  /** Asked right before the close is sent: false when the driver may not close this session any more. */
+  stillAllowed?: () => boolean
 }
 
 export interface CloseTarget {
@@ -88,8 +90,15 @@ function writeRecord(deps: CloseActDeps, t: CloseTarget, found: Record<string, u
     writeJsonAtomic(file, record)
     fs.chmodSync(file, 0o600)
     const back: unknown = JSON.parse(fs.readFileSync(file, 'utf8'))
-    return (back as { sessionId?: unknown }).sessionId === t.sessionId ? { file } : 'the record did not read back'
+    if ((back as { sessionId?: unknown }).sessionId === t.sessionId) return { file }
+    fs.rmSync(file, { force: true })
+    return 'the record did not read back'
   } catch (err: unknown) {
+    try {
+      fs.rmSync(file, { force: true })
+    } catch {
+      // The file may not exist; the reason below is the one that matters.
+    }
     return `the record could not be written: ${errorText(err)}`
   }
 }
@@ -112,15 +121,15 @@ export async function closeFinishedSession(deps: CloseActDeps, t: CloseTarget): 
       if (typeof last === 'string') return dropRecord(written.file, last)
       const draftAgain = await readOwnerDraft(deps.cli, t.handle)
       if (draftAgain !== false) return dropRecord(written.file, draftAgain === true ? 'unsent text appeared in the terminal' : 'unsent text could not be looked for')
+      if (deps.stillAllowed && !deps.stillAllowed()) return dropRecord(written.file, 'the driver may not close this session any more')
       closeSent = true
       await deps.cli(['terminal', 'close', '--environment', 'local', '--terminal', t.handle])
       return { closed: true }
     } catch (err: unknown) {
       // Before the close was sent nothing closed, so the record would say otherwise.
       if (!closeSent) return dropRecord(written.file, errorText(err))
-      // After it, the call may have got through (a timeout, a lost answer): the record stays unless a fresh listing shows the session still there.
-      const still = await freshRow(deps, t).catch(() => null)
-      if (still !== null && typeof still !== 'string') return dropRecord(written.file, errorText(err))
+      // After it, the call may have got through (a timeout, a lost answer, a queued close): the record stays, unless Orca itself refused it.
+      if (err instanceof OrcaCliError) return dropRecord(written.file, errorText(err))
       return { closed: false, why: `it is not known whether the terminal closed: ${errorText(err)}`, unknown: true }
     }
   } catch (err: unknown) {
