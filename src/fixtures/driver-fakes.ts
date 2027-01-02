@@ -187,6 +187,11 @@ export class FakeWorld {
   readonly sent: NudgeRequest[] = []
   readonly started: GateRunRequest[] = []
   readonly notes: string[] = []
+  /** The mails of news to the supervisor, and what sending them gives. */
+  readonly mails: { subject: string; body: string }[] = []
+  /** Refuses (as `failed`) every mail whose body this says true of; the mail is still counted in `mails`. */
+  mailRefuses?: (body: string) => boolean
+  mailResult: NudgeSendResult | Error = { result: 'sent', requestId: 'mail-1' }
   /** What went to the error log. */
   readonly logged: string[] = []
   /** The messages that count for the hour, by request key. */
@@ -388,6 +393,12 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
     },
     senderProblem: () => world.noSender,
     notify: (_title, body) => void world.notes.push(body),
+    sendNews: async (mail) => {
+      world.mails.push(mail)
+      if (world.mailResult instanceof Error) throw world.mailResult
+      if (world.mailRefuses?.(mail.body)) return { result: 'failed', detail: 'refused' }
+      return world.mailResult
+    },
     logError: (_source, message) => void world.logged.push(message),
     mayAct: () => world.stopReason,
     requestKey: () => `key-${++requests}`,

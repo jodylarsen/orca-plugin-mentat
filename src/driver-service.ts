@@ -54,6 +54,7 @@ export interface DriverServiceDeps {
   pid: number
   facts: Omit<FactDeps, 'memory'>
   sendNudge: DriverPassDeps['sendNudge']
+  sendNews?: DriverPassDeps['sendNews']
   senderProblem: DriverPassDeps['senderProblem']
   worktreeExists: DriverPassDeps['worktreeExists']
   runCommand: GateJobDeps['runCommand']
@@ -243,6 +244,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     readPolicy: () => policyState({ paths, policyFile: settings.policyFile }),
     worktreeExists: deps.worktreeExists,
     sendNudge: deps.sendNudge,
+    ...(deps.sendNews ? { sendNews: deps.sendNews } : {}),
     senderProblem: deps.senderProblem,
     deliveries,
     gateJob: gates.current,

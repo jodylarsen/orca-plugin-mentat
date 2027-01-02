@@ -69,6 +69,8 @@ export interface DriverPassDeps extends FactDeps {
   readPolicy: () => PolicyState
   worktreeExists: (worktreePath: string) => boolean
   sendNudge: (request: NudgeRequest) => Promise<NudgeSendResult>
+  /** Mails what the driver raised to the supervisor session. Absent: nothing is mailed. `failed` is tried again, `unknown` never. */
+  sendNews?: (mail: { subject: string; body: string }) => Promise<NudgeSendResult>
   /** The messages of the last day, over all sessions and processes. */
   deliveries: DeliveryLedger
   /** The gate job in flight, if any. */

@@ -19,6 +19,7 @@ import { nodeGitRunner } from './driver-git'
 import { heldWithoutMemory, withHeldSessions, type HeldNow } from './driver-held-sessions'
 import { collectHoldSources } from './driver-hold-sources'
 import type { FactDeps } from './driver-pass-facts'
+import type { NudgeSendResult } from './driver-pass-run'
 import type { TerminalPrompts } from './driver-terminal'
 import { NO_SENDER, sendDriverNudge } from './driver-delivery'
 import { canonicalPath, LOCAL_HOST } from './driver-place'
@@ -37,7 +38,7 @@ import { runTestCommand } from './pr-lifecycle-test'
 import { configProblems, PR_REVIEW_CONFIG_FILE, readPrReviewConfig, readTokenFile, type FetchFn, type PrReviewConfig } from './pr-review'
 import type { PluginSettings } from './protocol'
 import { parseSupervisorTarget } from './supervisor-target'
-import { getBriefingStatuses, readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
+import { getBriefingStatuses, sendRefused, readPausedState, type CliRunner, type SupervisorPaths } from './supervisor-state'
 
 /** Where `mentat-pr-review` writes its runs, inside the state folder. */
 const REVIEW_RUNS_DIR = 'pr-review'
@@ -279,6 +280,33 @@ export function reviewRunsDir(stateDir: string): string | null {
 
 const shortText = (err: unknown): string => errorText(err).replace(/\s+/g, ' ').slice(0, MAX_DETAIL_CHARS)
 
+const requestIdOf = (reply: unknown): string | undefined => {
+  const { requestId, messageId } = (reply ?? {}) as { requestId?: unknown; messageId?: unknown }
+  return [requestId, messageId].find((id): id is string => typeof id === 'string' && id !== '')
+}
+
+/**
+ * Mails what the driver raised to the supervisor session, as a dispatch from the supervisor to itself, the way the
+ * briefing agent mails a task. The same outcomes as a nudge: `failed` when Orca refused, else `unknown`.
+ */
+export async function sendDriverNews(deps: Pick<DriverWiringDeps, 'cli' | 'supervisorHandle'>, mail: { subject: string; body: string }): Promise<NudgeSendResult> {
+  let supervisor: string | null
+  try {
+    supervisor = deps.supervisorHandle()
+  } catch (err: unknown) {
+    // Nothing was sent, so the lines stay queued.
+    return { result: 'failed', detail: shortText(err) }
+  }
+  if (!supervisor) return { result: 'failed', detail: NO_SENDER }
+  try {
+    const args = ['orchestration', 'send', '--environment', 'local', '--from', supervisor, '--to', supervisor, '--type', 'dispatch', '--subject', mail.subject, '--body-file', '-']
+    const requestId = requestIdOf(await deps.cli(args, { stdin: mail.body }))
+    return { result: 'sent', ...(requestId ? { requestId } : {}) }
+  } catch (err: unknown) {
+    return { result: sendRefused(err) ? 'failed' : 'unknown', detail: shortText(err) }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The service
 // ---------------------------------------------------------------------------
@@ -321,6 +349,7 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       excluded: (project, repoNames) => isRepoExcluded(project, { repoNames, excludedProjects: deps.settings().excludedProjects })
     },
     sendNudge: (request) => sendDriverNudge({ prompts: deps.prompts, cli: deps.cli, supervisorHandle: supervisor.sender }, request),
+    sendNews: (mail) => sendDriverNews({ cli: deps.cli, supervisorHandle: supervisor.sender }, mail),
     senderProblem: () => (supervisor.sender() ? null : supervisor.why() ? `${NO_SENDER} (${supervisor.why()})` : NO_SENDER),
     worktreeExists: (worktreePath) => !isFolderGone(worktreePath),
     runCommand: runTestCommand,

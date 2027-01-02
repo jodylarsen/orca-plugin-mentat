@@ -13,7 +13,7 @@ import { runDriverPass } from './driver-runner'
 import type { NudgeRequest } from './driver-pass-run'
 import { driverPaths, readJournalTail } from './driver-store'
 import type { SessionIdentity } from './driver-types'
-import { createForgeLookup, protectedSessionsFile, readHolds, readRoles, retirementHolds, reviewRunsDir, setupDriver, type DriverWiringDeps } from './driver-wiring'
+import { createForgeLookup, protectedSessionsFile, readHolds, readRoles, retirementHolds, reviewRunsDir, sendDriverNews, setupDriver, type DriverWiringDeps } from './driver-wiring'
 import { agentRow, terminalRow, FakeWorld, passDeps, pluginSettings, pullRequest, TIP, session, tree, type FakeSession } from './fixtures/driver-fakes'
 import { PR_REVIEW_CONFIG_FILE } from './pr-review'
 import { policySha256 } from './quality-gates'
@@ -107,12 +107,20 @@ describe('direct prompts to a session', () => {
     const original = session('s1')
     world.add([original, tree()])
     const identity = sessionIdentity(agentRow(original), terminalRow(original), 'local')!
+    let swapped = false
+    const read: DriverWiringDeps['cli'] = async (args, options) => {
+      const result = await world.cli(args, options)
+      // Only the conversation changes. The original pane, PTY, provider and incarnation all remain.
+      if (swapped && args[0] === 'agent' && args[1] === 'list') result.agents[0].orcaSessionId = 'another-session'
+      return result
+    }
     let gate!: TerminalPrompts
-    const w = await mountWorker({ default: orca => { gate = createTerminalPrompts(orca.hooks, world.cli) } },
+    const w = await mountWorker({ default: orca => { gate = createTerminalPrompts(orca.hooks, read) } },
       { host: mockHost(), hooks: ['terminal.send', 'agent.prompt.before'] })
     const body = 'Fix the CI failure.\n> "quoted data" is evidence.'
     try {
       for (const change of ['swapped', 'busy', 'draft', 'supervisor', 'raw', 'unchanged', 'missed']) {
+        swapped = false
         world.sessions = [session('s1')]
         let supervisor = 'term_sup'
         const cli: DriverWiringDeps['cli'] = async args => {
@@ -120,7 +128,7 @@ describe('direct prompts to a session', () => {
           const marker = args[args.indexOf('--text') + 1]
           if (change === 'missed') return started
           const event = { terminalId: 'term_s1', agent: 'claude', inputKind: 'driving' as const, prompt: marker }
-          if (change === 'swapped') world.sessions[0].id = 'another-session'
+          if (change === 'swapped') swapped = true
           if (change === 'busy') world.sessions[0].state = 'working'
           if (change === 'draft') world.sessions[0].draft = 'unfinished'
           if (change === 'supervisor') supervisor = 'term_s1'
@@ -721,5 +729,31 @@ describe('the worker', () => {
     const owner = readJournalTail(driverPaths(paths.stateDir), 20).filter((e) => e.event === 'owner')
     assert.equal(owner.length, 3)
     await w.deactivate()
+  })
+})
+
+describe('the mail of news to the supervisor', () => {
+  const mail = { subject: 'Driver news: 1 item needs attention', body: '- s1: blocked.' }
+  it('is a dispatch from the supervisor to itself, with the text on stdin', async () => {
+    const calls: Array<{ args: readonly string[]; stdin?: string }> = []
+    const cli = async (args: readonly string[], options?: { stdin?: string }) => {
+      calls.push({ args, stdin: options?.stdin })
+      return { requestId: 'msg_9' }
+    }
+    const res = await sendDriverNews({ cli: cli as never, supervisorHandle: () => 'term_sup' }, mail)
+    assert.deepEqual(res, { result: 'sent', requestId: 'msg_9' })
+    assert.deepEqual(calls, [{ args: ['orchestration', 'send', '--environment', 'local', '--from', 'term_sup', '--to', 'term_sup', '--type', 'dispatch', '--subject', mail.subject, '--body-file', '-'], stdin: mail.body }])
+  })
+  it('fails at once with no supervisor to send as, and is unknown after anything that leaves the delivery open', async () => {
+    const none = await sendDriverNews({ cli: (async () => ({})) as never, supervisorHandle: () => null }, mail)
+    assert.equal(none.result, 'failed')
+    const refused = await sendDriverNews({ cli: (async () => { throw new OrcaCliError('No such terminal', 'not_found') }) as never, supervisorHandle: () => 'term_sup' }, mail)
+    const open = await sendDriverNews({ cli: (async () => { throw new OrcaCliError('socket hang up', 'ECONNRESET') }) as never, supervisorHandle: () => 'term_sup' }, mail)
+    assert.deepEqual([refused.result, open.result], ['failed', 'unknown'])
+  })
+  it('fails, with the cli never called, when the supervisor handle cannot be read', async () => {
+    let calls = 0
+    const res = await sendDriverNews({ cli: (async () => void calls++) as never, supervisorHandle: () => { throw new Error('lookup failed') } }, mail)
+    assert.deepEqual([res.result, calls], ['failed', 0])
   })
 })
