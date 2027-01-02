@@ -19,3 +19,11 @@ it('a refused run carries the false condition, as one bounded line', () => {
   assert.match((stance as { reason: string }).reason, /not the session worktree \/a/)
   assert.doesNotMatch((stance as { reason: string }).reason, /not set at all/)
 })
+
+it('tells an older server (no reason) and an unsupported value from a missing variable', () => {
+  const old = publishStance({ MENTAT_REVIEW_PUBLISH: 'no' })
+  assert.match((old as { reason: string }).reason, /older than this CLI.*restart/)
+  const odd = publishStance({ MENTAT_REVIEW_PUBLISH: 'true' })
+  assert.match((odd as { reason: string }).reason, /"true".*only "yes" or "no"/)
+  assert.doesNotMatch((odd as { reason: string }).reason, /not set at all/)
+})

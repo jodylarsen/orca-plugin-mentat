@@ -311,3 +311,24 @@ it('keeps the answers of a round when publication is refused, and files the Medi
   assert.match(filed, /keep this/)
   assert.equal(reviews, 1, 'the retry spends no second round')
 })
+
+it('returns the answers and the carried Mediums on a second refused run of one head', async t => {
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fast-refused2-'))
+  t.after(() => fs.rmSync(runsDir, { recursive: true, force: true }))
+  let round = 0
+  const req: FastRequest = {
+    config: applyReviewProcess(parsePrReviewSettings({ prReviewClaudeCommand: 'claude' }).config, defaultReviewProcess()),
+    runsDir, key: fastPrKey('forge/a/b', 9), head: 'a'.repeat(40), secrets: [], print: () => {},
+    review: async () => [result(++round === 1 ? '[High] crash\n[Medium] carried' : 'No findings.', round === 1 ? 'findings' : 'clean')],
+    publish: async () => { throw new PublishRefused('denied') }
+  }
+  assert.equal((await screenChange(req))?.verdict, 'findings')
+  req.head = 'b'.repeat(40)
+  const first = await screenChange(req)
+  assert.match(first!.detail!, /carried/)
+  const second = await screenChange(req)
+  assert.equal(second?.verdict, 'findings')
+  assert.equal(second!.results.length, 1, 'the stored answers come back')
+  assert.match(second!.detail!, /Mediums not filed: denied[\s\S]*carried/)
+  assert.equal(round, 2)
+})

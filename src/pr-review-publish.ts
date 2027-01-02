@@ -25,8 +25,11 @@ export function publishStance(env: Readonly<Record<string, string | undefined>>)
   if (value === 'yes') return { enabled: true }
   if (value === 'no') {
     const why = env[PUBLISH_WHY_ENV]?.trim()
-    return { enabled: false, reason: `the MCP server did not allow publishing issues for this run${why ? `: ${why}` : ' (it gave no reason)'}` }
+    // A server of this version always says why; one that does not is older than this CLI.
+    if (why) return { enabled: false, reason: `the MCP server did not allow publishing issues for this run: ${why}` }
+    return { enabled: false, reason: `the MCP server refused publishing and gave no reason, so it is older than this CLI (it sets ${PUBLISH_ENV} but not ${PUBLISH_WHY_ENV}): restart the agent session so it loads the current code` }
   }
+  if (value !== undefined) return { enabled: false, reason: `${PUBLISH_ENV} is ${JSON.stringify(value.slice(0, 40))}, and only "yes" or "no" are understood. Set ${PUBLISH_ENV}=yes to allow issue publication` }
   return {
     enabled: false,
     reason: `${PUBLISH_ENV} is not set at all. Either the MCP server that started this review is older than this CLI (restart the agent session so it loads the current code), or this is a standalone run (set ${PUBLISH_ENV}=yes to allow issue publication)`

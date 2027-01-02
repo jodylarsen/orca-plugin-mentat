@@ -215,7 +215,9 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
       print('NEXT: ' + next)
       return { verdict: 'findings', results, next, outDir, round: current.rounds }
     }
-    if (current.blocked || current.head !== head) remember({ ...current, blocked: false, head, answers: undefined })
+    // While publication can still be refused the answers stay on record, so a second refused run returns them too.
+    const pending = current.medium.length > 0 && !!req.publish
+    if (current.blocked || current.head !== head) remember({ ...current, blocked: false, head, answers: pending ? current.answers : undefined })
     if (current.medium.length) {
       if (req.publish) {
         try {
@@ -223,12 +225,14 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
         } catch (err) {
           if (!(err instanceof PublishRefused)) throw err
           // The round is remembered above, so a retry after the cause is gone files the Mediums and spends no round.
-          const detail = 'Mediums not filed: ' + err.message
+          const queued = current.medium.slice(0, 10).map(m => '- ' + m.slice(0, 300)).join('\n')
+          const detail = 'Mediums not filed: ' + err.message + '\nPending Mediums (all phase 1 rounds, the answers may not show them):\n' + queued
           print(detail)
-          const next = 'Fix the cause named in the detail, then run the review again on this head: it files the Mediums and starts phase 2 without another phase 1 round. The findings above are this round\'s answers.'
+          const next = 'Fix the cause named in the detail, then run the review again on this head: it files the Mediums and starts phase 2 without another phase 1 round.'
           print('NEXT: ' + next)
-          return { verdict: 'findings', results, next, outDir, round: current.rounds, detail }
+          return { verdict: 'findings', results: results.length ? results : (current.answers ?? []), next, outDir, round: current.rounds, detail }
         }
+        remember({ ...current, blocked: false, head, answers: undefined })
       } else print('Medium findings queued for repository issues when pr_open opens the pull request.')
     }
     print('Phase 2 · full review process')

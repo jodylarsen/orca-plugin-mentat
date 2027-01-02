@@ -635,10 +635,10 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
         return runReviewers(fastPrompt, { ...deps, config: fast, fast: true }, runsDir, dir, [token])
       },
       publish: async (dir) => {
-        if (config.prOpen.problems.length) throw new CannotRun('Check the forge publication settings before filing Medium findings')
-        if ((await headNow()) !== head) throw new CannotRun('PR head changed during phase 1. Rerun before filing issues.')
+        if (config.prOpen.problems.length) throw new PublishRefused('check the forge publication settings before filing Medium findings')
+        if ((await headNow()) !== head) throw new PublishRefused('the PR head changed during phase 1; rerun before filing issues')
         if (args.repoDir && await originRepository(deps.git ?? runGit, args.repoDir, () => config.forgeApiUrl) !== repository) {
-          throw new CannotRun('The local origin does not match the PR forge and repository. No follow-ups were sent.')
+          throw new PublishRefused('the local origin does not match the PR forge and repository; nothing was sent')
         }
         if (!deps.followUpApi) throw new PublishRefused(deps.publishRefusal ?? 'publication is not enabled for this run')
         const api = deps.followUpApi(config.forgeApiUrl, token)
