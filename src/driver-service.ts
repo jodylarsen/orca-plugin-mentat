@@ -30,6 +30,7 @@ import { RECENT_ENTRIES, buildDriverView, checkRows, freshForMs, observedLately,
 import { judgeAgain, type LastLook } from './driver-judge'
 import { LONG_PASS_MS, createPassWatchdog } from './driver-watchdog'
 import { MAX_NOTE_CHARS, applyOwnerAction, driverNote, type OwnerAction } from './session-driver'
+import { actsOnHost, hostNamesOf, isHostOff } from './driver-host-names'
 import { isObserved, observedBecause } from './session-driver-guards'
 import { oneLine, shortSha } from './work-item'
 
@@ -53,7 +54,10 @@ export interface DriverServiceDeps {
   uptime: () => number
   pid: number
   facts: Omit<FactDeps, 'memory'>
+  inputVersion?: DriverPassDeps['inputVersion']
+  chatNudgeProblem?: string
   sendNudge: DriverPassDeps['sendNudge']
+  sendNews?: DriverPassDeps['sendNews']
   senderProblem: DriverPassDeps['senderProblem']
   worktreeExists: DriverPassDeps['worktreeExists']
   runCommand: GateJobDeps['runCommand']
@@ -100,11 +104,21 @@ export interface DriverService {
 const refuse = (error: string): OwnerResult => ({ ok: false, error })
 
 /** What the owner switched since the driver began to act for a project, when it now only observes there. */
-function switchedToObserving(settings: DriverRuntimeSettings, project: string): string | null {
-  const [first] = observedBecause(settings, project)
+function switchedToObserving(settings: DriverRuntimeSettings, project: string, hostNames?: readonly string[]): string | null {
+  if (hostNames && isHostOff(settings.hostsOff, { host: hostNames[0], label: hostNames.at(-1) ?? hostNames[0] })) return 'the paired host is switched off now'
+  const [first] = observedBecause(settings, project, hostNames)
   if (!first) return null
   if (first.guard === 'mode') return `the mode is now ${settings.mode}`
+  if (hostNames && !actsOnHost(settings.actHosts, hostNames)) return first.reason
   return settings.repoNames === null ? first.reason : 'the driver may no longer act in this project'
+}
+
+/** Whether a row is in the supervisor's check: the driver acts there, and the owner did not switch its paired host off since the pass. */
+function isForCheck(settings: DriverRuntimeSettings, r: { project: string; host: string }, label?: string): boolean {
+  const names = hostNamesOf({ host: r.host, ...(label ? { hostLabel: label } : {}) })
+  // A host whose name is not known cannot be told from a host that is switched off by name: fail closed.
+  if (names && !label && settings.hostsOff && settings.hostsOff.size > 0) return false
+  return !isObserved(settings, r.project, names) && !(names && isHostOff(settings.hostsOff, { host: r.host, label: names.at(-1) ?? r.host }))
 }
 
 export function createDriverService(deps: DriverServiceDeps): DriverService {
@@ -188,9 +202,9 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     }
   })
 
-  const mayAct = (project: string): string | null => {
+  const mayAct = (project: string, hostNames?: readonly string[]): string | null => {
     if (stopped) return 'the driver was stopped'
-    return switchedToObserving(settingsNow(), project) ?? keeper.lost() ?? unsafeFolder()
+    return switchedToObserving(settingsNow(), project, hostNames) ?? keeper.lost() ?? unsafeFolder()
   }
 
   const rulesNow = (): PolicyState => policyState({ paths, policyFile: deps.settings().policyFile })
@@ -201,7 +215,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
   /** The part of it that follows the owner's switches. */
   const gatesSwitchedOff = ({ identity, policySha256 }: GateRunRequest): string | null => {
     const settings = settingsNow()
-    const observing = switchedToObserving(settings, identity.project)
+    const observing = switchedToObserving(settings, identity.project, hostNamesOf(identity))
     if (observing) return observing
     if (!settings.runGates) return 'gate runs are off now'
     const open = unsafeFolder()
@@ -242,7 +256,10 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
     takeLock: () => keeper.hold(),
     readPolicy: () => policyState({ paths, policyFile: settings.policyFile }),
     worktreeExists: deps.worktreeExists,
+    inputVersion: deps.inputVersion,
+    chatNudgeProblem: deps.chatNudgeProblem,
     sendNudge: deps.sendNudge,
+    ...(deps.sendNews ? { sendNews: deps.sendNews } : {}),
     senderProblem: deps.senderProblem,
     deliveries,
     gateJob: gates.current,
@@ -468,7 +485,7 @@ export function createDriverService(deps: DriverServiceDeps): DriverService {
       if (!last || settings.mode !== 'act' || !observedLately(last, settings, now)) return ''
       // The rows come from records that anybody may have written, then or now.
       if (look?.unsafeFolder || memory.folder.unsafe || unsafeFolder()) return ''
-      const list = driverNote(rows.filter((r) => !isObserved(settings, r.project)), { now, stallMinutes: settings.stallMinutes })
+      const list = driverNote(rows.filter((r) => isForCheck(settings, r, memory.hostLabels.get(r.host))), { now, stallMinutes: settings.stallMinutes })
       const ready = !blocked && !watchdog.problem()
       const holds = ready && paired && look && settings.pairedHosts ? deps.facts.holds(undefined, settings.repoNames ?? undefined) : undefined
       const remote = paired && look && holds && 'sources' in holds
@@ -522,7 +539,7 @@ function drivesLine(settings: DriverRuntimeSettings, stuck: boolean): string {
   const { driveChats, disabledRules } = settings
   const driven = drivenNames(settings)
   if (driven.length === 0) return ''
-  const chats = driveChats ? ' It sends nothing to a chat whose whole last message it could not read.' : ' It sends nothing to chats.'
+  const chats = driveChats ? ' It can run approved gates for chats whose last message it read in full. Chats receive no terminal prompts.' : ' It sends nothing to chats.'
   const off = disabledRules?.size ? ` It does not send these kinds of next step: ${[...disabledRules].join(', ')}.` : ''
   return `The driver sends the next step to the local sessions of these projects itself, so you need not: ${projectNames(driven)}.${chats}${off} ${stuck ? 'The sessions it could not move are listed below.' : 'None is stuck now.'}`
 }

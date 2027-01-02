@@ -46,7 +46,7 @@ function service(opts: { holds?: unknown; paused?: unknown; fail?: boolean; chat
     paths,
     home,
     realPath: (p) => p,
-    gitView: async (_g, p) => ({ tip: TIP, branch: p.split('/').pop() ?? '', base: 'main', dirty: 0, untracked: 0, mergedIntoBase: true, aheadOfBase: 0, mainCheckout: false, liveBaseTip: MAIN, baseRefTip: MAIN, ignoredEntries: [], hasOwnWork: true }),
+    gitView: async (_g, p) => ({ tip: TIP, branch: p.split('/').pop() ?? '', base: 'main', dirty: 0, untracked: 0, mergedIntoBase: true, aheadOfBase: 0, mainCheckout: false, liveBaseTip: MAIN, baseRefTip: MAIN, ignoredEntries: [], hasOwnWork: true, gitDir: '/g/private' }),
     now: () => new Date('2026-12-30T02:00:00Z'),
     logError: (_s, e) => void errors.push(e)
   })
@@ -169,7 +169,7 @@ describe('mentat.retireWorktrees', () => {
       paths: defaultPaths(home),
       home,
       realPath: (p) => p,
-      gitView: async (_g, p) => ({ tip: TIP, branch: p.split('/').pop() ?? '', base: 'main', dirty: 0, untracked: 0, mergedIntoBase: true, aheadOfBase: 0, mainCheckout: false, liveBaseTip: MAIN, baseRefTip: MAIN, ignoredEntries: [], hasOwnWork: true }),
+      gitView: async (_g, p) => ({ tip: TIP, branch: p.split('/').pop() ?? '', base: 'main', dirty: 0, untracked: 0, mergedIntoBase: true, aheadOfBase: 0, mainCheckout: false, liveBaseTip: MAIN, baseRefTip: MAIN, ignoredEntries: [], hasOwnWork: true, gitDir: '/g/private' }),
       logError: () => {}
     })
     const seen = await failing({ callerPath: '/w/me' }, CLI_CONTEXT)

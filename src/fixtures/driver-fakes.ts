@@ -182,11 +182,19 @@ export class FakeWorld {
   /** What `git config --list -z` prints, in every worktree. */
   gitConfig: () => string = () => ''
   /** Called with each CLI call before it is answered: a test can change the world half way. */
-  onCli: (args: readonly string[]) => void = () => {}
+  onCli: (args: readonly string[], options?: { timeoutMs?: number }) => void = () => {}
+
+  /** The paired hosts: what `environment list` gives, and what the Orca of each lists of its own sessions (it calls them `local`). `failing`: a call it cannot answer. */
+  hosts: Array<{ id: string; name: string; sessions: FakeSession[]; failing?: string[]; scope?: { hostIds: string[]; omittedHostIds: string[] } }> = []
 
   readonly sent: NudgeRequest[] = []
   readonly started: GateRunRequest[] = []
   readonly notes: string[] = []
+  /** The mails of news to the supervisor, and what sending them gives. */
+  readonly mails: { subject: string; body: string }[] = []
+  /** Refuses (as `failed`) every mail whose body this says true of; the mail is still counted in `mails`. */
+  mailRefuses?: (body: string) => boolean
+  mailResult: NudgeSendResult | Error = { result: 'sent', requestId: 'mail-1' }
   /** What went to the error log. */
   readonly logged: string[] = []
   /** The messages that count for the hour, by request key. */
@@ -207,10 +215,23 @@ export class FakeWorld {
   /** What an `orchestration` command answers. */
   orchestration: (args: readonly string[]) => unknown = () => ({ runs: [], workers: [] })
 
-  readonly cli: CliRunner = async (args) => {
-    this.onCli(args)
+  /** A paired host's own Orca: its sessions are its `local` ones. */
+  private hostCli(host: { sessions: FakeSession[]; failing?: string[]; scope?: { hostIds: string[]; omittedHostIds: string[] } }, call: string): unknown {
+    if (host.failing?.includes(call)) throw new Error('the tunnel is down')
+    if (call === 'agent list') return { agents: host.sessions.map((s) => ({ ...agentRow(s), hostId: 'local' })), truncated: false, hostScope: host.scope ?? { hostIds: ['local'], omittedHostIds: [] } }
+    if (call === 'terminal list') return { terminals: host.sessions.filter((s) => s.kind === 'terminal').map(terminalRow), hostScope: host.scope ?? { hostIds: ['local'], omittedHostIds: [] } }
+    if (call === 'worktree ps') return { worktrees: [{ agents: host.sessions.map((s) => ({ paneKey: paneKey(s), address: s.kind === 'chat' ? `orca_session_id:${s.id}` : s.handle, agentWait: s.waiting ? { source: 'prompt' } : null })) }], hostScope: host.scope ?? { hostIds: ['local'], omittedHostIds: [] } }
+    throw new Error(`unexpected call on a paired host: ${call}`)
+  }
+
+  readonly cli: CliRunner = async (args, options) => {
+    this.onCli(args, options)
     if (args[0] === 'orchestration') return this.orchestration(args) ?? {}
     const call = args.slice(0, 2).join(' ')
+    const where = args[args.indexOf('--environment') + 1]
+    const paired = this.hosts.find((h) => h.id === where || h.name === where)
+    if (paired) return this.hostCli(paired, call)
+    if (call === 'environment list') return { environments: [{ id: 'local', name: 'local' }, ...this.hosts.map(({ id, name }) => ({ id, name }))] }
     if (call === 'agent list') return { agents: [...this.sessions.map((s) => agentRow(s)), ...this.extraAgents], truncated: this.truncated }
     if (call === 'agent read') {
       const id = String(args[2]).replace(/^orca_session_id:/, '')
@@ -284,7 +305,10 @@ export function agentRow(s: FakeSession): Record<string, unknown> {
 
 export function terminalRow(s: FakeSession): Record<string, unknown> {
   const [tabId, leafId] = paneKey(s).split(':')
-  return { handle: s.handle, tabId, leafId, title: s.title, worktreePath: s.worktree, connected: s.connected, writable: s.connected }
+  return {
+    handle: s.handle, tabId, leafId, title: s.title, worktreePath: s.worktree, connected: s.connected, writable: s.connected,
+    agentIdentity: 'claude', ptyId: 'pty-' + s.id, incarnationId: 'inc-' + s.id, orphaned: false, executionHostId: 'local', verdict: s.connected ? 'live' : 'exited'
+  }
 }
 
 const tracksOf = (t: FakeTree): string | null => (t.tracks === undefined ? t.upstream : t.tracks)
@@ -385,6 +409,12 @@ export function passDeps(world: FakeWorld, dir: string, over: Partial<DriverPass
     },
     senderProblem: () => world.noSender,
     notify: (_title, body) => void world.notes.push(body),
+    sendNews: async (mail) => {
+      world.mails.push(mail)
+      if (world.mailResult instanceof Error) throw world.mailResult
+      if (world.mailRefuses?.(mail.body)) return { result: 'failed', detail: 'refused' }
+      return world.mailResult
+    },
     logError: (_source, message) => void world.logged.push(message),
     mayAct: () => world.stopReason,
     requestKey: () => `key-${++requests}`,

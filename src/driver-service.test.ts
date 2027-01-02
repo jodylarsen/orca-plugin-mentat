@@ -83,7 +83,7 @@ function setup(plugin: Partial<PluginSettings> = {}, ...list: Array<[FakeSession
     now: () => world.now,
     uptime: () => 30 * 24 * 3600,
     pid: process.pid,
-    facts: { cli, git, prLookup, forgeMeter, reviewLookup, roles, holds, retirementProblem, excluded },
+    facts: { cli, git, prLookup, forgeMeter, reviewLookup, roles, holds, retirementProblem, excluded, worktreeExists },
     sendNudge,
     senderProblem,
     worktreeExists,
@@ -1422,7 +1422,7 @@ describe('the note for the supervisor', () => {
     assert.ok(note.startsWith(NOTE_HEADING))
     assert.match(note, /driver sends the next step.*need not: example\..*chats.*None is stuck/)
     s.state.plugin = { ...s.state.plugin, driverDriveChats: true }
-    assert.match(s.service.note(), /It sends nothing to a chat whose whole last message it could not read\./)
+    assert.match(s.service.note(), /Chats receive no terminal prompts\./)
     assert.doesNotMatch(s.service.note(), /nothing to chats|kinds of next step/)
     s.state.plugin = { ...s.state.plugin, driverDisabledRules: 'merge' }
     assert.match(s.service.note(), /does not send these kinds of next step: merge\./)

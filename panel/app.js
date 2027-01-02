@@ -1,4 +1,4 @@
-import { esc, pauseToast, renderMindMap } from './mindmap.js'
+import { esc, pauseToast, renderMindMap, subagentText } from './mindmap.js'
 import { reportError } from './report-error.js'
 import { reloadLaunchCard } from './launch.js'
 import { confirmStep, createConfirmGate, describeConfirm, CONFIRM_TTL_MS } from './confirm.js'
@@ -15,6 +15,7 @@ import {
   ZOOM_MAX,
   ZOOM_MIN
 } from './logic.js'
+import { liveCommitFooter } from './live-commit.js'
 import { createDriverController } from './driver-actions.js'
 import { driverTabHtml } from './driver-tab.js'
 import { createOwnerBriefingController } from './owner-briefing-actions.js'
@@ -282,8 +283,9 @@ function renderTabs(snap) {
 function renderGlance(snap) {
   const s = snap.summary
   $('glance').innerHTML = `
-    <span class="tab-n c-working"><b>${s.working}</b> working</span>
+    <span class="tab-n c-working"><b>${esc(s.working)}</b> working${s.runningSubagents ? ` (${subagentText(s.runningSubagents)})` : ''}</span>
     <span class="tab-sep">·</span>
+    ${s.missingSubagentHosts?.length ? `<span class="tab-n c-waiting" title="${esc(s.missingSubagentHosts.join(', '))}">Subagent counts incomplete</span><span class="tab-sep">·</span>` : ''}
     <span class="tab-n c-waiting"><b>${s.waiting}</b> waiting</span>
     <span class="tab-sep">·</span>
     <span class="tab-n c-done"><b>${s.idle}</b> idle</span>
@@ -360,6 +362,10 @@ function renderAll(force = false) {
   $('footer-status').textContent = snapshot.errors?.length
     ? `${snapshot.errors.length} warning(s): ${snapshot.errors[0]}`
     : `${snapshot.hosts.join('+')} · check #${snapshot.clock.requested} · ${snapshot.clock.lastWakeMessage}`
+  const code = liveCommitFooter(snapshot.liveCommit)
+  $('footer-code').textContent = code.text
+  $('footer-code').title = code.text
+  $('footer-code').classList.toggle('avverte', code.warn)
   $('footer-clock').textContent = new Date(snapshot.generatedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
 }
 

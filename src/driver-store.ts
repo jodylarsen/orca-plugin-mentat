@@ -42,7 +42,7 @@ export interface DriverHeartbeat {
   notNotified?: number
   /** Per forge host, how the requests of that pass ended and what the owner was told. Read it with `storedForges`. */
   forges?: ForgeHealth[]
-  /** Messages wait because there is no session to send them as. Read it with `storedSender`. */
+  /** Messages wait because there is no known supervisor session. Read it with `storedSender`. */
   noSender?: SenderHealth
   /** The driver may act and could do nothing, for a reason that is about no session. */
   standstill?: Stretch

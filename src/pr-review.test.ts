@@ -673,6 +673,18 @@ describe('pr-review run', () => {
       assert.match(text, /- \[ \] Medium/)
       assert.match(text, /edge case/)
       assert.doesNotMatch(text, /cosmetic/)
+      assert.equal(fs.statSync(file!).mode & 0o777, 0o600)
+      assert.deepEqual(fs.readdirSync(path.dirname(file!)).filter((n) => n.includes('.tmp-')), [])
+    })
+
+    it('names the follow-up text again in a later round that skips phase 1', async () => {
+      const s = setup({ ...allClean, claude: claudeOut('No findings.') })
+      const first = withProcess(s, { fastRounds: 10 })
+      first.runReviewer = async (inv, cwd, timeout) => inv.command === 'claude' && inv.args.includes('sonnet')
+        ? claudeOut('[Medium] edge case') : s.deps.runReviewer!(inv, cwd, timeout)
+      await runPrReview(args, first)
+      const again = await runPrReview(args, withProcess(s, { fastRounds: 10 }))
+      assert.match(again.next ?? '', /follow-up-issue\.md/, s.printed.join('\n'))
     })
 
     it('writes no follow-up text when no Medium is queued', async () => {
@@ -681,6 +693,10 @@ describe('pr-review run', () => {
       assert.equal(r.verdict, 'clean')
       assert.equal(s.printed.some((l) => /follow-up issue/i.test(l)), false)
       assert.doesNotMatch(r.next ?? '', /follow-up issue/i)
+      const found: string[] = []
+      const walk = (d: string) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) e.isDirectory() ? walk(path.join(d, e.name)) : e.name === 'follow-up-issue.md' && found.push(path.join(d, e.name)) }
+      walk(s.stateDir)
+      assert.deepEqual(found, [])
     })
 
     const earlier = (s: ReturnType<typeof setup>, head: string, finishedAt: string) =>

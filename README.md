@@ -80,6 +80,7 @@ updated. Commands, files and limits are in [docs/agent-plugins.md](docs/agent-pl
 
 ## Features
 - **Expandable Vertical Mind-Map**:
+  - The Agents tab includes working subagents in the total and working counts. Project and session details show the subagent breakdown. Orca must report a live roster for that session. If the roster cannot be verified, the tab flags incomplete counts and keeps the reported session state. A parent whose own turn ended counts as idle while its children work. Subagents share their parent session and add no independent coverage or driver targets.
   - Hierarchy: `User -> Orca Backlog Supervisor -> Projects -> Coordinators / Agents -> Supervised Workers`
   - Responsive layout: top-down vertical SVG/HTML graph in wide panels and indented outline tree in narrow sidebars
   - Relationship arcs: live `dispatch`, `mail`, `decision_gate`, and `blocker` edges with collapsed-node edge bubbling
@@ -375,11 +376,13 @@ does not need the supervisor clock. The design is in
 [docs/session-driver.md](docs/session-driver.md).
 
 It starts in **observe** mode: it shows every session's work on the **Driver**
-tab, records what it would do, and sends nothing. It sends messages only when
-you set `driverMode` to `act` and list the projects in `driverActProjects`.
-Messages go out as the supervisor session, so one must exist. Only sessions on
-this machine are driven. The driver never merges, pushes, answers a permission
-prompt, or starts or closes a session.
+tab, records what it would do, and sends nothing. With `driverMode` set to
+`act`, it submits the next step directly in the idle local worker's terminal
+for projects in `driverActProjects`. If Orca cannot confirm the turn started,
+the driver holds the same step to avoid a duplicate. Native chats have no terminal.
+They remain visible and can run approved gates with `driverDriveChats` enabled. The driver must identify
+the supervisor to keep it protected. It never merges, pushes, answers a
+permission prompt, or starts or closes a session.
 
 **Project rules.** What finished means in a project, and which commands check
 it, goes in `~/.mentat/driver-projects.json`, or the file you name in

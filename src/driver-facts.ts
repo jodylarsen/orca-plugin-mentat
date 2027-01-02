@@ -5,7 +5,8 @@
  * Fields read, as Orca CLI 1.4.324 returns them:
  * - `agent list`: orcaSessionId, kind, agent, state, mainAgentState, worktreeId, repo, paneKey,
  *   title, lastAssistantMessage, terminalHandle (live terminals only)
- * - `terminal list`: handle, tabId, leafId, worktreePath, connected, writable, verdict
+ * - `terminal list`: handle, tabId, leafId, worktreePath, connected, writable, verdict,
+ *   agentIdentity, ptyId, incarnationId, orphaned, executionHostId
  * - `worktree ps --agent-wait`: worktrees[].agents[] with paneKey, address (the terminal handle, or
  *   `orca_session_id:<id>` for a chat) and agentWait: `{ source, since }` while the agent is parked
  *   on a prompt, null when Orca looked and found none, absent when it did not look
@@ -149,6 +150,21 @@ export function folderSessionIdentity(agent: unknown, terminal: unknown | undefi
   if (!sessionId || str(a.repo) || repo || path) return null
   const handle = isChat(a) ? undefined : str(rec(terminal).handle) ?? str(a.terminalHandle)
   return { key: `${host}:${sessionId}`, host, sessionId, kind: isChat(a) ? 'chat' : 'terminal', project: '', worktreePath: '', ...namesOf(a, handle) }
+}
+
+/**
+ * A pane match can find a session for display even after the agent exits to a shell. Direct
+ * input needs positive evidence of the live agent and the same terminal process on both reads.
+ */
+export function promptBinding(agent: unknown, terminal: unknown): { ptyId: string; incarnation: string } | undefined {
+  const a = rec(agent)
+  const t = rec(terminal)
+  if (a.kind !== 'terminal' || !str(a.terminalHandle) || a.terminalHandle !== t.handle ||
+      !str(a.paneKey) || a.paneKey !== paneKeyOf(t) || !str(a.agent) || a.agent !== t.agentIdentity ||
+      t.orphaned !== false || t.verdict !== 'live' || !isReachable(a, t) || t.executionHostId !== 'local') return undefined
+  const ptyId = str(t.ptyId)
+  const incarnation = str(t.incarnationId)
+  return ptyId && incarnation ? { ptyId, incarnation } : undefined
 }
 
 /** The worktree an agent row is in, also when it has no session ID yet. */
@@ -497,12 +513,26 @@ function waitVerdict(row: Json): boolean | undefined {
  * the call failed or its list is incomplete. A handle missing from the map was not looked at. Rows carry their handle in
  * `address`; pass the terminals of the same pass to join by pane as well.
  */
-export async function readPermissionWaits(cli: CliRunner, terminals: readonly unknown[] = []): Promise<Map<string, boolean> | null> {
-  const read = await readList(cli, ['worktree', 'ps', '--environment', 'local', '--agent-wait', '--limit', WORKTREE_PS_LIMIT], 'worktrees')
+export async function readPermissionWaits(
+  cli: CliRunner,
+  terminals: readonly unknown[] = [],
+  environment = 'local',
+  /** Asked with the answer's `hostScope`; a reason says the answer does not cover the host, and nothing was looked at everywhere. */
+  scopeProblem?: (scope: unknown) => string | null
+): Promise<Map<string, boolean> | null> {
+  let scope: unknown
+  const seeing: CliRunner = async (args, options) => {
+    const answer = await cli(args, options)
+    scope = rec(answer).hostScope
+    return answer
+  }
+  const read = await readList(seeing, ['worktree', 'ps', '--environment', environment, '--agent-wait', '--limit', WORKTREE_PS_LIMIT], 'worktrees')
   // Not looked at everywhere, which is what null says.
-  if (!read.ok) return null
+  if (!read.ok || scopeProblem?.(scope)) return null
   const waits = new Map<string, boolean>()
-  for (const row of read.items.flatMap((w) => list(rec(w).agents) ?? []).map(rec)) {
+  // On a paired host the rows of hosts that host paired itself are not its sessions.
+  const ownRow = (row: Record<string, unknown>): boolean => environment === 'local' || row.hostId === undefined || row.hostId === null || row.hostId === 'local'
+  for (const row of read.items.map(rec).filter(ownRow).flatMap((w) => list(w.agents) ?? []).map(rec).filter(ownRow)) {
     const address = str(row.address)
     const handle = str(rec(terminalOf(row, terminals)).handle) ?? (address?.startsWith(TERMINAL_HANDLE_PREFIX) ? address : undefined)
     const verdict = waitVerdict(row)
@@ -516,10 +546,10 @@ export async function readPermissionWaits(cli: CliRunner, terminals: readonly un
  * text, and only to a read of the rendered screen, so "no" needs `source: 'screen'`. Null when the
  * call failed, the screen could not be rendered, or there is no handle (a chat).
  */
-export async function readOwnerDraft(cli: CliRunner, handle: string): Promise<boolean | null> {
+export async function readOwnerDraft(cli: CliRunner, handle: string, environment = 'local'): Promise<boolean | null> {
   if (!handle) return null
   try {
-    const terminal = rec(rec(await cli(['terminal', 'read', '--environment', 'local', '--terminal', handle, '--screen', '--limit', '1'])).terminal)
+    const terminal = rec(rec(await cli(['terminal', 'read', '--environment', environment, '--terminal', handle, '--screen', '--limit', '1'])).terminal)
     if (str(terminal.draft)) return true
     return terminal.source === 'screen' ? false : null
   } catch {

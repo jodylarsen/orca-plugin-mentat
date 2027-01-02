@@ -248,15 +248,23 @@ export interface FollowUpWriter {
  * Null when nothing is queued. No reviewer text outside an indented block; a secret stops it.
  */
 export async function writeFollowUpText(dir: string, number: number, secrets: readonly string[], writer: Pick<FollowUpWriter, 'head' | 'covers' | 'ancestor'>): Promise<string | null> {
+  const file = path.join(dir, 'follow-up-issue.md')
+  // A text left by an earlier screen must never stand for this one.
+  fs.rmSync(file, { force: true })
   const screen = await matchingScreen(dir, writer.head, writer.covers, writer.ancestor)
   if (!screen || screen.blocked || !screen.medium.length) return null
   const body = 'Medium findings from review of #' + number + '. Verify each report before acting.\n' +
     screen.medium.map(m => '\n- [ ] Medium\n\n      ' + publicText(m) + '\n').join('')
   if (secretReason(body, secrets)) throw new Error('Phase 1 follow-up withheld because it may contain a secret')
-  const file = path.join(dir, 'follow-up-issue.md')
-  // Always a fresh private file: the mode option applies only when a file is created, so an older file is taken out first.
-  fs.rmSync(file, { force: true })
-  fs.writeFileSync(file, body, { mode: 0o600, flag: 'wx' })
+  // Written whole into a private file of its own, then renamed into place, so a failed write leaves no truncated text.
+  const staging = file + '.tmp-' + process.pid
+  try {
+    fs.writeFileSync(staging, body, { mode: 0o600, flag: 'wx' })
+    fs.renameSync(staging, file)
+  } catch (error) {
+    fs.rmSync(staging, { force: true })
+    throw error
+  }
   return file
 }
 

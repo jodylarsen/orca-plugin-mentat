@@ -62,7 +62,7 @@ import {
 } from './pr-review-delta.ts'
 import { duplicateArtifact, MAX_ARTIFACTS, parseArtifactSpec, runBranchReview, type ArtifactSpec } from './pr-review-branch.ts'
 import { applyTddFlag, buildTddDiff, collectTddChecked, finishTddFlags, newTddFlags, renderTdd, type TddArgs, type TddChecked, type TddFlags } from './pr-review-tdd.ts'
-import { fastFindings, refusedWrite, fastPrKey, phaseTwo, publishMediums, screenChange, writeFollowUpText } from './pr-review-fast.ts'
+import { fastFindings, fastFolder, refusedWrite, fastPrKey, phaseTwo, publishMediums, screenChange, writeFollowUpText } from './pr-review-fast.ts'
 import { buildPrompt } from './pr-review-prompt.ts'
 
 export { buildPrompt, buildWorkPrompt } from './pr-review-prompt.ts'
@@ -703,10 +703,15 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
     ...(tddRed ? { tddRed } : {})
   }, deltaFields)
   print(`\nVERDICT ${verdict.toUpperCase()} ${args.repo}#${args.number} ${head}`)
+  if (config.process && !followUpNote && !deps.followUpApi) {
+    // A later round skips phase 1, so the text an earlier run left for this PR is named again until it is filed.
+    const left = path.join(fastFolder(runsDir, fastPrKey(forgeRepositoryId(config.forgeApiUrl, args.repo), args.number)), 'follow-up-issue.md')
+    if (fs.existsSync(left)) followUpNote = `If not yet filed, file the grouped follow-up issue from ${left} and link it from the PR.`
+  }
   const stepNext = config.process
     ? nextStep(config.process, { kind: delta ? 'delta' : 'whole', verdict, round: wholeRound(runsDir, args.repo, args.number, head), deltaRound, head, ...(args.autoDelta ? { flow: 'pr-auto' as const } : {}) })
     : undefined
-  const next = stepNext && followUpNote ? `${stepNext} ${followUpNote}` : stepNext
+  const next = [stepNext, followUpNote].filter(Boolean).join(' ') || undefined
   if (next) print(`NEXT: ${next}`)
   const baseRef = typeof pull?.base?.ref === 'string' && pull.base.ref ? withoutSecret(pull.base.ref, token).slice(0, 255) : null
   const reviewed: ReviewedRange = { head, base, baseRef, fromHead: delta ? delta.fromHead : null, scope: delta ? 'delta' : 'whole', mode: 'pr', repository: forgeRepositoryId(config.forgeApiUrl, args.repo) }
