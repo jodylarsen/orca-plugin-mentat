@@ -107,4 +107,16 @@ describe('reviewer failure record', () => {
     const rec = failureRecord({ exitCode: 1, stderr: 'start\n' + 'x'.repeat(STDERR_SAVE_CHARS * 2) + '\nREASON_AT_END' }, [])
     assert.match(rec, /REASON_AT_END/)
   })
+
+  it('withholds stderr that holds a secret split by a character of its own alphabet', () => {
+    const rec = failureRecord({ exitCode: 3, stderr: 'Error: forge-tok o en-0123456789' }, [TOKEN])
+    assert.match(rec, /withheld/)
+    assert.ok(!causeNote({ exitCode: 3, stderr: 'Error: forge-tok o en-0123456789' }, [TOKEN]).includes('0123456789'))
+  })
+
+  it('does not leave the end of a secret that a cut of long stderr fell inside', () => {
+    const stderr = 'a'.repeat(5) + TOKEN + 'b'.repeat(65536 - Math.floor(TOKEN.length / 2))
+    const rec = failureRecord({ exitCode: 1, stderr }, [TOKEN])
+    assert.ok(!rec.includes(TOKEN.slice(Math.floor(TOKEN.length / 2))))
+  })
 })

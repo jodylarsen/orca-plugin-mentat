@@ -371,6 +371,8 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
   if (shortfall) throw new CannotRun(`${shortfall}; see the Review tab in Mentat`)
   const stanced = withStance(prompt, config)
   fs.mkdirSync(outDir, { recursive: true, mode: 0o700 })
+  // An earlier run's stderr files are not this run's, whoever fails now.
+  for (const spec of config.reviewers) fs.rmSync(path.join(outDir, `${spec.name}.stderr.txt`), { force: true })
   const release = await (deps.acquireSlot ?? ((d, s) => acquireSlot(d, s, deps.sleep, () => print('waiting for a free review slot'))))(runsDir, config.slots)
   const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
   let results: ReviewerResult[]

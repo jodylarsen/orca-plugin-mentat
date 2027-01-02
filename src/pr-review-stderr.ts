@@ -17,14 +17,25 @@ function redacted(text: string, secrets: readonly string[]): string {
   return secrets.reduce((t, s) => (s.length < MIN_SECRET_CHARS ? t : t.split(s).join('[redacted]')), text)
 }
 
-/** Does a known secret show once everything that is not one of its characters is left out? That catches it split by any inserted text. Linear. */
+/** Most characters a reader could put between two characters of a secret and still have it read as the secret. */
+const SPLIT_GAP = 8
+
+/** Do the characters of a known secret follow each other in the text, each within `SPLIT_GAP` characters of the last? That catches a secret split by inserted text, inserted characters of its own alphabet included. Bounded by the text times the secret. */
 function hidesSecret(text: string, secrets: readonly string[]): boolean {
   return secrets.some((secret) => {
     if (secret.length < MIN_SECRET_CHARS) return false
-    const alphabet = new Set(secret)
-    let kept = ''
-    for (const c of text) if (alphabet.has(c)) kept += c
-    return kept.includes(secret)
+    for (let from = text.indexOf(secret[0]); from !== -1; from = text.indexOf(secret[0], from + 1)) {
+      let at = from
+      let next = 1
+      while (next < secret.length) {
+        const found = text.slice(at + 1, at + 2 + SPLIT_GAP).indexOf(secret[next])
+        if (found === -1) break
+        at += found + 1
+        next++
+      }
+      if (next === secret.length) return true
+    }
+    return false
   })
 }
 
@@ -38,7 +49,10 @@ const sanitized = (text: string): string => text.replace(OSC_RE, '').replace(ANS
 
 /** Stderr safe to write: plain text, known secrets replaced, and the whole text withheld when it still looks like a credential. */
 function safeStderr(stderr: string, secrets: readonly string[]): string {
-  const plain = sanitized(stderr.length > STDERR_SCAN_CHARS ? stderr.slice(-STDERR_SCAN_CHARS) : stderr)
+  // A cut can fall inside a secret, and what is left of it would match nothing: the start of a cut text is dropped, as far as a secret split by inserted text could reach.
+  const cut = stderr.length > STDERR_SCAN_CHARS
+  const reach = Math.max(0, ...secrets.map((s) => s.length)) * (SPLIT_GAP + 1)
+  const plain = sanitized(cut ? stderr.slice(-STDERR_SCAN_CHARS) : stderr).slice(cut ? reach : 0)
   const clean = redacted(plain, secrets)
   if (hidesSecret(clean, secrets)) return '[stderr withheld: it may hold a configured secret]'
   const why = secretReason(clean, secrets)
