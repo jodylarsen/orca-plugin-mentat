@@ -658,7 +658,7 @@ export type DriverAction =
   | { kind: 'escalate'; rule: RuleId; summary: string }
 
 export interface DriverAlarm {
-  /** `stuck`, `stall`, `nudge-cap`, `round-cap`, `send-refused`, `no-gates`, `gates-unapproved`, `criterion-unverifiable`, `pr-base-mismatch`, `merged-unverified`, `gate-slot`, `git-config-changed`, `reopened`. */
+  /** `stuck`, `stall`, `owner-wait`, `nudge-cap`, `round-cap`, `send-refused`, `no-gates`, `gates-unapproved`, `criterion-unverifiable`, `pr-base-mismatch`, `merged-unverified`, `gate-slot`, `git-config-changed`, `reopened`. */
   kind: string
   detail: string
 }

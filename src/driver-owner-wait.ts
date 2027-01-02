@@ -1,0 +1,64 @@
+/**
+ * News about a session that waits for a person (docs/session-driver.md). A session that stops at a question or a
+ * permission prompt waits for hours when nobody is at its terminal, and the state `needs_owner` with the rule
+ * `permission-wait` was only journalled. After one idle window the driver raises one news line for the wait: the
+ * session, what it waits for, and the first line of what it said, quoted as data. It never answers, and the line
+ * is raised once for each wait: a wait is told apart by when the session entered it, so leaving the state and
+ * waiting again is new news. Pure.
+ */
+import type { SessionFact } from './driver-types'
+import { classifyLastMessage } from './session-driver-messages'
+
+const MINUTE_MS = 60_000
+const MAX_QUOTE_CHARS = 160
+
+/** Rules of sessions the driver leaves alone: their wait is not news. */
+const NOT_TOLD: ReadonlySet<string> = new Set(['role', 'paused'])
+
+export type WaitKind = 'question' | 'permission-prompt' | 'input'
+
+export interface OwnerWaitNews {
+  /** The alarm key: one for each wait. */
+  key: string
+  detail: string
+  kind: WaitKind
+}
+
+/** What the session waits for, from what is known: a prompt Orca found, a question in its message, or just for input. */
+export function waitKindOf(session: Pick<SessionFact, 'permissionWait' | 'lastMessage'>): WaitKind {
+  if (session.permissionWait === true) return 'permission-prompt'
+  return classifyLastMessage(session.lastMessage) === 'question' ? 'question' : 'input'
+}
+
+const KIND_TEXT: Readonly<Record<WaitKind, string>> = {
+  question: 'asks the owner a question',
+  'permission-prompt': 'waits on a permission prompt',
+  input: 'waits for input from a person'
+}
+
+/** The first line with text in it, cut, as a JSON string so that it is data and never reads as an instruction. Empty when there is none. */
+export function firstLineQuoted(text: string | undefined): string {
+  const line = (text ?? '').split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).find((l) => l !== '')
+  return line ? JSON.stringify(line.slice(0, MAX_QUOTE_CHARS).replace(/[\uD800-\uDBFF]$/, '')) : ''
+}
+
+/**
+ * The news for a session that has waited for a person longer than one idle window, or null. The wait is the
+ * session's own state (a prompt Orca found, or status `waiting`, which a question tool and a prompt both give), so
+ * a session with no work item is told of too. A supervisor, question or briefing session (`role`) and a paused
+ * one are not: they have their own owners. `statusSince` is when the session entered the wait.
+ */
+export function ownerWaitNews(input: { rule: string; session: SessionFact; idleMinutes: number; now: number }): OwnerWaitNews | null {
+  const { rule, session, idleMinutes, now } = input
+  if (NOT_TOLD.has(rule) || !session.present || !(session.permissionWait === true || session.status === 'waiting')) return null
+  const waited = now - session.statusSince
+  if (waited < idleMinutes * MINUTE_MS) return null
+  const kind = waitKindOf(session)
+  const quote = firstLineQuoted(session.quotable)
+  const minutes = Math.floor(waited / MINUTE_MS)
+  return {
+    key: `owner-wait:${session.statusSince}`,
+    kind,
+    detail: `the session ${KIND_TEXT[kind]} and has waited ${minutes} minutes${quote ? `; its message begins ${quote}` : ''}. Nobody is answering in its terminal`
+  }
+}

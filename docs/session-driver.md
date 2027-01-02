@@ -501,6 +501,12 @@ interruption, leads to no resume nudge and ends an earlier interruption. A reloa
 is not a restart. Work that is to be escalated is escalated, cut off or not, and the nudge cap of the
 step that comes next holds for the resume nudge too.
 
+### 4.1b A session that waits for a person
+
+Written 2027-01-01 from the hourly review: 15 sessions were in Orca state `waiting` (4 local, 11 on admin-01), two asking the owner with the question tool which identity to push as and one on a permission prompt, for hours, and the driver only journalled `permission-wait`.
+
+`src/driver-owner-wait.ts` (`ownerWaitNews`, called from `dueAlarms`): a session that is `waiting` or on a permission prompt for longer than `driverIdleMinutes` raises the alarm `owner-wait` once for that wait (the key is when the session entered the state, so leaving it and waiting again is new news). It is on the news file and in the mail like any alarm, and mail groups many into one mail with a line each. It is judged from the session's own state, so a session with no work item is told of too; the supervisor, question and briefing sessions (`role`) and paused sessions are not. The line says what it waits for (a question in its message, a permission prompt, or input) and quotes the first line of what the agent said as a JSON string, so that it is data; the options are never passed on and the driver never answers. For a paired host the facts a pass reads are the same (`permissionWait`, `status`, `quotable`), so it works there once those are read with the host.
+
 ### 4.2 Guards on a nudge
 
 A due nudge is sent only when every guard passes. Otherwise the decision carries `held` with the
