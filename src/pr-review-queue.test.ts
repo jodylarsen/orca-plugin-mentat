@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { describe, it } from 'node:test'
+import { acquireSlot } from './pr-review'
+import { QUEUE_STALE_MS, joinQueue, leaveQueue, newOrder, waitingAhead } from './pr-review-queue'
+
+const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'queue-'))
+/** A process id that is not alive: that of a child that has ended. */
+const deadPid = () => spawnSync(process.execPath, ['-e', '']).pid as number
+
+describe('order in the queue', () => {
+  it('sorts by the time a run started, then by its own suffix', () => {
+    assert.ok(newOrder(1000) < newOrder(2000))
+    assert.ok(newOrder(999) < newOrder(1000))
+    assert.notEqual(newOrder(1000), newOrder(1000))
+  })
+
+  it('counts the live runs ahead, and forgets a run that is gone or went silent', () => {
+    const dir = tempDir()
+    const first = newOrder(1000)
+    const second = newOrder(2000)
+    const third = newOrder(3000)
+    joinQueue(dir, first, 10_000, process.pid)
+    joinQueue(dir, second, 10_000, process.pid)
+    joinQueue(dir, third, 10_000, process.pid)
+    assert.equal(waitingAhead(dir, third, 10_000), 2)
+    assert.equal(waitingAhead(dir, first, 10_000), 0)
+    leaveQueue(dir, first)
+    assert.equal(waitingAhead(dir, third, 10_000), 1)
+    joinQueue(dir, first, 10_000, deadPid())
+    assert.equal(waitingAhead(dir, third, 10_000), 1, 'a run that is gone is not ahead')
+    assert.equal(fs.readdirSync(path.join(dir, 'queue')).length, 2, 'and its ticket is taken away')
+    assert.equal(waitingAhead(dir, third, 10_000 + QUEUE_STALE_MS + 1), 0, 'a run that has not said it waits for long is not ahead')
+  })
+})
+
+describe('taking a slot in order', () => {
+  /** Two slots' worth of fake locks: `free` says how many are free. */
+  function pool(free: number) {
+    const state = { free }
+    const tryLock = async () => (state.free > 0 ? (state.free--, () => { state.free++ }) : null)
+    return { state, tryLock }
+  }
+  const clock = () => {
+    const c = { now: 100_000 }
+    return { c, sleep: async (ms: number) => { c.now += ms } }
+  }
+
+  it('gives a free slot to the run that started first, though a later run asks first', async () => {
+    const dir = tempDir()
+    const { c, sleep } = clock()
+    const p = pool(0)
+    const order: string[] = []
+    const early = newOrder(1000)
+    const late = newOrder(2000)
+    const take = (name: string, ord: string) => acquireSlot(dir, 1, sleep, undefined, 20_000, { order: ord, now: () => c.now, tryLock: p.tryLock }).then((release) => { order.push(name); return release })
+    const lateRun = take('late', late)
+    await Promise.resolve()
+    const earlyRun = take('early', early)
+    await sleep(0)
+    p.state.free = 1
+    const release = await Promise.race([earlyRun, lateRun.then(() => { throw new Error('late run went first') })])
+    release()
+    assert.deepEqual(order, ['early'])
+    await lateRun
+    assert.deepEqual(order, ['early', 'late'])
+  })
+
+  it('reports the place in line and how long the run has waited, and nothing once it has a slot', async () => {
+    const dir = tempDir()
+    const { c, sleep } = clock()
+    const p = pool(0)
+    joinQueue(dir, newOrder(1000), c.now, process.pid)
+    const notes: unknown[] = []
+    const mine = newOrder(2000)
+    let polls = 0
+    const run = acquireSlot(dir, 1, async (ms) => { await sleep(ms); if (++polls === 2) { leaveQueue(dir, [...fs.readdirSync(path.join(dir, 'queue'))][0].replace('.ticket', '')); p.state.free = 1 } }, undefined, 20_000, { order: mine, now: () => c.now, tryLock: p.tryLock, onQueued: (n) => notes.push(n) })
+    await run
+    assert.deepEqual(notes[0], { position: 2, waitedMs: 0 })
+    assert.deepEqual(notes[1], { position: 2, waitedMs: 20_000 })
+    assert.equal(notes.at(-1), null)
+    assert.equal(fs.existsSync(path.join(dir, 'queue', `${mine}.ticket`)), false)
+  })
+
+  it('takes a slot at once when nobody is ahead, and ignores the queue when it has no order', async () => {
+    const dir = tempDir()
+    const { c, sleep } = clock()
+    const p = pool(1)
+    await acquireSlot(dir, 1, sleep, undefined, 20_000, { order: newOrder(5), now: () => c.now, tryLock: p.tryLock })
+    assert.equal(p.state.free, 0)
+    const q = pool(1)
+    joinQueue(dir, newOrder(1), c.now, process.pid)
+    await acquireSlot(dir, 1, sleep, undefined, 20_000, { tryLock: q.tryLock })
+    assert.equal(q.state.free, 0)
+  })
+})

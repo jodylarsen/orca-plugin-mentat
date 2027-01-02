@@ -65,6 +65,7 @@ import { applyTddFlag, buildTddDiff, collectTddChecked, finishTddFlags, newTddFl
 import { fastFindings, refusedWrite, fastPrKey, phaseTwo, publishMediums, screenChange } from './pr-review-fast.ts'
 import { buildPrompt } from './pr-review-prompt.ts'
 import { causeNote, failureRecord } from './pr-review-stderr.ts'
+import { newOrder, type QueueNote } from './pr-review-queue.ts'
 import { exhaustedUntil, parseUsage, resetFromText, waitSentence, type WaitNote } from './pr-review-wait.ts'
 
 export { buildPrompt, buildWorkPrompt } from './pr-review-prompt.ts'
@@ -135,6 +136,10 @@ export interface RunDeps {
   reviewerUsage?: (spec: ReviewerSpec) => Promise<string>
   /** Told when the run starts or stops waiting for one reviewer that is out of quota (null when it stops). */
   onWaiting?: (note: WaitNote | null) => void
+  /** The run's place in the line for a review slot (`newOrder`), the same for every ask of one run. Set by `runPrReview`. */
+  queueOrder?: string
+  /** Told at every poll while the run waits for a slot (place in line, time waited), and with null once it has one. */
+  onQueued?: (note: QueueNote | null) => void
   /** The longest the run waits for one reviewer, in ms. Default `QUOTA_WAIT_MAX_MS`. */
   quotaWaitMaxMs?: number
 }
@@ -386,7 +391,7 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
   if (shortfall) throw new CannotRun(`${shortfall}; see the Review tab in Mentat`)
   const stanced = withStance(prompt, config)
   fs.mkdirSync(outDir, { recursive: true, mode: 0o700 })
-  const release = await (deps.acquireSlot ?? ((d, s) => acquireSlot(d, s, deps.sleep, () => print('waiting for a free review slot'))))(runsDir, config.slots)
+  const release = await takeSlot(deps, runsDir)
   const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
   let results: ReviewerResult[]
   try {
@@ -408,6 +413,12 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
     print(`\n===== ${r.name}: ${label} (${file})\n${text}`)
   }
   return results
+}
+
+/** A review slot, in the run's place in line. Tests replace `acquireSlot`. */
+function takeSlot(deps: RunDeps, runsDir: string): Promise<() => void> {
+  if (deps.acquireSlot) return deps.acquireSlot(runsDir, deps.config.slots)
+  return acquireSlot(runsDir, deps.config.slots, deps.sleep, () => deps.print('waiting for a free review slot'), 20_000, { order: deps.queueOrder, now: deps.now, onQueued: deps.onQueued })
 }
 
 async function defaultUsage(spec: ReviewerSpec): Promise<string> {
@@ -461,7 +472,7 @@ async function waitForReviewers(first: ReviewerResult[], prompt: string, deps: R
     try {
       await deps.sleep(Math.max(0, until - deps.now()) + 1000)
       const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
-      const release = await (deps.acquireSlot ?? ((d, s) => acquireSlot(d, s, deps.sleep, () => deps.print('waiting for a free review slot'))))(runsDir, deps.config.slots)
+      const release = await takeSlot(deps, runsDir)
       try {
         const again = await Promise.all(due.map((w) => runOneReviewer(w.spec, prompt, deps, workRoot, secrets)))
         due.forEach((w, k) => { results[w.i] = again[k] })
@@ -878,7 +889,9 @@ export function describeError(err: unknown): string {
 }
 
 /** Run one review. Never throws: every failure becomes a printed reason and exit code 4. */
-export async function runPrReview(args: RunArgs, deps: RunDeps): Promise<RunResult> {
+export async function runPrReview(args: RunArgs, given: RunDeps): Promise<RunResult> {
+  // The run's place in the line for a review slot is taken here, once, and kept for every ask of this run (phase 1, then phase 2).
+  const deps: RunDeps = given.queueOrder ? given : { ...given, queueOrder: newOrder(Date.now()) }
   try {
     return args.work ? await runWork(args, deps) : args.branch !== undefined ? await runBranch(args, deps) : await runChecked(args, deps)
   } catch (err: any) {

@@ -26,6 +26,7 @@ import {
   type McpIo
 } from './pr-review-mcp'
 import { execFileSync } from 'node:child_process'
+import { writeQueueNote } from './pr-review-queue'
 import { writeWaitNote } from './pr-review-wait'
 import { HEARTBEAT_SUFFIX, cannotRunResult, resultOf, writeResultFile, type RunResultFile } from './pr-review-result'
 
@@ -631,6 +632,16 @@ describe('mentat MCP server: review_result', () => {
     writeWaitNote(path.join(f.runDir(id), 'result.json'), note)
     assert.deepEqual((await tool(server, 'review_result', { run_id: id })).value, { status: 'waiting-for-reviewer', reviewer: 'google', expected_back: note.expectedBack, since: note.since, reason: note.reason })
     fs.writeFileSync(path.join(f.runDir(id), 'result.json.waiting'), '{"reviewer": 3}')
+    assert.deepEqual((await tool(server, 'review_result', { run_id: id })).value, { status: 'running' })
+  })
+
+  it('says running with the place in line and the time waited while the run waits for a slot', async () => {
+    const f = fake()
+    const server = createMcpServer(f.io)
+    const id = await startWork(f, server)
+    writeQueueNote(path.join(f.runDir(id), 'result.json'), { position: 4, waitedMs: 125_900 })
+    assert.deepEqual((await tool(server, 'review_result', { run_id: id })).value, { status: 'running', queue: { position: 4, waited_seconds: 125 } })
+    fs.writeFileSync(path.join(f.runDir(id), 'result.json.queued'), '{"position":0}')
     assert.deepEqual((await tool(server, 'review_result', { run_id: id })).value, { status: 'running' })
   })
 

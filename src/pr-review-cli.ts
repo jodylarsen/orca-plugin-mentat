@@ -9,6 +9,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { readPrReviewConfig, readTokenFile, PR_REVIEW_CONFIG_FILE } from './pr-review.ts'
 import { applyReviewProcess, readReviewProcessFile } from './pr-review-process.ts'
+import { clearQueueNote, writeQueueNote } from './pr-review-queue.ts'
 import { clearWaitNote, writeWaitNote } from './pr-review-wait.ts'
 import { clearResultFile, finishResult, resultFileArg, resultOf, startHeartbeat, writeReviewedHead, type FinishedRun } from './pr-review-result.ts'
 import { EXIT, USAGE, describeError, parseRunArgs, runPrReview } from './pr-review-run.ts'
@@ -52,6 +53,11 @@ async function run(argv: string[], resultFile: string | undefined): Promise<Outc
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     print: (line) => process.stdout.write(line + '\n'),
     stateDir,
+    onQueued: (note) => {
+      if (!resultFile) return
+      if (note) writeQueueNote(resultFile, note)
+      else clearQueueNote(resultFile)
+    },
     onWaiting: (note) => {
       if (!resultFile) return
       if (note) writeWaitNote(resultFile, note)

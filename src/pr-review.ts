@@ -12,6 +12,7 @@
  * The forge token is read from the configured file inside the CLI process and
  * is never printed, logged, written or passed to a reviewer.
  */
+import { joinQueue, leaveQueue, waitingAhead, type QueueNote } from './pr-review-queue.ts'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
@@ -1401,26 +1402,62 @@ function tryFlock(file: string): Promise<ChildProcess | null> {
   })
 }
 
-/** Wait for one of `slots` lock files under dir; the returned function releases it. */
+/** What `acquireSlot` may be given besides the directory: the run's place in line, and what tests replace. */
+export interface SlotOptions {
+  /** The run's place in line (`newOrder`), the same for every ask of one run. Without one the run is not in the line and takes any free slot. */
+  order?: string
+  now?: () => number
+  /** Told at every poll while the run waits, and with null once it has a slot. */
+  onQueued?: (note: QueueNote | null) => void
+  tryLock?: (file: string) => Promise<(() => void) | null>
+}
+
+const flockRelease = (holder: ChildProcess) => () => {
+  holder.stdin?.end()
+  holder.kill('SIGTERM')
+}
+
+/**
+ * Wait for one of `slots` lock files under dir; the returned function releases it. A run with a place in
+ * line (`options.order`) takes a slot only when no live run that started before it is still waiting.
+ */
 export async function acquireSlot(
   dir: string,
   slots: number,
   sleep: (ms: number) => Promise<void>,
   onWait?: () => void,
-  pollMs = 20_000
+  pollMs = 20_000,
+  options: SlotOptions = {}
 ): Promise<() => void> {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
-  for (;;) {
-    for (let i = 0; i < slots; i++) {
-      const holder = await tryFlock(path.join(dir, `.slot${i}`))
-      if (holder) {
-        return () => {
-          holder.stdin?.end()
-          holder.kill('SIGTERM')
+  const now = options.now ?? Date.now
+  const { order } = options
+  const lock = options.tryLock ?? (async (file: string) => {
+    const holder = await tryFlock(file)
+    return holder ? flockRelease(holder) : null
+  })
+  const since = now()
+  try {
+    for (;;) {
+      if (order) joinQueue(dir, order, now())
+      const ahead = order ? waitingAhead(dir, order, now()) : 0
+      if (!ahead) {
+        for (let i = 0; i < slots; i++) {
+          const release = await lock(path.join(dir, `.slot${i}`))
+          if (release) {
+            if (order) leaveQueue(dir, order)
+            options.onQueued?.(null)
+            return release
+          }
         }
       }
+      options.onQueued?.({ position: ahead + 1, waitedMs: now() - since })
+      onWait?.()
+      await sleep(pollMs)
     }
-    onWait?.()
-    await sleep(pollMs)
+  } catch (err) {
+    if (order) leaveQueue(dir, order)
+    options.onQueued?.(null)
+    throw err
   }
 }

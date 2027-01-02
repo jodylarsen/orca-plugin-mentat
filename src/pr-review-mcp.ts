@@ -24,6 +24,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { renameWithRetry, repoPath, workBaseProblem } from './pr-review.ts'
 import { runGit, toplevel } from './pr-review-git.ts'
+import { readQueueNote } from './pr-review-queue.ts'
 import { readWaitNote } from './pr-review-wait.ts'
 import { HEARTBEAT_MS, isReviewMode, lastHeartbeat, readResultFile, secretReason, type ResultAnswer, type ResultVerdict, type ReviewMode, type ReviewScopeKind } from './pr-review-result.ts'
 import { originUrl, ownerRepoOf, repositoryIdOf } from './pr-review-work-git.ts'
@@ -140,7 +141,7 @@ export const TOOLS: readonly ToolDefinition[] = [
     title: 'Result of a review',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description:
-      'The state of a review started with review_work: { status: "running" }, { status: "waiting-for-reviewer", reviewer, expected_back, since, reason } (one reviewer is out of quota and the run waits for it; keep polling), or { status: "done", verdict, round, next, head, base, base_ref, from_head, scope, answers, detail }. ' +
+      'The state of a review started with review_work: { status: "running" } (with queue: { position, waited_seconds } while it waits for one of the review slots), { status: "waiting-for-reviewer", reviewer, expected_back, since, reason } (one reviewer is out of quota and the run waits for it; keep polling), or { status: "done", verdict, round, next, head, base, base_ref, from_head, scope, answers, detail }. ' +
       'verdict is clean, findings, error, ci-failed or cannot-run; only clean means reviewed, and only for the commit in head, measured from the commit in base: compare head with git rev-parse HEAD before calling anything reviewed. ' +
       'For a pull request, head is the head the forge had. scope is whole or delta; from_head is the earlier reviewed head of a delta review, else null. ' +
       'next is the step the owner\'s review process asks for: follow it. answers holds each reviewer\'s text. detail gives the reason for error, ci-failed and cannot-run, and names an answer that was withheld.',
@@ -407,7 +408,8 @@ export interface ReviewAnswer {
 }
 
 export type ReviewResultAnswer =
-  | { status: 'running' }
+  /** `queue` is there while the run waits for one of the review slots: 1 is next in line. */
+  | { status: 'running'; queue?: { position: number; waited_seconds: number } }
   /** The run has its other answers and waits for one reviewer that is out of quota until `expected_back`. It is no verdict: keep polling. */
   | { status: 'waiting-for-reviewer'; reviewer: string; expected_back: string; since: string; reason: string }
   | {
@@ -498,7 +500,9 @@ async function reviewResult(io: McpIo, runId: string, waitSeconds: number): Prom
     const left = deadline - io.now()
     if (left <= 0) {
       const waiting = readWaitNote(path.join(runDir, RESULT_FILE))
-      return waiting ? { status: 'waiting-for-reviewer', reviewer: waiting.reviewer, expected_back: waiting.expectedBack, since: waiting.since, reason: waiting.reason } : { status: 'running' }
+      if (waiting) return { status: 'waiting-for-reviewer', reviewer: waiting.reviewer, expected_back: waiting.expectedBack, since: waiting.since, reason: waiting.reason }
+      const queued = readQueueNote(path.join(runDir, RESULT_FILE))
+      return queued ? { status: 'running', queue: { position: queued.position, waited_seconds: Math.floor(queued.waitedMs / 1000) } } : { status: 'running' }
     }
     await io.sleep(Math.min(POLL_MS, left))
   }
