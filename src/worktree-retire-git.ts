@@ -273,6 +273,13 @@ async function reviewFacts(git: GitRunner, list: RemoteListAsk, worktreePath: st
   }
 }
 
+/** The repository's declaration at `tip`, only when it is a regular file of that commit (a link's target text is no declaration). */
+async function readDeclaration(git: GitRunner, worktreePath: string, tip: string): Promise<string[]> {
+  const entry = await out(git, worktreePath, ['ls-tree', tip, '--', REGENERABLE_FILE])
+  if (entry === null || !/^100(644|755) blob [0-9a-f]{40,64}\t/.test(entry)) return []
+  return parseRegenerable((await out(git, worktreePath, ['cat-file', 'blob', `${tip}:${REGENERABLE_FILE}`])) ?? '')
+}
+
 /** A branch worktree that holds ignored files to move aside: where its private git folder is, and whether they can be moved safely. */
 async function branchMoveFacts(git: GitRunner, worktreePath: string, kept: readonly string[]): Promise<Pick<GitView, 'gitDir' | 'moveProblem'>> {
   if (kept.length === 0) return {}
@@ -375,7 +382,7 @@ export async function readGitView(git: GitRunner, worktreePath: string, ask: Rem
   // judged by itself, and the declaration is read from the commit under judgement (never the work tree, where an ignored file could stand in for it).
   const review = f.branch === ''
   const expanded = review ? { entries: listed, opaque: [] } : expandIgnored(worktreePath, listed)
-  const regenerable = review ? [] : parseRegenerable((await out(git, worktreePath, ['cat-file', 'blob', `${f.tip}:${REGENERABLE_FILE}`])) ?? '')
+  const regenerable = review ? [] : await readDeclaration(git, worktreePath, f.tip)
   const kept = review ? keptNotBuildOutput(listed) : keptIgnoredEntries(expanded.entries, regenerable)
   // Merge evidence is computed here against that one commit, never taken from a name that can move.
   let merged: boolean | null = null

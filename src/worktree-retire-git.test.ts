@@ -108,6 +108,17 @@ describe('readGitView on real repositories', () => {
     assert.match((bad.ignoredOpaque ?? []).join(), /odd.local: it is a link/)
   })
 
+  it('takes a declaration only when it is a regular file of the commit, not a link whose target reads like one', async () => {
+    const w = wt('linkdecl')
+    g(main, 'worktree', 'add', '-b', 'linkdecl', w, 'main')
+    fs.symlinkSync('gen/', path.join(w, '.mentat-regenerable'))
+    g(w, 'add', '.mentat-regenerable')
+    g(w, 'commit', '-m', 'declare by link')
+    const v = await readGitView(nodeGitRunner, w)
+    assert.ok(!('error' in v))
+    assert.deepEqual(v.regenerable, [])
+  })
+
   it('cannot look through an ignored folder that holds another checkout, and reads no declaration for a detached review', async () => {
     const w = wt('nested')
     g(main, 'worktree', 'add', '-b', 'nested', w, 'main')

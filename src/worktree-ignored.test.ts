@@ -119,6 +119,12 @@ describe('expandIgnored', () => {
     assert.equal(expandIgnored(root, ['odd/\uFFFD']).opaque.length, 1)
   })
 
+  it('searches a build folder by names that cannot read alike: a raw byte beside a real U+FFFD is opaque', () => {
+    fs.mkdirSync(path.join(root, 'twin', 'build'), { recursive: true })
+    fs.mkdirSync(Buffer.concat([Buffer.from(`${root}/twin/build/`), Buffer.from([0xff])]))
+    assert.equal(expandIgnored(root, ['twin/']).opaque.length, 1)
+  })
+
   it('charges every path looked at to one budget, empty folders and failed walks included', () => {
     assert.deepEqual(expandIgnored(root, ['empties/'], { maxEntries: 2 }).opaque.map((o) => o.entry), ['empties/'])
     const two = expandIgnored(root, ['.claude/', 'scripts/'], { maxEntries: 3 })

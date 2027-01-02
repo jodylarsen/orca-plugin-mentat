@@ -82,7 +82,11 @@ function eachEntry(dir: string, budget: { left: number }, visit: (d: fs.Dirent) 
 
 /** A build-output folder inside a walked folder is discarded, so it is searched for another checkout first (links there are normal: they go with it). */
 function scanBuild(root: string, rel: string, budget: { left: number }): string | null {
-  return eachEntry(path.join(root, ...rel.split('/').filter(Boolean)), budget, (d) => (d.isDirectory() ? scanBuild(root, `${rel}${d.name}/`, budget) : null))
+  return eachEntry(path.join(root, ...rel.split('/').filter(Boolean)), budget, (d) => {
+    // Two names that differ in a byte that is no text read alike: a checkout could hide behind the other one.
+    if (d.name.includes(BAD_BYTE)) return `${rel}${d.name} has a name that is not valid text`
+    return d.isDirectory() ? scanBuild(root, `${rel}${d.name}/`, budget) : null
+  })
 }
 
 /** The files of a folder, build-output folders as entries of their own. Returns why it cannot be judged, or null. */
