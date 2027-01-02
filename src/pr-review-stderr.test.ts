@@ -128,4 +128,16 @@ describe('reviewer failure record', () => {
     const rec = failureRecord({ exitCode: 1, stderr: '\x1b[2K\x1b[1G'.repeat(10000) + 'Error: usage limit reached' }, [TOKEN])
     assert.match(rec, /usage limit reached/)
   })
+
+  it('withholds a split token on the first line even when more than 16K of text follows', () => {
+    const stderr = 'Error: forge-tok o en-0123456789\n' + 'x'.repeat(17000)
+    assert.ok(!causeNote({ exitCode: 1, stderr }, [TOKEN]).includes('0123456789'))
+    assert.match(failureRecord({ exitCode: 1, stderr }, [TOKEN]), /withheld/)
+  })
+
+  it('drops the start of a cut stderr with a margin, so a key the cut fell inside leaves no tail', () => {
+    const key = 'AKIA' + 'ABCDEFGHIJKLMNOP'
+    const stderr = key + 'y'.repeat(65536 - 8) + 'Error: x'
+    assert.ok(!failureRecord({ exitCode: 1, stderr }, []).includes('IJKLMNOP'))
+  })
 })
