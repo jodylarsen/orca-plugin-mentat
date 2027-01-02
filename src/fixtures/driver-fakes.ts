@@ -12,7 +12,7 @@ import { driverSettingsFrom, DRIVER_SETTING_DEFAULTS, type DriverRuntimeSettings
 import { driverPaths, readRecord } from '../driver-store'
 import type { DriverRecord, PrFact, ProjectPolicy } from '../driver-types'
 import type { PluginSettings } from '../protocol'
-import type { CliRunner } from '../supervisor-state'
+import type { CliRunner } from '../supervisor-core'
 
 export const MINUTE = 60_000
 export const HOUR = 60 * MINUTE

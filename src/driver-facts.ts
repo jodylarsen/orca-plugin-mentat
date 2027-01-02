@@ -38,7 +38,7 @@ import {
   readLedgerDetailed,
   type CliRunner,
   type SupervisorPaths
-} from './supervisor-state'
+} from './supervisor-core'
 
 /** An agent's last message is kept to this length. */
 export const LAST_MESSAGE_MAX_CHARS = 2_000

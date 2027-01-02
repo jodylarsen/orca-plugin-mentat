@@ -20,7 +20,7 @@ import { createHash } from 'node:crypto'
 import { MESSAGES_REVIEWED, type ChatProblem, type ChatReadCounts, type EarlierReadCounts } from './driver-chat-types'
 import { LAST_MESSAGE_MAX_CHARS, chatMayBeCut, isChat, ownStateOf, reasonOf, statusFrom, type AgentStatus } from './driver-facts'
 import { cleanText } from './driver-scrub'
-import type { CliRunner } from './supervisor-state'
+import type { CliRunner } from './supervisor-core'
 
 /** Newest entries asked for. The message that ends a turn is the last of them; the older ones are for the messages before it. */
 export const CHAT_READ_ENTRIES = 40

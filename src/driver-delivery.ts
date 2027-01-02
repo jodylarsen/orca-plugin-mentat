@@ -3,7 +3,7 @@ import { addressOf } from './driver-facts'
 import type { NudgeRequest, NudgeSendResult } from './driver-pass-run'
 import type { TerminalPrompts, VerifyRoles } from './driver-terminal'
 import { LOCAL_HOST } from './driver-place'
-import { OrcaCliError, sendRefused, type CliRunner } from './supervisor-state'
+import { OrcaCliError, sendRefused, type CliRunner } from './supervisor-core'
 
 export const NO_SENDER = 'there is no supervisor session to protect from driver input'
 

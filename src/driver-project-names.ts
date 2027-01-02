@@ -9,7 +9,7 @@ import { entryMeaning, onlyOneLeft, sharingName, splitExclusions, type ActSettin
 import type { DriverPolicyConfig, DriverSettings } from './driver-types'
 import { findProjectName, slugProject, writableName } from './project-name'
 import { isObserved } from './session-driver-guards'
-import { isProjectExcluded, type CliRunner } from './supervisor-state'
+import { isProjectExcluded, type CliRunner } from './supervisor-core'
 import { oneLine, quoteName } from './work-item'
 
 const MAX_SHOWN = 40

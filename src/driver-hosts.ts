@@ -10,7 +10,7 @@ import { pairedHost } from './agent-pause'
 import { readList, readPermissionWaits } from './driver-facts'
 import { isHostOff } from './driver-host-names'
 import { LOCAL_HOST } from './driver-place'
-import { TERMINAL_LIST_LIMIT, type CliRunner } from './supervisor-state'
+import { TERMINAL_LIST_LIMIT, type CliRunner } from './supervisor-core'
 
 /** A paired Orca environment: `host` is what `--environment` and the keys of sessions use, `label` what the owner calls it. */
 export interface PairedHost {

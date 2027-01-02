@@ -9,7 +9,7 @@ import path from 'node:path'
 import { readOwnerDraft } from './driver-facts'
 import { cleanText, errorText } from './driver-scrub'
 import { writeJsonAtomic } from './driver-store'
-import { OrcaCliError, type CliRunner } from './supervisor-state'
+import { OrcaCliError, type CliRunner } from './supervisor-core'
 
 export const CLOSED_DIR = 'closed-sessions'
 const LAST_MESSAGE_KEPT = 2_000

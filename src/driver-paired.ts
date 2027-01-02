@@ -8,7 +8,7 @@ import type { DriverRuntimeSettings } from './driver-settings'
 import type { PairedWorktree, SessionIdentity } from './driver-types'
 import { isObserved } from './session-driver-guards'
 import { deriveSessionState } from './session-states'
-import type { CliRunner } from './supervisor-state'
+import type { CliRunner } from './supervisor-core'
 import { oneLine, quoteName } from './work-item'
 
 type Row = Record<string, unknown>

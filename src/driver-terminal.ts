@@ -5,7 +5,7 @@ import { listSessions, ownStateOf, promptBinding, readOwnerDraft, readPermission
 import type { NudgeRequest } from './driver-pass-run'
 import { busyAgents } from './driver-pass-facts'
 import { canonicalPath, LOCAL_HOST } from './driver-place'
-import type { CliRunner } from './supervisor-state'
+import type { CliRunner } from './supervisor-core'
 
 const TIMEOUT = 'terminal verification timed out'
 const PREFIX = 'mentat-driver-input-'

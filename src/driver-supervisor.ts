@@ -6,7 +6,7 @@
 import { agentWorktree, readList, terminalOf, type SessionLists } from './driver-facts'
 import { canonicalPath } from './driver-place'
 import { MENTAT_WORKTREE_NAME, findMentatWorktree, findTargetProject, parseSupervisorTarget, pickWorktreeSession } from './supervisor-target'
-import { TERMINAL_LIST_LIMIT, type CliRunner } from './supervisor-state'
+import { TERMINAL_LIST_LIMIT, type CliRunner } from './supervisor-core'
 import { followSession, type SupervisorIdentityStore } from './supervisor-handle'
 
 type Row = Record<string, unknown>
