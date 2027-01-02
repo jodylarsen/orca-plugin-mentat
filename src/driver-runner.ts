@@ -18,6 +18,7 @@ import { shownClosing, trackFolder, type FolderHealth, type FolderState } from '
 import { bootTimeMs, orcaRuntimeId, readList, listSessions } from './driver-facts'
 import { judge, type Bench, type LastLook } from './driver-judge'
 import { carryOut } from './driver-pass-actions'
+import { retireDue } from './driver-retire-step'
 import {
   LOCAL_HOST,
   collectRemoteFacts,
@@ -630,6 +631,7 @@ async function passUnderLock(given: DriverPassDeps, policy: PolicyState, first: 
   await mailNews(run)
   deps.onStep?.('sending messages and starting gate runs')
   await carryOut(run)
+  await retireDue(run)
   const forges = noteForges(run, lastBeat?.forges)
   const projectProblems = projectNameProblems({ settings: deps.settings, rules: policy.config, repos: world.repos })
   const health = noteSender(run, lastBeat?.noSender)

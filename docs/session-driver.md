@@ -787,6 +787,25 @@ The merge message says not to pull or merge the target branch into the work's br
 squash or rebase merge that would give the branch commits no pull request carried, and merged work would
 look unmerged.
 
+### 4.4a Retirement when it is due
+
+Asking the session to clean up (the `exit-routine` nudge) stays the first step for finished work. When the setting
+`driverRetireWhenDue` is on (off by default), the driver acts in the project, and **all** of these hold, the pass
+retires the worktree itself (`src/driver-retire-due.ts` decides, `src/driver-retire-step.ts` asks, at most three a
+pass): the work is `merged` or at its exit routine; the cleanup was asked for this very tip (`exitAskedTip`) by a
+nudge that was not refused, at least one idle window (`driverIdleMinutes`) ago; the session is listed, its status is
+`done` and has been for that window; no prompt waits, the owner has no unsent text (an unknown is a no), no other
+session of the worktree is busy, no owner question is open, the session and its project are not paused; the tree could be read. The newest cleanup nudge is the one that counts (a later refused one means the session was not asked). A try that did not remove the worktree is not repeated for the same tip within an hour (in memory), so blocked worktrees never starve the others. The call is
+`retireDirectly` (`src/worktree-retire-run.ts`): it reads Orca and git again and judges the worktree with
+`judgeWorktree(..., direct)`, which is every check of a retirement (merged and proven, pushed, clean tree,
+no ignored files that would be discarded, holds, open asks, drafts, live agents, protected repositories, one session
+at most, listed, and the one the session judged, checked again right before the removal) and only hands no cleanup to the session. It then removes the worktree and its
+merged branch (`orca worktree rm --delete-branch`, never forced) through the same `retireOne` as any retirement, so
+terminal closing, the re-reads before the removal and the backlog line are the same. The journal has one `retire` line
+for each try. A session gone from Orca (nobody listed) is not handled here, and one that disappears between the check and the removal stops it: the scheduled and owner-run retirement
+of `mentat.retireWorktrees` still is. A nudge that was never sent (the rule switched off, a refusal) never leads to a
+removal.
+
 ### 4.5 The supervisor's part
 
 The driver mails the supervisor no instruction; it mails the news (Jody, 2027-01-01, because escalations
