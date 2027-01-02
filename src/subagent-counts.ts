@@ -114,6 +114,31 @@ export function agentCounts(nodes: readonly MindMapNode[]) {
   return { totalAgents: nodes.length + runningSubagents, working: working + runningSubagents, idle, waiting, errors, runningSubagents }
 }
 
+/** Counts of the agents of one host. */
+export interface HostAgentCounts extends ReturnType<typeof agentCounts> {
+  host: string
+}
+
+const LOCAL_HOST_NAME = 'local'
+
+/** `agentCounts` for each host, this machine first and then the paired hosts in the order they were first seen. A node without a host is this machine's. */
+export function agentCountsByHost(nodes: readonly MindMapNode[]): HostAgentCounts[] {
+  const groups = new Map<string, MindMapNode[]>()
+  for (const n of nodes) {
+    const host = n.host || LOCAL_HOST_NAME
+    const group = groups.get(host)
+    if (group) group.push(n)
+    else groups.set(host, [n])
+  }
+  const hosts = [...groups.keys()].sort((a, b) => Number(b === LOCAL_HOST_NAME) - Number(a === LOCAL_HOST_NAME))
+  return hosts.map((host) => ({ host, ...agentCounts(groups.get(host) ?? []) }))
+}
+
+/** What the summary carries for each host: nothing unless an agent of a paired host is listed, so a machine with no paired host shows the totals only. */
+export function hostCountsForSummary(nodes: readonly MindMapNode[]): HostAgentCounts[] {
+  return nodes.some((n) => n.host && n.host !== LOCAL_HOST_NAME) ? agentCountsByHost(nodes) : []
+}
+
 /** Project nodes are counted before the map groups workers under coordinators in other projects. */
 export function includeSubagents(project: MindMapNode, nodes: Record<string, MindMapNode>, prefix: string): void {
   const sessions = project.childrenIds.map((id) => nodes[id])

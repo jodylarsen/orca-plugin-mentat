@@ -377,6 +377,8 @@ export interface SupervisorSnapshot {
     totalAgents: number
     missingSubagentHosts?: string[]
     runningSubagents?: number
+    /** The same counts for each host (this machine first), present when agents of a paired host are listed. */
+    byHost?: Array<{ host: string; totalAgents: number; working: number; waiting: number; idle: number; errors: number; runningSubagents: number }>
     working: number
     waiting: number
     idle: number

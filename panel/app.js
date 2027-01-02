@@ -1,6 +1,7 @@
 import { esc, pauseToast, renderMindMap, subagentText } from './mindmap.js'
 import { reportError } from './report-error.js'
 import { reloadLaunchCard } from './launch.js'
+import { hostCountsHtml } from './host-counts.js'
 import { confirmStep, createConfirmGate, describeConfirm, CONFIRM_TTL_MS } from './confirm.js'
 import {
   buildBriefingRequest,
@@ -291,6 +292,7 @@ function renderGlance(snap) {
     <span class="tab-n c-done"><b>${s.idle}</b> idle</span>
     <span class="tab-sep">·</span>
     <span class="tab-n c-error"><b>${s.errors}</b> err</span>
+    ${hostCountsHtml(s.byHost, s.missingSubagentHosts)}
     <span class="tab-sep">|</span>
     <span class="tab-n"><b>${s.projectsCovered}/${s.projectsTotal}</b> projects</span>
     <span class="tab-sep">|</span>
