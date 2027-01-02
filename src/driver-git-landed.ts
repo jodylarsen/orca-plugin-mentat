@@ -4,7 +4,7 @@
  * rebase, or the repository integrates on `develop` and not on the base the driver resolved. Read by content, never
  * by a pull request's number, and only from the trees as they are now: a patch that was once applied and then
  * reverted is not landed, so `git cherry` is not used. Read-only git between commits (no worktree file is read, so
- * no filter program runs); every failure or bound leaves the answer out, which reads as "not shown".
+ * no filter program runs); every failure or bound leaves the answer out, which reads as "not shown". A submodule pointer is compared like a file.
  */
 
 /** The part of a git runner this needs. */
@@ -23,6 +23,8 @@ export interface LandedFacts {
   integrationBranch?: string
   /** The tip is in that branch, or it has the tip's version of every file the branch changed. Absent when not shown. */
   contentInIntegration?: true
+  /** The tip is the integration branch's own tip: a pull request at it went in by another route, and a branch that was only cut there has no work of its own. */
+  atIntegrationTip?: true
 }
 
 /** Whether `target` has, for every file the branch changed since `mergeBase`, the version the tip has. */
@@ -46,10 +48,10 @@ async function mergeBaseOf(git: GitCall, a: string, b: string): Promise<string |
 }
 
 /**
- * The branch the repository integrates on, when the work is on its history: `origin/<name>` exists, differs from the
- * base, and shares history with the tip. Nothing about the base's own tip is asked, so that a release or a hotfix on
- * the base changes nothing; the branch is only ever used to excuse a pull request that goes into it, or to say the
- * work is in it.
+ * The branch the repository integrates on, when the work was cut from it: `origin/<name>` exists, differs from the
+ * base, and the tip's common commit with it is not already in the base (a hotfix cut from the base is no work of the
+ * integration branch, and must not be excused for going into it). After a release that puts the whole of it in the
+ * base, a branch cut from it reads as cut from the base: the driver then asks, and the owner answers.
  */
 async function integrationOf(git: GitCall, baseRef: string, tip: string): Promise<{ name: string; mergeBase: string; tip: string } | undefined> {
   const listed = await git('for-each-ref', '--format=%(refname)', ...INTEGRATION_BRANCHES.map((name) => `${REMOTE_PREFIX}${name}`))
@@ -58,7 +60,7 @@ async function integrationOf(git: GitCall, baseRef: string, tip: string): Promis
     const ref = `${REMOTE_PREFIX}${name}`
     if (baseRef === ref || !there.has(ref)) continue
     const [fromIntegration, head] = await Promise.all([mergeBaseOf(git, tip, ref), git('rev-parse', '--verify', '--quiet', `${ref}^{commit}`)])
-    if (fromIntegration && head.code === 0) return { name, mergeBase: fromIntegration, tip: head.stdout.trim() }
+    if (fromIntegration && head.code === 0 && (fromIntegration === tip || !(await isAncestor(git, fromIntegration, baseRef)))) return { name, mergeBase: fromIntegration, tip: head.stdout.trim() }
   }
   return undefined
 }
@@ -73,8 +75,9 @@ export async function landedFacts(git: GitCall, baseRef: string, tip: string, me
     const contentInBase = !mergedIntoBase && mergeBase !== null && (await sameFiles(git, baseRef, tip, mergeBase))
     const integrationRef = integration ? `${REMOTE_PREFIX}${integration.name}` : null
     // A branch at the very tip of the integration branch has no work of its own in it: it was only cut there.
-    const contentInIntegration = integration !== undefined && integrationRef !== null && tip !== integration.tip && ((await isAncestor(git, tip, integrationRef)) || (await sameFiles(git, integrationRef, tip, integration.mergeBase)))
-    return { ...(contentInBase ? { contentInBase: true as const } : {}), ...(integration ? { integrationBranch: integration.name } : {}), ...(contentInIntegration ? { contentInIntegration: true as const } : {}) }
+    // The files are those the branch changed against the base's history, read in the integration branch as it is now, so that a merge that was reverted there is not landed.
+    const contentInIntegration = integration !== undefined && integrationRef !== null && mergeBase !== null && (await sameFiles(git, integrationRef, tip, mergeBase))
+    return { ...(contentInBase ? { contentInBase: true as const } : {}), ...(integration ? { integrationBranch: integration.name } : {}), ...(contentInIntegration ? { contentInIntegration: true as const } : {}), ...(integration && tip === integration.tip ? { atIntegrationTip: true as const } : {}) }
   } catch {
     return {}
   }

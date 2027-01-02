@@ -163,24 +163,27 @@ describe('work that landed on the base by content', { skip: hasGit ? false : 'gi
       git('checkout', '-q', 'fix-x')
       assert.equal((await fact(dir))?.integrationBranch, 'develop')
     })
-    it('names develop for work cut from the base too, since its history is shared, and says nothing is in it', async () => {
+    it('names nothing for work cut from the base, a hotfix that must not be excused for going into develop', async () => {
       const { dir } = gitflow('main')
       const got = await fact(dir)
-      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration], ['develop', undefined])
+      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration], [undefined, undefined])
     })
-    it('names develop after a release merged it into the base', async () => {
-      const { dir, git } = gitflow('develop')
-      git('checkout', '-q', 'main')
-      git('merge', '-q', '--no-ff', '-m', 'release', 'develop')
-      git('update-ref', 'refs/remotes/origin/main', 'main')
+    it('says nothing is in develop for changes that were merged there and reverted', async () => {
+      const { dir, git, write } = gitflow('develop')
+      git('checkout', '-q', 'develop')
+      git('merge', '-q', '--no-ff', '-m', 'merge fix-x', 'fix-x')
+      git('revert', '--no-edit', '-m', '1', 'HEAD')
+      write('later.txt', 'l\n')
+      git('update-ref', 'refs/remotes/origin/develop', 'develop')
       git('checkout', '-q', 'fix-x')
-      assert.equal((await fact(dir))?.integrationBranch, 'develop')
+      const got = await fact(dir)
+      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration], ['develop', undefined])
     })
     it('says nothing is in develop for a branch that was only cut at its tip', async () => {
       const { dir, git } = gitflow('develop')
       git('checkout', '-q', '-B', 'fix-x', 'develop')
       const got = await fact(dir)
-      assert.deepEqual([got?.integrationBranch, got?.contentInIntegration], ['develop', undefined])
+      assert.deepEqual([got?.integrationBranch, got?.atIntegrationTip], ['develop', true])
     })
     it('names nothing when there is no develop, and when the base is develop itself', async () => {
       const { dir, git, write } = repo()

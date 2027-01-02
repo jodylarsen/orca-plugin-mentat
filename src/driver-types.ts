@@ -230,6 +230,8 @@ export interface GitFact {
   integrationBranch?: string
   /** The tip is in `integrationBranch`, or it has the tip's version of every file the branch changed. Present only when shown. */
   contentInIntegration?: true
+  /** The tip is the integration branch's own tip. Present only when so. */
+  atIntegrationTip?: true
   /** The worktree is the repository's main checkout. */
   mainCheckout: boolean
   /** `owner/repo` (or a longer group path) parsed from the `origin` URL; null when there is none. */

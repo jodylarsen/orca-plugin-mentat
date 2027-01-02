@@ -425,17 +425,15 @@ request did not cover, all read by content from the trees as they are now, never
 never from patch ids (`git cherry` would call a change that was cherry-picked and then reverted landed). (1) A pull
 request closed without a merge, and still at the tip, is no `pr-closed` block when the work is on the base anyway:
 the tip is in it (`mergedIntoBase`), or `GitFact.contentInBase` says the base has the tip's version of every file the
-branch changed since the merge base (at most 300 files, submodules and names that did not decode refused;
+branch changed since the merge base (at most 300 files, a submodule pointer compared like a file, names that did not decode refused;
 `src/driver-git-landed.ts`, commit objects only, no filter runs). `pr-open` and `pr-merged` are then met; `ci-green`
 and `review-clean` keep their own finding, so the driver never says checks passed that it did not read, and a closed
 pull request with a failed check is not done and gets no fix nudge. (2) A session still listed whose worktree folder
 is gone (`SessionFacts.folderGone`, from `worktreeExists` when git cannot be read) goes through `goneForGood`, so
 work that was finished before the folder went is `done` and anything else stays `facts-unknown`. (3) A pull request
 into the branch the repository integrates on is no `pr-base-mismatch`: `GitFact.integrationBranch` (`develop`,
-`development`) is set when `origin/<name>` exists, is not the base, and shares history with the tip, whatever the base
-has done since (a release, a hotfix). A pull request into it is judged against it: a merge into it covers the work
-and is named as such, and a closed one whose work is there (`GitFact.contentInIntegration`: the tip is in it, behind
-its own tip, or it has the tip's version of every changed file) is done. A branch with no pull request and that fact
+`development`) is set when `origin/<name>` exists, is not the base, and the branch was cut from it (its common commit with it is not in the base, so a hotfix cut from the base is never excused for going into it; after a release that puts all of it in the base the answer is the owner's). A pull request into it is judged against it: a merge into it covers the work
+and is named as such, and a closed one whose work is there (`GitFact.contentInIntegration`: it has, as it is now, the tip's version of every file the branch changed against the base's history, so a merge that was reverted is not landed) is done. A branch with no pull request and that fact
 is not asked to open one into the base, and a session on the integration branch itself has no work item. Known
 limit: a branch cut from an older commit of the integration branch with no commit of its own reads as in it. Not
 covered, and blocked (fail closed): work whose files the base changed again since, a branch of more than 300 files,
