@@ -16,6 +16,8 @@ import { TERMINAL_LIST_LIMIT, type CliRunner } from './supervisor-state'
 export interface PairedHost {
   host: string
   label: string
+  /** The runtime of the environment: a host that omits this one names it as `runtime:<id>`. */
+  runtimeId?: string
 }
 
 export { actsOnHost, hostList, hostNamesOf, isHostOff } from './driver-host-names'
@@ -45,7 +47,7 @@ export async function readPairedHosts(cli: CliRunner): Promise<{ ok: true; hosts
     seen.add(host)
     // Trimmed as the settings are, so that a name with a space at its end can be written.
     const name = typeof env.name === 'string' ? env.name.trim() : ''
-    hosts.push({ host, label: USABLE_LABEL.test(name) ? name : host })
+    hosts.push({ host, label: USABLE_LABEL.test(name) ? name : host, ...(typeof env.runtimeId === 'string' && env.runtimeId ? { runtimeId: env.runtimeId } : {}) })
   }
   return { ok: true, hosts, skipped }
 }
@@ -71,7 +73,9 @@ function scopeProblem(scope: unknown, host: PairedHost): string | null {
   const { hostIds, omittedHostIds } = rec(scope)
   if (!Array.isArray(hostIds) || !Array.isArray(omittedHostIds)) return 'the list does not say which hosts it covers'
   if (!hostIds.includes(LOCAL_HOST)) return 'the list does not cover the sessions of the host itself'
-  return [LOCAL_HOST, host.host, host.label].some((name) => omittedHostIds.includes(name)) ? 'the list leaves out the host itself' : null
+  const omitted = omittedHostIds.map((name) => (typeof name === 'string' ? name.trim() : name))
+  const itself = [LOCAL_HOST, host.host, host.label, ...(host.runtimeId ? [`runtime:${host.runtimeId}`, host.runtimeId] : [])]
+  return itself.some((name) => omitted.includes(name)) ? 'the list leaves out the host itself' : null
 }
 
 /**
@@ -143,7 +147,7 @@ export async function readHostWorlds(cli: CliRunner, off: ReadonlySet<string> | 
     labels: new Map(paired.hosts.map((h) => [h.host, h.label])),
     worlds: reads.flatMap((r) => ('world' in r ? [r.world] : [])),
     // What the pass remembers of a host it did not read is kept: the next pass should find the idle times it had.
-    unread: { all: only !== undefined, hosts: asked.filter((_, i) => 'warning' in reads[i]).map((h) => h.host) },
+    unread: { all: only !== undefined, hosts: [...paired.hosts.filter((h) => isHostOff(off, h)).map((h) => h.host), ...asked.filter((_, i) => 'warning' in reads[i]).map((h) => h.host)] },
     warnings: [
       ...(paired.skipped > 0 ? [`${paired.skipped} paired host(s) have no usable name or ID and are not read`] : []),
       ...reads.flatMap((r) => ('warning' in r ? [r.warning] : 'world' in r && r.world.listedTwice > 0 ? [`${r.world.host.label} lists ${r.world.listedTwice} session(s) twice; they are not judged`] : []))

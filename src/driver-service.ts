@@ -114,6 +114,8 @@ function switchedToObserving(settings: DriverRuntimeSettings, project: string, h
 /** Whether a row is in the supervisor's check: the driver acts there, and the owner did not switch its paired host off since the pass. */
 function isForCheck(settings: DriverRuntimeSettings, r: { project: string; host: string }, label?: string): boolean {
   const names = hostNamesOf({ host: r.host, ...(label ? { hostLabel: label } : {}) })
+  // A host whose name is not known cannot be told from a host that is switched off by name: fail closed.
+  if (names && !label && settings.hostsOff && settings.hostsOff.size > 0) return false
   return !isObserved(settings, r.project, names) && !(names && isHostOff(settings.hostsOff, { host: r.host, label: names.at(-1) ?? r.host }))
 }
 

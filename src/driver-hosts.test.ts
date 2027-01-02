@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { actsOnHost, hostList, hostNamesOf, isHostOff, readHostListing, readPairedHosts, type PairedHost } from './driver-hosts'
+import { actsOnHost, hostList, hostNamesOf, isHostOff, readHostListing, readHostWorlds, readPairedHosts, type PairedHost } from './driver-hosts'
 import type { CliRunner } from './supervisor-state'
 
 /** What `orca environment list --json` gave on 2027-01-01, cut down to the fields read. */
@@ -10,7 +10,7 @@ const ENVIRONMENTS = {
     { id: 'local', name: 'local' }
   ]
 }
-const ADMIN: PairedHost = { host: 'd1bd0bf4-8c80-44cf-9a68-9c17d983a49b', label: 'admin-01' }
+const ADMIN: PairedHost = { host: 'd1bd0bf4-8c80-44cf-9a68-9c17d983a49b', label: 'admin-01', runtimeId: '11bf0a0f' }
 /** Inside the listing of a paired server its own sessions have hostId "local". */
 const AGENT = { orcaSessionId: 'a3b73bbe', kind: 'terminal', agent: 'claude', state: 'done', worktreeId: 'x::/home/u/Developer/infra', repo: 'infra', hostId: 'local', paneKey: 'tab:leaf', terminalHandle: 'term_cd8a' }
 const TERMINAL = { handle: 'term_cd8a', tabId: 'tab', leafId: 'leaf', worktreePath: '/home/u/Developer/infra', connected: true, writable: true }
@@ -90,11 +90,13 @@ describe('readHostListing', () => {
   const bad: Array<[string, Record<string, unknown>]> = [
     ['a failed agent list', { 'agent list': new Error('tunnel down') }],
     ['a failed terminal list', { 'terminal list': new Error('tunnel down') }],
-    ['a truncated agent list', { 'agent list': { agents: [AGENT], truncated: true } }],
-    ['a truncated terminal list', { 'terminal list': { terminals: [TERMINAL], truncated: true } }],
+    ['a truncated agent list', { 'agent list': { agents: [AGENT], truncated: true, hostScope: SCOPE } }],
+    ['a truncated terminal list', { 'terminal list': { terminals: [TERMINAL], truncated: true, hostScope: SCOPE } }],
     ['an agent list that omits the host itself', { 'agent list': { agents: [AGENT], truncated: false, hostScope: { hostIds: [], omittedHostIds: ['local'] } } }],
     ['a terminal list that omits a host by its ID', { 'terminal list': { terminals: [TERMINAL], truncated: false, hostScope: { hostIds: ['local'], omittedHostIds: [ADMIN.host] } } }],
     ['a terminal list that omits a host by its name', { 'terminal list': { terminals: [TERMINAL], truncated: false, hostScope: { hostIds: ['local'], omittedHostIds: ['admin-01'] } } }],
+    ['a scope that omits the host by its name as listed, with a space at its end', { 'agent list': { agents: [AGENT], truncated: false, hostScope: { hostIds: ['local'], omittedHostIds: ['admin-01 '] } } }],
+    ['a scope that omits the host by its runtime', { 'terminal list': { terminals: [TERMINAL], truncated: false, hostScope: { hostIds: ['local'], omittedHostIds: ['runtime:11bf0a0f'] } } }],
     ['an agent list without the hosts it covers', { 'agent list': { agents: [AGENT], truncated: false } }],
     ['a scope that does not list the host own sessions', { 'agent list': { agents: [AGENT], truncated: false, hostScope: { hostIds: ['runtime:other'], omittedHostIds: [] } } }]
   ]
@@ -112,5 +114,11 @@ describe('readHostListing', () => {
     const got = await readHostListing(cliWith({ ...good, 'agent list': { agents: [AGENT, { ...AGENT, orcaSessionId: 'z', hostId: 'runtime:other' }], truncated: false, hostScope: SCOPE } }), ADMIN)
     assert.ok(got.ok)
     assert.equal(got.agents.length, 1)
+  })
+
+  it('counts a switched-off host as unread, so its idle times are kept', async () => {
+    const got = await readHostWorlds(cliWith({ ...good, 'environment list': { environments: [{ id: 'e1', name: 'admin-01', runtimeId: 'r1' }] } }), new Set(['admin-01']))
+    assert.deepEqual(got.worlds, [])
+    assert.deepEqual(got.unread.hosts, ['e1'])
   })
 })

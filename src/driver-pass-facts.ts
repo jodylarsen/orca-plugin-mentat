@@ -224,7 +224,8 @@ function hostEntry({ host, agents: _agents, terminals }: HostWorld, agent: unkno
   if (!read) return null
   const identity: SessionIdentity = { ...read, hostLabel: host.label, ...(read.label ? { label: cleanText(read.label) } : {}) }
   const updatedAt = field(agent, 'updatedAt')
-  const role = roleFact(identity, roles)
+  // The roles are those of this machine's sessions: a handle on a host may equal one of theirs.
+  const role = roleFact(identity, { ...roles, supervisorHandles: [], supervisorSessionIds: [], askSessions: [], briefingHandles: [], protectedSessions: undefined, besideSupervisor: undefined, ambiguousSessions: undefined })
   return {
     identity,
     place: `${host.host}:${identity.worktreePath}`,
@@ -357,7 +358,7 @@ export async function readWorld(deps: FactDeps & { settings?: { hostsOff?: Reado
     ...(repos.ok ? [] : [`the repositories could not be read, so which one a name means is not known (${repos.reason})`]),
     ...(waits ? [] : ['permission prompts could not be looked for'])
   ]
-  return { ok: true, world: { at: now, entries, repos, homeless: read(folderSessionIdentity), busy: [...busyAgents(listing, waits), ...hostBusy(hosts.worlds)], doubles: doubleSessions(listing.doubles ?? [], listing.terminals), listed, waits: allWaits, roles, ...('error' in holds ? { holds: null, ...(holds.remembered ? { rememberedHolds: holds.remembered } : {}), ...(holds.partly ? { holdsPartly: true as const } : {}) } : { holds: holds.sources }), problems, warnings: [...doubleListingProblems(listing.doubles?.length ?? 0), ...hosts.warnings] } }
+  return { ok: true, world: { at: now, entries, repos, homeless: read(folderSessionIdentity), busy: [...busyAgents(listing, waits), ...hostBusy(hosts.worlds)], doubles: doubleSessions(listing.doubles ?? [], listing.terminals), listed, waits: allWaits, roles, ...('error' in holds ? { holds: null, ...(holds.remembered ? { rememberedHolds: holds.remembered } : {}), ...(holds.partly ? { holdsPartly: true as const } : {}) } : { holds: holds.sources }), problems, warnings: [...doubleListingProblems(listing.doubles?.length ?? 0), ...hosts.warnings.map(cleanText)] } }
 }
 
 // ---------------------------------------------------------------------------
@@ -785,7 +786,7 @@ export function completeFacts(input: FactInput): SessionFacts & PinFact {
   return {
     observedAt: now,
     session: entry ? presentSession(entry, world, ctx.deps.memory, ownerDraft, now) : goneSession(identity, record, now),
-    role: roleFact(identity, world.roles),
+    role: identity.host === LOCAL_HOST ? roleFact(identity, world.roles) : roleFact(identity, { ...world.roles, supervisorHandles: [], supervisorSessionIds: [], askSessions: [], briefingHandles: [], protectedSessions: undefined, besideSupervisor: undefined, ambiguousSessions: undefined }),
     holds: withDoubleHold(world.holds ? holdFact(identity, world.holds) : carriedHolds(identity, record, world, ctx.deps), entry ? heldDoubleOf(world, entry) : undefined),
     bootAt: ctx.bootAt,
     ...(ctx.orcaStartedAt !== undefined ? { orcaStartedAt: ctx.orcaStartedAt } : {}),
