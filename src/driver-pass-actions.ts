@@ -129,9 +129,15 @@ function sendingStopped(run: PassRun, plan: Plan): string | null {
   return plan.real ? deps.mayAct(plan.o.target.identity.project) : null
 }
 
-async function trySend(run: PassRun, look: SecondLook, nudge: Nudge, requestKey: string): Promise<NudgeSendResult> {
+interface ConfirmedNudge {
+  look: SecondLook
+  nudge: Nudge
+  processIncarnation?: string
+}
+
+async function trySend(run: PassRun, { look, nudge, processIncarnation }: ConfirmedNudge, requestKey: string): Promise<NudgeSendResult> {
   try {
-    return await run.deps.sendNudge({ identity: look.target.identity, subject: nudge.subject, body: nudge.body, requestKey })
+    return await run.deps.sendNudge({ identity: look.target.identity, subject: nudge.subject, body: nudge.body, requestKey, ...(processIncarnation ? { processIncarnation } : {}) })
   } catch (err: unknown) {
     // It broke somewhere on the way: the message may have been delivered.
     return { result: 'unknown', detail: errorText(err) }
@@ -154,7 +160,7 @@ function inLedger(run: PassRun, change: (ledger: DeliveryLedger) => void): strin
 const JOURNAL_RESULT = { sent: 'done', failed: 'failed', unknown: 'unknown' } as const
 
 /** The message, when the second look calls for the very one that was planned; else why it is off. */
-async function confirmNudge(run: PassRun, plan: Plan): Promise<{ look: SecondLook; nudge: Nudge } | string> {
+async function confirmNudge(run: PassRun, plan: Plan): Promise<ConfirmedNudge | string> {
   const look = await secondLook(run, plan)
   if (typeof look === 'string') return look
   const nudge = nudgeOf(look.decision)
@@ -169,6 +175,7 @@ async function confirmNudge(run: PassRun, plan: Plan): Promise<{ look: SecondLoo
         first.identity.paneKey !== last.identity.paneKey || first.identity.agent !== last.identity.agent) {
       return 'could not confirm the same live agent in the worker terminal'
     }
+    return { look, nudge, processIncarnation: incarnation }
   }
   return { look, nudge }
 }
@@ -209,7 +216,7 @@ async function sendOne(run: PassRun, plan: Plan): Promise<void> {
     return noteHold(run, plan, 'nudge', o.retirementHold, 'retirement')
   }
   if (typeof confirmed === 'string') return cancel(run, o, planned, confirmed)
-  const { look, nudge } = confirmed
+  const { nudge } = confirmed
   // Asked again, with nothing awaited from here to the sending: without a sender Orca is not asked, so it is no refusal.
   const nobody = run.deps.senderProblem()
   if (nobody) {
@@ -220,7 +227,7 @@ async function sendOne(run: PassRun, plan: Plan): Promise<void> {
   // Entered first: a message that is not in the ledger must not go out.
   const notEntered = inLedger(run, (ledger) => ledger.note({ id: requestKey, at, result: 'unknown' }))
   if (notEntered) return cancel(run, o, planned, notEntered)
-  const { result, requestId, detail } = await trySend(run, look, nudge, requestKey)
+  const { result, requestId, detail } = await trySend(run, confirmed, requestKey)
   if (result === 'failed') run.refused += 1
   else run.sent += 1
   inLedger(run, (ledger) => ledger.settle(requestKey, result))

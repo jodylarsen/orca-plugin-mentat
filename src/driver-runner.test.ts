@@ -417,6 +417,17 @@ describe('what a pass sends', () => {
     })
   }
 
+  it('sees a draft started while the final permission check was in progress', async () => {
+    const { world, pass, journal } = setup([session('s1'), DIRTY])
+    let reads = 0
+    world.onCli = (args) => {
+      if (args[0] === 'worktree' && args[1] === 'ps' && ++reads === 2) world.sessions[0].draft = 'wait'
+    }
+    await pass()
+    assert.equal(world.sent.length, 0)
+    assert.match(journal('nudge')[0].detail ?? '', /unsent text/)
+  })
+
   // The first message takes a second, as it does: what was read for it is young when the second is due.
   const betweenTwo: Array<[string, (w: FakeWorld) => void, RegExp]> = [
     ['became the supervisor', (w) => void (w.roles = { ...w.roles, supervisorHandles: ['term_s2'] }), /alone|other work|not driven/i],

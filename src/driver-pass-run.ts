@@ -15,6 +15,8 @@ import type { WorktreeMerge } from './session-driver-merge'
 import { appendJournal, readRecord, writeRecord, type DriverPaths } from './driver-store'
 
 export interface NudgeRequest {
+  /** The live terminal process from both lists. Chats have no terminal. */
+  processIncarnation?: string
   identity: SessionIdentity
   subject: string
   body: string

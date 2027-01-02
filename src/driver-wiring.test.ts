@@ -68,10 +68,10 @@ function wiring(over: Partial<DriverWiringDeps> = {}): DriverWiringDeps {
 
 const TERMINAL = { key: 'local:s1', host: 'local', agent: 'claude', kind: 'terminal', handle: 'term_s1', sessionId: 's1' } as SessionIdentity
 const CHAT = { key: 'local:s2', host: 'local', kind: 'chat', sessionId: 's2' } as SessionIdentity
-const nudge = (identity: SessionIdentity): NudgeRequest => ({ identity, subject: 'Next step', body: 'Commit your work.', requestKey: 'key-1' })
+const nudge = (identity: SessionIdentity): NudgeRequest => ({ identity, ...(identity.kind === 'terminal' ? { processIncarnation: 'inc-s1' } : {}), subject: 'Next step', body: 'Commit your work.', requestKey: 'key-1' })
 
 describe('direct prompts to a session', () => {
-  const receipt = { requestId: 'req_1', provider: 'claude', observation: 'supported', stages: ['input_accepted', 'turn_started'] }
+  const receipt = { requestId: 'req_1', processIncarnation: 'inc-s1', provider: 'claude', observation: 'supported', stages: ['input_accepted', 'turn_started'] }
   const started = { send: { handle: 'term_s1', accepted: true, prompt: receipt } }
   const accepted = { status: 'accepted', receipt: { kind: 'chat', orcaSessionId: 's2', requestId: 'req_2', delivery: 'admitted_submitted' } }
   const sendTo = async (identity: SessionIdentity, answer: () => unknown = () => started, supervisor: string | null = 'term_sup') => {
@@ -107,7 +107,8 @@ describe('direct prompts to a session', () => {
 
   it('treats an unproven turn as unknown and never tries a second input or mail', async () => {
     for (const prompt of [
-      undefined, { ...receipt, stages: ['input_accepted'] }, { ...receipt, observation: 'incarnation_replaced' },
+      undefined, { ...receipt, processIncarnation: undefined }, { ...receipt, processIncarnation: 'another' },
+      { ...receipt, stages: ['input_accepted'] }, { ...receipt, observation: 'incarnation_replaced' },
       { ...receipt, submit: { withheldFor: 'permission' } }, { ...receipt, provider: 'old-host' },
       { ...receipt, requestId: '' }, { ...receipt, stages: 'turn_started' }
     ]) {
@@ -116,7 +117,11 @@ describe('direct prompts to a session', () => {
       assert.equal(res.result, 'unknown')
     }
     assert.equal((await sendTo(TERMINAL, () => ({ send: { ...started.send, handle: 'term_other' } }))).res.result, 'unknown')
-    assert.equal((await sendTo(TERMINAL, () => ({ send: { accepted: false, refusedReason: 'no-agent', bytesWritten: 0 } }))).res.result, 'failed')
+    const refused = { accepted: false, refusedReason: 'no-agent', bytesWritten: 0 }
+    assert.equal((await sendTo(TERMINAL, () => ({ send: { ...refused, handle: 'term_s1' } }))).res.result, 'failed')
+    for (const handle of [undefined, 'term_other']) {
+      assert.equal((await sendTo(TERMINAL, () => ({ send: { ...refused, handle } }))).res.result, 'unknown')
+    }
   })
 
   it('submits directly to an enabled chat and checks its admission receipt without steering', async () => {
@@ -129,6 +134,16 @@ describe('direct prompts to a session', () => {
     for (const receipt of [undefined, { ...accepted.receipt, orcaSessionId: 'other' }, { ...accepted.receipt, delivery: 'unknown' }]) {
       assert.equal((await sendTo(CHAT, () => ({ ...accepted, receipt }))).res.result, 'unknown')
     }
+  })
+
+  it('only treats an explicit pre-admission refusal as safely undelivered', async () => {
+    for (const code of ['agent_unknown', 'agent_unavailable', 'agent_terminal_unsupported']) {
+      assert.equal((await sendTo(CHAT, fail(new OrcaCliError('Nothing was sent.', code)))).res.result, 'failed')
+      assert.equal((await sendTo(CHAT, fail(new OrcaCliError('Delivery unknown', code)))).res.result, 'unknown')
+    }
+    assert.equal((await sendTo(CHAT, () => ({ status: 'refused' }))).res.result, 'failed')
+    assert.equal((await sendTo(TERMINAL, fail(new OrcaCliError('This host does not support --wait-submit. No input was sent', 'incompatible_runtime')))).res.result, 'failed')
+    assert.equal((await sendTo(TERMINAL, fail(new OrcaCliError('Accepted without a receipt', 'incompatible_runtime')))).res.result, 'unknown')
   })
 
   it('never sends a remote address to the local host', async () => {

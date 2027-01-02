@@ -149,12 +149,14 @@ async function lookAgain(run: PassRun, { o, real, decision: planned }: Plan): Pr
       return problem
     }
   }
-  const [read, draft] = await Promise.all([readWorld(deps, deps.now()), draftProblem(run, judged)])
+  const read = await readWorld(deps, deps.now())
   if (!read.ok) return read.reason
-  if (draft) return draft
   // After the list, so that both show the same message: one written meanwhile is not the listed one.
   const listedNow = read.world.entries.find((e) => e.identity.key === judged.key)
   const chats = listedNow && (await readChatNow(deps, listedNow))
+  // Do not let the role, wait and conversation reads age the final composer check.
+  const draft = await draftProblem(run, judged)
+  if (draft) return draft
   // From here to the act nothing is waited for.
   const holds = deps.holds(undefined, deps.memory.repoNames ?? undefined)
   if ('error' in holds) return `what holds sessions back could not be read (${cleanText(holds.error)})`

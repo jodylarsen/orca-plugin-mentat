@@ -1,4 +1,5 @@
 /** The supervisor is worked out from the lists of the pass itself (docs/session-driver.md section 2). */
+import { NO_SENDER } from './driver-delivery'
 import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
@@ -38,7 +39,7 @@ function setup(plugin: Partial<PluginSettings>, handle: string | null, ...list: 
   const watch = createSupervisorWatch(wiring)
   const settings = actSettings({ driverRunGates: true })
   const pass = async (over: Partial<DriverPassDeps> = {}): Promise<DriverPassResult> => {
-    const res = await runDriverPass(passDeps(world, home, { settings, roles: watch.roles, senderProblem: () => (watch.sender() ? null : `there is no supervisor session to protect from driver input${watch.why() ? ` (${watch.why()})` : ''}`), ...over }))
+    const res = await runDriverPass(passDeps(world, home, { settings, roles: watch.roles, senderProblem: () => (watch.sender() ? null : `${NO_SENDER}${watch.why() ? ` (${watch.why()})` : ''}`), ...over }))
     world.now += 2 * MINUTE
     return res
   }
