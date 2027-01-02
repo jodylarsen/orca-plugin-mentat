@@ -27,7 +27,7 @@ import type { FactSource, ForgeFailure } from './driver-forge-types'
 import { MAX_FAILING_NAMES } from './driver-limits'
 import { cleanText } from './driver-scrub'
 import type { CiState, PrFact, ReviewFact } from './driver-types'
-import { standingOf, type StandingRules } from './driver-review-standing'
+import { standingOf, wasAnswered, type StandingRules } from './driver-review-standing'
 import { deltaCounts, defaultReviewProcess, type ReviewedRun } from './pr-review-process'
 import { GITHUB_API_URL, collectGithubPrFacts, githubClient, type CiFacts, type CiRollup, type PrFacts } from './pr-lifecycle-forge'
 import {
@@ -581,11 +581,11 @@ function wholeRound(verdict: VerdictFile, all: readonly VerdictFile[]): number {
 
 /**
  * The place of a delta run among the delta reviews that came after the last whole round: the distinct heads
- * with a delta run that got an answer from the reviewers and finished after the `wholeCap`-th whole-PR head
+ * with a delta run that every reviewer answered and finished after the `wholeCap`-th whole-PR head
  * and no later than it. Delta reviews before that round are not the cap's.
  */
 function deltaNumber(run: FoundVerdict, all: readonly FoundVerdict[], wholeCap: number): number {
-  const answered = (r: FoundVerdict): boolean => r.verdict.providers.some((p) => p.verdict !== 'error')
+  const answered = (r: FoundVerdict): boolean => wasAnswered(r.verdict)
   const wholeEnds = new Map<string, number>()
   for (const r of all.filter((x) => x.verdict.kind === 'whole' && answered(x))) wholeEnds.set(r.verdict.head, Math.min(finishedMs(r), wholeEnds.get(r.verdict.head) ?? Infinity))
   const last = [...wholeEnds.values()].sort((a, b) => a - b)[wholeCap - 1] ?? -Infinity

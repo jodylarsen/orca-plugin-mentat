@@ -36,10 +36,12 @@ describe('findings that no longer block', () => {
     assert.equal(run(delta(true, 4)).decision.rule, 'fix-review')
   })
   it('puts delta review 5 with a blocking finding to the owner, naming the question, and sends no fix nudge', () => {
-    const d = run(delta(true, 5))
+    const d = run({ ...delta(true, 5), standing: { stage: 'delta', blocks: true, deltaNumber: 5, wholeCap: 3, deltaCap: 5, finding: '[High] `a.ts:12` — lost' } })
     assert.deepEqual([d.decision.state, d.decision.rule], ['needs_owner', 'delta-cap'])
     assert.match(d.decision.reason, /delta review 5 of 5/i)
     assert.match(d.decision.reason, /merge and file|fix it and review once more|hold/i)
+    assert.match(d.decision.reason, /a\.ts:12.* lost/)
+    assert.match(d.decision.reason, /shipped program/)
     assert.equal(d.decision.actions.some((a) => a.kind === 'nudge'), false)
     assert.ok(d.decision.actions.some((a) => a.kind === 'escalate'))
   })

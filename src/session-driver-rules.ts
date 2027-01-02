@@ -528,7 +528,8 @@ function ciRules(ctx: WorkContext, pr: PrFact): Verdict | null {
 function blockingAfterCap(ctx: WorkContext, pr: PrFact, review: ReviewFact, standing: ReviewStanding): Verdict {
   const { deltaNumber, deltaCap } = standing
   if (standing.stage === 'delta' && deltaNumber !== undefined && deltaCap !== undefined && deltaNumber >= deltaCap) {
-    const reason = `Delta review ${deltaNumber} of ${deltaCap} on PR #${pr.number} still has a blocking finding in the changed lines. The owner decides: merge and file it as a follow-up, fix it and review once more, or hold the pull request.`
+    const found = standing.finding ? ` The finding, as the reviewer wrote it: ${quoteName(standing.finding, 320)}.` : ''
+    const reason = `Delta review ${deltaNumber} of ${deltaCap} on PR #${pr.number} still has a finding that blocks, in a file the delta changed.${found} Whether it can occur in the shipped program is not known to the driver. The owner decides: merge and file it as a follow-up, fix it and review once more, or hold the pull request.`
     return { state: 'needs_owner', rule: 'delta-cap', reason, next: 'decide whether to merge, fix and review once more, or hold', alarm: 'delta-cap', escalate: true, newsKey: newsAbout('delta-cap', ctx.work, ctx.git, pr.number, review.head) }
   }
   // Whole rounds past the cap are not the process's own (the tool reviews deltas then), so the heads that failed are bounded too.

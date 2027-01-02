@@ -429,8 +429,12 @@ severity, so `standingOf` (`src/driver-review-standing.ts`) reads the `[Severity
 reviewers who found something (`<name>.md` in the run folder); an answer it cannot read, or a finding with no
 tag, gives no `standing` and the findings are taken as blocking: so does a line with a severity word near its
 start in any shape but the tag, a reviewer that gave no answer, and a run with an error. In a delta review a
-finding that names a file (a path in a code span, with an extension or a folder) the delta did not change is
-filed, not fixed; the grain is the file, and a symbol, an unquoted name or any other form blocks. `reviewClean` is then `met` (`findingsStand`), so the
+finding is filed, not fixed only when the first thing it names is a file (a path in a code span with a known
+extension) and every file named on its line is one the delta did not change; the grain is the file, and a symbol,
+a folder, a ref, an unquoted name or any other form blocks. Only delta reviews that every reviewer answered count
+toward the delta cap, and at the cap the owner is shown the reviewer's line. The text is the reviewers' and a
+reviewer that writes a finding outside the tag format can still get past this reading: the review tool's prompt
+is the only contract. `reviewClean` is then `met` (`findingsStand`), so the
 session is `merge_ready`, no fix is asked, no round cap is reported, a head with such findings is no failed round,
 and a merge of it raises no `merged-unverified`. A blocking finding from the last whole round on asks for a fix
 (`fix-review`) until the whole rounds and delta reviews of the process are used up (`round-cap` after that many failed heads); the driver's own `maxReviewRounds` cap is

@@ -299,6 +299,8 @@ export interface ReviewStanding {
   deltaCap: number
   /** Delta: the place of this review among the delta reviews after the last whole round (1 for the first). */
   deltaNumber?: number
+  /** The first finding that blocks, as the reviewer wrote its line; reviewers' text, data only. */
+  finding?: string
 }
 
 export interface GateFailure {

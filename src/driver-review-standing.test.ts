@@ -52,6 +52,13 @@ const threeRounds = (dir: string, last: Answers | null) => {
   whole(dir, R3, 3, 3, last)
 }
 const factAt = (dir: string, head: string) => reviewFactFor(dir, 'owner/repo', 7, head).review as ReviewFact
+/** The standing without the reviewer's text. */
+const standingAt = (dir: string, head: string) => {
+  const standing = factAt(dir, head).standing
+  if (!standing) return undefined
+  const { finding: _finding, ...rest } = standing
+  return rest
+}
 
 describe('the standing of findings', () => {
   after(() => tmp.forEach((d) => fs.rmSync(d, { recursive: true, force: true })))
@@ -59,19 +66,19 @@ describe('the standing of findings', () => {
   it('says a whole round 3 with only Medium and Low findings blocks nothing', () => {
     const dir = runs()
     threeRounds(dir, { codex: `${finding('Medium')}\n\n${finding('Low')}`, claude: NONE })
-    assert.deepEqual(factAt(dir, R3).standing, { stage: 'at-cap', blocks: false, wholeCap: 3, deltaCap: 5 })
+    assert.deepEqual(standingAt(dir, R3), { stage: 'at-cap', blocks: false, wholeCap: 3, deltaCap: 5 })
   })
   it('says a whole round 3 with a High or a Critical finding blocks', () => {
     for (const severity of ['High', 'Critical']) {
       const dir = runs()
       threeRounds(dir, { codex: `${finding('Medium')}\n\n${finding(severity)}` })
-      assert.deepEqual(factAt(dir, R3).standing, { stage: 'at-cap', blocks: true, wholeCap: 3, deltaCap: 5 }, severity)
+      assert.deepEqual(standingAt(dir, R3), { stage: 'at-cap', blocks: true, wholeCap: 3, deltaCap: 5 }, severity)
     }
   })
   it('says a round before the cap blocks on any finding', () => {
     const dir = runs()
     threeRounds(dir, { codex: finding('Low') })
-    assert.deepEqual(factAt(dir, R2).standing, { stage: 'before-cap', blocks: true, wholeCap: 3, deltaCap: 5 })
+    assert.deepEqual(standingAt(dir, R2), { stage: 'before-cap', blocks: true, wholeCap: 3, deltaCap: 5 })
   })
   it('gives no standing where a severity cannot be read: no answer file, or a finding with no tag', () => {
     const dir = runs()
@@ -91,25 +98,25 @@ describe('the standing of findings', () => {
     const dir = runs()
     threeRounds(dir, { codex: finding('Medium') })
     delta(dir, D1, R3, 4, 4, { codex: finding('High', 'docs/other.md') }, ['a.ts'])
-    assert.deepEqual(factAt(dir, D1).standing, { stage: 'delta', blocks: false, deltaNumber: 1, deltaCap: 5, wholeCap: 3 })
+    assert.deepEqual(standingAt(dir, D1), { stage: 'delta', blocks: false, deltaNumber: 1, deltaCap: 5, wholeCap: 3 })
     delta(dir, D2, D1, 5, 5, { codex: finding('High', 'a.ts') })
-    assert.deepEqual(factAt(dir, D2).standing, { stage: 'delta', blocks: true, deltaNumber: 2, deltaCap: 5, wholeCap: 3 })
+    assert.deepEqual(standingAt(dir, D2), { stage: 'delta', blocks: true, deltaNumber: 2, deltaCap: 5, wholeCap: 3 })
     delta(dir, D3, D2, 6, 6, { codex: '[High] a finding that names no file' })
-    assert.deepEqual(factAt(dir, D3).standing, { stage: 'delta', blocks: true, deltaNumber: 3, deltaCap: 5, wholeCap: 3 })
+    assert.deepEqual(standingAt(dir, D3), { stage: 'delta', blocks: true, deltaNumber: 3, deltaCap: 5, wholeCap: 3 })
   })
   it('takes the blocking severities and the caps from the process it is given', () => {
     const dir = runs()
     threeRounds(dir, { codex: finding('High') })
     const rules = { wholeRoundCap: 3, deltaReviewCap: 5, blocking: { beforeCap: ['critical', 'high', 'medium', 'low'], atCap: ['critical'], delta: ['critical'] } } as never
     const fact = reviewFactFor(dir, 'owner/repo', 7, R3, Date.now(), 3, rules).review as ReviewFact
-    assert.deepEqual(fact.standing, { stage: 'at-cap', blocks: false, wholeCap: 3, deltaCap: 5 })
+    assert.deepEqual({ ...fact.standing }, { stage: 'at-cap', blocks: false, wholeCap: 3, deltaCap: 5 })
   })
   it('counts deltas of the pull request in order, and carries the cap', () => {
     const dir = runs()
     threeRounds(dir, { codex: finding('Medium') })
     const heads = [D1, D2, D3, D4, D5]
     heads.forEach((h, i) => delta(dir, h, i === 0 ? R3 : heads[i - 1], 4 + i, 4 + i, { codex: finding('High') }))
-    assert.deepEqual(factAt(dir, D5).standing, { stage: 'delta', blocks: true, deltaNumber: 5, deltaCap: 5, wholeCap: 3 })
+    assert.deepEqual(standingAt(dir, D5), { stage: 'delta', blocks: true, deltaNumber: 5, deltaCap: 5, wholeCap: 3 })
   })
 
   describe('fails closed on what it cannot read as a plain finding', () => {
@@ -182,6 +189,53 @@ describe('the standing of findings', () => {
       whole(dir, R3, 5, 5, { codex: finding('Medium') })
       delta(dir, D3, R3, 6, 6, { codex: finding('High') })
       assert.equal(factAt(dir, D3).standing?.deltaNumber, 1)
+    })
+  })
+
+  describe('round 2 of the review of this module', () => {
+    const delta1 = (answer: string, files = ['a.ts']) => {
+      const dir = runs()
+      threeRounds(dir, { codex: finding('Medium') })
+      delta(dir, D1, R3, 4, 4, { codex: answer }, files)
+      return factAt(dir, D1).standing
+    }
+    it('blocks on a finding that names a changed file after an unchanged one, or a ref, a folder or a symbol first', () => {
+      assert.equal(delta1('[High] `docs/spec.md` promises a retry that `a.ts:40` no longer does')?.blocks, true)
+      assert.equal(delta1('[High] `origin/main` is overwritten by the new push in a.ts')?.blocks, true)
+      assert.equal(delta1('[High] `src/` is cleaned too early')?.blocks, true)
+      assert.equal(delta1('[High] `read/write` loses data')?.blocks, true)
+    })
+    it('lets a finding pass as unchanged when every path it names is another file and the rest are symbols', () => {
+      assert.equal(delta1('[High] `docs/x.md:3` — `Class.method` disagrees with `docs/y.md`')?.blocks, false)
+    })
+    it('gives no standing for a finding with no tag, a label far from the line start, or an untagged location line', () => {
+      const low = '[Low] `a.ts:1` — wording'
+      assert.equal(delta1(`${low}\n\n\`a.ts:9\` — every write is lost on retry`), undefined)
+      assert.equal(delta1(`${low}\n\nFinding 2 — Writes can be acknowledged before the destination transaction commits — Critical: retry loses data.`), undefined)
+      assert.equal(delta1(`${low}\n\nSeverity: High`), undefined)
+    })
+    it('reads a tagged finding whose text only mentions a severity word', () => {
+      const s = delta1('[Low] `docs/x.md:1` — the log repeats\n\nWith a high retry count the log repeats. Fix: lower the limit to a low value.')
+      assert.equal(s?.blocks, false)
+    })
+    it('quotes the first blocking finding for the owner, cleaned and cut', () => {
+      const dir = runs()
+      threeRounds(dir, { codex: finding('Medium') })
+      delta(dir, D1, R3, 4, 4, { codex: `[High] \`a.ts:12\` — lost ${'x'.repeat(500)}` })
+      const text = factAt(dir, D1).standing?.finding ?? ''
+      assert.match(text, /^\[High\] `a.ts:12` — lost x/)
+      assert.ok(text.length <= 300)
+    })
+    it('counts only delta reviews that every reviewer answered toward the cap', () => {
+      const dir = runs()
+      threeRounds(dir, { codex: finding('Medium') })
+      const half = delta(dir, D1, R3, 4, 4, { codex: finding('High') })
+      const file = path.join(half, 'verdict.json')
+      const v = JSON.parse(fs.readFileSync(file, 'utf8'))
+      v.providers.push({ name: 'claude', verdict: 'error', errorKind: 'timeout' })
+      fs.writeFileSync(file, JSON.stringify(v))
+      delta(dir, D2, R3, 5, 5, { codex: finding('High') })
+      assert.equal(factAt(dir, D2).standing?.deltaNumber, 1)
     })
   })
 })
