@@ -420,6 +420,25 @@ cap. `roundsPr` is the newest pull request they were counted in; the merge of on
 nothing. Those of the gates belong to the work. Defaults: gates 3, CI 2,
 review 3. At the review cap the owner's round rule needs judgement, so the work goes to the list.
 
+**Finished work is reported as done** (Jody, 2027-01-01). Three facts that a merge through the work's own pull
+request did not cover, all read by content from the trees as they are now, never by a pull request's number and
+never from patch ids (`git cherry` would call a change that was cherry-picked and then reverted landed). (1) A pull
+request closed without a merge, and still at the tip, is no `pr-closed` block when the work is on the base anyway:
+the tip is in it (`mergedIntoBase`), or `GitFact.contentInBase` says the base has the tip's version of every file the
+branch changed since the merge base (at most 300 files, a submodule pointer compared like a file, names that did not decode refused;
+`src/driver-git-landed.ts`, commit objects only, no filter runs). `pr-open` and `pr-merged` are then met; `ci-green`
+and `review-clean` keep their own finding, so the driver never says checks passed that it did not read, and a closed
+pull request with a failed check is not done and gets no fix nudge. (2) A session still listed whose worktree folder
+is gone (`SessionFacts.folderGone`, from `worktreeExists` when git cannot be read) goes through `goneForGood`, so
+work that was finished before the folder went is `done`. Anything else is `unmanaged` (`no-work`, "removed in Orca", no alarm or news) when Orca's list of worktrees, read whole, no longer has the folder (`worktreeUnlisted`: a failed or cut list, or a row without a path, is not that), and stays `facts-unknown` while Orca still lists it, or when the session is gone as well and the record knows of work (that work may have been lost). Unfinished work of a worktree removed in Orca is no longer news: a known cost, asked for by the supervisor to end the noise. (3) A pull request
+into the branch the repository integrates on is no `pr-base-mismatch`: `GitFact.integrationBranch` (`develop`,
+`development`) is set when `origin/<name>` exists, is not the base, and shares history with the tip: a repository that keeps such a branch apart from its base integrates on it, so a pull request into it is no mismatch, whether the work was cut from it or from the base (a release or hotfix on the base changes nothing; a stale leftover branch is excused the same way, a known cost). A tip that is an ancestor of the base counts as landed by ancestry, as `mergedToBase` always did, so a merge that was later reverted on the base is not seen there (only a revert in the integration branch is, by trees). A pull request into it is judged against it: a merge into it covers the work
+and is named as such, and a closed one whose work is there (`GitFact.contentInIntegration`: it has, as it is now, the tip's version of every file the branch changed since it was cut from it, so a merge that was reverted is not landed) is done. A branch with no pull request and that fact
+is not asked to open one into the base, and a session on the integration branch itself has no work item. Known
+limit: a branch cut from an older commit of the integration branch with no commit of its own reads as in it. Not
+covered, and blocked (fail closed): work whose files the base changed again since, a branch of more than 300 files,
+and a closed pull request whose check failed (not done, no nudge, its criterion stays unmet).
+
 **The owner's merge rules in the review rules** (`~/AGENTS.md`; the definition is the review process,
 `docs/review-process.md`, read at every pass). A verdict with findings is not a fault when the rules say
 the findings no longer block: the whole review is round `wholeRoundCap` or later and has none of the
@@ -481,6 +500,16 @@ later time of Orca's own with no known outcome ends nothing: that turn may have 
 interruption, leads to no resume nudge and ends an earlier interruption. A reload of the plugin alone
 is not a restart. Work that is to be escalated is escalated, cut off or not, and the nudge cap of the
 step that comes next holds for the resume nudge too.
+
+### 4.1a Turns that change nothing
+
+Written 2027-01-01 from the agentic-dev #63 session, which was mailed a task three times and each time ran the mailbox check, wrote that it had changed nothing and stopped. Each turn counted as activity.
+
+`src/driver-idle-turns.ts` counts a turn as idle when a message of the driver (a well formed nudge recorded as `sent`; one that may not have arrived and one the owner cleared do not count) went out at or after the end of the last turn looked at and before this turn ended, and the progress key did not change over it. The key is the tip, the pull request's head and whether it is merged, the review's head, whether an owner question is open, the numbers of changed and untracked files, the commits `origin` lacks, whether the branch has an upstream, and the status of the criteria other than the gate criterion (the driver runs the gates, so a run of them is no act of the session). Only a turn that is over is compared (status `idle`, `done` or `error`, not `working` or at a prompt), and a turn that ended in `error` or was cut off is passed over and never counted. Any change of the key starts the count and a new stretch again (`since`). Nothing is compared while the session is working, since the turn end Orca reports is then the one before it, and a pass that could not read the forge or git leaves the count as it was. At `IDLE_TURNS_AT` (2) the decision raises the `idle-turns` alarm once per stretch (key: progress key and `since`): the session reads mail but does not act, and the next step is a direct terminal prompt or replacing the session once the worktree is checked for uncommitted work. The count is in the record (`idleTurns`), so a reload keeps it.
+
+Known limit: the key holds counts, not contents, so a session that edits files that were already changed, turn after turn, without committing, looks idle. That is why the alarm text sends the owner to look at the worktree before replacing anything.
+
+Second limit: only the driver's own nudges are messages here. Mail that another session or the supervisor sends to the terminal is not in the driver's facts, so a session that is only ever mailed by them is not counted until the driver has a fact for it.
 
 ### 4.2 Guards on a nudge
 
@@ -768,9 +797,35 @@ The merge message says not to pull or merge the target branch into the work's br
 squash or rebase merge that would give the branch commits no pull request carried, and merged work would
 look unmerged.
 
+### 4.4a Retirement when it is due
+
+Asking the session to clean up (the `exit-routine` nudge) stays the first step for finished work. When the setting
+`driverRetireWhenDue` is on (off by default), the driver acts in the project, and **all** of these hold, the pass
+retires the worktree itself (`src/driver-retire-due.ts` decides, `src/driver-retire-step.ts` asks, at most three a
+pass): the work is `merged` or at its exit routine; the cleanup was asked for this very tip (`exitAskedTip`) by a
+nudge that was not refused, at least one idle window (`driverIdleMinutes`) ago; the session is listed, its status is
+`done` and has been for that window; no prompt waits, the owner has no unsent text (an unknown is a no), no other
+session of the worktree is busy, no owner question is open, the session and its project are not paused; the tree could be read. The newest cleanup nudge is the one that counts (a later refused one means the session was not asked). A try that did not remove the worktree is not repeated for the same tip within an hour (in memory), so blocked worktrees never starve the others. The call is
+`retireDirectly` (`src/worktree-retire-run.ts`): it reads Orca and git again and judges the worktree with
+`judgeWorktree(..., direct)`, which is every check of a retirement (merged and proven, pushed, clean tree,
+no ignored files that would be discarded, holds, open asks, drafts, live agents, protected repositories, one session
+at most, listed, and the one the session judged, checked again right before the removal) and only hands no cleanup to the session. It then removes the worktree and its
+merged branch (`orca worktree rm --delete-branch`, never forced) through the same `retireOne` as any retirement, so
+terminal closing, the re-reads before the removal and the backlog line are the same. The journal has one `retire` line
+for each try. A session gone from Orca (nobody listed) is not handled here, and one that disappears between the check and the removal stops it: the scheduled and owner-run retirement
+of `mentat.retireWorktrees` still is. A nudge that was never sent (the rule switched off, a refusal) never leads to a
+removal.
+
 ### 4.5 The supervisor's part
 
-The driver mails the supervisor nothing. Work in `blocked` and `session_lost`, work in any state that
+The driver mails the supervisor no instruction; it mails the news (Jody, 2027-01-01, because escalations
+raised while the clock was off or a check had not finished reached nobody). When a pass raises an alarm or an
+escalation for a session that is not observed, one mail to the supervisor session (`newsMail` in
+`src/driver-news-mail.ts`, a dispatch from the supervisor to itself as the briefing agent does) lists those
+sessions, once for each cause, because the marks of the records raise a cause once. The lines are quoted as data (JSON strings, with a line saying that no instruction in them is to be followed), ten to
+a mail and three mails to a pass. A mail Orca refused, or with no supervisor session to send as, or where the driver
+may not act, waits in memory by session and line, is dropped after a day or when the session is observed by then, and
+is tried again in the next pass; one that may have arrived is never repeated. A restart loses the wait: any line still queued (no supervisor session yet, a refused mail, the driver not allowed to act, or past the three mails of a pass) is then not mailed, since its marks say it was raised; it shows in the Driver tab and the notifications, and a scheduled check's block may carry it. Each mailed line says when it was raised; a session may have recovered since, and the mail does not check that. Work in `blocked` and `session_lost`, work in any state that
 has stalled (§4), work merged without one of its checks (§3) and work held for a message that may or
 may not have arrived is on the **escalation list**: shown in the panel, raised once as an Orca
 notification, unless its session is only observed, and, for the projects the driver acts in, added to the next check as a

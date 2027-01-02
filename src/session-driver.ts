@@ -8,9 +8,10 @@
  */
 import { createHash } from 'node:crypto'
 import type { UnreadStretch } from './driver-forge-types'
-import type { ChatReading, DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
+import type { ChatReading, CriterionResult, DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
+import { IDLE_TURNS_AT, idleTurnsDetail, progressKeyOf, trackIdleTurns, type IdleTurns } from './driver-idle-turns'
 import { siblingNote } from './driver-listed-twice'
-import { MERGE_NOT_ASKED, afterTree, heldGuards, nudgeBudget, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
+import { MERGE_NOT_ASKED, afterTree, heldGuards, nudgeBudget, objectsIn, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
 import { mergeNews, openMergesOf, shownUnverified, withKnownMerge, withMergesOfOthers, withMergeMarks, withMergeRead } from './session-driver-merge'
 import { applyRules, capIsPast, newsAbout, offersDueStep, waitsOnMergeOfOthers, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
@@ -299,10 +300,11 @@ function trackReviewRounds(list: readonly string[], work: WorkItem | null, { fac
  * that was closed, or not read, ends nothing, or opening another one would be a way past the cap. The
  * numbers of a repository only go up, so a lower one is an earlier pull request and says nothing here.
  */
-function roundsForPull(rounds: Rounds, { pr }: SessionFacts, work: WorkItem | null): Rounds {
+function roundsForPull(rounds: Rounds, facts: SessionFacts, work: WorkItem | null): Rounds {
+  const { pr } = facts
   const { failedReviewHeads: _heads, roundsPr, roundCap, ...rest } = rounds
   if (!work || !pr || pr === 'none' || (roundsPr !== undefined && pr.number < roundsPr)) return rounds
-  if (!pr.merged || targetsOtherBase(pr, work)) return { ...rounds, roundsPr: pr.number }
+  if (!pr.merged || targetsOtherBase(pr, work, facts.git)) return { ...rounds, roundsPr: pr.number }
   return { ...rest, failedCiHeads: [], ...(roundCap?.rule === 'fix-gates' ? { roundCap } : {}) }
 }
 
@@ -317,6 +319,8 @@ interface Timing extends StallClock {
   /** What the work waits for, by name. */
   waitsOn: string
   waitsForMerge?: boolean
+  /** Turns that changed nothing after a message, as of this pass. */
+  idleTurns?: IdleTurns
   /** The state before this pass, when it is about the same work. */
   from?: WorkState
 }
@@ -348,6 +352,8 @@ function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, raised: r
     const detail = `waited ${minutes(slotWait.since)} minutes for the gate slot, held by ${quoteName(facts.gates.slotHeldBy, 80)}`
     news.push({ alarm: { kind: 'gate-slot', detail }, key: `gate-slot:${slotWait.tip}:${slotWait.since}` })
   }
+  const idle = timing.idleTurns
+  if (idle && idle.turns >= IDLE_TURNS_AT) news.push({ alarm: { kind: 'idle-turns', detail: idleTurnsDetail(idle) }, key: `idle-turns:${idle.key}:${idle.since}` })
   if (transitionKind(timing.from, verdict.state) === 'reopen') tell('reopened', `the work was finished and has a step to do again: ${verdict.reason}`, newsAbout('reopened', work, facts.git, verdict.rule))
   return news
 }
@@ -443,6 +449,7 @@ interface Outcome {
   excusedUntil?: number
   unread?: UnreadStretch
   wait?: DriverRecord['wait']
+  idleTurns?: IdleTurns
   escalationOpen: boolean
   tip?: string
   step?: DueStep
@@ -461,10 +468,43 @@ function trackLeftBranch({ leftBranchAt }: DriverRecord, kept: WorkItem | null, 
   return leftBranchAt ?? (worktreeOn ? now : undefined)
 }
 
+/** Statuses in which the turn of a session is over, so that its last reported end is its own. A turn that ended in `error` is over, and is passed over without being counted. */
+const TURN_OVER: ReadonlySet<string> = new Set(['done', 'idle', 'error'])
+
+/** Turns after a message that changed nothing. A session Orca does not list, or one without a turn reported, keeps its count. */
+function idleTurnsOf({ facts, record }: Pick<DecideInput, 'facts' | 'record'>, base: DriverRecord, { otherWork, criteria, interrupted }: { otherWork: boolean; criteria: readonly CriterionResult[]; interrupted: boolean }): IdleTurns | undefined {
+  const before = otherWork ? undefined : base.idleTurns
+  // Only a session whose turn is over is looked at: while one runs, waits at a prompt or is cut off, the last reported end is the one before it.
+  if (!facts.session.present || !TURN_OVER.has(facts.session.status)) return before
+  const { git, pr, review, holds } = facts
+  // A part that was not read (the forge failed) is no sign of progress or of none: the count stays as it was.
+  if (!git || facts.prSource === 'error' || facts.reviewSource === 'error') return before
+  const progressKey = progressKeyOf({
+    tip: git.tip,
+    dirty: git.dirty,
+    untracked: git.untracked,
+    ahead: git.ahead,
+    pushed: git.upstream !== null && git.upstream !== undefined,
+    ...(pr && pr !== 'none' ? { prHead: pr.head, prMerged: pr.merged } : {}),
+    ...(review && review !== 'none' ? { reviewHead: review.head } : {}),
+    ownerQuestionOpen: holds.ownerQuestionOpen,
+    // What the driver itself does (it runs the gates) is left out: only the criteria a session moves count, and the gate criterion is the driver's.
+    checks: criteria.filter((c) => c.kind !== 'gates-pass').map((c) => `${c.id}:${c.status}`).join(',')
+  })
+  // The newest message before the turn ended: one sent after it belongs to the next turn.
+  const ended = facts.session.lastTurnEndedAt ?? before?.countedEnd ?? 0
+  // A nudge counts when it is well formed and is recorded as sent: one that may not have arrived is no proof of a message that was read; the newest is found without spreading the list.
+  const lastMessageAt = objectsIn(record?.nudges).reduce<number | undefined>(
+    (newest, n) => (Number.isFinite(n.at) && n.result === 'sent' && typeof n.rule === 'string' && typeof n.factsKey === 'string' && n.clearedAt === undefined && n.at < ended && (newest === undefined || n.at > newest) ? n.at : newest),
+    undefined
+  )
+  return trackIdleTurns({ ...(before ? { before } : {}), progressKey, lastTurnEndedAt: ended, interrupted: interrupted || facts.session.status === 'error', ...(lastMessageAt !== undefined ? { lastMessageAt } : {}) })
+}
+
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
 function nextRecord({ record: before, facts, identity, now }: DecideInput, base: DriverRecord, outcome: Outcome): DriverRecord {
   const { ctx, decision, tip } = outcome
-  const { held: _held, interruptedAt: _interruptedAt, interruptedTip: _tip, interruptionOverAt: _over, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, unread: _unread, escalationOpen: _open, failedReviewHeads: _heads, roundsPr: _pr, wait: _wait, leftBranchAt: _leftBranch, notedStop, ...rest } = base
+  const { held: _held, interruptedAt: _interruptedAt, interruptedTip: _tip, interruptionOverAt: _over, step: _step, roundCap: _roundCap, unverified: _unverified, holds: _holds, pastWork: _pastWork, slotWait: _slotWait, excusedUntil: _excusedUntil, unread: _unread, escalationOpen: _open, failedReviewHeads: _heads, roundsPr: _pr, wait: _wait, leftBranchAt: _leftBranch, idleTurns: _idle, notedStop, ...rest } = base
   const leftBranchAt = trackLeftBranch(base, outcome.kept, facts, now)
   return {
     ...rest,
@@ -495,6 +535,7 @@ function nextRecord({ record: before, facts, identity, now }: DecideInput, base:
     // A pass that has not the whole message leaves the last reading, which names its message, as it is.
     ...(outcome.chatReading ? { chatReading: outcome.chatReading } : {}),
     ...(outcome.wait ? { wait: outcome.wait } : {}),
+    ...(outcome.idleTurns ? { idleTurns: outcome.idleTurns } : {}),
     ...(outcome.escalationOpen ? { escalationOpen: true as const } : {}),
     ...(outcome.step ? { step: outcome.step } : {}),
     ...(outcome.roundCap ? { roundCap: outcome.roundCap } : {}),
@@ -553,8 +594,9 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
   const excusedUntil = excused ? now : base.excusedUntil
   const quietSince = isHeld && unread ? unread.since : quietSinceOf({ stateSince, lastProgressAt, excusedUntil })
   const wait = trackWait(verdict, base.wait, now)
+  const idleTurns = idleTurnsOf(input, base, { otherWork: resolved.changed, criteria: ctx.criteria, interrupted: ctx.interrupted })
   const waiting = { state: verdict.state, ...(held ? { held } : {}) }
-  const timing: Timing = { quietSince, ...(wait && !isHeld ? { waitSince: wait.since } : {}), waitsOn: wait?.on ?? verdict.rule, lastProgressAt, ...(slotWait && !isHeld ? { slotWait } : {}), stallMinutes: stallMinutesOf(waiting, input.settings.stallMinutes), waitsForMerge: waitsForMerge(waiting), from }
+  const timing: Timing = { quietSince, ...(wait && !isHeld ? { waitSince: wait.since } : {}), waitsOn: wait?.on ?? verdict.rule, lastProgressAt, ...(slotWait && !isHeld ? { slotWait } : {}), stallMinutes: stallMinutesOf(waiting, input.settings.stallMinutes), waitsForMerge: waitsForMerge(waiting), from, ...(idleTurns ? { idleTurns } : {}) }
   const news = dueAlarms(verdict, factsKey, timing, base.alarmsRaised, ctx, input).filter((n) => !base.alarmsRaised.includes(n.key))
 
   const escalatedBefore = resolved.changed || resolved.newCriteria ? [] : base.escalated
@@ -606,6 +648,7 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
     ...(unread ? { unread } : {}),
     ...(chatReading ? { chatReading } : {}),
     ...(wait ? { wait } : {}),
+    ...(idleTurns ? { idleTurns } : {}),
     escalationOpen: isOpen,
     tip,
     step,

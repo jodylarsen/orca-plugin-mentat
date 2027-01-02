@@ -9,6 +9,7 @@
  * overridden, and so is every filter (src/driver-git-filters.ts). Without its filter git cannot tell
  * whether a file changed: the tree is then unknown, neither clean nor dirty.
  */
+import { landedFacts } from './driver-git-landed'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile, type ChildProcess, type ExecFileException, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
 import fs from 'node:fs'
@@ -549,6 +550,7 @@ async function readFact(git: Git, cwd: string, baseHint: string, { status, uncer
     required(git, 'log', '-1', '--no-show-signature', '--format=%ct', tip)
   ])
   if (!/^\d+$/.test(commitSeconds)) throw new GitReadError('git log gave no commit time')
+  const landed = compared.mergedIntoBase !== null && base?.ref ? await landedFacts(git, base.ref, tip, compared.mergeBase, compared.mergedIntoBase) : {}
   const remote = remoteUrl ? parseRemoteUrl(remoteUrl) : null
   const other = otherRemote(config, status.branch)
   const pushRemote = other === null ? otherPushRemote(config, status.branch) : null
@@ -565,6 +567,7 @@ async function readFact(git: Git, cwd: string, baseHint: string, { status, uncer
     baseRef: base?.ref ? shortRef(base.ref) : null,
     aheadOfBase: compared.aheadOfBase,
     mergedIntoBase: compared.mergedIntoBase,
+    ...landed,
     mainCheckout: layout.mainCheckout,
     remoteRepo: remote?.repo ?? null,
     remoteHost: remote?.host ?? null,

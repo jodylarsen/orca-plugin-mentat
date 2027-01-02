@@ -83,7 +83,7 @@ function setup(plugin: Partial<PluginSettings> = {}, ...list: Array<[FakeSession
     now: () => world.now,
     uptime: () => 30 * 24 * 3600,
     pid: process.pid,
-    facts: { cli, git, prLookup, forgeMeter, reviewLookup, roles, holds, retirementProblem, excluded },
+    facts: { cli, git, prLookup, forgeMeter, reviewLookup, roles, holds, retirementProblem, excluded, worktreeExists },
     sendNudge,
     senderProblem,
     worktreeExists,

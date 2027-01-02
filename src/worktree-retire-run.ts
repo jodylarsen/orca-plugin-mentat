@@ -306,9 +306,42 @@ export async function retirementProblem(deps: RetireDeps, who: SessionIdentity, 
   return null
 }
 
-interface Planned extends Pick<Verdict, 'cleanup' | 'disconnectedOwner' | 'connected' | 'closeTerminals' | 'closeConnected' | 'moveEntries'> {
+/**
+ * The driver retires the worktree of a session that no longer acts (its agent is listed and done), with all
+ * the checks of a retirement and no cleanup handed to the session. The target is the one the driver judged: a
+ * different branch, tip or worktree is refused. Returns why nothing was removed, or null when it was.
+ */
+/** What a direct retirement says when the driver was stopped, or the setting turned off, while it was under way. */
+export const NO_LONGER_ALLOWED = 'the driver may no longer retire worktrees'
+
+export async function retireDirectly(deps: RetireDeps, who: SessionIdentity, branch: string, tip: string, stillAllowed: () => boolean = () => true): Promise<string | null> {
+  if (who.host !== LOCAL_HOST || !branch || !SHA_RE.test(tip)) return 'cannot verify the local retirement target'
+  const address = addressOf(who) ?? undefined
+  const folder = makeCanon(deps)(who.worktreePath)
+  const request: RetireRequest = { callerPath: '', finished: [], holds: [], allowProtected: [], reviewOnly: false, apply: true, planHash: '' }
+  const facts = await collect(deps, request, folder, 'driver', who.project)
+  const row = facts.worktrees.find((w) => w.path === folder)
+  const view = facts.git.get(folder)
+  if (!row || row.repo.toLowerCase() !== who.project || row.branch !== branch || tipOf(view) !== tip) return 'the retirement worktree, branch or tip differs'
+  // The one session Orca lists there is this one, or none is listed.
+  if (address === undefined || row.agents.length !== 1 || row.agents[0].address !== address) return 'the session is not the one listed in the worktree'
+  const verdict = judgeWorktree(facts, row, address, true)
+  if (verdict.verdict !== 'retire') return `retirement held: ${verdict.reasons.map((r) => r.code).join(', ')}`
+  // The driver may have been stopped, or the setting turned off, while Orca, git and the forge were read.
+  if (!stillAllowed()) return NO_LONGER_ALLOWED
+  if (verdict.review !== null) return 'a review worktree is left to the scheduled retirement'
+  const session = verdict.directSession
+  if (!session || session.sessionId !== who.sessionId || (who.paneKey !== undefined && who.paneKey !== '' && session.paneKey !== who.paneKey)) return 'the listed session is not the one the driver judged'
+  const done = await retireOne(deps, request, { ...verdict, row, tip, direct: { address, stillAllowed } })
+  const closed = done.closed.length > 0 ? ` (terminals closed: ${done.closed.join(', ')})` : ''
+  return done.ok && done.removed === true ? null : `not removed: ${done.error ?? 'Orca did not confirm'}${closed}`
+}
+
+interface Planned extends Pick<Verdict, 'cleanup' | 'disconnectedOwner' | 'directSession' | 'connected' | 'closeTerminals' | 'closeConnected' | 'moveEntries'> {
   row: WorktreeRow
   tip: string
+  /** The driver retires this worktree itself: the address of its finished session, or none when no session is left. */
+  direct?: { address: string; stillAllowed: () => boolean }
 }
 
 /** Reads the worktree again and returns its verdict, or why it is no longer what was planned. */
@@ -318,9 +351,12 @@ async function reread(deps: RetireDeps, request: RetireRequest, planned: Planned
   const view = facts.git.get(planned.row.path)
   if (!row || !view || 'error' in view) return { ok: false, error: 'changed since the plan: the worktree or its git state could not be read again' }
   if (row.id !== planned.row.id || row.instanceId !== planned.row.instanceId || row.branch !== planned.row.branch) return { ok: false, error: 'changed since the plan: not the same worktree or branch' }
-  const verdict = judgeWorktree(facts, row)
+  // A direct retirement is for one listed session only: one more, or this one gone, since the plan is a change.
+  if (planned.direct && (row.agents.length !== 1 || row.agents[0].address !== planned.direct.address)) return { ok: false, error: 'changed since the plan: the sessions of the worktree differ' }
+  const verdict = judgeWorktree(facts, row, planned.direct?.address, planned.direct !== undefined)
   if (verdict.verdict !== 'retire') return { ok: false, error: `changed since the plan: ${verdict.reasons.map((r) => r.code).join(', ')}` }
   if (view.tip !== planned.tip) return { ok: false, error: 'changed since the plan: the tip moved' }
+  if (!isDeepStrictEqual(verdict.directSession, planned.directSession)) return { ok: false, error: 'changed since the plan: not the same session' }
   if (!isDeepStrictEqual(verdict.cleanup, planned.cleanup) || !isDeepStrictEqual(verdict.disconnectedOwner, planned.disconnectedOwner)) return { ok: false, error: 'changed since the plan: not the same cleanup session' }
   // After the move nothing may be left to move: a file that came meanwhile would be discarded with the worktree.
   if (afterMove ? verdict.moveEntries.length > 0 : [...verdict.moveEntries].sort().join('\0') !== [...planned.moveEntries].sort().join('\0')) return { ok: false, error: afterMove ? `new files appeared while its files were moved (${verdict.moveEntries.slice(0, 3).join(', ')}); not removed` : 'changed since the plan: the files to move out changed' }
@@ -375,12 +411,15 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
     if (!first.ok) return { worktree: label, ok: false, closed, error: first.error }
     // A handoff replaces every direct act, even when Orca refuses or the receipt is lost.
     if (first.verdict.cleanup) return await sendCleanup(deps, first.row, first.view.tip, first.verdict.cleanup)
+    if (planned.direct && !planned.direct.stillAllowed()) return { worktree: label, ok: false, closed, error: NO_LONGER_ALLOWED }
     for (const handle of first.verdict.closeTerminals) {
+      if (planned.direct && !planned.direct.stillAllowed()) return { worktree: label, ok: false, closed, error: NO_LONGER_ALLOWED }
       await deps.cli(['terminal', 'close', '--terminal', handle, '--environment', 'local'])
       closed.push(handle)
     }
     const last = await reread(deps, request, planned, closed)
     if (!last.ok) return { worktree: label, ok: false, closed, error: last.error }
+    if (planned.direct && !planned.direct.stillAllowed()) return { worktree: label, ok: false, closed, error: NO_LONGER_ALLOWED }
     // A review worktree's leftovers go to the review queue first; anything doubtful stops here, before the removal.
     if (last.verdict.moveEntries.length > 0) {
       if (deps.moveOut === undefined) return { worktree: label, ok: false, closed, error: 'not removed: there is nowhere to move its files to' }
@@ -396,6 +435,7 @@ async function retireOne(deps: RetireDeps, request: RetireRequest, planned: Plan
       const after = await reread(deps, request, planned, closed, true)
       if (!after.ok) return { worktree: label, ok: false, closed, error: `${after.error}${putBackNote(deps, label, moved)}` }
     }
+    if (planned.direct && !planned.direct.stillAllowed()) return { worktree: label, ok: false, closed, error: `${NO_LONGER_ALLOWED}${putBackNote(deps, label, moved)}` }
     try {
       await deps.cli(rmCommand(last.row))
     } catch (err: unknown) {

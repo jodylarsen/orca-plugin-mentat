@@ -11,11 +11,14 @@ import { chatReadsText, earlierReadsText } from './driver-chat-message'
 import type { ChatReadCounts } from './driver-chat-types'
 import { forgesNotAsked, trackForges, type ForgeNews } from './driver-forge-health'
 import type { ForgeHealth, ForgeHostReads } from './driver-forge-types'
+import { MAX_MAIL_LINES, causeLines, datedLine, newsMail } from './driver-news-mail'
+import { cleanText } from './driver-scrub'
 import { storedSender, storedStretch, trackSender, trackStandstill, type SenderHealth, type Stretch } from './driver-sender'
 import { shownClosing, trackFolder, type FolderHealth, type FolderState } from './driver-folder-health'
 import { bootTimeMs, orcaRuntimeId, readList, listSessions } from './driver-facts'
 import { judge, type Bench, type LastLook } from './driver-judge'
 import { carryOut } from './driver-pass-actions'
+import { retireDue } from './driver-retire-step'
 import {
   LOCAL_HOST,
   collectRemoteFacts,
@@ -33,7 +36,7 @@ import {
   type Target,
   type World
 } from './driver-pass-facts'
-import { changeRecord, entryFor, errorText, journal, storeFailed, type DriverPassDeps, type Outcome, type PassRun } from './driver-pass-run'
+import { changeRecord, entryFor, errorText, journal, storeFailed, type DriverPassDeps, type NudgeSendResult, type Outcome, type PassRun } from './driver-pass-run'
 import { canonicalPath } from './driver-place'
 import { projectNameProblems } from './driver-project-names'
 import type { PolicyState } from './driver-policy-store'
@@ -387,12 +390,100 @@ function tell(run: Pick<PassRun, 'deps' | 'errors'>, body: string): void {
  * One notification per session with news, at most five and one line for the rest. An observed session
  * raises none; the heartbeat counts those that were left out.
  */
+const newsLine = ({ target, decision }: Outcome): string => `${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}. ${decision.alarms[0]?.detail ?? decision.reason}`
+
+/** One line for each cause the decision carries, so that a second alarm of a session is mailed too. */
+const newsLinesOf = ({ target, decision }: Outcome): string[] =>
+  causeLines(`${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}.`, decision.alarms, decision.actions.some((a) => a.kind === 'escalate') ? decision.reason : '')
+
 function notifyNews(run: PassRun): void {
-  const lines = sessionsWithNews(run, { observed: false })
-    .map(({ target, decision }) => `${sessionLabel(target.identity)}: ${workStateLabel(decision.state)}. ${decision.alarms[0]?.detail ?? decision.reason}`)
+  const lines = sessionsWithNews(run, { observed: false }).map(newsLine)
   const more = lines.length - MAX_NOTIFICATIONS
   const shown = more > 0 ? [...lines.slice(0, MAX_NOTIFICATIONS - 1), `and ${more + 1} more; see the Driver tab.`] : lines
   for (const body of shown) tell(run, body)
+}
+
+/** News that waited longer than this for a supervisor session is dropped: the scheduled check and the Driver tab still have it. */
+const MAIL_KEPT_MS = 24 * 60 * 60_000
+/** Mails of one pass at most: a long outage ends in a few batches, not in a flood. */
+const MAX_MAILS_PER_PASS = 3
+
+/**
+ * Mails the news of this pass to the supervisor session, with what an earlier pass could not deliver. News is
+ * raised once for each cause (the marks of the records), so each line goes once: a mail Orca refused is tried
+ * again in the next pass, one that may have arrived is not. With no supervisor session to send as, or where the
+ * driver may not act, the lines wait. A line of a session that is observed by now is dropped, and only the
+ * lines a mail carried leave the queue. The scheduled check's text carries the same news while a check runs.
+ */
+async function mailNews(run: PassRun): Promise<void> {
+  const { deps, now } = run
+  if (!deps.sendNews) return
+  try {
+    await mailQueued(run, deps.sendNews, now)
+  } catch (err: unknown) {
+    // Mail is never a reason for the pass to send no nudge and run no gate.
+    run.errors.push(`the mail of news: ${errorText(err)}`)
+  }
+}
+
+async function mailQueued(run: PassRun, sendNews: NonNullable<DriverPassDeps['sendNews']>, now: number): Promise<void> {
+  const { deps } = run
+  const { unmailed } = deps.memory
+  for (const outcome of sessionsWithNews(run, { observed: false })) {
+    for (const line of newsLinesOf(outcome)) unmailed.set(`${outcome.target.identity.key}\n${line}`, { line, project: outcome.target.identity.project, at: now })
+  }
+  let expired = 0
+  for (const [key, item] of unmailed) {
+    if (isObserved(deps.settings, item.project)) unmailed.delete(key)
+    else if (now - item.at > MAIL_KEPT_MS) {
+      unmailed.delete(key)
+      expired++
+    }
+  }
+  if (expired > 0) deps.logError?.('driver', `${expired} news lines were not mailed to the supervisor within a day and were dropped; the Driver tab has them`)
+  if (unmailed.size === 0 || deps.senderProblem()) return
+  // A batch that Orca refused goes behind the others and is not tried again in this pass, so that one line it cannot take does not hold up the rest.
+  const refused = new Set<string>()
+  for (let sent = 0; sent < MAX_MAILS_PER_PASS; sent++) {
+    // A line that was in a refused mail carries its own limit, halved at each refusal, so that the line Orca cannot take is found while the others are delivered.
+    const due: Array<[string, (typeof unmailed extends Map<string, infer V> ? V : never)]> = []
+    let limit = MAX_MAIL_LINES
+    for (const entry of unmailed) {
+      if (due.length >= limit) break
+      if (refused.has(entry[0]) || deps.mayAct(entry[1].project) !== null) continue
+      const own = entry[1].batch ?? MAX_MAIL_LINES
+      // A line that was isolated waits for a mail of its own size, never behind lines that would make it larger.
+      if (due.length >= own) continue
+      due.push(entry)
+      limit = Math.min(limit, own)
+    }
+    const mail = newsMail(due.map(([, item]) => datedLine(item.line, item.at)))
+    if (!mail) return
+    let res: NudgeSendResult
+    try {
+      res = await sendNews(mail)
+    } catch (err: unknown) {
+      run.errors.push(`a mail of ${due.length} news lines: ${errorText(err)}`)
+      for (const [key] of due) unmailed.delete(key)
+      return
+    }
+    if (res.result === 'failed') {
+      deps.logError?.('driver', `the mail of news to the supervisor was refused: ${cleanText(res.detail ?? '')}`)
+      const batch = Math.max(1, Math.floor(due.length / 2))
+      for (const [key, item] of due) {
+        unmailed.delete(key)
+        unmailed.set(key, { ...item, batch: Math.min(item.batch ?? MAX_MAIL_LINES, batch) })
+        refused.add(key)
+      }
+      continue
+    }
+    for (const [key] of due) unmailed.delete(key)
+    if (res.result === 'unknown') {
+      // It may have arrived, so it is not repeated; the owner is told it is uncertain, and the rest waits for the next pass.
+      deps.logError?.('driver', `the mail of ${due.length} news lines to the supervisor may not have arrived: ${cleanText(res.detail ?? '')}`)
+      return
+    }
+  }
 }
 
 /** A line about a forge, which is about no session. */
@@ -537,8 +628,10 @@ async function passUnderLock(given: DriverPassDeps, policy: PolicyState, first: 
   const chats = await judgeSessions(run, bench)
   const folder = lookAgain(run, first)
   notifyNews(run)
+  await mailNews(run)
   deps.onStep?.('sending messages and starting gate runs')
   await carryOut(run)
+  await retireDue(run)
   const forges = noteForges(run, lastBeat?.forges)
   const projectProblems = projectNameProblems({ settings: deps.settings, rules: policy.config, repos: world.repos })
   const health = noteSender(run, lastBeat?.noSender)

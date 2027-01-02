@@ -11,7 +11,7 @@ import { runDriverPass } from './driver-runner'
 import type { NudgeRequest } from './driver-pass-run'
 import { driverPaths, readJournalTail } from './driver-store'
 import type { SessionIdentity } from './driver-types'
-import { createForgeLookup, protectedSessionsFile, readHolds, readRoles, retirementHolds, reviewRunsDir, sendDriverNudge, setupDriver, type DriverWiringDeps } from './driver-wiring'
+import { createForgeLookup, protectedSessionsFile, readHolds, readRoles, retirementHolds, reviewRunsDir, sendDriverNews, sendDriverNudge, setupDriver, type DriverWiringDeps } from './driver-wiring'
 import { FakeWorld, passDeps, pluginSettings, pullRequest, TIP, session, tree, type FakeSession } from './fixtures/driver-fakes'
 import { PR_REVIEW_CONFIG_FILE } from './pr-review'
 import { policySha256 } from './quality-gates'
@@ -595,5 +595,31 @@ describe('the worker', () => {
     const owner = readJournalTail(driverPaths(paths.stateDir), 20).filter((e) => e.event === 'owner')
     assert.equal(owner.length, 3)
     await w.deactivate()
+  })
+})
+
+describe('the mail of news to the supervisor', () => {
+  const mail = { subject: 'Driver news: 1 item needs attention', body: '- s1: blocked.' }
+  it('is a dispatch from the supervisor to itself, with the text on stdin', async () => {
+    const calls: Array<{ args: readonly string[]; stdin?: string }> = []
+    const cli = async (args: readonly string[], options?: { stdin?: string }) => {
+      calls.push({ args, stdin: options?.stdin })
+      return { requestId: 'msg_9' }
+    }
+    const res = await sendDriverNews({ cli: cli as never, supervisorHandle: () => 'term_sup' }, mail)
+    assert.deepEqual(res, { result: 'sent', requestId: 'msg_9' })
+    assert.deepEqual(calls, [{ args: ['orchestration', 'send', '--environment', 'local', '--from', 'term_sup', '--to', 'term_sup', '--type', 'dispatch', '--subject', mail.subject, '--body-file', '-'], stdin: mail.body }])
+  })
+  it('fails at once with no supervisor to send as, and is unknown after anything that leaves the delivery open', async () => {
+    const none = await sendDriverNews({ cli: (async () => ({})) as never, supervisorHandle: () => null }, mail)
+    assert.equal(none.result, 'failed')
+    const refused = await sendDriverNews({ cli: (async () => { throw new OrcaCliError('No such terminal', 'not_found') }) as never, supervisorHandle: () => 'term_sup' }, mail)
+    const open = await sendDriverNews({ cli: (async () => { throw new OrcaCliError('socket hang up', 'ECONNRESET') }) as never, supervisorHandle: () => 'term_sup' }, mail)
+    assert.deepEqual([refused.result, open.result], ['failed', 'unknown'])
+  })
+  it('fails, with the cli never called, when the supervisor handle cannot be read', async () => {
+    let calls = 0
+    const res = await sendDriverNews({ cli: (async () => void calls++) as never, supervisorHandle: () => { throw new Error('lookup failed') } }, mail)
+    assert.deepEqual([res.result, calls], ['failed', 0])
   })
 })

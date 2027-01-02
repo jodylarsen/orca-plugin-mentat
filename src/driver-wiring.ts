@@ -44,6 +44,7 @@ const MAX_DETAIL_CHARS = 200
 
 export interface DriverWiringDeps {
   retirementProblem?: FactDeps['retirementProblem']
+  retireNow?: FactDeps['retireNow']
   settings: () => PluginSettings
   paths: () => SupervisorPaths
   cli: CliRunner
@@ -311,6 +312,28 @@ export async function sendDriverNudge(deps: Pick<DriverWiringDeps, 'cli' | 'supe
   }
 }
 
+/**
+ * Mails what the driver raised to the supervisor session, as a dispatch from the supervisor to itself, the way the
+ * briefing agent mails a task. The same outcomes as a nudge: `failed` when Orca refused, else `unknown`.
+ */
+export async function sendDriverNews(deps: Pick<DriverWiringDeps, 'cli' | 'supervisorHandle'>, mail: { subject: string; body: string }): Promise<NudgeSendResult> {
+  let supervisor: string | null
+  try {
+    supervisor = deps.supervisorHandle()
+  } catch (err: unknown) {
+    // Nothing was sent, so the lines stay queued.
+    return { result: 'failed', detail: shortText(err) }
+  }
+  if (!supervisor) return { result: 'failed', detail: NO_SENDER }
+  try {
+    const args = ['orchestration', 'send', '--environment', 'local', '--from', supervisor, '--to', supervisor, '--type', 'dispatch', '--subject', mail.subject, '--body-file', '-']
+    const requestId = requestIdOf(await deps.cli(args, { stdin: mail.body }))
+    return { result: 'sent', ...(requestId ? { requestId } : {}) }
+  } catch (err: unknown) {
+    return { result: sendRefused(err) ? 'failed' : 'unknown', detail: shortText(err) }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The service
 // ---------------------------------------------------------------------------
@@ -350,9 +373,12 @@ export function setupDriver(deps: DriverWiringDeps): DriverService {
       coordinators: () => readCoordinators(deps),
       holds: (lists, repoNames) => readHolds(deps, lists, repoNames),
       retirementProblem: deps.retirementProblem,
+      retireNow: deps.retireNow,
+      worktreeExists: (worktreePath) => !isFolderGone(worktreePath),
       excluded: (project, repoNames) => isRepoExcluded(project, { repoNames, excludedProjects: deps.settings().excludedProjects })
     },
     sendNudge: (request) => sendDriverNudge({ cli: deps.cli, supervisorHandle: supervisor.sender }, request),
+    sendNews: (mail) => sendDriverNews({ cli: deps.cli, supervisorHandle: supervisor.sender }, mail),
     senderProblem: () => (supervisor.sender() ? null : supervisor.why() ? `${NO_SENDER} (${supervisor.why()})` : NO_SENDER),
     worktreeExists: (worktreePath) => !isFolderGone(worktreePath),
     runCommand: runTestCommand,

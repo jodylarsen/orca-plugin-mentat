@@ -282,7 +282,9 @@ export function adoptWork(input: {
   const none = (code: NoWorkCode, reason: string): { none: string; code: NoWorkCode; unfinished: boolean } => ({ none: reason, code, unfinished: dirty || ahead })
   if (!git.branch) return none('no-branch', 'HEAD is not on a branch')
   if (!base) return none('no-base', 'the base branch could not be resolved')
+  // A session on the branch the repository integrates on has no work of its own to take to a pull request.
   if (git.branch === base) return none(git.mainCheckout ? 'main-checkout' : 'base-branch', `the worktree is on the base branch ${quoteName(base)}`)
+  if (git.integrationBranch !== undefined && git.branch === git.integrationBranch) return none('base-branch', `the worktree is on the integration branch ${quoteName(git.integrationBranch)}`)
   if (!dirty && !ahead && !mergedAtTip(input.pr, git, base)) {
     if (git.treeUnknown !== undefined) return none('tree-unknown', `it is not known whether the worktree has changes: ${git.treeUnknown}`)
     return distance === null ? none('distance-unknown', baseNotFound(policy, git) ?? 'the distance to the base branch is not known') : none('no-change', 'the branch has no change of its own')
@@ -317,9 +319,26 @@ export function tipInBase(git: GitFact, base: string): { known: boolean; merged:
   return { known, merged: known ? git.mergedIntoBase : null }
 }
 
-/** The pull request goes into another branch than the work's base (a stack parent, an integration branch). */
-export function targetsOtherBase(pr: PrFact, work: WorkItem): boolean {
-  return work.base !== '' && pr.base !== work.base
+/**
+ * The pull request goes into another branch than the work's base (a stack parent, an integration branch). The
+ * branch a repository integrates on (`integrationBranch`: the work was cut from it, and it has the base in its
+ * history) is no other base.
+ */
+export function targetsOtherBase(pr: PrFact, work: WorkItem, git?: Pick<GitFact, 'integrationBranch'> | null): boolean {
+  return work.base !== '' && pr.base !== work.base && git?.integrationBranch !== pr.base
+}
+
+/**
+ * A pull request closed without a merge whose work is on the base anyway: the tip is in it, or its changes are
+ * (`contentInBase`), because the work went in through another pull request. Read by content, never by a pull request's number.
+ */
+export function landedElsewhere({ pr, git }: SessionFacts, work: WorkItem): PrFact | null {
+  // The pull request is the one at the tip: a branch that was reset to the base says nothing about what a closed pull request proposed.
+  if (!pr || pr === 'none' || pr.merged || !pr.closed || !git || pr.head !== git.tip || targetsOtherBase(pr, work, git)) return null
+  // A pull request into the integration branch is judged against that branch, any other against the base.
+  if (pr.base !== work.base) return git.contentInIntegration === true ? pr : null
+  const { known, merged } = tipInBase(git, work.base)
+  return merged === true || (known && git.contentInBase === true) ? pr : null
 }
 
 /**
@@ -329,7 +348,9 @@ export function targetsOtherBase(pr: PrFact, work: WorkItem): boolean {
  * pull request. Null: there is no such merge, or git was not read.
  */
 export function mergeCoverage({ pr, git }: SessionFacts, work: WorkItem): { pr: PrFact; state: 'covered' | 'not-covered' | 'unknown' } | null {
-  if (!pr || pr === 'none' || !pr.merged || !git || targetsOtherBase(pr, work)) return null
+  if (!pr || pr === 'none' || !pr.merged || !git || targetsOtherBase(pr, work, git)) return null
+  // A merge into the integration branch is judged against it: the base says nothing of what went there.
+  if (pr.base !== work.base) return { pr, state: pr.head === git.tip || git.contentInIntegration === true ? 'covered' : 'unknown' }
   const { merged } = tipInBase(git, work.base)
   if (pr.head === git.tip || merged === true) return { pr, state: 'covered' }
   return { pr, state: merged === false ? 'not-covered' : 'unknown' }
@@ -538,12 +559,17 @@ function gatesPass(facts: SessionFacts, work: WorkItem, runGates: boolean): Find
   return found[0] === 'met' && !merged && git.dirty + git.untracked > 0 ? ['unmet', 'the worktree has changes no gate has seen'] : found
 }
 
+/** A branch with no pull request whose work is already in the branch the repository integrates on: there is nothing to open a pull request for. */
+export function isInIntegration({ pr, git }: SessionFacts): boolean {
+  return pr === 'none' && git?.contentInIntegration === true && git.atIntegrationTip !== true
+}
+
 /** The finding every pull-request criterion shares when no pull request into the base can meet it. */
 function noPr(facts: SessionFacts, work: WorkItem): Finding | null {
   const { pr } = facts
   if (pr === 'none') return ['unmet', 'the branch has no pull request']
   if (!pr) return ['unknown', facts.prSource === 'unconfigured' ? 'no forge is set up for this repository' : forgeSilence(facts)]
-  if (targetsOtherBase(pr, work)) return ['unmet', `PR #${pr.number} targets ${quoteName(pr.base)}, not ${quoteName(work.base)}`]
+  if (targetsOtherBase(pr, work, facts.git)) return ['unmet', `PR #${pr.number} targets ${quoteName(pr.base)}, not ${quoteName(work.base)}`]
   return pr.merged && !facts.git ? NO_GIT : leftBehind(facts, work)
 }
 
@@ -633,7 +659,8 @@ function mergedToBase(facts: SessionFacts, work: WorkItem): Finding {
   if (merged) return ['met', `the tip is in ${base}`]
   const merge = mergeCoverage(facts, work)
   // After a squash or rebase merge the base never contains the tip itself.
-  if (merge?.state === 'covered') return ['met', merge.pr.asOf?.part === 'pr' ? mergedText(merge.pr) : `PR #${merge.pr.number} merged the tip into ${base}`]
+  if (merge?.state === 'covered') return ['met', merge.pr.asOf?.part === 'pr' ? mergedText(merge.pr) : `PR #${merge.pr.number} merged the tip into ${merge.pr.base ? quoteName(merge.pr.base) : base}`]
+  if (known && git.contentInBase === true) return ['met', `the changes of the branch are in ${base}`]
   if (!known) return ['unknown', `${base} was not compared with the tip`]
   if (merged === null) return ['unknown', `not known whether the tip is in ${base}`]
   if (pullUnread(facts)) return ['unknown', `the tip is not in ${base}, and a pull request may have merged it: ${forgeSilence(facts)}`]
@@ -658,9 +685,13 @@ function ownerAccepted({ git }: SessionFacts, { acceptedAt, acceptedTip }: WorkI
 
 /** The criteria about a pull request, once there is one that can meet them. */
 function pullRequestFinding(kind: CriterionKind, work: WorkItem, facts: SessionFacts): Finding {
+  // Work already on the branch the repository integrates on needs no pull request; what no pull request was read for stays unmet.
+  if (facts.pr === 'none' && isInIntegration(facts) && (kind === 'pr-open' || kind === 'pr-merged')) return ['met', `the work is already in ${quoteName(facts.git?.integrationBranch ?? '')}, the branch this repository integrates on`]
   const missing = noPr(facts, work)
   const { pr, git } = facts
   if (missing || !pr || pr === 'none') return missing ?? NO_GIT
+  const landed = landedElsewhere(facts, work)
+  if (landed && (kind === 'pr-open' || kind === 'pr-merged')) return ['met', `PR #${landed.number} was closed without a merge, and the work is in ${quoteName(pr.base)}: it went in through another pull request`]
   if (kind === 'pr-open') return prOpen(pr)
   if (kind === 'pr-merged') return prMerged(pr)
   return despiteMerge(kind, kind === 'ci-green' ? ciGreen(pr, git) : reviewClean(pr, facts), facts, work)

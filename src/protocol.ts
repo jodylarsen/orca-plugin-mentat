@@ -1,5 +1,6 @@
 import type { AgentPluginsView } from './agent-plugins-view'
 import type { DriverMode, DriverView } from './driver-types'
+import type { LiveCommitView } from './live-commit'
 import type { SupervisorTargetProject } from './supervisor-target'
 export type AgentState = 'working' | 'waiting' | 'blocked' | 'done' | 'idle' | 'error' | 'unknown'
 
@@ -217,6 +218,8 @@ export interface PromptDiffLine {
 
 /** One line of the wake log (`wakes.jsonl`): what one wake or forced action did. */
 export interface WakeLogEntry {
+  /** Which commit the worker ran at this wake, and whether its folder or main has moved on (`liveCommitView().text`). */
+  code?: string
   /** ISO time of the wake. */
   at: string
   /** `auto` is a wake; the others were forced. */
@@ -335,6 +338,8 @@ export interface SupervisorSnapshot {
   unlinkedMessageCount: number
   messages: OrchestrationMessageSummary[]
   clock: ClockStatus
+  /** Which commit the running worker was loaded from, against its folder and origin/main (`src/live-commit.ts`). */
+  liveCommit: LiveCommitView
   paused: {
     projects: string[]
     agents: string[]
@@ -441,6 +446,8 @@ export interface PluginSettings {
   driverDriveChats: boolean
   driverPairedHosts: boolean
   driverVerifyRetirement: boolean
+  /** Retire the worktree of finished work itself once its session, asked to clean up, is done and idle. Off by default. */
+  driverRetireWhenDue: boolean
   /** Rule IDs of the nudges the driver does not send, separated by commas; empty: it sends every kind. */
   driverDisabledRules: string
   /** Send the message that asks a session to merge. Off by default: a merge has rules the driver does not check. */

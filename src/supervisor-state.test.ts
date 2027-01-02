@@ -818,7 +818,7 @@ describe('a wake that would wait for ever', () => {
         nowMs: NOW + minute * MINUTE,
         logError: (source, message) => errors.push(`${source}: ${message}`)
       })
-    const log = () => fs.readFileSync(paths.wakeLogPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const log = () => fs.readFileSync(paths.wakeLogPath, 'utf8').trim().split('\n').map((l) => { const { code, ...entry } = JSON.parse(l); assert.match(String(code), /^worker runs /); return entry })
     const state = () => JSON.parse(fs.readFileSync(paths.wakeStatePath, 'utf8'))
     /** Runs when a check is mailed or a supervisor launched; a throw is a failed send. */
     const onSend = (hook: () => void): void => {
