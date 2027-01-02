@@ -7,7 +7,8 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
-import { checkoutCommit, liveCommitView, originMainCommit } from './live-commit'
+import { execFileSync } from 'node:child_process'
+import { checkoutCommit, liveCommitView, nodeLiveCommitFs, originMainCommit, shellWord } from './live-commit'
 
 const A = 'a'.repeat(40)
 const B = 'b'.repeat(40)
@@ -64,6 +65,50 @@ describe('checkoutCommit', () => {
   })
 })
 
+describe('what git may legally hold', () => {
+  it('follows a branch with a non-ASCII name or characters such as # and +', () => {
+    for (const name of ['feature/café', 'fix/issue#12', 'feat/c++']) {
+      const d = dir()
+      put(path.join(d, '.git/HEAD'), `ref: refs/heads/${name}\n`)
+      put(path.join(d, '.git/refs/heads', name), `${A}\n`)
+      assert.equal(checkoutCommit(d), A, name)
+    }
+  })
+  it('refuses a ref name git would refuse, a backslash and a path that climbs', () => {
+    for (const name of ['a..b', 'a b', 'a\\b', 'x.lock', 'a//b', 'a:b']) {
+      const d = dir()
+      put(path.join(d, '.git/HEAD'), `ref: refs/heads/${name}\n`)
+      assert.equal(checkoutCommit(d), null, name)
+    }
+  })
+})
+
+describe('nodeLiveCommitFs', () => {
+  it('does not wait for a FIFO in place of a file', () => {
+    const d = dir()
+    fs.mkdirSync(path.join(d, '.git'))
+    execFileSync('mkfifo', [path.join(d, '.git/HEAD')])
+    assert.equal(nodeLiveCommitFs.read(path.join(d, '.git/HEAD')), null)
+    assert.equal(checkoutCommit(d), null)
+  })
+  it('reads a regular file and says null for a missing one and a folder', () => {
+    const d = dir()
+    put(path.join(d, 'f'), 'text')
+    assert.equal(nodeLiveCommitFs.read(path.join(d, 'f')), 'text')
+    assert.equal(nodeLiveCommitFs.read(path.join(d, 'missing')), null)
+    assert.equal(nodeLiveCommitFs.read(d), null)
+  })
+})
+
+describe('shellWord', () => {
+  it('leaves a safe path as it is and quotes the rest, single quotes included', () => {
+    assert.equal(shellWord('/home/u/plugin'), '/home/u/plugin')
+    assert.equal(shellWord('/home/u/My Plugins'), "'/home/u/My Plugins'")
+    assert.equal(shellWord('/x; touch /y'), "'/x; touch /y'")
+    assert.equal(shellWord("/it's"), "'/it'\\''s'")
+  })
+})
+
 describe('originMainCommit', () => {
   it('reads the remote ref, loose or packed', () => {
     const d = dir()
@@ -84,15 +129,23 @@ describe('liveCommitView', () => {
     const v = liveCommitView(A, B, B, '/x')
     assert.equal(v.reloadNeeded, true)
     assert.match(v.text, /reload to run it \(orca plugin dev reload \/x\)/)
+    assert.equal(liveCommitView(A, B, B, '/my dir').command, "orca plugin dev reload '/my dir'")
   })
   it('says main differs while the folder has not moved', () => {
     const v = liveCommitView(A, A, B, '/x')
     assert.equal(v.reloadNeeded, false)
     assert.equal(v.mainDiffers, true)
+    assert.match(v.text, /fast-forward the folder, then reload/)
   })
   it('never claims the worker is current when a commit is not known', () => {
     const v = liveCommitView(null, A, A, '/x')
     assert.equal(v.reloadNeeded, false)
-    assert.match(v.text, /not known/)
+    assert.equal(v.mainDiffers, false)
+    assert.match(v.text, /the running commit not known/)
+    assert.ok(!/match/.test(v.text), 'no claim of a match')
+  })
+  it('names the folder commit when that is the unknown one', () => {
+    const v = liveCommitView(A, null, null, '/x')
+    assert.match(v.text, /^worker runs aaaaaaa; the folder's commit not known$/)
   })
 })

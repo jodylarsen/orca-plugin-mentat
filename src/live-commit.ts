@@ -4,34 +4,54 @@
  * a merge that reached the checkout is not live. Only files are read (`.git/HEAD`, the ref, `packed-refs`), never
  * a git program: the repository's configuration is not trusted to run anything. Pure apart from the reads, which
  * `LiveCommitFs` supplies.
+ *
+ * What it says is the commit the folder had out when the worker loaded, not a proof of the loaded files: an
+ * uncommitted edit to a source file is not seen.
  */
 import fs from 'node:fs'
 import path from 'node:path'
 
 export interface LiveCommitFs {
-  /** The text of a file, or null when it is missing or cannot be read. */
+  /** The text of a regular file, or null when it is missing, is not a regular file, is too large or cannot be read. */
   read: (file: string) => string | null
 }
 
+/** No file of git that is read here is larger than this (`packed-refs` of a large repository is the biggest). */
+const MAX_READ_BYTES = 4 * 1024 * 1024
+
 export const nodeLiveCommitFs: LiveCommitFs = {
   read(file) {
+    let fd: number | undefined
     try {
-      return fs.readFileSync(file, 'utf8')
+      // Not blocking: a FIFO in place of a file must not hold the worker's start-up.
+      fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
+      const stat = fs.fstatSync(fd)
+      if (!stat.isFile() || stat.size > MAX_READ_BYTES) return null
+      const buffer = Buffer.alloc(stat.size)
+      const read = fs.readSync(fd, buffer, 0, stat.size, 0)
+      return buffer.toString('utf8', 0, read)
     } catch {
       // Not there or not readable: the commit is then not known.
       return null
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd)
     }
   }
 }
 
 const SHA = /^[0-9a-f]{40}$/
 const MAX_REF_DEPTH = 5
+// What git itself refuses in a ref name, and a backslash: anything else (a non-ASCII letter, `#`, `+`) is a legal branch name.
+// eslint-disable-next-line no-control-regex
+const REF = /^refs\/[^\\\u0000-\u0020\u007f~^:?*[]+$/u
+
+const isRefName = (ref: string): boolean => REF.test(ref) && !ref.includes('..') && !ref.includes('//') && !ref.includes('@{') && !ref.endsWith('/') && !ref.endsWith('.lock')
 
 /** The git folder of a checkout: `.git` itself, or the folder a worktree's `.git` file names. */
 function gitDirOf(dir: string, io: LiveCommitFs): string | null {
   const dot = path.join(dir, '.git')
   const text = io.read(dot)
-  if (text === null) return path.join(dir, '.git')
+  if (text === null) return dot
   const match = /^gitdir: (.+)\n?$/.exec(text)
   return match ? path.resolve(dir, match[1].trim()) : null
 }
@@ -43,7 +63,7 @@ function commonDirOf(gitDir: string, io: LiveCommitFs): string {
 }
 
 function refCommit(ref: string, gitDir: string, common: string, io: LiveCommitFs, depth = 0): string | null {
-  if (depth > MAX_REF_DEPTH || !/^refs\/[A-Za-z0-9._\/-]+$/.test(ref) || ref.includes('..')) return null
+  if (depth > MAX_REF_DEPTH || !isRefName(ref)) return null
   for (const base of [gitDir, common]) {
     const loose = io.read(path.join(base, ref))?.trim()
     if (loose && SHA.test(loose)) return loose
@@ -79,22 +99,35 @@ export interface LiveCommitView {
   originMain: string | null
   /** The folder has a different commit than the one running: a merge or checkout reached it and the worker was not reloaded. */
   reloadNeeded: boolean
-  /** `origin/main` is not the running commit: main is ahead of (or differs from) what runs. Needs a fetch to be current. */
+  /** `origin/main` is known and is not the running commit: main has moved on (or the folder is on other work). Needs a fetch to be current. */
   mainDiffers: boolean
   /** One line for the panel and the wake log. */
   text: string
-  /** The one command that loads the folder's code. */
+  /** The one command that loads the folder's code, with the folder quoted for a shell. */
   command: string
 }
 
 const short = (sha: string | null): string => (sha ? sha.slice(0, 7) : 'unknown')
 
-/** The view of what runs against what is on disk. Unknown commits never claim the worker is current. */
+/** A word for a POSIX shell: as it is when it holds only safe characters, else in single quotes. */
+export function shellWord(word: string): string {
+  return /^[A-Za-z0-9_./@:+,=-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`
+}
+
+/** What is known of the commits, in words: only what is known is claimed, and an unknown one is named. */
+function stateText(running: string | null, checkout: string | null, originMain: string | null, command: string): string {
+  const unknown = [running === null && 'the running commit', checkout === null && 'the folder\'s commit'].filter(Boolean)
+  if (unknown.length > 0) return `${unknown.join(' and ')} not known`
+  if (running !== checkout) return `the folder is at ${short(checkout)}: reload to run it (${command})`
+  if (originMain === null) return 'the folder matches what runs; origin/main not known'
+  return running === originMain ? 'the folder and origin/main match what runs' : `origin/main is ${short(originMain)}, not what runs: fast-forward the folder, then reload`
+}
+
+/** The view of what runs against what is on disk. An unknown commit never claims the worker is current. */
 export function liveCommitView(running: string | null, checkout: string | null, originMain: string | null, folder: string): LiveCommitView {
-  const reloadNeeded = running === null || checkout === null ? false : running !== checkout
+  const known = running !== null && checkout !== null
+  const reloadNeeded = known && running !== checkout
   const mainDiffers = running !== null && originMain !== null && running !== originMain
-  const command = `orca plugin dev reload ${folder}`
-  const state = running === null || checkout === null ? 'the running commit is not known' : reloadNeeded ? `the folder is at ${short(checkout)}: reload to run it (${command})` : 'the folder matches what runs'
-  const main = originMain === null ? '' : mainDiffers ? `; origin/main is ${short(originMain)}, not what runs` : '; origin/main is what runs'
-  return { running, checkout, originMain, reloadNeeded, mainDiffers, command, text: `worker runs ${short(running)}; ${state}${main}` }
+  const command = `orca plugin dev reload ${shellWord(folder)}`
+  return { running, checkout, originMain, reloadNeeded, mainDiffers, command, text: `worker runs ${short(running)}; ${stateText(running, checkout, originMain, command)}` }
 }
