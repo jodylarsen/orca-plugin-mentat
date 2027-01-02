@@ -11,7 +11,7 @@ import type { UnreadStretch } from './driver-forge-types'
 import type { ChatReading, DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
 import { IDLE_TURNS_AT, idleTurnsDetail, progressKeyOf, trackIdleTurns, type IdleTurns } from './driver-idle-turns'
 import { siblingNote } from './driver-listed-twice'
-import { MERGE_NOT_ASKED, afterTree, heldGuards, nudgeBudget, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
+import { MERGE_NOT_ASKED, afterTree, heldGuards, nudgeBudget, objectsIn, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
 import { nudgeText } from './session-driver-nudges'
 import { mergeNews, openMergesOf, shownUnverified, withKnownMerge, withMergesOfOthers, withMergeMarks, withMergeRead } from './session-driver-merge'
 import { applyRules, capIsPast, newsAbout, offersDueStep, waitsOnMergeOfOthers, type Context, type DecideInput, type Judged, type Verdict } from './session-driver-rules'
@@ -352,7 +352,7 @@ function dueAlarms(verdict: Verdict, factsKey: string, timing: Timing, raised: r
     news.push({ alarm: { kind: 'gate-slot', detail }, key: `gate-slot:${slotWait.tip}:${slotWait.since}` })
   }
   const idle = timing.idleTurns
-  if (idle && idle.turns >= IDLE_TURNS_AT) news.push({ alarm: { kind: 'idle-turns', detail: idleTurnsDetail(idle) }, key: `idle-turns:${idle.key}` })
+  if (idle && idle.turns >= IDLE_TURNS_AT) news.push({ alarm: { kind: 'idle-turns', detail: idleTurnsDetail(idle) }, key: `idle-turns:${idle.key}:${idle.since}` })
   if (transitionKind(timing.from, verdict.state) === 'reopen') tell('reopened', `the work was finished and has a step to do again: ${verdict.reason}`, newsAbout('reopened', work, facts.git, verdict.rule))
   return news
 }
@@ -470,20 +470,24 @@ function trackLeftBranch({ leftBranchAt }: DriverRecord, kept: WorkItem | null, 
 /** Turns after a message that changed nothing. A session Orca does not list, or one without a turn reported, keeps its count. */
 function idleTurnsOf({ facts, record }: Pick<DecideInput, 'facts' | 'record'>, base: DriverRecord, otherWork: boolean): IdleTurns | undefined {
   const before = otherWork ? undefined : base.idleTurns
-  if (!facts.session.present || facts.session.lastTurnEndedAt === undefined) return before
+  // While a turn runs the last reported end is the one before it: nothing is compared until it is over.
+  if (!facts.session.present || facts.session.status === 'working') return before
   const { git, pr, review, holds } = facts
   // A part that was not read (the forge failed) is no sign of progress or of none: the count stays as it was.
   if (!git || facts.prSource === 'error' || facts.reviewSource === 'error') return before
   const progressKey = progressKeyOf({
     tip: git.tip,
-    dirty: git.dirty + git.untracked,
+    dirty: git.dirty,
+    untracked: git.untracked,
+    ahead: git.ahead,
+    pushed: git.upstream !== null && git.upstream !== undefined,
     ...(pr && pr !== 'none' ? { prHead: pr.head, prMerged: pr.merged } : {}),
     ...(review && review !== 'none' ? { reviewHead: review.head } : {}),
     ownerQuestionOpen: holds.ownerQuestionOpen
   })
   // The newest message before the turn ended: one sent after it belongs to the next turn.
-  const ended = facts.session.lastTurnEndedAt
-  const sent = (record?.nudges ?? []).filter((n) => n.result !== 'failed' && n.clearedAt === undefined && n.at < ended).map((n) => n.at)
+  const ended = facts.session.lastTurnEndedAt ?? before?.countedEnd ?? 0
+  const sent = objectsIn(record?.nudges).filter((n) => n.result !== 'failed' && n.clearedAt === undefined && n.at < ended).map((n) => n.at)
   return trackIdleTurns({ ...(before ? { before } : {}), progressKey, lastTurnEndedAt: ended, ...(sent.length > 0 ? { lastMessageAt: Math.max(...sent) } : {}) })
 }
 

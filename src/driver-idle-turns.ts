@@ -13,6 +13,8 @@ export interface IdleTurns {
   turns: number
   /** The end of the newest turn looked at, so that no turn counts twice. */
   countedEnd: number
+  /** When the stretch began: the end of the turn at which the key last changed. The alarm is told once for each stretch. */
+  since: number
 }
 
 export interface ProgressParts {
@@ -21,13 +23,17 @@ export interface ProgressParts {
   prMerged?: boolean
   reviewHead?: string
   ownerQuestionOpen: boolean
-  /** Files changed or not tracked in the worktree: work that is not committed yet is still work. */
+  /** Files changed and files not tracked in the worktree: work that is not committed yet is still work. */
   dirty?: number
+  untracked?: number
+  /** Commits `origin` lacks of the branch, and whether it has the branch: a push is progress. */
+  ahead?: number | null
+  pushed?: boolean
 }
 
 /** Everything a turn may change that counts as acting. */
 export const progressKeyOf = (p: ProgressParts): string =>
-  JSON.stringify([p.tip ?? '', p.prHead ?? '', p.prMerged === true, p.reviewHead ?? '', p.ownerQuestionOpen, p.dirty ?? -1])
+  JSON.stringify([p.tip ?? '', p.prHead ?? '', p.prMerged === true, p.reviewHead ?? '', p.ownerQuestionOpen, p.dirty ?? -1, p.untracked ?? -1, p.ahead ?? -1, p.pushed === true])
 
 export interface IdleTurnInput {
   before?: IdleTurns
@@ -41,12 +47,12 @@ export interface IdleTurnInput {
 /** The counter after this pass. A turn counts when a message came after the last counted turn and before this one ended. */
 export function trackIdleTurns({ before, progressKey, lastTurnEndedAt, lastMessageAt }: IdleTurnInput): IdleTurns {
   const ended = lastTurnEndedAt ?? before?.countedEnd ?? 0
-  if (!before || before.key !== progressKey) return { key: progressKey, turns: 0, countedEnd: ended }
+  if (!before || before.key !== progressKey) return { key: progressKey, turns: 0, countedEnd: ended, since: ended }
   if (ended <= before.countedEnd) return before
-  const answered = lastMessageAt !== undefined && lastMessageAt > before.countedEnd && lastMessageAt < ended
-  return { key: progressKey, turns: before.turns + (answered ? 1 : 0), countedEnd: ended }
+  const answered = lastMessageAt !== undefined && lastMessageAt >= before.countedEnd && lastMessageAt < ended
+  return { ...before, turns: before.turns + (answered ? 1 : 0), countedEnd: ended }
 }
 
 /** The alarm's text: what happened and the step to take. Fixed words; it quotes only the count. */
 export const idleTurnsDetail = ({ turns }: IdleTurns): string =>
-  `${turns} turns after a message changed nothing: the session reads mail but does not act. Next step: send a direct terminal prompt, or replace the session once the worktree is checked for work that is not committed`
+  `${turns} turns after a message left the commit, pull request, review and owner questions as they were: the session reads mail but does not act. Next step: send a direct terminal prompt, or replace the session once the worktree is checked for work that is not committed`

@@ -63,6 +63,32 @@ describe('turns that change nothing', () => {
     assert.equal(decide({ record: nudged(first.record, NOW + MIN), facts: edited, now: NOW + 6 * MIN }).record.idleTurns?.turns, 0)
   })
 
+  it('compares nothing while a turn runs, so a commit of that turn is not counted as an idle one', () => {
+    const first = decide({ facts: turnAt(NOW), now: NOW })
+    const record = nudged(first.record, NOW + 2 * MIN)
+    const committed = { ...facts().git!, tip: 'c'.repeat(40) }
+    const midTurn = decide({ record, facts: facts({ session: session({ status: 'working', lastTurnEndedAt: NOW }), git: committed }), now: NOW + 4 * MIN })
+    assert.deepEqual(midTurn.record.idleTurns, first.record.idleTurns)
+    const over = decide({ record: midTurn.record, facts: facts({ session: session({ status: 'idle', lastTurnEndedAt: NOW + 6 * MIN }), git: committed }), now: NOW + 7 * MIN })
+    assert.equal(over.record.idleTurns?.turns, 0)
+  })
+
+  it('tells again in a later stretch that has the same key', () => {
+    let step = twoTurns()
+    const moved = facts({ session: session({ status: 'idle', lastTurnEndedAt: NOW + 25 * MIN }), git: { ...facts().git!, dirty: 2 } })
+    step = decide({ record: nudged(step.record, NOW + 21 * MIN), facts: moved, now: NOW + 26 * MIN })
+    assert.equal(step.record.idleTurns?.turns, 0)
+    for (const at of [35, 45, 55]) step = decide({ record: nudged(step.record, NOW + (at - 4) * MIN), facts: turnAt(NOW + at * MIN), now: NOW + (at + 1) * MIN })
+    assert.ok(kinds(step).includes('idle-turns'))
+  })
+
+  it('counts the first turn of a session whose first pass saw no turn yet', () => {
+    const first = decide({ facts: facts({ session: session({ status: 'idle' }) }), now: NOW })
+    assert.equal(first.record.idleTurns?.turns, 0)
+    const after = decide({ record: nudged(first.record, NOW + 2 * MIN), facts: turnAt(NOW + 5 * MIN), now: NOW + 6 * MIN })
+    assert.equal(after.record.idleTurns?.turns, 1)
+  })
+
   it('starts again when the commit moves', () => {
     let step = decide({ facts: turnAt(NOW), now: NOW })
     for (const at of [5, 15]) step = decide({ record: nudged(step.record, NOW + (at - 4) * MIN), facts: turnAt(NOW + at * MIN), now: NOW + (at + 1) * MIN })
