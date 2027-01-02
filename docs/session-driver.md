@@ -1372,6 +1372,11 @@ and from files in the state folder, and the worker runs as the same user as the 
   protected supervisor before releasing the text. A status change for the same pane cancels
   a pending reference. Other prompts pass through unchanged.
   The hook checks sibling activity and permission waits and reads the draft last.
+  An event on a new or unidentified pane holds the prompt. Before release, the hook
+  checks for a stop, changes to settings or approved policy, and the owner's holds.
+  The time limit runs from staging the reference. Controls other than a line feed
+  are refused before staging. A confirmed cancellation clears the intent without
+  recording a refusal.
   Orca also checks for a person's draft before paste and new typing before Enter.
   Only a matching receipt with `turn_started` after release confirms delivery.
   Even a bare reference might have started a turn. An uncertain delivery holds the step (§4.2).

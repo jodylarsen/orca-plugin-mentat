@@ -41,6 +41,10 @@ interface DeliveryDeps {
 /** One attempt only. An ambiguous receipt counts against the caps and prevents another attempt for the step. */
 export async function sendDriverNudge(deps: DeliveryDeps, request: NudgeRequest): Promise<NudgeSendResult> {
   const { identity, subject, body } = request
+  // The hook returns raw prompt text. Refuse terminal controls, including ESC, CR and C1.
+  if (/[\x00-\x09\x0b-\x1f\x7f-\x9f]/u.test(subject + body)) {
+    return { result: 'failed', held: true, detail: 'the prompt contains a terminal control character' }
+  }
   const to = addressOf(identity)
   if (!to || identity.host !== LOCAL_HOST) return { result: 'failed', detail: 'the session has no local address' }
   const supervisor = deps.supervisorHandle()
@@ -59,6 +63,12 @@ export async function sendDriverNudge(deps: DeliveryDeps, request: NudgeRequest)
         return { ...result, result: 'unknown', detail: 'Orca may have accepted input without releasing the verified prompt' }
       }
       return result
+    } catch (err: unknown) {
+      const reason = staged.hold()
+      if (reason && !staged.released() && err instanceof OrcaCliError && err.code === 'denied_by_plugin') {
+        return { result: 'failed', held: true, detail: reason }
+      }
+      throw err
     } finally {
       staged.close()
     }

@@ -15,6 +15,8 @@ import type { WorktreeMerge } from './session-driver-merge'
 import { appendJournal, readRecord, writeRecord, type DriverPaths } from './driver-store'
 
 export interface NudgeRequest {
+  /** Last synchronous check at the point of release, after all asynchronous reads. */
+  authorizationProblem: () => string | null
   /** The live terminal process from both lists. Chats have no terminal. */
   processIncarnation?: string
   identity: SessionIdentity
@@ -25,6 +27,8 @@ export interface NudgeRequest {
 
 /** `failed`: Orca refused it and delivered nothing. `unknown`: it may have been delivered. */
 export interface NudgeSendResult {
+  /** The host confirmed our own pre-write cancellation. No nudge was attempted. */
+  held?: boolean
   result: NudgeRecord['result']
   requestId?: string
   detail?: string
@@ -124,7 +128,7 @@ export interface PassRun {
   readonly errors: string[]
   /** Why this pass sends and runs nothing, or null. */
   blocked: string | null
-  /** Every due local terminal lacked a live process binding. */
+  /** No local terminal had a live process binding when a prompt was due. */
   missingBindings?: string
   readonly outcomes: Map<string, Outcome>
   /** The records the sessions were judged with. */

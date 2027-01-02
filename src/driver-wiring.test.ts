@@ -53,7 +53,7 @@ function realWorktree(): string {
 
 const releasedPrompts: TerminalPrompts = {
   onStatus: () => {},
-  stage: () => ({ marker: 'mentat-driver-input-reference', released: () => true, close: () => true })
+  stage: () => ({ marker: 'mentat-driver-input-reference', hold: () => undefined, released: () => true, close: () => true })
 }
 
 function wiring(over: Partial<DriverWiringDeps> = {}): DriverWiringDeps {
@@ -75,7 +75,7 @@ function wiring(over: Partial<DriverWiringDeps> = {}): DriverWiringDeps {
 
 const TERMINAL = { key: 'local:s1', host: 'local', agent: 'claude', kind: 'terminal', handle: 'term_s1', sessionId: 's1' } as SessionIdentity
 const CHAT = { key: 'local:s2', host: 'local', kind: 'chat', sessionId: 's2' } as SessionIdentity
-const nudge = (identity: SessionIdentity): NudgeRequest => ({ identity, ...(identity.kind === 'terminal' ? { processIncarnation: 'inc-s1' } : {}), subject: 'Next step', body: 'Commit your work.', requestKey: 'key-1' })
+const nudge = (identity: SessionIdentity): NudgeRequest => ({ identity, authorizationProblem: () => null, ...(identity.kind === 'terminal' ? { processIncarnation: 'inc-s1' } : {}), subject: 'Next step', body: 'Commit your work.', requestKey: 'key-1' })
 
 describe('direct prompts to a session', () => {
   const receipt = { requestId: 'req_1', processIncarnation: 'inc-s1', provider: 'claude', observation: 'supported', stages: ['input_accepted', 'turn_started'] }
@@ -107,6 +107,8 @@ describe('direct prompts to a session', () => {
     const original = session('s1')
     world.add([original, tree()])
     const identity = sessionIdentity(agentRow(original), terminalRow(original), 'local')!
+    let now = 0
+    let late = false
     let changed = false
     let lateDraft = false
     let siblingEvent = false
@@ -114,25 +116,29 @@ describe('direct prompts to a session', () => {
     const read: DriverWiringDeps['cli'] = async (args, options) => {
       const result = await world.cli(args, options)
       if (args[0] === 'worktree' && args[1] === 'ps') {
+        if (late) now += 1000
         if (lateDraft) world.sessions[0].draft = 'owner typing'
         if (siblingEvent) gate.onStatus({ terminalId: 'term_s2' })
       }
       // Only the conversation changes. The original pane, PTY, provider and incarnation all remain.
       if (swapped && args[0] === 'agent' && args[1] === 'list') result.agents[0].orcaSessionId = 'another-session'
-      if (args[0] === 'agent' && args[1] === 'list') gate.onStatus({ paneKey: changed ? identity.paneKey : 'unrelated' })
+      if (args[0] === 'agent' && args[1] === 'list') gate.onStatus(changed ? { paneKey: identity.paneKey } : { terminalId: 'term_other' })
       return result
     }
     let gate!: TerminalPrompts
-    const w = await mountWorker({ default: orca => { gate = createTerminalPrompts(orca.hooks, read) } },
+    const w = await mountWorker({ default: orca => { gate = createTerminalPrompts(orca.hooks, read, () => now) } },
       { host: mockHost(), hooks: ['terminal.send', 'agent.prompt.before'] })
     const body = 'Fix the CI failure.\n> "quoted data" is evidence.'
     try {
-      for (const change of ['late-draft', 'sibling-event', 'sibling-busy', 'permission', 'status-event', 'swapped', 'busy', 'draft', 'supervisor', 'raw', 'unchanged', 'missed']) {
+      for (const change of ['late-hook', 'new-sibling', 'paused', 'observe', 'late-draft', 'sibling-event', 'sibling-busy', 'permission', 'status-event', 'swapped', 'busy', 'draft', 'supervisor', 'raw', 'unchanged', 'missed']) {
+        now = 0
+        late = change === 'late-hook'
         lateDraft = change === 'late-draft'
-        siblingEvent = change === 'sibling-event'
+        siblingEvent = change === 'sibling-event' || change === 'new-sibling'
         changed = change === 'status-event'
         swapped = false
-        world.sessions = [session('s1')]
+        world.sessions = [session('s1'), session('other')]
+        let stop: string | null = null
         let supervisor = 'term_sup'
         const cli: DriverWiringDeps['cli'] = async args => {
           assert.equal(args.includes(body), false)
@@ -142,7 +148,7 @@ describe('direct prompts to a session', () => {
           if (change === 'swapped') swapped = true
           if (change === 'busy') world.sessions[0].state = 'working'
           if (change === 'permission') world.sessions[0].waiting = true
-          if (siblingEvent || change === 'sibling-busy') world.sessions.push(session('s2', { worktree: '/work/s1', state: siblingEvent ? 'done' : 'working' }))
+          if (change === 'sibling-event' || change === 'sibling-busy') world.sessions.push(session('s2', { worktree: '/work/s1', state: siblingEvent ? 'done' : 'working' }))
           if (change === 'draft') world.sessions[0].draft = 'unfinished'
           if (change === 'supervisor') supervisor = 'term_s1'
           if (change === 'raw') {
@@ -150,6 +156,8 @@ describe('direct prompts to a session', () => {
             assert.equal(raw.kind, 'deny')
             throw new OrcaCliError('Refused input', 'denied_by_plugin')
           }
+          if (late) now = 700
+          if (change === 'paused' || change === 'observe') stop = change
           const answer = await w.hooks.fire('agent.prompt.before', event)
           if (change === 'unchanged') {
             assert.equal(answer.kind, 'continue')
@@ -157,17 +165,32 @@ describe('direct prompts to a session', () => {
             assert.equal((await w.hooks.fire('agent.prompt.before', event)).kind, 'deny')
           } else {
             assert.equal(answer.kind, 'deny')
+            if (late) return started
             throw new OrcaCliError('Refused input', 'denied_by_plugin')
           }
           return started
         }
-        const result = await sendDriverNudge({ prompts: gate, cli, supervisorHandle: () => supervisor }, { ...nudge(identity), body })
-        assert.equal(result.result, change === 'unchanged' ? 'sent' : change === 'missed' ? 'unknown' : 'failed', change)
+        const result = await sendDriverNudge({ prompts: gate, cli, supervisorHandle: () => supervisor }, { ...nudge(identity), body, authorizationProblem: () => stop })
+        assert.equal(result.result, change === 'unchanged' ? 'sent' : change === 'missed' || late ? 'unknown' : 'failed', change)
+        if (stop) assert.deepEqual([result.held, result.detail], [true, stop])
+        if (lateDraft) assert.match(result.detail ?? '', /unsent text/)
       }
       const other = { terminalId: 'term_sup', text: 'unrelated', enter: true, inputKind: 'driving' as const }
       assert.deepEqual(await w.hooks.fire('terminal.send', other), { kind: 'continue', event: other })
     } finally {
       await w.deactivate()
+    }
+  })
+
+  it('refuses terminal control bytes in the subject or quoted evidence before staging', async () => {
+    for (const text of ['\x1b[201~\r', '\x9b', '\x7f', '\x00']) {
+      for (const field of ['subject', 'body']) {
+        let called = false
+        const result = await sendDriverNudge({
+          prompts: releasedPrompts, cli: async () => { called = true; return started }, supervisorHandle: () => 'term_sup'
+        }, { ...nudge(TERMINAL), [field]: text })
+        assert.deepEqual([called, result.held], [false, true])
+      }
     }
   })
 

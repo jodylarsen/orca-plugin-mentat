@@ -417,6 +417,37 @@ describe('what a pass sends', () => {
     })
   }
 
+  it('checks settings, holds and service shutdown synchronously at release and cancels without spending a nudge', async () => {
+    for (const change of ['pause', 'observe', 'stop']) {
+      const { world, pass, dir, journal } = setup([session('s1'), DIRTY])
+      const result = await pass({ sendNudge: async request => {
+        assert.equal(request.authorizationProblem(), null)
+        if (change === 'pause') world.pausedAgents.add('term_s1')
+        if (change === 'observe') world.settingsNow = actSettings({ driverMode: 'observe' })
+        if (change === 'stop') world.stopReason = 'stopped'
+        const why = request.authorizationProblem()
+        assert.ok(why)
+        return { result: 'failed', held: true, detail: why }
+      } })
+      assert.match(result.view.sessions[0].held ?? '', /paused|settings changed|stopped/, change)
+      assert.equal(world.nudgeTimes.length, 0)
+      assert.equal(recordOf(dir, 's1').intent, null)
+      assert.deepEqual(recordOf(dir, 's1').nudges, [])
+      assert.equal(journal('nudge').at(-1)?.held, true)
+    }
+  })
+
+  it('does not diagnose a driver-wide standstill for one stale pane beside a healthy worker', async () => {
+    const { world, pass, dir } = setup([session('s1'), DIRTY], [session('s2', { state: 'working' }), tree()])
+    await pass({ cli: async (args, options) => {
+      const result = await world.cli(args, options)
+      if (args[0] === 'terminal' && args[1] === 'list') delete result.terminals[0].ptyId
+      return result
+    } })
+    assert.equal(readHeartbeat(driverPaths(dir))?.standstill, undefined)
+    assert.equal(world.sent.length, 0)
+  })
+
   it('records one hold without an intent or refusal while a terminal lacks a process binding', async () => {
     const { world, pass, journal, dir } = setup([session('s1'), DIRTY])
     const cli = async (args: string[], options?: { stdin?: string }) => {
@@ -816,8 +847,10 @@ describe('which sessions are driven', () => {
 
   it('holds enabled chats before recording a delivery intent when the transport needs a terminal', async () => {
     const { dir, world, pass, journal } = setup([session('s1', { kind: 'chat' }), DIRTY])
+    world.noSender = 'no supervisor'
     const { view } = await pass({ settings: actSettings({ driverDriveChats: true }), chatNudgeProblem: 'no terminal' })
     assert.equal(view.sessions[0].held, 'no terminal')
+    assert.deepEqual(readHeartbeat(driverPaths(dir))?.noSender, { held: 0, passes: 0 })
     assert.equal(world.sent.length, 0)
     assert.equal(recordOf(dir, 's1').intent, null)
     assert.equal(journal('nudge').at(-1)?.held, true)

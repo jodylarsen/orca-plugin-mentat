@@ -7,7 +7,7 @@
  */
 import { isDeepStrictEqual } from 'node:util'
 import { HOUR_MS, MAX_NUDGES_PER_HOUR, type DeliveryLedger } from './driver-deliveries'
-import { promptBinding } from './driver-facts'
+import { holdFact, holdReason, promptBinding } from './driver-facts'
 import { sessionLabel, type RemoteFacts, type Target } from './driver-pass-facts'
 import { canonicalPath } from './driver-place'
 import { changedReason, draftProblem, planFor, rememberSimulated, secondLook, type Plan, type SecondLook } from './driver-pass-look'
@@ -137,7 +137,21 @@ interface ConfirmedNudge {
 
 async function trySend(run: PassRun, { look, nudge, processIncarnation }: ConfirmedNudge, requestKey: string): Promise<NudgeSendResult> {
   try {
-    return await run.deps.sendNudge({ identity: look.target.identity, subject: nudge.subject, body: nudge.body, requestKey, ...(processIncarnation ? { processIncarnation } : {}) })
+    const { deps } = run
+    const { identity } = look.target
+    const settings = deps.settingsNow()
+    const authorizationProblem = () => {
+      const stopped = deps.mayAct(identity.project)
+      if (stopped) return stopped
+      const current = deps.settingsNow()
+      if (current.mode !== 'act' || !isDeepStrictEqual(settings, current)) return 'the driver settings changed'
+      const policy = deps.readPolicy()
+      if (policy.error || policy.approvedSha256 !== look.policySha256) return 'the approved project rules changed'
+      const holds = deps.holds(undefined, deps.memory.repoNames ?? undefined)
+      if ('error' in holds) return 'the current holds could not be read'
+      return holdReason(holdFact(identity, holds.sources))
+    }
+    return await deps.sendNudge({ identity, authorizationProblem, subject: nudge.subject, body: nudge.body, requestKey, ...(processIncarnation ? { processIncarnation } : {}) })
   } catch (err: unknown) {
     // It broke somewhere on the way: the message may have been delivered.
     return { result: 'unknown', detail: errorText(err) }
@@ -227,7 +241,12 @@ async function sendOne(run: PassRun, plan: Plan): Promise<void> {
   // Entered first: a message that is not in the ledger must not go out.
   const notEntered = inLedger(run, (ledger) => ledger.note({ id: requestKey, at, result: 'unknown' }))
   if (notEntered) return cancel(run, o, planned, notEntered)
-  const { result, requestId, detail } = await trySend(run, confirmed, requestKey)
+  const { result, requestId, detail, held } = await trySend(run, confirmed, requestKey)
+  if (held && result === 'failed') {
+    inLedger(run, ledger => ledger.settle(requestKey, result))
+    o.inputHold = detail ?? 'input was held before writing'
+    return cancel(run, o, planned, o.inputHold)
+  }
   if (result === 'failed') run.refused += 1
   else run.sent += 1
   inLedger(run, (ledger) => ledger.settle(requestKey, result))
@@ -242,15 +261,10 @@ const inOrder = (a: Plan, b: Plan): number => Number(b.real) - Number(a.real) ||
 async function sendNudges(run: PassRun, plans: readonly Plan[]): Promise<void> {
   const due = plans.filter(p => nudgeOf(p.decision) && !p.o.recovered)
   const terminals = due.filter(p => p.real && p.o.target.identity.kind === 'terminal')
-  if (terminals.length && terminals.every(({ o: { target: { entry } } }) => !entry || !promptBinding(entry.agent, entry.terminal))) {
-    run.missingBindings = 'Orca could not verify a live process for any worker terminal due for a prompt'
+  if (terminals.length && !run.world.entries.some(e => e.reachable && promptBinding(e.agent, e.terminal))) {
+    run.missingBindings = 'Orca could not verify a live process for any local agent terminal'
   }
   for (const plan of due) {
-    const nobody = run.blocked ? null : run.deps.senderProblem()
-    if (nobody) {
-      waitForSender(run, plan, nobody)
-      continue
-    }
     // Old hosts and panes that have returned to a shell can stay listed indefinitely.
     // Hold once before writing an intent. confirmNudge repeats the check on the fresh listing.
     const { entry, identity } = plan.o.target
@@ -262,6 +276,11 @@ async function sendNudges(run: PassRun, plans: readonly Plan[]): Promise<void> {
     if (identity.kind === 'terminal' && (!entry || !promptBinding(entry.agent, entry.terminal))) {
       plan.o.inputHold = 'could not verify a live worker process in the terminal'
       noteHold(run, plan, 'nudge', plan.o.inputHold)
+      continue
+    }
+    const nobody = run.blocked ? null : run.deps.senderProblem()
+    if (nobody) {
+      waitForSender(run, plan, nobody)
       continue
     }
     // The draft is looked for first: while there is one, the longer look is not worth its reads.
