@@ -880,6 +880,26 @@ describe('work mode: one review', () => {
       assert.match(allowed.next ?? '', /Recorded for pull request #7/)
     })
 
+    it('counts the delta reviews of both histories together, each head once', async () => {
+      const repo = makeRepo()
+      const { s, head } = forged(repo, open, { cap: 1, deltaCap: 3 })
+      assert.equal((await s.review(repo, { forPr: 7 })).exitCode, EXIT.clean, s.out())
+      repo.put('src/a.ts', 'export const a = 3\n')
+      const second = repo.commitAll('second')
+      assert.match((await s.review(repo, { forPr: 7 })).next ?? '', /Recorded/, s.out()) // delta 1: both histories
+      repo.put('src/a.ts', 'export const a = 4\n')
+      repo.commitAll('third')
+      assert.equal((await s.review(repo)).exitCode, EXIT.clean, s.out()) // delta 2: this work only
+      const real = path.join(folder(s, `o__r-7-${second.slice(0, 12)}-delta-${head.slice(0, 12)}`), 'verdict.json')
+      const h = '9'.repeat(40)
+      prReview.writeVerdictFile(folder(s, `o__r-7-${h.slice(0, 12)}-delta-${head.slice(0, 12)}`), { ...JSON.parse(fs.readFileSync(real, 'utf8')), head: h }) // delta 3: the pull request flow only
+      repo.put('src/a.ts', 'export const a = 5\n')
+      repo.commitAll('fourth')
+      const r = await s.review(repo, { forPr: 7 })
+      assert.equal(r.exitCode, EXIT.cannotRun, s.out())
+      assert.match(r.detail ?? '', /has had 3 delta reviews and the cap is 3/)
+    })
+
     it('follows the chain of recorded reviews back to a whole one: a delta whose predecessor lost its start is refused', async () => {
       const repo = makeRepo()
       const { s, head } = forged(repo, open, { cap: 1 })

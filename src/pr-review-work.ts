@@ -187,7 +187,11 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
     }
   }
   if (args.forPr !== undefined && scope.kind === 'delta' && config.process && !args.deltaAfterCap) {
-    const counted = new Set(reviewedRuns(runsDir, repo, args.forPr).filter((r) => r.fromHead !== null && r.head !== head).map((r) => r.head))
+    // The delta reviews of both histories, each head once: those of the pull request flow and copies, and those this work had here.
+    const counted = new Set([
+      ...reviewedRuns(runsDir, repo, args.forPr).filter((r) => r.fromHead !== null && r.head !== head).map((r) => r.head),
+      ...runs.filter((r) => r.base === base && r.fromHead !== null && r.head !== head && (r.verdict === 'clean' || r.verdict === 'findings')).map((r) => r.head)
+    ])
     if (counted.size >= config.process.deltaReviewCap) {
       throw new WorkError(`pull request #${args.forPr} has had ${counted.size} delta reviews and the cap is ${config.process.deltaReviewCap}: the decision is the owner's. Do not review another head until the owner has decided; if the owner allows one more, repeat with delta_after_cap.`)
     }
