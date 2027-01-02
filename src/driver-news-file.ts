@@ -68,6 +68,20 @@ export function newsEntries({ causes, step, at, host, session, label, rule }: Ne
 
 const lineOf = (entry: NewsEntry): string => `${JSON.stringify(entry)}\n`
 
+/** The `at` of the last complete entry of a file's text, 0 when there is none. */
+function newestAt(text: string): number {
+  const lines = text.split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const at = (JSON.parse(lines[i]) as { at?: unknown }).at
+      if (typeof at === 'number' && Number.isFinite(at)) return at
+    } catch {
+      // An empty or cut-off line: look at the one before it.
+    }
+  }
+  return 0
+}
+
 function readIfPresent(file: string): string | null {
   try {
     return fs.readFileSync(file, 'utf8')
@@ -131,7 +145,12 @@ function tailOf(old: string, maxBytes: number): string {
 
 /** An archive name that is not taken: the time, or the next number after the newest archive when two rotations share one. */
 function freeArchive(dir: string, now: number): string {
-  const taken = fs.readdirSync(dir).filter((name) => /^news\.jsonl\.\d{15}$/.test(name)).sort()
+  let taken: string[] = []
+  try {
+    taken = fs.readdirSync(dir).filter((name) => /^news\.jsonl\.\d{15}$/.test(name)).sort()
+  } catch {
+    // A folder that cannot be listed gets the time as the name; the exclusive create below still refuses a name that is taken.
+  }
   const newest = taken.length > 0 ? Number(taken[taken.length - 1].slice(NEWS_FILE.length + 1)) : 0
   return path.join(dir, `${NEWS_FILE}.${String(Math.max(now, newest + 1)).padStart(15, '0')}`)
 }
@@ -145,7 +164,14 @@ function rotate(dir: string, file: string, old: string, entries: readonly NewsEn
   try {
     fs.writeFileSync(next, tail + entries.map(lineOf).join(''), { mode: 0o600 })
     fs.writeFileSync(archiveTmp, old, { mode: 0o600 })
-    fs.linkSync(archiveTmp, archive)
+    try {
+      fs.linkSync(archiveTmp, archive)
+    } catch (err: unknown) {
+      // A name that is taken is the one thing never to get past; a file system with no hard links gets an exclusive copy.
+      if (err instanceof Error && 'code' in err && err.code === 'EEXIST') throw err
+      archived = true
+      fs.copyFileSync(archiveTmp, archive, fs.constants.COPYFILE_EXCL)
+    }
     archived = true
     fs.unlinkSync(archiveTmp)
     fs.renameSync(next, file)
@@ -194,9 +220,15 @@ export function appendNews(dir: string, entries: readonly NewsEntry[], maxBytes:
   const file = path.join(dir, NEWS_FILE)
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   const old = readIfPresent(file)
-  if (old !== null && Buffer.byteLength(old) >= maxBytes) return rotate(dir, file, old, entries, now, maxBytes, list)
+  // The times are later than the newest in the file, also after a restart or a clock set back.
+  let previous = newestAt(old ?? '')
+  const ordered = entries.map((e) => {
+    previous = Math.max(e.at, previous + 1)
+    return previous === e.at ? e : { ...e, at: previous }
+  })
+  if (old !== null && Buffer.byteLength(old) >= maxBytes) return rotate(dir, file, old, ordered, now, maxBytes, list)
   const lead = old !== null && old !== '' && !old.endsWith('\n') ? '\n' : ''
-  appendLines(file, lead + entries.map(lineOf).join(''))
+  appendLines(file, lead + ordered.map(lineOf).join(''))
   return {}
 }
 
@@ -219,7 +251,7 @@ const droppedEntry = (dropped: number, at: number): NewsEntry => ({ at, host: 'l
 export function appendNewsWithBacklog(owner: object, dir: string, entries: readonly NewsEntry[], maxBytes?: number): AppendResult {
   const before = backlogs.get(owner)
   const pending = [...(before?.entries ?? []), ...entries]
-  const marker = before?.dropped ? [droppedEntry(before.dropped, Date.now())] : []
+  const marker = before?.dropped ? [droppedEntry(before.dropped, uniqueAt(Date.now()))] : []
   try {
     const result = appendNews(dir, [...marker, ...pending], maxBytes)
     backlogs.delete(owner)

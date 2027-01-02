@@ -140,6 +140,28 @@ describe('appendNews', () => {
     const made = newsEntries({ ...base, at: 5, causes: ['a', 'b', 'c'] })
     assert.ok(made[0].at < made[1].at && made[1].at < made[2].at)
   })
+  it('puts new entries after the newest one in the file, after a restart or a clock set back', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    appendNews(dir, [{ at: 1_000_000, host: 'local', session: 's', label: 'l', rule: 'r', text: 'old', step: '' }])
+    appendNews(dir, [{ at: 500, host: 'local', session: 's', label: 'l', rule: 'r', text: 'new', step: '' }, { at: 500, host: 'local', session: 's', label: 'l', rule: 'r', text: 'newer', step: '' }])
+    const ats = lines(path.join(dir, NEWS_FILE)).map((l) => JSON.parse(l).at)
+    assert.deepEqual(ats, [1_000_000, 1_000_001, 1_000_002])
+  })
+  it('gives the dropped marker a time like any entry', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
+    dirs.push(dir)
+    const owner = {}
+    fs.mkdirSync(path.join(dir, NEWS_FILE))
+    const many = Array.from({ length: BACKLOG_KEPT + 1 }, (_, i) => newsEntries({ ...base, at: i, causes: [`n${i}`] })[0])
+    assert.throws(() => appendNewsWithBacklog(owner, dir, many))
+    fs.rmSync(path.join(dir, NEWS_FILE), { recursive: true })
+    const fresh = newsEntries({ ...base, at: 1, causes: ['fresh'] })
+    appendNewsWithBacklog(owner, dir, fresh)
+    const ats = lines(path.join(dir, NEWS_FILE)).map((l) => JSON.parse(l).at)
+    assert.deepEqual(ats, [...ats].sort((a, b) => a - b))
+    assert.equal(new Set(ats).size, ats.length)
+  })
   it('never replaces an archive, when two rotations share a time', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-newsfile-'))
     dirs.push(dir)
