@@ -444,7 +444,15 @@ async function mailQueued(run: PassRun, sendNews: NonNullable<DriverPassDeps['se
   // A batch that Orca refused goes behind the others and is not tried again in this pass, so that one line it cannot take does not hold up the rest.
   const refused = new Set<string>()
   for (let sent = 0; sent < MAX_MAILS_PER_PASS; sent++) {
-    const due = [...unmailed].filter(([key, item]) => !refused.has(key) && deps.mayAct(item.project) === null).slice(0, deps.memory.mailBatch ?? MAX_MAIL_LINES)
+    // A line that was in a refused mail carries its own limit, halved at each refusal, so that the line Orca cannot take is found while the others are delivered.
+    const due: Array<[string, (typeof unmailed extends Map<string, infer V> ? V : never)]> = []
+    let limit = MAX_MAIL_LINES
+    for (const entry of unmailed) {
+      if (due.length >= limit) break
+      if (refused.has(entry[0]) || deps.mayAct(entry[1].project) !== null) continue
+      due.push(entry)
+      limit = Math.min(limit, entry[1].batch ?? MAX_MAIL_LINES)
+    }
     const mail = newsMail(due.map(([, item]) => datedLine(item.line, item.at)))
     if (!mail) return
     let res: NudgeSendResult
@@ -457,16 +465,15 @@ async function mailQueued(run: PassRun, sendNews: NonNullable<DriverPassDeps['se
     }
     if (res.result === 'failed') {
       deps.logError?.('driver', `the mail of news to the supervisor was refused: ${cleanText(res.detail ?? '')}`)
-      deps.memory.mailBatch = Math.max(1, Math.floor(due.length / 2))
+      const batch = Math.max(1, Math.floor(due.length / 2))
       for (const [key, item] of due) {
         unmailed.delete(key)
-        unmailed.set(key, item)
+        unmailed.set(key, { ...item, batch })
         refused.add(key)
       }
       continue
     }
     for (const [key] of due) unmailed.delete(key)
-    if (res.result === 'sent') deps.memory.mailBatch = undefined
     if (res.result === 'unknown') {
       // It may have arrived, so it is not repeated; the owner is told it is uncertain, and the rest waits for the next pass.
       deps.logError?.('driver', `the mail of ${due.length} news lines to the supervisor may not have arrived: ${cleanText(res.detail ?? '')}`)

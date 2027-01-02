@@ -196,6 +196,23 @@ describe('mail of the driver\'s news to the supervisor', () => {
     for (let i = 0; i < 10; i++) if (i !== 3) assert.match(delivered, new RegExp(`n0${i}`))
     assert.equal(deps.memory.unmailed.size, 1)
   })
+  it('goes on isolating a refused line while new lines keep arriving', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-news-'))
+    dirs.push(dir)
+    const world = new FakeWorld()
+    for (let i = 0; i < 11; i++) world.add([session(`n${String(i).padStart(2, '0')}`), tree({ dirty: 1 })])
+    const deps = passDeps(world, dir, { settings: actSettings() })
+    await runDriverPass(deps)
+    world.sessions = []
+    world.mailRefuses = (body) => body.includes('n03')
+    world.now += 2 * HOUR
+    for (let pass = 0; pass < 8; pass++) {
+      deps.memory.unmailed.set(`late${pass}\nlate ${pass}`, { line: `late ${pass}`, project: [...deps.memory.unmailed.values()][0]?.project ?? 'p', at: world.now })
+      await runDriverPass(deps)
+    }
+    const delivered = world.mails.filter((m) => !m.body.includes('n03')).map((m) => m.body).join('\n')
+    for (let i = 0; i < 11; i++) if (i !== 3) assert.match(delivered, new RegExp(`n${String(i).padStart(2, '0')}`))
+  })
   it('does not stop the pass when the sender lookup throws', async () => {
     const { world, pass, deps } = await gone()
     world.noSender = 'there is no supervisor session'
@@ -247,6 +264,7 @@ describe('mail of the driver\'s news to the supervisor', () => {
     await pass(25 * HOUR)
     assert.equal(world.mails.length, 0)
     assert.equal(deps.memory.unmailed.size, 0)
+    assert.ok(world.logged.some((l) => /not mailed to the supervisor within a day/.test(l)))
   })
   it('logs a mail that may not have arrived and leaves the next batches for the next pass', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-news-'))
