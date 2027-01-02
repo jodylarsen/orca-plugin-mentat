@@ -64,6 +64,7 @@ import { duplicateArtifact, MAX_ARTIFACTS, parseArtifactSpec, runBranchReview, t
 import { applyTddFlag, buildTddDiff, collectTddChecked, finishTddFlags, newTddFlags, renderTdd, type TddArgs, type TddChecked, type TddFlags } from './pr-review-tdd.ts'
 import { fastFindings, refusedWrite, fastPrKey, phaseTwo, publishMediums, screenChange } from './pr-review-fast.ts'
 import { buildPrompt } from './pr-review-prompt.ts'
+import { causeNote, failureRecord } from './pr-review-stderr.ts'
 
 export { buildPrompt, buildWorkPrompt } from './pr-review-prompt.ts'
 
@@ -306,7 +307,9 @@ async function attemptReview(spec: ReviewerSpec, prompt: string, deps: RunDeps, 
   try {
     const outcome = await (deps.runReviewer ?? defaultRunReviewer)(inv, cwd, timeoutMs)
     // A timeout or a reviewer that cannot start would fail the same way again.
-    return { result: parseReviewerOutput(spec.name, outcome), retryable: !outcome.timedOut && !outcome.spawnError }
+    const parsed = parseReviewerOutput(spec.name, outcome)
+    const result = parsed.verdict === 'error' ? { ...parsed, failure: { exitCode: outcome.code, stderr: outcome.stderr } } : parsed
+    return { result, retryable: !outcome.timedOut && !outcome.spawnError }
   } catch (err: any) {
     return { result: { name: spec.name, verdict: 'error', text: '', detail: `${spec.name} failed: ${err?.message || err}` }, retryable: false }
   }
@@ -378,6 +381,9 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
     fs.rmSync(workRoot, { recursive: true, force: true })
   }
 
+  const noted = results.map((r) => withCause(r, secrets))
+  for (const r of noted) saveFailure(r, outDir, secrets, print)
+  results = noted
   for (const r of results) {
     const file = path.join(outDir, `${r.name}.md`)
     const text = withoutSecrets(r.text, secrets)
@@ -387,6 +393,23 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
     print(`\n===== ${r.name}: ${label} (${file})\n${text}`)
   }
   return results
+}
+
+/** An error result whose detail also names the exit code and the first line of stderr (redacted). */
+function withCause(r: ReviewerResult, secrets: readonly string[]): ReviewerResult {
+  // A reviewer that never started, timed out, or exited 0 without saying anything has a detail that says so already.
+  if (r.verdict !== 'error' || !r.failure || (!r.failure.exitCode && !r.failure.stderr.trim())) return r
+  return { ...r, detail: `${r.detail ?? `${r.name} failed`} (${causeNote(r.failure, secrets)})` }
+}
+
+/** Keep `<reviewer>.stderr.txt` in the run folder so the cause of a failure is on record. A write failure is reported, never fatal. */
+function saveFailure(r: ReviewerResult, outDir: string, secrets: readonly string[], print: (line: string) => void): void {
+  if (r.verdict !== 'error' || !r.failure) return
+  try {
+    fs.writeFileSync(path.join(outDir, `${r.name}.stderr.txt`), failureRecord(r.failure, secrets), { mode: 0o600 })
+  } catch (err: any) {
+    print(`warning: could not save ${r.name}'s stderr: ${describeError(err)}`)
+  }
 }
 
 /** Everything in a verdict.json that does not depend on how the run ended. */

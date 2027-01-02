@@ -331,6 +331,8 @@ export interface ReviewerResult {
   detail?: string
   /** Set exactly when `verdict` is 'error'. */
   errorKind?: ProviderErrorKind
+  /** The reviewer process's exit code and stderr, set when it ran and failed (`null` code: killed or never started). Raw: redact before use. */
+  failure?: { exitCode: number | null; stderr: string }
 }
 
 const ATX_HEADING_RE = /^\s{0,3}#{1,6}(?:\s|$)/
