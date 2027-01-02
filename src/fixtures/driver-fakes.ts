@@ -182,7 +182,7 @@ export class FakeWorld {
   /** What `git config --list -z` prints, in every worktree. */
   gitConfig: () => string = () => ''
   /** Called with each CLI call before it is answered: a test can change the world half way. */
-  onCli: (args: readonly string[]) => void = () => {}
+  onCli: (args: readonly string[], options?: { timeoutMs?: number }) => void = () => {}
 
   /** The paired hosts: what `environment list` gives, and what the Orca of each lists of its own sessions (it calls them `local`). `failing`: a call it cannot answer. */
   hosts: Array<{ id: string; name: string; sessions: FakeSession[]; failing?: string[]; scope?: { hostIds: string[]; omittedHostIds: string[] } }> = []
@@ -224,8 +224,8 @@ export class FakeWorld {
     throw new Error(`unexpected call on a paired host: ${call}`)
   }
 
-  readonly cli: CliRunner = async (args) => {
-    this.onCli(args)
+  readonly cli: CliRunner = async (args, options) => {
+    this.onCli(args, options)
     if (args[0] === 'orchestration') return this.orchestration(args) ?? {}
     const call = args.slice(0, 2).join(' ')
     const where = args[args.indexOf('--environment') + 1]

@@ -279,4 +279,27 @@ describe('a pass over a paired host', () => {
     await pass()
     assert.equal(deps.memory.hostLabels.get(ADMIN), 'admin-01', 'and a list of hosts that cannot be read leaves the names as they were')
   })
+
+  it('gives every call to a host its own time limit, and a host whose calls hang ends with a warning and untouched records', async () => {
+    const { world, pass, deps, dir } = setup()
+    world.hosts = [{ id: ADMIN, name: 'admin-01', sessions: [remote('r1', { message: ASKS })] }]
+    const limits: Array<number | undefined> = []
+    world.onCli = (args, options) => {
+      if (args.includes('--environment') && args[args.indexOf('--environment') + 1] === ADMIN) limits.push(options?.timeoutMs)
+    }
+    await pass()
+    assert.ok(limits.length >= 3, 'agent list, terminal list and worktree ps')
+    assert.ok(limits.every((ms) => typeof ms === 'number' && ms > 0 && ms < 20_000), 'below the runner default, and set by the caller')
+    const before = recordFiles(dir)
+    // The runner ends a call that hangs by rejecting it when its time limit passes.
+    world.onCli = (args, options) => {
+      if (args.includes('--environment') && args[args.indexOf('--environment') + 1] === ADMIN && typeof options?.timeoutMs === 'number') throw new Error(`timed out after ${options.timeoutMs} ms`)
+    }
+    const read = await readWorld(deps, T0)
+    assert.ok(read.ok)
+    assert.ok(read.world.warnings.some((w) => w.includes('admin-01') && w.includes('timed out')), read.world.warnings.join('|'))
+    assert.ok(read.world.entries.every((e) => e.identity.host === 'local'))
+    assert.equal((await pass()).error, undefined)
+    assert.deepEqual(recordFiles(dir), before, 'the records of the host are as they were')
+  })
 })

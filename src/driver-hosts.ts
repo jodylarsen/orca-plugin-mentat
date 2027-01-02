@@ -125,6 +125,9 @@ export interface HostWorld extends HostListing {
   waits: Map<string, boolean>
 }
 
+/** Each call to a host ends by its own limit, below the runner's default of 20 s: a host that hangs costs a pass a warning, not a wait. */
+export const HOST_CALL_TIMEOUT_MS = 15_000
+
 /**
  * The paired hosts a pass judges. A host whose lists or permission prompts could not be read whole is left out with
  * a warning, and so nothing is judged of it or sent to it; a host the owner switched off is left out without one.
@@ -138,9 +141,10 @@ export async function readHostWorlds(cli: CliRunner, off: ReadonlySet<string> | 
   // `only`: the look right before an act reads the host of its session and no other.
   const asked = paired.hosts.filter((host) => !isHostOff(off, host) && (only === undefined || only.has(host.host)))
   const reads = await Promise.all(asked.map(async (host): Promise<{ world: HostWorld } | { warning: string }> => {
-    const listing = await readHostListing(cli, host)
+    const limited: CliRunner = (args, options) => cli(args, { ...options, timeoutMs: HOST_CALL_TIMEOUT_MS })
+    const listing = await readHostListing(limited, host)
     if (!listing.ok) return { warning: `${listing.reason}; its sessions are not judged` }
-    const waits = await readPermissionWaits(cli, listing.terminals, host.host, (scope) => scopeProblem(scope, host))
+    const waits = await readPermissionWaits(limited, listing.terminals, host.host, (scope) => scopeProblem(scope, host))
     return waits ? { world: { ...listing, waits } } : { warning: `${host.label}: permission prompts could not be looked for; its sessions are not judged` }
   }))
   return {

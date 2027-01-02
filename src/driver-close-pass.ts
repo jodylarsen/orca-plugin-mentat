@@ -52,6 +52,7 @@ async function coordinatorHandles(run: PassRun): Promise<ReadonlySet<string> | n
 /** The owner may change the settings while the pass reads: the live ones decide at the moment of the close. */
 function stillAllowed(run: PassRun, candidate: CloseCandidate, project: string): boolean {
   const live = run.deps.settingsNow()
+  // Local-only: `closeFinishedSessions` takes sessions of this machine alone (`host === LOCAL_HOST`), so no host names are asked.
   return live.mode === 'act' && !isObserved(live, project) && !run.deps.excluded(project, run.deps.memory.repoNames ?? undefined) && judgeClose(candidate, closeSettingsOf(live), run.now).close
 }
 
@@ -91,6 +92,7 @@ async function closeOne(run: PassRun, o: Outcome, origins: WorktreeOrigins | nul
     failedAt.set(retryKey(run, identity.key), run.deps.now())
     return 'no'
   }
+  // `isObserved` without host names: local-only, by the `LOCAL_HOST` filter in `closeFinishedSessions`.
   const candidate = candidateOf({ ...o, facts: fresh.facts }, { provenance: provenanceOfWorktree(origins, identity.worktreePath), stashes: fresh.stashes, coordinator: fresh.coordinator }, isObserved(run.deps.settings, identity.project))
   const verdict = judgeClose(candidate, rules, run.now)
   if (!verdict.close || !stillAllowed(run, candidate, identity.project)) return 'no'
@@ -114,6 +116,7 @@ export async function closeFinishedSessions(run: PassRun): Promise<void> {
     if (settings.mode !== 'act') return
     const rules: CloseSettings = closeSettingsOf(settings)
     // Cheap look first, with the most permissive values for the facts still to be read.
+    // Only sessions of this machine: none of a paired host, so the `isObserved` calls below need no host names.
     const maybe = [...run.outcomes.values()].filter((o) => o.target.identity.host === LOCAL_HOST && o.target.entry !== null &&
       judgeClose(candidateOf(o, PLACEHOLDER, isObserved(settings, o.target.identity.project)), { ...rules, closeHandStarted: true }, run.now).close)
     if (maybe.length === 0) return
