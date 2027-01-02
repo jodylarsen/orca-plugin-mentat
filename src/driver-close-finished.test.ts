@@ -11,7 +11,7 @@ const SETTINGS = { idleMinutes: 10, closeHandStarted: false }
 function candidate(over: Partial<CloseCandidate> = {}, factsOver: Partial<SessionFacts> = {}): CloseCandidate {
   return {
     identity: { ...identity, handle: 'term_a' },
-    facts: facts({ session: session(), git: git({ branch: 'main', mainCheckout: true, aheadOfBase: 0, mergedIntoBase: true, upstream: 'origin/main', ahead: 0 }), ...factsOver }),
+    facts: facts({ session: session(), git: git({ branch: 'x', mainCheckout: false, aheadOfBase: 0, mergedIntoBase: true, upstream: 'origin/x', ahead: 0 }), ...factsOver }),
     rule: 'no-work',
     provenance: 'agent',
     observed: false,
@@ -73,6 +73,11 @@ describe('judgeClose', () => {
     const c = candidate({ provenance: 'hand' })
     assert.deepEqual(verdict(c, { ...SETTINGS, closeHandStarted: true }), { close: true, reason: 'no-work' })
     assert.deepEqual(verdict(c, SETTINGS), { close: false, why: 'hand-started' })
+  })
+  it('a main checkout git knows of is hand-started whatever the worktree record says', () => {
+    const c = candidate({}, { git: git({ branch: 'main', mainCheckout: true, aheadOfBase: 0, mergedIntoBase: true, upstream: 'origin/main', ahead: 0 }) })
+    assert.deepEqual(verdict(c), { close: false, why: 'hand-started' })
+    assert.equal(verdict(c, { ...SETTINGS, closeHandStarted: true }).close, true)
   })
   it('an unread draft goes on to the close, which reads the screen and stops unless it is sure', () => {
     assert.equal(verdict(candidate({}, { session: session({ ownerDraft: null }) })).close, true)

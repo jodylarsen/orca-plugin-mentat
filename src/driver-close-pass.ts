@@ -85,6 +85,11 @@ async function closeOne(run: PassRun, o: Outcome, origins: WorktreeOrigins | nul
     run.errors.push(`closing ${sessionLabel(identity)}: its tree, stash or coordinators could not be read again, or its branch changed; it stays open`)
     return 'no'
   }
+  if (fresh.stashes === null || fresh.coordinator === null) {
+    run.errors.push(`closing ${sessionLabel(identity)}: its ${fresh.stashes === null ? 'saved stash entries' : 'coordinators'} could not be read; it stays open`)
+    failedAt.set(retryKey(run, identity.key), run.deps.now())
+    return 'no'
+  }
   const candidate = candidateOf({ ...o, facts: fresh.facts }, { provenance: provenanceOfWorktree(origins, identity.worktreePath), stashes: fresh.stashes, coordinator: fresh.coordinator }, isObserved(run.deps.settings, identity.project))
   const verdict = judgeClose(candidate, rules, run.now)
   if (!verdict.close || !stillAllowed(run, candidate, identity.project)) return 'no'

@@ -28,7 +28,12 @@ export function readWorktreeOrigins(rows: readonly unknown[]): WorktreeOrigins {
       continue
     }
     const origin = lineage !== null && typeof lineage === 'object' ? (lineage as { origin?: unknown }).origin : undefined
-    if (typeof path === 'string' && path && typeof origin === 'string') origins.set(canonicalPath(path), origin)
+    if (typeof path === 'string' && path && typeof origin === 'string') {
+      const place = canonicalPath(path)
+      const before = origins.get(place)
+      // Two rows that disagree are no recorded fact: the order of the list must not decide.
+      origins.set(place, before !== undefined && before !== origin ? 'conflict' : origin)
+    }
   }
   for (const main of mains) origins.delete(main)
   return origins

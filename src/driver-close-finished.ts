@@ -76,7 +76,9 @@ export function judgeClose(c: CloseCandidate, settings: CloseSettings, now: numb
   if (holds.ownerQuestionOpen || (session as SessionFacts['session'] & CutMessage).messageMayBeCut === true || message.kind !== 'none' || classifyLastMessage(session.lastMessage) !== 'none') return keep('question')
   const tree = treeProblem(c, c.stashes)
   if (tree) return keep(tree)
-  if (c.provenance !== 'agent' && !settings.closeHandStarted) return keep('hand-started')
+  // A main checkout is nobody's launch, whatever Orca's worktree record says.
+  const agentLaunched = c.provenance === 'agent' && facts.git?.mainCheckout !== true
+  if (!agentLaunched && !settings.closeHandStarted) return keep('hand-started')
   return { close: true, reason: c.shadowedBy !== undefined ? 'duplicate' : 'no-work' }
 }
 
