@@ -10,7 +10,8 @@ import path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { runDriverPass, type DriverPassDeps } from './driver-runner'
 import { driverPaths, readHeartbeat, readJournalTail } from './driver-store'
-import { FakeWorld, MINUTE, T0, actSettings, conversation, listed, passDeps, pullRequest, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { FakeWorld, MINUTE, T0, actSettings, conversation, listed, pullRequest, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes-world'
+import { passDeps, recordOf } from './fixtures/driver-fakes-pass'
 import { serviceFake } from './fixtures/driver-service-fake'
 
 const dirs: string[] = []

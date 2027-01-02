@@ -8,7 +8,8 @@ import { heldSessionsFile, noteAgentPause, noteProjectPause } from './driver-hel
 import { driverPaths, readJournalTail } from './driver-store'
 import { runDriverPass } from './driver-runner'
 import { readHolds, type DriverWiringDeps } from './driver-wiring'
-import { FakeWorld, MINUTE, passDeps, pluginSettings, pullRequest, recordOf, session, tree } from './fixtures/driver-fakes'
+import { FakeWorld, MINUTE, pluginSettings, pullRequest, session, tree } from './fixtures/driver-fakes-world'
+import { passDeps, recordOf } from './fixtures/driver-fakes-pass'
 import { driverNote } from './session-driver'
 import { defaultPaths, togglePausedItem, type SupervisorPaths } from './supervisor-state'
 

@@ -6,7 +6,8 @@ import path from 'node:path'
 import { after, describe, it } from 'node:test'
 import { GIT_MAX_CONCURRENT, GIT_MAX_OUTPUT_BYTES, buildGitArgs, buildGitEnv, collectGitFact, createGitRunner, gitEnvironment, gitFactProblem, nodeGitRunner, parseRemoteUrl, parseStatusV2, type GitExec, type GitRunner } from './driver-git'
 import { runDriverPass } from './driver-runner'
-import { FakeWorld, passDeps, recordOf, session, tree } from './fixtures/driver-fakes'
+import { FakeWorld, session, tree } from './fixtures/driver-fakes-world'
+import { passDeps, recordOf } from './fixtures/driver-fakes-pass'
 
 const OID = 'a'.repeat(40)
 /** As `git status -z` prints it: every line and every old name ends in a NUL. */

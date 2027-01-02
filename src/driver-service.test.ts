@@ -15,7 +15,8 @@ import { LONG_PASS_MS } from './driver-watchdog'
 import type { PluginSettings } from './protocol'
 import type { TestRunResult } from './pr-lifecycle-test'
 import { policySha256 } from './quality-gates'
-import { agentRow, FakeWorld, HOUR, MINUTE, T0, passDeps, pluginSettings, pullRequest, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { agentRow, FakeWorld, HOUR, MINUTE, T0, pluginSettings, pullRequest, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes-world'
+import { passDeps, recordOf } from './fixtures/driver-fakes-pass'
 
 const DIRTY = tree({ dirty: 1 })
 const INTERVAL = 120_000

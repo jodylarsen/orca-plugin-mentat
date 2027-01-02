@@ -29,7 +29,7 @@ import {
   type RoleSourceDeps
 } from './driver-facts'
 import { collectHoldSources, type HoldSourceDeps } from './driver-hold-sources'
-import { supervisorIs } from './fixtures/driver-fakes'
+import { supervisorIs } from './fixtures/driver-fakes-pass'
 import type { DecisionDraft, ProjectBriefingStatus } from './protocol'
 import { defaultPaths, getBriefingStatuses, isProjectExcluded, type CliRunner } from './supervisor-state'
 

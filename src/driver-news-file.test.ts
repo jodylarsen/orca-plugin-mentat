@@ -10,7 +10,8 @@ import { afterEach, describe, it } from 'node:test'
 import { NEWS_FILE, BACKLOG_KEPT, NEWS_KEEP_ARCHIVES, NEWS_KEEP_LINES, appendLines, appendNews, appendNewsWithBacklog, newsEntries } from './driver-news-file'
 import { runDriverPass } from './driver-runner'
 import type { PluginSettings } from './protocol'
-import { FakeWorld, HOUR, MINUTE, actSettings, passDeps, session, tree } from './fixtures/driver-fakes'
+import { FakeWorld, HOUR, MINUTE, actSettings, session, tree } from './fixtures/driver-fakes-world'
+import { passDeps } from './fixtures/driver-fakes-pass'
 
 const dirs: string[] = []
 afterEach(() => {

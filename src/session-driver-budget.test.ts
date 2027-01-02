@@ -5,7 +5,7 @@ import { afterEach, describe, it } from 'node:test'
 import type { DriverRecord, NudgeRecord } from './driver-types'
 import { recordNudge, sessionView } from './session-driver'
 import { MIN, NOW, decide, facts, git, session } from './session-driver-fixtures'
-import { session as fakeSession, tree } from './fixtures/driver-fakes'
+import { session as fakeSession, tree } from './fixtures/driver-fakes-world'
 import { serviceFake } from './fixtures/driver-service-fake'
 
 const dirs: string[] = []

@@ -28,7 +28,7 @@ import {
 } from './driver-chat-message'
 import { MESSAGES_REVIEWED, type ChatProblem } from './driver-chat-types'
 import { LAST_MESSAGE_MAX_CHARS } from './driver-facts'
-import { conversation, listed } from './fixtures/driver-fakes'
+import { conversation, listed } from './fixtures/driver-fakes-world'
 import type { CliRunner } from './supervisor-state'
 
 const LONG = `The parser is done.\n\n${'- It reads the next file  and\tthe one after it.\n'.repeat(20)}\nThat is all.`

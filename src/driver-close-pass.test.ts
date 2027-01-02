@@ -9,7 +9,8 @@ import type { PassRun } from './driver-pass-run'
 import { hostList } from './driver-host-names'
 import { runDriverPass } from './driver-runner'
 import { driverPaths, readJournalTail } from './driver-store'
-import { FakeWorld, actSettings, passDeps, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { FakeWorld, actSettings, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes-world'
+import { passDeps } from './fixtures/driver-fakes-pass'
 
 const dirs: string[] = []
 afterEach(() => {

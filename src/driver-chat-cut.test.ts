@@ -9,7 +9,8 @@ import { runDriverPass } from './driver-runner'
 import { driverPaths, readHeartbeat, readJournalTail } from './driver-store'
 import type { GateDef } from './driver-types'
 import { CHAT_PROBLEMS } from './driver-chat-types'
-import { FakeWorld, MINUTE, T0, actSettings, conversation, listed, passDeps, policyWith, pullRequest, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { FakeWorld, MINUTE, T0, actSettings, conversation, listed, policyWith, pullRequest, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes-world'
+import { passDeps, recordOf } from './fixtures/driver-fakes-pass'
 import { serviceFake } from './fixtures/driver-service-fake'
 
 const dirs: string[] = []

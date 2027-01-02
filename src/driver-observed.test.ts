@@ -8,7 +8,8 @@ import { runDriverPass } from './driver-runner'
 import { driverPaths, readHeartbeat, readJournalTail } from './driver-store'
 import type { ProjectPolicy } from './driver-types'
 import type { PluginSettings } from './protocol'
-import { FakeWorld, HOUR, actSettings, passDeps, policyWith, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { FakeWorld, HOUR, actSettings, policyWith, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes-world'
+import { passDeps } from './fixtures/driver-fakes-pass'
 import { isObserved, observedBecause } from './session-driver-guards'
 
 const dirs: string[] = []

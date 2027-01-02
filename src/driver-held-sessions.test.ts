@@ -10,7 +10,8 @@ import { driverPaths, readJournalTail } from './driver-store'
 import type { JournalEntry } from './driver-types'
 import { readHolds, type DriverWiringDeps } from './driver-wiring'
 import type { GateDef } from './driver-types'
-import { actSettings, agentRow, FakeWorld, MINUTE, passDeps, pluginSettings, policyWith, recordOf, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes'
+import { actSettings, agentRow, FakeWorld, MINUTE, pluginSettings, policyWith, session, tree, type FakeSession, type FakeTree } from './fixtures/driver-fakes-world'
+import { passDeps, recordOf } from './fixtures/driver-fakes-pass'
 import { defaultPaths, togglePausedItem, type SupervisorPaths } from './supervisor-state'
 
 const dirs: string[] = []

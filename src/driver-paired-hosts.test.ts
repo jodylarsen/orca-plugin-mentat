@@ -6,7 +6,8 @@ import { afterEach, describe, it } from 'node:test'
 import { presentSession, readWorld } from './driver-pass-facts'
 import { runDriverPass } from './driver-runner'
 import { driverPaths, readJournalTail } from './driver-store'
-import { FakeWorld, T0, actSettings, agentRow, conversation, passDeps, recordFiles, session, tree, type FakeSession } from './fixtures/driver-fakes'
+import { FakeWorld, T0, actSettings, agentRow, conversation, session, tree, type FakeSession } from './fixtures/driver-fakes-world'
+import { passDeps, recordFiles } from './fixtures/driver-fakes-pass'
 
 const dirs: string[] = []
 afterEach(() => {

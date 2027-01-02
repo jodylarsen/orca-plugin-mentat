@@ -7,7 +7,8 @@ import { afterEach, describe, it } from 'node:test'
 import { driverTabHtml } from '../panel/driver-tab.js'
 import { runDriverPass, type DriverPassResult } from './driver-runner'
 import type { GateDef, ProjectPolicy } from './driver-types'
-import { FakeWorld, HOUR, T0, actSettings, passDeps, policyWith, pullRequest, recordOf, session, tree } from './fixtures/driver-fakes'
+import { FakeWorld, HOUR, T0, actSettings, policyWith, pullRequest, session, tree } from './fixtures/driver-fakes-world'
+import { passDeps, recordOf } from './fixtures/driver-fakes-pass'
 import type { PluginSettings } from './protocol'
 
 const dirs: string[] = []

@@ -5,7 +5,8 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, it } from 'node:test'
 import { runDriverPass } from './driver-runner'
-import { FakeWorld, HOUR, MINUTE, actSettings, passDeps, pullRequest, recordOf, session, tree } from './fixtures/driver-fakes'
+import { FakeWorld, HOUR, MINUTE, actSettings, pullRequest, session, tree } from './fixtures/driver-fakes-world'
+import { passDeps, recordOf } from './fixtures/driver-fakes-pass'
 
 const dirs: string[] = []
 afterEach(() => {

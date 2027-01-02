@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { actsOnHost, hostList, hostNamesOf } from './driver-host-names'
 import { heldGuards, observedBecause } from './session-driver-guards'
-import { actSettings } from './fixtures/driver-fakes'
+import { actSettings } from './fixtures/driver-fakes-world'
 
 const ADMIN = ['d1bd0bf4', 'admin-01']
 

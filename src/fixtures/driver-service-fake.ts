@@ -7,7 +7,8 @@ import { driverSettingsFrom } from '../driver-settings'
 import { driverPaths, readJournalTail } from '../driver-store'
 import type { DriverRecord, DriverSessionView, JournalEntry } from '../driver-types'
 import type { PluginSettings } from '../protocol'
-import { FakeWorld, passDeps, pluginSettings, recordOf, type FakeSession, type FakeTree } from './driver-fakes'
+import { FakeWorld, pluginSettings, type FakeSession, type FakeTree } from './driver-fakes-world'
+import { passDeps, recordOf } from './driver-fakes-pass'
 
 export interface ServiceFake {
   dir: string

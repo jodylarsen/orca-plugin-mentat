@@ -11,7 +11,8 @@ import { afterEach, describe, it } from 'node:test'
 import { causeLines, datedLine, newsMail } from './driver-news-mail'
 import { runDriverPass } from './driver-runner'
 import type { PluginSettings } from './protocol'
-import { FakeWorld, HOUR, MINUTE, actSettings, passDeps, session, tree } from './fixtures/driver-fakes'
+import { FakeWorld, HOUR, MINUTE, actSettings, session, tree } from './fixtures/driver-fakes-world'
+import { passDeps } from './fixtures/driver-fakes-pass'
 
 const dirs: string[] = []
 afterEach(() => {

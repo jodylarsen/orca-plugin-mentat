@@ -8,7 +8,8 @@ import { runDriverPass } from './driver-runner'
 import { driverPaths } from './driver-store'
 import type { PluginSettings } from './protocol'
 import { isFolderGone } from './driver-wiring'
-import { FakeWorld, HOUR, MINUTE, actSettings, passDeps, policyWith, pullRequest, recordFiles, recordOf, session, tree, type FakeTree } from './fixtures/driver-fakes'
+import { FakeWorld, HOUR, MINUTE, actSettings, policyWith, pullRequest, session, tree, type FakeTree } from './fixtures/driver-fakes-world'
+import { passDeps, recordFiles, recordOf } from './fixtures/driver-fakes-pass'
 import { acknowledge, serviceFake, type ServiceFake } from './fixtures/driver-service-fake'
 
 const DAY = 24 * HOUR

@@ -8,7 +8,8 @@ import { judgeAgain, type LastLook } from './driver-judge'
 import { runDriverPass } from './driver-runner'
 import { driverPaths, listRecords } from './driver-store'
 import { checkRows } from './driver-view'
-import { FakeWorld, MINUTE, passDeps, pullRequest, session, tree } from './fixtures/driver-fakes'
+import { FakeWorld, MINUTE, pullRequest, session, tree } from './fixtures/driver-fakes-world'
+import { passDeps } from './fixtures/driver-fakes-pass'
 
 const dirs: string[] = []
 afterEach(() => {

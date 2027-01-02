@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import { after, describe, it } from 'node:test'
-import { pullRequest, session, tree } from './fixtures/driver-fakes'
+import { pullRequest, session, tree } from './fixtures/driver-fakes-world'
 import { acknowledge, serviceFake, type ServiceFake } from './fixtures/driver-service-fake'
 
 const dirs: string[] = []

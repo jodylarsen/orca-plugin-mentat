@@ -8,7 +8,8 @@ import { machineLookup } from './driver-gate-runner'
 import { detailedGatesView } from './driver-gates-view'
 import { runDriverPass, type DriverPassResult } from './driver-runner'
 import type { DriverRecord, GateDef, GateReceipt, ProjectPolicy } from './driver-types'
-import { FakeWorld, HOUR, T0, actSettings, passDeps, policyWith, recordOf, session, tree } from './fixtures/driver-fakes'
+import { FakeWorld, HOUR, T0, actSettings, policyWith, session, tree } from './fixtures/driver-fakes-world'
+import { passDeps, recordOf } from './fixtures/driver-fakes-pass'
 
 const dirs: string[] = []
 afterEach(() => {

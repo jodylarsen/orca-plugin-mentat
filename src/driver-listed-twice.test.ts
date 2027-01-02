@@ -8,7 +8,8 @@ import type { DriverPassDeps } from './driver-pass-run'
 import { runDriverPass, type DriverPassResult } from './driver-runner'
 import { driverPaths, readJournalTail } from './driver-store'
 import type { GateDef, JournalEntry } from './driver-types'
-import { FakeWorld, HOUR, MINUTE, T0, actSettings, agentRow, passDeps, policyWith, recordOf, session, tree, type FakeTree } from './fixtures/driver-fakes'
+import { FakeWorld, HOUR, MINUTE, T0, actSettings, agentRow, policyWith, session, tree, type FakeTree } from './fixtures/driver-fakes-world'
+import { passDeps, recordOf } from './fixtures/driver-fakes-pass'
 
 const dirs: string[] = []
 afterEach(() => {

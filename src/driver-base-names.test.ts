@@ -8,7 +8,8 @@ import { after, describe, it } from 'node:test'
 import { nodeGitRunner } from './driver-git'
 import { runDriverPass } from './driver-runner'
 import { driverPaths, readJournalTail } from './driver-store'
-import { FakeWorld, HOUR, T0, actSettings, passDeps, policyWith, recordOf, session, tree } from './fixtures/driver-fakes'
+import { FakeWorld, HOUR, T0, actSettings, policyWith, session, tree } from './fixtures/driver-fakes-world'
+import { passDeps, recordOf } from './fixtures/driver-fakes-pass'
 import { parsePolicy } from './quality-gates'
 
 const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-base-')))
