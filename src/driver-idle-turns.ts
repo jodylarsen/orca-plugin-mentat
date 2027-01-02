@@ -29,27 +29,32 @@ export interface ProgressParts {
   /** Commits `origin` lacks of the branch, and whether it has the branch: a push is progress. */
   ahead?: number | null
   pushed?: boolean
+  /** What the driver checks of the work: the criteria as `id:status`, and the gates' due list. A step that moves one of them is acting. */
+  checks?: string
 }
 
 /** Everything a turn may change that counts as acting. */
 export const progressKeyOf = (p: ProgressParts): string =>
-  JSON.stringify([p.tip ?? '', p.prHead ?? '', p.prMerged === true, p.reviewHead ?? '', p.ownerQuestionOpen, p.dirty ?? -1, p.untracked ?? -1, p.ahead ?? -1, p.pushed === true])
+  JSON.stringify([p.tip ?? '', p.prHead ?? '', p.prMerged === true, p.reviewHead ?? '', p.ownerQuestionOpen, p.dirty ?? -1, p.untracked ?? -1, p.ahead ?? -1, p.pushed === true, p.checks ?? ''])
 
 export interface IdleTurnInput {
   before?: IdleTurns
   progressKey: string
   /** When the newest turn Orca reported ended. */
   lastTurnEndedAt?: number
-  /** When the newest message (a nudge of the driver, or mail delivered to the session) went out. */
+  /** The turn was cut off (a limit, an error, a restart): it is looked at, and never counted as one that ignored its mail. */
+  interrupted?: boolean
+  /** When the newest message the driver knows it sent (a recorded nudge) went out. Mail that other sessions send is not a fact the driver has. */
   lastMessageAt?: number
 }
 
 /** The counter after this pass. A turn counts when a message came after the last counted turn and before this one ended. */
-export function trackIdleTurns({ before, progressKey, lastTurnEndedAt, lastMessageAt }: IdleTurnInput): IdleTurns {
-  const ended = lastTurnEndedAt ?? before?.countedEnd ?? 0
+export function trackIdleTurns({ before, progressKey, lastTurnEndedAt, lastMessageAt, interrupted = false }: IdleTurnInput): IdleTurns {
+  // A turn end that lies before one already looked at is a clock or a list that went back: never counted twice.
+  const ended = Math.max(lastTurnEndedAt ?? 0, before?.countedEnd ?? 0)
   if (!before || before.key !== progressKey) return { key: progressKey, turns: 0, countedEnd: ended, since: ended }
   if (ended <= before.countedEnd) return before
-  const answered = lastMessageAt !== undefined && lastMessageAt >= before.countedEnd && lastMessageAt < ended
+  const answered = !interrupted && lastMessageAt !== undefined && lastMessageAt >= before.countedEnd && lastMessageAt < ended
   return { ...before, turns: before.turns + (answered ? 1 : 0), countedEnd: ended }
 }
 

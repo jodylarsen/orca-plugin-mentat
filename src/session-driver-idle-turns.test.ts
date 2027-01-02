@@ -1,6 +1,7 @@
 /**
  * A session that reads its mail and stops, twice, changing nothing (docs/session-driver.md). The shape is from the
- * agentic-dev #63 session of 2027-01-01: three mails, each answered by a turn that wrote "I checked the mailbox only".
+ * agentic-dev #63 session of 2027-01-01: three mails, each answered by a turn that wrote "I checked the mailbox only". The driver
+ * knows only its own nudges, recorded as `nudges`, so the tests use those; mail from other sessions is a documented limit.
  */
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
@@ -87,6 +88,36 @@ describe('turns that change nothing', () => {
     assert.equal(first.record.idleTurns?.turns, 0)
     const after = decide({ record: nudged(first.record, NOW + 2 * MIN), facts: turnAt(NOW + 5 * MIN), now: NOW + 6 * MIN })
     assert.equal(after.record.idleTurns?.turns, 1)
+  })
+
+  it('compares nothing while the session waits at a prompt, as while it works', () => {
+    const first = decide({ facts: turnAt(NOW), now: NOW })
+    const record = nudged(first.record, NOW + 2 * MIN)
+    const committed = { ...facts().git!, tip: 'c'.repeat(40) }
+    const paused = decide({ record, facts: facts({ session: session({ status: 'waiting', lastTurnEndedAt: NOW }), git: committed }), now: NOW + 4 * MIN })
+    assert.deepEqual(paused.record.idleTurns, first.record.idleTurns)
+  })
+
+  it('counts no turn that was cut off', () => {
+    const first = decide({ facts: turnAt(NOW), now: NOW })
+    const cut = { ...first.record, interruptedAt: NOW + 3 * MIN, interruptedTip: facts().git!.tip }
+    const failed = facts({ session: session({ status: 'error', lastTurnEndedAt: NOW + 5 * MIN, lastTurnOutcome: 'failure' }) })
+    const step = decide({ record: nudged(cut, NOW + 2 * MIN), facts: failed, now: NOW + 6 * MIN })
+    assert.equal(step.record.idleTurns?.turns ?? 0, 0)
+  })
+
+  it('takes a step of the driver\'s own checks for progress, such as a gate that ran', () => {
+    const first = decide({ facts: turnAt(NOW), now: NOW })
+    const withReceipt = { ...nudged(first.record, NOW + MIN), receipts: [{ gateId: 'lint', tip: facts().git!.tip, passed: true, exit: 0, timedOut: false, at: NOW + 2 * MIN, command: 'lint', logTail: '' }] as never }
+    assert.equal(decide({ record: withReceipt, facts: turnAt(NOW + 5 * MIN), now: NOW + 6 * MIN }).record.idleTurns?.turns, 0)
+  })
+
+  it('ignores a damaged nudge and never goes back over a turn end it has seen', () => {
+    const first = decide({ facts: turnAt(NOW), now: NOW })
+    const record = { ...first.record, nudges: [{ at: NOW + MIN }, null, { at: NOW + 2 * MIN, result: 'sent' }] as never }
+    assert.equal(decide({ record, facts: turnAt(NOW + 5 * MIN), now: NOW + 6 * MIN }).record.idleTurns?.turns, 1)
+    const back = decide({ record: decide({ record, facts: turnAt(NOW + 5 * MIN), now: NOW + 6 * MIN }).record, facts: turnAt(NOW + MIN), now: NOW + 7 * MIN })
+    assert.equal(back.record.idleTurns?.turns, 1)
   })
 
   it('starts again when the commit moves', () => {

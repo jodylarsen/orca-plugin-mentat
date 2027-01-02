@@ -34,6 +34,14 @@ describe('trackIdleTurns', () => {
     const next = trackIdleTurns({ before: { ...start, since: 500 }, progressKey: 'k', lastTurnEndedAt: 2000, lastMessageAt: 1500 })
     assert.equal(next.since, 500)
   })
+  it('never goes back to a turn end it has counted, also when the key changes', () => {
+    const counted: IdleTurns = { key: 'k', turns: 1, countedEnd: 3000, since: 1000 }
+    assert.equal(trackIdleTurns({ before: counted, progressKey: 'other', lastTurnEndedAt: 1000 }).countedEnd, 3000)
+  })
+  it('counts no turn that was cut off, but moves past it', () => {
+    const next = trackIdleTurns({ before: start, progressKey: 'k', lastTurnEndedAt: 2000, lastMessageAt: 1500, interrupted: true })
+    assert.deepEqual([next.turns, next.countedEnd], [0, 2000])
+  })
   it('starts with no record', () => {
     assert.deepEqual(trackIdleTurns({ progressKey: 'k', lastTurnEndedAt: 3000, lastMessageAt: 2500 }), { key: 'k', turns: 0, countedEnd: 3000, since: 3000 })
   })

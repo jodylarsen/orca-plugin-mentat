@@ -8,7 +8,7 @@
  */
 import { createHash } from 'node:crypto'
 import type { UnreadStretch } from './driver-forge-types'
-import type { ChatReading, DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
+import type { ChatReading, CriterionResult, DriverAction, DriverAlarm, DriverDecision, DriverHold, DriverRecord, DriverSettings, DueStep, GuardId, PastWork, RoundCap, RuleId, SessionFacts, SessionIdentity, WorkItem, WorkState } from './driver-types'
 import { IDLE_TURNS_AT, idleTurnsDetail, progressKeyOf, trackIdleTurns, type IdleTurns } from './driver-idle-turns'
 import { siblingNote } from './driver-listed-twice'
 import { MERGE_NOT_ASKED, afterTree, heldGuards, nudgeBudget, objectsIn, progressKey, quietSince as quietSinceOf, slotReason, stallMinutesOf, treeGuard, waitsForMerge, type BudgetStep, type Held, type NudgeBudget } from './session-driver-guards'
@@ -467,11 +467,14 @@ function trackLeftBranch({ leftBranchAt }: DriverRecord, kept: WorkItem | null, 
   return leftBranchAt ?? (worktreeOn ? now : undefined)
 }
 
+/** Statuses in which the turn of a session is over, so that its last reported end is its own. */
+const TURN_OVER: ReadonlySet<string> = new Set(['done', 'idle'])
+
 /** Turns after a message that changed nothing. A session Orca does not list, or one without a turn reported, keeps its count. */
-function idleTurnsOf({ facts, record }: Pick<DecideInput, 'facts' | 'record'>, base: DriverRecord, otherWork: boolean): IdleTurns | undefined {
+function idleTurnsOf({ facts, record }: Pick<DecideInput, 'facts' | 'record'>, base: DriverRecord, { otherWork, criteria, interrupted }: { otherWork: boolean; criteria: readonly CriterionResult[]; interrupted: boolean }): IdleTurns | undefined {
   const before = otherWork ? undefined : base.idleTurns
-  // While a turn runs the last reported end is the one before it: nothing is compared until it is over.
-  if (!facts.session.present || facts.session.status === 'working') return before
+  // Only a session whose turn is over is looked at: while one runs, waits at a prompt or is cut off, the last reported end is the one before it.
+  if (!facts.session.present || !TURN_OVER.has(facts.session.status)) return before
   const { git, pr, review, holds } = facts
   // A part that was not read (the forge failed) is no sign of progress or of none: the count stays as it was.
   if (!git || facts.prSource === 'error' || facts.reviewSource === 'error') return before
@@ -483,12 +486,17 @@ function idleTurnsOf({ facts, record }: Pick<DecideInput, 'facts' | 'record'>, b
     pushed: git.upstream !== null && git.upstream !== undefined,
     ...(pr && pr !== 'none' ? { prHead: pr.head, prMerged: pr.merged } : {}),
     ...(review && review !== 'none' ? { reviewHead: review.head } : {}),
-    ownerQuestionOpen: holds.ownerQuestionOpen
+    ownerQuestionOpen: holds.ownerQuestionOpen,
+    checks: `${criteria.map((c) => `${c.id}:${c.status}`).join(',')}|${facts.gates?.due.join(',') ?? ''}|${record?.receipts.length ?? 0}`
   })
   // The newest message before the turn ended: one sent after it belongs to the next turn.
   const ended = facts.session.lastTurnEndedAt ?? before?.countedEnd ?? 0
-  const sent = objectsIn(record?.nudges).filter((n) => n.result !== 'failed' && n.clearedAt === undefined && n.at < ended).map((n) => n.at)
-  return trackIdleTurns({ ...(before ? { before } : {}), progressKey, lastTurnEndedAt: ended, ...(sent.length > 0 ? { lastMessageAt: Math.max(...sent) } : {}) })
+  // A nudge counts when it went out, or may have, and is well formed; the newest is found without spreading the list.
+  const lastMessageAt = objectsIn(record?.nudges).reduce<number | undefined>(
+    (newest, n) => (Number.isFinite(n.at) && (n.result === 'sent' || n.result === 'unknown') && n.clearedAt === undefined && n.at < ended && (newest === undefined || n.at > newest) ? n.at : newest),
+    undefined
+  )
+  return trackIdleTurns({ ...(before ? { before } : {}), progressKey, lastTurnEndedAt: ended, interrupted, ...(lastMessageAt !== undefined ? { lastMessageAt } : {}) })
 }
 
 /** The record after this pass. Nudges, intent, receipts and `rev` stay as they are. */
@@ -584,7 +592,7 @@ export function decideSession(given: DecideInput): { record: DriverRecord; decis
   const excusedUntil = excused ? now : base.excusedUntil
   const quietSince = isHeld && unread ? unread.since : quietSinceOf({ stateSince, lastProgressAt, excusedUntil })
   const wait = trackWait(verdict, base.wait, now)
-  const idleTurns = idleTurnsOf(input, base, resolved.changed)
+  const idleTurns = idleTurnsOf(input, base, { otherWork: resolved.changed, criteria: ctx.criteria, interrupted: ctx.interrupted })
   const waiting = { state: verdict.state, ...(held ? { held } : {}) }
   const timing: Timing = { quietSince, ...(wait && !isHeld ? { waitSince: wait.since } : {}), waitsOn: wait?.on ?? verdict.rule, lastProgressAt, ...(slotWait && !isHeld ? { slotWait } : {}), stallMinutes: stallMinutesOf(waiting, input.settings.stallMinutes), waitsForMerge: waitsForMerge(waiting), from, ...(idleTurns ? { idleTurns } : {}) }
   const news = dueAlarms(verdict, factsKey, timing, base.alarmsRaised, ctx, input).filter((n) => !base.alarmsRaised.includes(n.key))
