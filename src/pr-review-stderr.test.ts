@@ -131,7 +131,7 @@ describe('reviewer failure record', () => {
 
   it('withholds a split token on the first line even when more than 16K of text follows', () => {
     const stderr = 'Error: forge-tok o en-0123456789\n' + 'x'.repeat(17000)
-    assert.ok(!causeNote({ exitCode: 1, stderr }, [TOKEN]).includes('0123456789'))
+    assert.match(causeNote({ exitCode: 1, stderr }, [TOKEN]), /withheld/)
     assert.match(failureRecord({ exitCode: 1, stderr }, [TOKEN]), /withheld/)
   })
 
@@ -139,5 +139,11 @@ describe('reviewer failure record', () => {
     const key = 'AKIA' + 'ABCDEFGHIJKLMNOP'
     const stderr = key + 'y'.repeat(65536 - 8) + 'Error: x'
     assert.ok(!failureRecord({ exitCode: 1, stderr }, []).includes('IJKLMNOP'))
+  })
+
+  it('redacts a short configured secret where it stands', () => {
+    const note = causeNote({ exitCode: 1, stderr: 'Error: password s3cr3t' }, ['s3cr3t'])
+    assert.ok(!note.includes('s3cr3t'))
+    assert.ok(!failureRecord({ exitCode: 1, stderr: 'Error: password s3cr3t' }, ['s3cr3t']).includes('s3cr3t'))
   })
 })

@@ -5,7 +5,10 @@ import { secretReason } from './pr-review-result.ts'
 const STDERR_SCAN_CHARS = 65536
 export const STDERR_SAVE_CHARS = 8000
 export const STDERR_DETAIL_CHARS = 300
+/** Split-secret search needs this many characters: a shorter secret would match ordinary text. */
 const MIN_SECRET_CHARS = 8
+/** Exact redaction takes a shorter one too: a secret of a few characters is still a secret. */
+const MIN_REDACT_CHARS = 4
 
 export interface ProcessFailure {
   exitCode: number | null
@@ -14,7 +17,7 @@ export interface ProcessFailure {
 
 /** Each known secret replaced where it stands whole. */
 function redacted(text: string, secrets: readonly string[]): string {
-  return secrets.reduce((t, s) => (s.length < MIN_SECRET_CHARS ? t : t.split(s).join('[redacted]')), text)
+  return secrets.reduce((t, s) => (s.length < MIN_REDACT_CHARS ? t : t.split(s).join('[redacted]')), text)
 }
 
 /** Most characters a reader could put between two characters of a secret and still have it read as the secret. */
