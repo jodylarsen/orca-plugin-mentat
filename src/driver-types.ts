@@ -221,6 +221,13 @@ export interface GitFact {
   aheadOfBase: number | null
   /** HEAD is contained in the base branch; null when not known. */
   mergedIntoBase: boolean | null
+  /**
+   * The tip is not in the base but its changes are: every commit has an equal patch there, or the base has the
+   * tip's version of every file the branch changed (a squash, a cherry-pick, a rebase). Present only when shown.
+   */
+  contentInBase?: true
+  /** The branch the repository integrates on (`develop`) when the work was cut from it and it has the base in its history. Present only when shown. */
+  integrationBranch?: string
   /** The worktree is the repository's main checkout. */
   mainCheckout: boolean
   /** `owner/repo` (or a longer group path) parsed from the `origin` URL; null when there is none. */
@@ -375,6 +382,8 @@ export interface SessionFacts {
   gates: GatesFact | null
   /** The session is gone and so is its worktree: nothing about its work can change any more. */
   worktreeGone?: boolean
+  /** The worktree's folder does not exist, whether or not the session is still listed (a worktree retired after its work merged). What was finished before stays finished. */
+  folderGone?: true
   /** The folder is gone but Orca has not confirmed its removal. */
   retirementProblem?: string
   /** The session is gone and its worktree is on this branch now, not on that of the work; empty: on none. `git` then says what was last seen of the work's own branch, or is null. */

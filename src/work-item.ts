@@ -317,9 +317,23 @@ export function tipInBase(git: GitFact, base: string): { known: boolean; merged:
   return { known, merged: known ? git.mergedIntoBase : null }
 }
 
-/** The pull request goes into another branch than the work's base (a stack parent, an integration branch). */
-export function targetsOtherBase(pr: PrFact, work: WorkItem): boolean {
-  return work.base !== '' && pr.base !== work.base
+/**
+ * The pull request goes into another branch than the work's base (a stack parent, an integration branch). The
+ * branch a repository integrates on (`integrationBranch`: the work was cut from it, and it has the base in its
+ * history) is no other base.
+ */
+export function targetsOtherBase(pr: PrFact, work: WorkItem, git?: Pick<GitFact, 'integrationBranch'> | null): boolean {
+  return work.base !== '' && pr.base !== work.base && git?.integrationBranch !== pr.base
+}
+
+/**
+ * A pull request closed without a merge whose work is on the base anyway: the tip is in it, or its changes are
+ * (`contentInBase`), because the work went in through another pull request. Read by content, never by a pull request's number.
+ */
+export function landedElsewhere({ pr, git }: SessionFacts, work: WorkItem): PrFact | null {
+  if (!pr || pr === 'none' || pr.merged || !pr.closed || !git || targetsOtherBase(pr, work, git)) return null
+  const { known, merged } = tipInBase(git, work.base)
+  return merged === true || (known && git.contentInBase === true) ? pr : null
 }
 
 /**
@@ -329,7 +343,7 @@ export function targetsOtherBase(pr: PrFact, work: WorkItem): boolean {
  * pull request. Null: there is no such merge, or git was not read.
  */
 export function mergeCoverage({ pr, git }: SessionFacts, work: WorkItem): { pr: PrFact; state: 'covered' | 'not-covered' | 'unknown' } | null {
-  if (!pr || pr === 'none' || !pr.merged || !git || targetsOtherBase(pr, work)) return null
+  if (!pr || pr === 'none' || !pr.merged || !git || targetsOtherBase(pr, work, git)) return null
   const { merged } = tipInBase(git, work.base)
   if (pr.head === git.tip || merged === true) return { pr, state: 'covered' }
   return { pr, state: merged === false ? 'not-covered' : 'unknown' }
@@ -543,7 +557,7 @@ function noPr(facts: SessionFacts, work: WorkItem): Finding | null {
   const { pr } = facts
   if (pr === 'none') return ['unmet', 'the branch has no pull request']
   if (!pr) return ['unknown', facts.prSource === 'unconfigured' ? 'no forge is set up for this repository' : forgeSilence(facts)]
-  if (targetsOtherBase(pr, work)) return ['unmet', `PR #${pr.number} targets ${quoteName(pr.base)}, not ${quoteName(work.base)}`]
+  if (targetsOtherBase(pr, work, facts.git)) return ['unmet', `PR #${pr.number} targets ${quoteName(pr.base)}, not ${quoteName(work.base)}`]
   return pr.merged && !facts.git ? NO_GIT : leftBehind(facts, work)
 }
 
@@ -634,6 +648,7 @@ function mergedToBase(facts: SessionFacts, work: WorkItem): Finding {
   const merge = mergeCoverage(facts, work)
   // After a squash or rebase merge the base never contains the tip itself.
   if (merge?.state === 'covered') return ['met', merge.pr.asOf?.part === 'pr' ? mergedText(merge.pr) : `PR #${merge.pr.number} merged the tip into ${base}`]
+  if (known && git.contentInBase === true) return ['met', `the changes of the branch are in ${base}`]
   if (!known) return ['unknown', `${base} was not compared with the tip`]
   if (merged === null) return ['unknown', `not known whether the tip is in ${base}`]
   if (pullUnread(facts)) return ['unknown', `the tip is not in ${base}, and a pull request may have merged it: ${forgeSilence(facts)}`]
@@ -661,6 +676,8 @@ function pullRequestFinding(kind: CriterionKind, work: WorkItem, facts: SessionF
   const missing = noPr(facts, work)
   const { pr, git } = facts
   if (missing || !pr || pr === 'none') return missing ?? NO_GIT
+  const landed = landedElsewhere(facts, work)
+  if (landed && (kind === 'pr-open' || kind === 'pr-merged')) return ['met', `PR #${landed.number} was closed without a merge, and the work is in ${quoteName(work.base)}: it went in through another pull request`]
   if (kind === 'pr-open') return prOpen(pr)
   if (kind === 'pr-merged') return prMerged(pr)
   return despiteMerge(kind, kind === 'ci-green' ? ciGreen(pr, git) : reviewClean(pr, facts), facts, work)

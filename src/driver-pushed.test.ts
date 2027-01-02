@@ -127,9 +127,10 @@ describe('pushed, on a real repository', { skip: hasGit ? false : 'git is not in
       return calls
     }
     tree.git('branch', '--unset-upstream')
-    assert.equal(await count(), 12, 'never pushed')
+    // Three of these say whether the branch's content is on the base and which branch it integrates on (driver-git-landed.ts).
+    assert.equal(await count(), 15, 'never pushed')
     tree.git('push', '-q', '-u', 'origin', 'fix-y')
-    assert.equal(await count(), 14, 'pushed, and tracked')
+    assert.equal(await count(), 17, 'pushed, and tracked')
   })
 
   it('is met when origin has the tip and more', async () => {

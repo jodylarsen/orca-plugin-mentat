@@ -131,6 +131,8 @@ export interface FactDeps {
   holds: (lists?: SessionLists, repoNames?: readonly string[]) => HoldsRead
   /** The `excludedProjects` setting, which needs no file. */
   excluded: (project: string, repoNames?: readonly string[]) => boolean
+  /** Whether a worktree's folder exists. */
+  worktreeExists: (worktreePath: string) => boolean
   readFiles?: typeof readFileFacts
   memory: DriverMemory
 }
@@ -404,6 +406,7 @@ export interface RemoteFacts {
   gitProblem?: string
   gitConfigChanged?: true
   /** As in `SessionFacts`. */
+  folderGone?: true
   worktreeOn?: string
   /** The rules are for another repository; `git` is null then too. */
   pinProblem?: string
@@ -527,7 +530,8 @@ export async function collectRemoteFacts(ctx: FactContext, target: Target, recor
   if (read && 'configChanged' in read) return { git: null, gitProblem: read.configChanged, gitConfigChanged: true, mergeBase: null, policy, ...NOT_READ }
   if (!read) {
     const gitProblem = await gitFactProblem(ctx.deps.git, identity.worktreePath).catch(() => null)
-    return { git: null, ...(gitProblem ? { gitProblem: cleanText(gitProblem) } : {}), mergeBase: null, policy, ...NOT_READ }
+    const folderGone = !ctx.deps.worktreeExists(identity.worktreePath)
+    return { git: null, ...(gitProblem ? { gitProblem: cleanText(gitProblem) } : {}), ...(folderGone ? { folderGone: true as const } : {}), mergeBase: null, policy, ...NOT_READ }
   }
   const { fact: git, mergeBase } = read
   // What somebody does in its worktree later is not the work of a session that is gone.
@@ -696,6 +700,7 @@ export function completeFacts(input: FactInput): SessionFacts & PinFact {
     ...(ctx.orcaStartedAt !== undefined ? { orcaStartedAt: ctx.orcaStartedAt } : {}),
     git,
     ...(remote.gitProblem ? { gitProblem: remote.gitProblem } : {}),
+    ...(remote.folderGone ? { folderGone: true as const } : {}),
     ...(remote.pinProblem ? { pinProblem: remote.pinProblem } : {}),
     ...(gitConfigChanged.has(identity.key) ? { gitConfigChanged: true } : {}),
     pr,
