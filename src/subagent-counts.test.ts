@@ -5,14 +5,14 @@ import { subagentsBySession } from './subagent-counts'
 const session = { orcaSessionId: 's', paneKey: 't:p' }
 const active = { id: 'c', kind: 'agent', membership: 'live', state: 'working' }
 const row = { ...session, subagentObservation: 'live', subagents: [active, { ...active, id: 'second' }] }
-const counts = (agents: unknown[], extra = {}) => subagentsBySession([session], { worktrees: [{ agents }], ...extra }).get('s')
+const counts = (agents: unknown[], extra = {}) => subagentsBySession([session], { worktrees: [{ agents }], ...extra }).counts.get('s')
 
 it('counts unique working children, preferring the current roster over the legacy copy', () => {
   assert.equal(counts([row]), 2)
   assert.equal(counts([{ ...row, subagents: [{ id: 'abc', state: 'running' }] }]), 1)
   assert.equal(counts([{ ...row, children: [] }]), 0)
-  const children = [active, active, null, { ...active, id: 'cmd', kind: 'command' }, { ...active, id: 'ended', membership: 'settled' },
-    ...['waiting', 'idle', 'blocked', 'done', 'unverifiable'].map(state => ({ ...active, id: state, state }))]
+  const children = [active, active, { ...active, id: 'cmd', kind: 'command' }, { ...active, id: 'ended', membership: 'settled' },
+    ...['waiting', 'idle', 'blocked', 'done'].map(state => ({ ...active, id: state, state }))]
   assert.equal(counts([{ ...row, children }]), 1)
 })
 
@@ -23,6 +23,20 @@ it('omits ambiguous, stale, malformed, truncated and mismatched rosters', () => 
     { subagentObservation: undefined }, { children: 'invalid' }]) {
     assert.equal(counts([{ ...row, ...change }]), undefined)
   }
-  assert.equal(subagentsBySession([session, session], { worktrees: [{ agents: [row] }] }).size, 0)
-  assert.equal(subagentsBySession([session], null).size, 0)
+  assert.equal(subagentsBySession([session, session], { worktrees: [{ agents: [row] }] }).counts.size, 0)
+  assert.equal(subagentsBySession([session], null).counts.size, 0)
+})
+
+it('distinguishes ordinary sessions and verified zero from missing or malformed observations', () => {
+  const read = (agents: unknown[]) => subagentsBySession([session], { worktrees: [{ agents }] })
+  assert.equal(read([session]).incomplete, false)
+  assert.equal(read([{ ...row, children: [] }]).incomplete, false)
+  for (const agents of [[row, row], [{ ...row, paneKey: 'other' }], [{ ...row, subagentObservation: 'unverifiable' }]]) {
+    assert.equal(read(agents).incomplete, true)
+  }
+  for (const bad of [null, { ...active, id: '' }, { ...active, state: 'unverifiable' }, { ...active, membership: undefined }]) {
+    const result = read([{ ...row, children: [bad] }])
+    assert.equal(result.incomplete, true)
+    assert.equal(result.counts.has('s'), false)
+  }
 })

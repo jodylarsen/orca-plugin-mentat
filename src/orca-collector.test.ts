@@ -853,6 +853,27 @@ describe('running subagents in the Agents tab', () => {
     orcaSessionId: 's1', paneKey: 'tab1:leaf1', subagentObservation: 'live',
     subagents: Array.from({ length: count }, (_, i) => ({ id: String(i), state: 'working' }))
   })
+  it('shows the parent in the inspector and hides an idle lead only after its last child finishes', async () => {
+    for (const count of [1, 0]) {
+      const { cli } = fakeCli({ projects: [PROJECT], agents: [agentRow(1, { mainAgentState: 'done' })], rosters: { local: [roster(count)] } })
+      const result = await collectOrcaMindMap(SETTINGS, [], 1, cli)
+      const [agent] = agentNodes(result)
+      assert.equal(agent.leadState, 'done')
+      for (const layoutMode of ['graph', 'outline']) {
+        const container = { clientWidth: 1200, innerHTML: '', querySelector: () => null }
+        const draw = (showActive: boolean) => renderMindMap(container as unknown as HTMLElement, result as unknown as SupervisorSnapshot, {
+          expanded: new Set(Object.keys(result.nodes)), selectedId: agent.id, search: '', showActive, showRelationships: false, layoutMode
+        } as any)
+        draw(false)
+        assert.match(container.innerHTML, new RegExp(count + ' · parent idle'))
+        assert.match(container.innerHTML, /mm-state-pill">idle</)
+        draw(true)
+        assert.equal(container.innerHTML.includes('data-node-id="' + agent.id + '"'), count > 0)
+        assert.equal(agent.state, 'working')
+      }
+    }
+  })
+
   it('joins rosters within each host and combines the project copies', async () => {
     const { cli } = fakeCli({
       projects: [{ ...PROJECT, gitRemoteIdentity: { canonicalKey: 'host/owner/alpha' } }],

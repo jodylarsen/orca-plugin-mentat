@@ -231,11 +231,9 @@ export async function collectOrcaMindMap(
       for (const r of safeArray(repoRes?.repos)) {
         if (r?.id && isRepoHidden(r)) hiddenRepoKeys.add(`${host}:${r.id}`)
       }
-      if (!Array.isArray(psRes?.worktrees) || psRes.truncated || !Array.isArray(agentRes?.agents) || agentRes.truncated) {
-        missingSubagentHosts.push(host)
-      }
       const agents = safeArray(agentRes?.agents)
-      const counts = subagentsBySession(agents, agentRes?.truncated ? null : psRes)
+      const { counts, incomplete } = subagentsBySession(agents, agentRes?.truncated ? null : psRes)
+      if (incomplete || !Array.isArray(agentRes?.agents)) missingSubagentHosts.push(host)
       for (const a of agents) allAgents.push({ ...a, _host: host, _runningSubagents: counts.get(a?.orcaSessionId) })
       for (const t of safeArray(termRes?.terminals)) allTerminals.push({ ...t, _host: host })
       for (const m of safeArray(inboxRes?.messages)) rawMessages.push({ ...m, _host: host })

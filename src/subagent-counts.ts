@@ -10,27 +10,42 @@ const named = (id: unknown): id is string => typeof id === 'string' && id.trim()
 function runningChildren(row: Row): number | undefined {
   if (row.subagentObservation !== 'live') return undefined
   const current = row.children !== undefined
-  if (!Array.isArray(current ? row.children : row.subagents)) return undefined
+  const children = current ? row.children : row.subagents
+  if (!Array.isArray(children)) return undefined
   const ids = new Set<string>()
-  for (const child of rows(current ? row.children : row.subagents)) {
-    if (current && (child.kind !== 'agent' || child.membership !== 'live')) continue
-    if (named(child.id) && named(child.state) && normalizeAgentState(child.state) === 'working') ids.add(child.id)
+  for (const child of children) {
+    if (!child || typeof child !== 'object') return undefined
+    if (current) {
+      if (child.kind === 'command' || child.membership === 'settled') continue
+      if (child.kind !== 'agent' || child.membership !== 'live') return undefined
+    }
+    if (!named(child.id) || !named(child.state)) return undefined
+    const state = normalizeAgentState(child.state)
+    if (state === 'unknown') return undefined
+    if (state === 'working') ids.add(child.id)
   }
   return ids.size
 }
 
 /** Join within one host. A recycled pane, a repeated session or an incomplete list cannot establish a roster. */
-export function subagentsBySession(agents: readonly unknown[], report: unknown): Map<string, number> {
+export function subagentsBySession(agents: readonly unknown[], report: unknown) {
   const counts = new Map<string, number>()
-  if (!report || typeof report !== 'object' || !('worktrees' in report) || ('truncated' in report && report.truncated)) return counts
+  if (!report || typeof report !== 'object' || !('worktrees' in report) || !Array.isArray(report.worktrees) || ('truncated' in report && report.truncated)) {
+    return { counts, incomplete: true }
+  }
   const panes = new Map<string, unknown>()
-  for (const { orcaSessionId: id, paneKey } of rows(agents)) {
+  // Ordinary sessions do not advertise a roster. A folded working state or an
+  // advertised observation does require a verifiable match, including zero.
+  const expected = new Set<unknown>()
+  for (const { orcaSessionId: id, paneKey, state, mainAgentState } of rows(agents)) {
+    if (state === 'working' && named(mainAgentState) && mainAgentState !== state) expected.add(id)
     if (named(id)) panes.set(id, panes.has(id) ? undefined : paneKey)
   }
   const seen = new Set<string>()
   for (const tree of rows(report.worktrees)) {
     for (const row of rows(tree.agents)) {
       const id = row.orcaSessionId
+      if (row.subagentObservation !== undefined || row.children !== undefined || row.subagents !== undefined) expected.add(id)
       if (!named(id)) continue
       if (seen.has(id)) {
         counts.delete(id)
@@ -42,7 +57,7 @@ export function subagentsBySession(agents: readonly unknown[], report: unknown):
       if (count !== undefined) counts.set(id, count)
     }
   }
-  return counts
+  return { counts, incomplete: [...expected].some(id => !named(id) || !counts.has(id)) }
 }
 
 /** Orca folds child activity into the session state. Count an idle lead only once, in the idle column. */

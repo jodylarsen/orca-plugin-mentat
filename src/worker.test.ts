@@ -3700,14 +3700,15 @@ describe('worker: review process', () => {
 })
 
 it('separates an empty roster, a waiting lead and missing subagent counts', async () => {
-  for (const mode of ['empty', 'waiting', 'truncated', 'unavailable']) {
+  for (const mode of ['empty', 'waiting', 'truncated', 'unavailable', 'unverifiable', 'malformed', 'mismatch']) {
     const session = { orcaSessionId: 's', paneKey: 't:l', state: 'working', mainAgentState: mode === 'waiting' ? 'waiting' : 'done', worktreeId: 'r::/topic' }
-    const children = mode === 'empty' ? [] : [{ id: 'a', kind: 'agent', state: 'working', membership: 'live' }]
+    const children = mode === 'empty' ? [] : [{ id: mode === 'malformed' ? undefined : 'a', kind: 'agent', state: 'working', membership: 'live' }]
+    const observation = { ...session, paneKey: mode === 'mismatch' ? 'other' : session.paneKey, subagentObservation: mode === 'unverifiable' ? mode : 'live', children }
     const { w } = await mountWith(makeTempPaths(), worldCli({
       projects: [{ id: 'p', displayName: 'Alpha', kind: 'git', sourceRepoIds: ['r'] }],
       agents: [session],
       override: ([a,b]) => a === 'worktree' && b === 'ps' ? mode === 'unavailable' ? {} : {
-        truncated: mode === 'truncated', worktrees: [{ agents: [{ ...session, subagentObservation: 'live', children }] }]
+        truncated: mode === 'truncated', worktrees: [{ agents: [observation] }]
       } : undefined
     }, []))
     try {
@@ -3717,7 +3718,7 @@ it('separates an empty roster, a waiting lead and missing subagent counts', asyn
       const expected = mode === 'empty' ? [0, 1, 0] : mode === 'waiting' ? [1, 0, 1] : [1, 0, 0]
       assert.deepEqual([working, idle, waiting], expected, mode)
       assert.deepEqual([project.metrics.workingChildren, project.metrics.doneChildren, project.metrics.waitingChildren], expected, mode)
-      assert.deepEqual(missingSubagentHosts, ['truncated', 'unavailable'].includes(mode) ? ['local'] : undefined, mode)
+      assert.deepEqual(missingSubagentHosts, ['empty', 'waiting'].includes(mode) ? undefined : ['local'], mode)
     } finally {
       await w.deactivate()
     }

@@ -2,6 +2,9 @@ import { applyActiveFilter, formatOptionLines } from './logic.js'
 import { DETAIL_PANEL_ID } from './session-detail.js'
 import { renderStateSection, stateLabel } from './state-diagram.js'
 
+// Use the parent's own state for the Agents tab only. Keep the aggregate on the original snapshot.
+const displayNode = (n) => n?.leadState ? { ...n, state: n.leadState } : n
+
 export const subagentText = (count) => esc(count + (count === 1 ? ' subagent' : ' subagents'))
 
 export function esc(val) {
@@ -54,7 +57,7 @@ export function buildVisibleTree(snapshot, state) {
       const m = n.metrics || {}
       return (m.workingChildren || 0) > 0 || (m.waitingChildren || 0) > 0 || (m.openDrafts || 0) > 0 || (m.blockers || 0) > 0
     }
-    return n.runningSubagents > 0 || n.state === 'working' || n.state === 'waiting' || n.state === 'blocked' || n.state === 'error'
+    return n.runningSubagents > 0 || ['working', 'waiting', 'blocked', 'error'].includes(n.leadState ?? n.state)
   }
 
   // Precompute which nodes have matching descendants when searching or filtering
@@ -376,7 +379,7 @@ export function renderMindMap(container, fullSnapshot, state) {
   `
 
   const selectedNode = state.selectedId && nodes[state.selectedId] ? nodes[state.selectedId] : nodes[snapshot.rootId]
-  const inspectorHtml = state.selectedId && nodes[state.selectedId] ? renderInspector(selectedNode, snapshot, state) : ''
+  const inspectorHtml = state.selectedId && nodes[state.selectedId] ? renderInspector(displayNode(selectedNode), snapshot, state) : ''
 
   if (mode === 'outline') {
     const outlineHtml = renderOutlineTree(snapshot, visibleIds, rels, state)
@@ -408,7 +411,7 @@ export function renderMindMap(container, fullSnapshot, state) {
 
   const nodeCardsHtml = Array.from(visibleIds)
     .map((id) => {
-      const n = nodes[id]
+      const n = displayNode(nodes[id])
       const pos = layout.positions[id]
       if (!n || !pos) return ''
       const hasChildren = (n.childrenIds || []).length > 0
@@ -483,7 +486,7 @@ function renderOutlineTree(snapshot, visibleIds, rels, state) {
 
   const renderBranch = (id, depth = 0) => {
     if (depth > 20 || !visibleIds.has(id)) return ''
-    const n = nodes[id]
+    const n = displayNode(nodes[id])
     if (!n) return ''
     const children = (n.childrenIds || []).filter((cid) => visibleIds.has(cid))
     const hasChildren = (n.childrenIds || []).length > 0
@@ -624,7 +627,7 @@ function renderInspector(node, snapshot, state) {
       <div class="ins-kv">
         <span class="ins-k">Kind</span><span class="ins-v">${esc(node.kind)}${node.role ? ` (${esc(node.role)})` : ''}</span>
         <span class="ins-k">Host</span><span class="ins-v">${esc(node.host)}</span>
-        ${node.runningSubagents ? `<span class="ins-k">Running subagents</span><span class="ins-v">${esc(node.runningSubagents)}${node.leadState ? ' · parent ' + esc(stateLabel(snapshot.sessionStateMachine, node.leadState)) : ''}</span>` : ''}
+        ${node.runningSubagents || node.leadState ? `<span class="ins-k">Running subagents</span><span class="ins-v">${esc(node.runningSubagents ?? 0)}${node.leadState ? ' · parent ' + esc(stateLabel(snapshot.sessionStateMachine, node.leadState)) : ''}</span>` : ''}
         ${node.agentType ? `<span class="ins-k">Agent</span><span class="ins-v">${esc(node.agentType)}</span>` : ''}
         ${node.workspaceName ? `<span class="ins-k">Workspace</span><span class="ins-v">${esc(node.workspaceName)}</span>` : ''}
         ${node.branch ? `<span class="ins-k">Branch</span><span class="ins-v">${esc(node.branch)}</span>` : ''}
