@@ -282,7 +282,7 @@ function renderTabs(snap) {
 function renderGlance(snap) {
   const s = snap.summary
   $('glance').innerHTML = `
-    <span class="tab-n c-working"><b>${s.working}</b> working</span>
+    <span class="tab-n c-working"><b>${esc(s.working)}</b> working${s.runningSubagents ? ` (${esc(s.runningSubagents)} subagent${s.runningSubagents === 1 ? '' : 's'})` : ''}</span>
     <span class="tab-sep">·</span>
     <span class="tab-n c-waiting"><b>${s.waiting}</b> waiting</span>
     <span class="tab-sep">·</span>

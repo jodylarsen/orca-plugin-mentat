@@ -48,6 +48,7 @@ import {
   resolveActivePrompt,
   sha256Hex
 } from './prompt-approval'
+import { agentCounts } from './subagent-counts'
 import { collectOrcaMindMap } from './orca-collector'
 import { HANDLE_RE, isSupervisorTargetValue, parseSupervisorTarget, supervisorTargetForPicker } from './supervisor-target'
 import { resolvePromptDirSetting, type PromptDirResolution } from './prompt-dir'
@@ -867,10 +868,9 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
     clock.supervisorTargets = collected.supervisorTargets
 
     const agentNodes = Object.values(collected.nodes).filter((n) => n.kind === 'agent')
-    const working = agentNodes.filter((n) => n.state === 'working').length
+    const counts = agentCounts(agentNodes)
     // Blocked agents are counted under activeBlockers below, so the two counts do not overlap.
     const waiting = agentNodes.filter((n) => n.state === 'waiting').length
-    const idle = agentNodes.filter((n) => n.state === 'done' || n.state === 'idle').length
     const errors = agentNodes.filter((n) => n.state === 'error').length
     const projectsCovered = activeCoverage.filter((c) => c.working > 0).length
     // A draft with an active blocker's id is that blocker's brief, already counted as a blocker.
@@ -1038,10 +1038,8 @@ export default function activate(orca: OrcaWorkerApi, deps: WorkerDeps = NO_DEPS
       review,
       agentPlugins: agentPluginsShown,
       summary: {
-        totalAgents: agentNodes.length,
-        working,
+        ...counts,
         waiting,
-        idle,
         errors,
         projectsCovered,
         projectsTotal: activeCoverage.length,

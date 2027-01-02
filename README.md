@@ -80,6 +80,7 @@ updated. Commands, files and limits are in [docs/agent-plugins.md](docs/agent-pl
 
 ## Features
 - **Expandable Vertical Mind-Map**:
+  - The Agents tab includes working subagents in the total and working counts. Project and session details show the subagent breakdown. Orca must report a live roster for that session. A parent whose own turn ended counts as idle while its children work. Subagents share their parent session and add no independent coverage or driver targets.
   - Hierarchy: `User -> Orca Backlog Supervisor -> Projects -> Coordinators / Agents -> Supervised Workers`
   - Responsive layout: top-down vertical SVG/HTML graph in wide panels and indented outline tree in narrow sidebars
   - Relationship arcs: live `dispatch`, `mail`, `decision_gate`, and `blocker` edges with collapsed-node edge bubbling

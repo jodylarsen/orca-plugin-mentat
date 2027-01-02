@@ -1,3 +1,4 @@
+import { includeSubagents, subagentLabel, subagentsBySession } from './subagent-counts'
 import { pairedHost } from './agent-pause'
 import type {
   AgentState,
@@ -213,13 +214,14 @@ export async function collectOrcaMindMap(
 
   await Promise.all(
     hosts.map(async (host) => {
-      const [projRes, repoRes, agentRes, termRes, inboxRes] = await Promise.all([
+      const [projRes, repoRes, agentRes, termRes, inboxRes, psRes] = await Promise.all([
         tryCall(['project', 'list', '--environment', host], `${host} project list`),
         // `project list` does not say whether a project is hidden; `repo list` does, per repo, in `hiddenAt`.
         tryCall(['repo', 'list', '--environment', host], `${host} repo list`),
         tryCall(['agent', 'list', '--environment', host], `${host} agent list`),
         tryCall(['terminal', 'list', '--environment', host, '--limit', TERMINAL_LIST_LIMIT], `${host} terminal list`),
-        tryCall(['orchestration', 'inbox', '--environment', host, '--limit', '80', '--full'], `${host} inbox`)
+        tryCall(['orchestration', 'inbox', '--environment', host, '--limit', '80', '--full'], `${host} inbox`),
+        tryCall(['worktree', 'ps', '--environment', host, '--limit', '2000'], `${host} worktree ps`)
       ])
       if (!Array.isArray(projRes?.projects) || projRes.truncated) projectCopiesComplete = false
       if ([agentRes?.agents, termRes?.terminals].some((l) => !Array.isArray(l)) || agentRes.truncated || termRes.truncated) sessionsComplete = false
@@ -227,7 +229,9 @@ export async function collectOrcaMindMap(
       for (const r of safeArray(repoRes?.repos)) {
         if (r?.id && isRepoHidden(r)) hiddenRepoKeys.add(`${host}:${r.id}`)
       }
-      for (const a of safeArray(agentRes?.agents)) allAgents.push({ ...a, _host: host })
+      const agents = safeArray(agentRes?.agents)
+      const counts = subagentsBySession(agents, agentRes?.truncated ? null : psRes)
+      for (const a of agents) allAgents.push({ ...a, _host: host, _runningSubagents: counts.get(a?.orcaSessionId) ?? 0 })
       for (const t of safeArray(termRes?.terminals)) allTerminals.push({ ...t, _host: host })
       for (const m of safeArray(inboxRes?.messages)) rawMessages.push({ ...m, _host: host })
     })
@@ -510,6 +514,8 @@ export async function collectOrcaMindMap(
     if (nodes[nodeId]) nodeId = `${nodeId}:${index}`
 
     const state = deriveSessionState(a.state, a.lastAssistantMessage)
+    const running = a._runningSubagents
+    const idleLead = running > 0 && state === 'working' && (a.mainAgentState === 'done' || a.mainAgentState === 'idle')
     const wInfo = handle ? workerByTerminal.get(handle) : null
     const role = a.role || wInfo?.projection?.role || (wInfo ? 'worker' : 'agent')
     const branch = term?.branch || a.branch || undefined
@@ -521,7 +527,8 @@ export async function collectOrcaMindMap(
       projectId: projNodeId,
       kind: 'agent',
       label: a.title || a.workspace || a.agent || 'Agent',
-      subtitle: `${a.agent || 'agent'} · ${a.workspace || a.repo || a._host}${branch ? ` (${branch})` : ''}`,
+      ...(running ? { runningSubagents: running, ...(idleLead ? { idleLead: true } : {}) } : {}),
+      subtitle: `${running ? subagentLabel(running) + ' · ' : ''}${a.agent || 'agent'} · ${a.workspace || a.repo || a._host}${branch ? ` (${branch})` : ''}`,
       state,
       host: a._host,
       ...(holdHosts.has(a._host) ? { holdHost: holdHosts.get(a._host) } : {}),
@@ -671,6 +678,7 @@ export async function collectOrcaMindMap(
       const nid = addAgentNode(projNodeId, a, idx)
       nodes[projNodeId].childrenIds.push(nid)
     })
+    includeSubagents(nodes[projNodeId], nodes, Array.from(proj.hosts).join('+') + ' · ')
   }
 
   // Folder / Workspace agents: one synthetic project for the shown ones, one for those in folders
@@ -709,6 +717,7 @@ export async function collectOrcaMindMap(
       const nid = addAgentNode(folderId, a, idx)
       nodes[folderId].childrenIds.push(nid)
     })
+    includeSubagents(nodes[folderId], nodes, '')
   }
   addFolderNode('project:folder-agents', FOLDER_AGENTS_LABEL, folderAgents)
   addFolderNode('project:hidden-folder-agents', HIDDEN_FOLDER_AGENTS_LABEL, hiddenFolderAgents, true)

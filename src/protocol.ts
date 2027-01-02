@@ -10,6 +10,9 @@ export interface MindMapNode {
   holdHost?: string
   id: string
   parentId: string | null
+  /** Display counts only. A session can be working solely because its subagents are. */
+  runningSubagents?: number
+  idleLead?: boolean
   kind: MindMapNodeKind
   label: string
   subtitle: string
@@ -367,6 +370,7 @@ export interface SupervisorSnapshot {
   workStateMachine?: StateMachineView
   summary: {
     totalAgents: number
+    runningSubagents?: number
     working: number
     waiting: number
     idle: number

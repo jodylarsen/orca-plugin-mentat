@@ -52,7 +52,7 @@ export function buildVisibleTree(snapshot, state) {
       const m = n.metrics || {}
       return (m.workingChildren || 0) > 0 || (m.waitingChildren || 0) > 0 || (m.openDrafts || 0) > 0 || (m.blockers || 0) > 0
     }
-    return n.state === 'working' || n.state === 'waiting' || n.state === 'blocked' || n.state === 'error'
+    return n.runningSubagents > 0 || n.state === 'working' || n.state === 'waiting' || n.state === 'blocked' || n.state === 'error'
   }
 
   // Precompute which nodes have matching descendants when searching or filtering
@@ -507,6 +507,7 @@ function renderOutlineTree(snapshot, visibleIds, rels, state) {
           ${excludedBadgeHtml(n)}
           ${hiddenInOrcaBadgeHtml(n)}
           ${n.badge && !n.excluded ? `<span class="mm-badge">${esc(n.badge)}</span>` : ''}
+          ${n.runningSubagents ? `<span class="mm-badge">${esc(n.runningSubagents)} subagent${n.runningSubagents === 1 ? '' : 's'}</span>` : ''}
           <span class="mm-state-pill">${esc(stateLabel(snapshot.sessionStateMachine, n.state))}</span>
           ${pauseButtonHtml(n, snapshot)}
           ${relPills}
@@ -621,6 +622,7 @@ function renderInspector(node, snapshot, state) {
       <div class="ins-kv">
         <span class="ins-k">Kind</span><span class="ins-v">${esc(node.kind)}${node.role ? ` (${esc(node.role)})` : ''}</span>
         <span class="ins-k">Host</span><span class="ins-v">${esc(node.host)}</span>
+        ${node.runningSubagents ? `<span class="ins-k">Running subagents</span><span class="ins-v">${esc(node.runningSubagents)}${node.idleLead ? ' · parent idle' : ''}</span>` : ''}
         ${node.agentType ? `<span class="ins-k">Agent</span><span class="ins-v">${esc(node.agentType)}</span>` : ''}
         ${node.workspaceName ? `<span class="ins-k">Workspace</span><span class="ins-v">${esc(node.workspaceName)}</span>` : ''}
         ${node.branch ? `<span class="ins-k">Branch</span><span class="ins-v">${esc(node.branch)}</span>` : ''}

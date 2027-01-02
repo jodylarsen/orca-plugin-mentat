@@ -1,0 +1,68 @@
+/** Counts for the Agents tab only. Never create a worker, a terminal or a coverage row here. */
+import type { MindMapNode } from './protocol'
+
+type Row = Record<string, unknown>
+const rows = (value: unknown): Row[] => Array.isArray(value) ? value.filter((r) => r && typeof r === 'object') : []
+const named = (id: unknown): id is string => typeof id === 'string' && id.trim().length > 0
+
+/** New hosts publish child work (including non-agents). The legacy roster may describe the very same children. */
+function runningChildren(row: Row): number {
+  if (row.subagentObservation !== 'live') return 0
+  const current = row.children !== undefined
+  const ids = new Set<string>()
+  for (const child of rows(current ? row.children : row.subagents)) {
+    if (current && (child.kind !== 'agent' || child.membership !== 'live')) continue
+    if (named(child.id) && child.state === 'working') ids.add(child.id)
+  }
+  return ids.size
+}
+
+/** Join within one host. A recycled pane, a repeated session or an incomplete list cannot establish a roster. */
+export function subagentsBySession(agents: readonly unknown[], report: unknown): Map<string, number> {
+  const counts = new Map<string, number>()
+  if (!report || typeof report !== 'object' || !('worktrees' in report) || ('truncated' in report && report.truncated)) return counts
+  const panes = new Map<string, unknown>()
+  for (const { orcaSessionId: id, paneKey } of rows(agents)) {
+    if (named(id)) panes.set(id, panes.has(id) ? undefined : paneKey)
+  }
+  const seen = new Set<string>()
+  for (const tree of rows(report.worktrees)) {
+    for (const row of rows(tree.agents)) {
+      const id = row.orcaSessionId
+      if (!named(id)) continue
+      if (seen.has(id)) {
+        counts.delete(id)
+        continue
+      }
+      seen.add(id)
+      if (!named(row.paneKey) || panes.get(id) !== row.paneKey) continue
+      const count = runningChildren(row)
+      if (count) counts.set(id, count)
+    }
+  }
+  return counts
+}
+
+/** Orca folds child activity into the session state. Count an idle lead only once, in the idle column. */
+export function agentCounts(nodes: readonly MindMapNode[]) {
+  let working = 0
+  let idle = 0
+  let runningSubagents = 0
+  for (const n of nodes) {
+    runningSubagents += n.runningSubagents ?? 0
+    if (n.state === 'idle' || n.state === 'done' || n.idleLead) idle++
+    else if (n.state === 'working') working++
+  }
+  return { totalAgents: nodes.length + runningSubagents, working: working + runningSubagents, idle, runningSubagents }
+}
+
+/** Project nodes are counted before the map groups workers under coordinators in other projects. */
+export function includeSubagents(project: MindMapNode, nodes: Record<string, MindMapNode>, prefix: string): void {
+  const stats = agentCounts(project.childrenIds.map((id) => nodes[id]))
+  if (!stats.runningSubagents) return
+  project.metrics = { ...project.metrics, workingChildren: stats.working, doneChildren: stats.idle, totalChildren: stats.totalAgents }
+  project.runningSubagents = stats.runningSubagents
+  project.subtitle = prefix + stats.totalAgents + ' agents · ' + subagentLabel(stats.runningSubagents)
+}
+
+export const subagentLabel = (count: number): string => count + (count === 1 ? ' subagent' : ' subagents')

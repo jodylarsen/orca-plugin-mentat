@@ -1539,6 +1539,39 @@ async function mountWith(
   return { host, w }
 }
 
+describe('Agents tab counts', () => {
+  it('includes live subagents in the totals while coverage and driver targets stay session-based', async () => {
+    const paths = makeTempPaths()
+    const calls: CliCall[] = []
+    const session = { orcaSessionId: 's1', paneKey: 't1:l1', agent: 'claude', state: 'working', mainAgentState: 'done', worktreeId: 'r1::/work/topic' }
+    const { w } = await mountWith(paths, worldCli({
+      projects: [{ id: 'p1', displayName: 'Alpha', kind: 'git', sourceRepoIds: ['r1'] }],
+      agents: [session],
+      override: ([a, b]) => a === 'worktree' && b === 'ps' ? {
+        worktrees: [{ agents: [{ ...session, subagentObservation: 'live', subagents: [
+          { id: 'a', state: 'working' }, { id: 'b', state: 'working' }, { id: 'c', state: 'idle' }
+        ] }] }]
+      } : undefined
+    }, calls))
+    try {
+      const snap: any = await w.request('supervisor.snapshot')
+      const { totalAgents, runningSubagents, working, idle } = snap.summary
+      assert.deepEqual({ totalAgents, runningSubagents, working, idle }, { totalAgents: 3, runningSubagents: 2, working: 2, idle: 1 })
+      const nodes: any[] = Object.values(snap.nodes)
+      assert.equal(nodes.filter(n => n.kind === 'agent').length, 1)
+      assert.match(nodes.find(n => n.kind === 'agent').subtitle, /2 subagents/)
+      const alpha = nodes.find(n => n.kind === 'project' && n.label === 'Alpha')
+      assert.deepEqual([alpha.metrics.totalChildren, alpha.metrics.workingChildren, alpha.metrics.doneChildren], [3, 2, 1])
+      assert.match(alpha.subtitle, /3 agents/)
+      assert.equal(snap.coverage[0].duplicate, false)
+      assert.equal(snap.coverage[0].working, 1)
+      assert.ok(callsOf(calls, 'worktree', 'ps').some(({ args }) => args.includes('local') && args.includes('2000')))
+    } finally {
+      await w.deactivate()
+    }
+  })
+})
+
 const ISSUED_KEY = 'supervisor.issuedOptions'
 const UNTRUSTED_CLOSE_RE = /Close refused: refresh the blocker document and try again/
 
