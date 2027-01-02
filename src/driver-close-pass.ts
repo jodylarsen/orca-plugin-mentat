@@ -86,7 +86,7 @@ async function closeOne(run: PassRun, o: Outcome, origins: WorktreeOrigins | nul
     return 'no'
   }
   if (fresh.stashes === null || fresh.coordinator === null) {
-    run.errors.push(`closing ${sessionLabel(identity)}: its ${fresh.stashes === null ? 'saved stash entries' : 'coordinators'} could not be read; it stays open`)
+    run.errors.push(`closing ${sessionLabel(identity)}: its ${[fresh.stashes === null ? 'saved stash entries' : '', fresh.coordinator === null ? 'coordinators' : ''].filter(Boolean).join(' and ')} could not be read; it stays open`)
     failedAt.set(retryKey(run, identity.key), run.deps.now())
     return 'no'
   }
