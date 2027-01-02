@@ -64,7 +64,7 @@ describe('reviewer failure record', () => {
     const osc = `Error: ${TOKEN.slice(0, 9)}\u009dtitle\u009c${TOKEN.slice(9)}`
     assert.doesNotMatch(failureRecord({ exitCode: 1, stderr: osc }, [TOKEN]), /forge-tok|n-0123/)
     const started = Date.now()
-    failureRecord({ exitCode: 1, stderr: 'a'.repeat(300000) + ' '.repeat(300000) }, ['a'.repeat(10000) + 'b'])
+    failureRecord({ exitCode: 1, stderr: ' '.repeat(300000) + 'a'.repeat(65000) }, ['a'.repeat(100) + 'b'])
     assert.ok(Date.now() - started < 2000)
     assert.match(causeNote({ exitCode: 1, stderr: `Error: a ${TOKEN} b` }, [TOKEN]), /a \[redacted\] b/)
   })
@@ -118,5 +118,14 @@ describe('reviewer failure record', () => {
     const stderr = 'a'.repeat(5) + TOKEN + 'b'.repeat(65536 - Math.floor(TOKEN.length / 2))
     const rec = failureRecord({ exitCode: 1, stderr }, [TOKEN])
     assert.ok(!rec.includes(TOKEN.slice(Math.floor(TOKEN.length / 2))))
+  })
+
+  it('finds a secret whose first letters repeat inside the gap', () => {
+    assert.match(failureRecord({ exitCode: 1, stderr: 'Error: ab_______b_______cdefgh' }, ['abcdefgh']), /withheld/)
+  })
+
+  it('keeps the reason at the end of a long stderr that is mostly escape codes', () => {
+    const rec = failureRecord({ exitCode: 1, stderr: '\x1b[2K\x1b[1G'.repeat(10000) + 'Error: usage limit reached' }, [TOKEN])
+    assert.match(rec, /usage limit reached/)
   })
 })

@@ -20,22 +20,23 @@ function redacted(text: string, secrets: readonly string[]): string {
 /** Most characters a reader could put between two characters of a secret and still have it read as the secret. */
 const SPLIT_GAP = 8
 
-/** Do the characters of a known secret follow each other in the text, each within `SPLIT_GAP` characters of the last? That catches a secret split by inserted text, inserted characters of its own alphabet included. Bounded by the text times the secret. */
+/** Longer secrets are only replaced where they stand whole, and only the end of the text is searched for a split one: that keeps the search small. */
+const SPLIT_MAX_SECRET_CHARS = 128
+const SPLIT_SCAN_CHARS = 16384
+
+/** Do the characters of a known secret follow each other in the text, each within `SPLIT_GAP` characters of the last? That catches a secret split by inserted text, inserted characters of its own alphabet included. Every place a character can be reached from is kept, so a repeated character cannot lead the search astray. */
 function hidesSecret(text: string, secrets: readonly string[]): boolean {
+  const end = text.length > SPLIT_SCAN_CHARS ? text.slice(-SPLIT_SCAN_CHARS) : text
   return secrets.some((secret) => {
-    if (secret.length < MIN_SECRET_CHARS) return false
-    for (let from = text.indexOf(secret[0]); from !== -1; from = text.indexOf(secret[0], from + 1)) {
-      let at = from
-      let next = 1
-      while (next < secret.length) {
-        const found = text.slice(at + 1, at + 2 + SPLIT_GAP).indexOf(secret[next])
-        if (found === -1) break
-        at += found + 1
-        next++
-      }
-      if (next === secret.length) return true
+    if (secret.length < MIN_SECRET_CHARS || secret.length > SPLIT_MAX_SECRET_CHARS) return false
+    let at = new Set<number>()
+    for (let i = end.indexOf(secret[0]); i !== -1; i = end.indexOf(secret[0], i + 1)) at.add(i)
+    for (let k = 1; k < secret.length && at.size; k++) {
+      const next = new Set<number>()
+      for (const p of at) for (let q = p + 1; q <= p + 1 + SPLIT_GAP && q < end.length; q++) if (end[q] === secret[k]) next.add(q)
+      at = next
     }
-    return false
+    return at.size > 0
   })
 }
 
@@ -51,8 +52,9 @@ const sanitized = (text: string): string => text.replace(OSC_RE, '').replace(ANS
 function safeStderr(stderr: string, secrets: readonly string[]): string {
   // A cut can fall inside a secret, and what is left of it would match nothing: the start of a cut text is dropped, as far as a secret split by inserted text could reach.
   const cut = stderr.length > STDERR_SCAN_CHARS
-  const reach = Math.max(0, ...secrets.map((s) => s.length)) * (SPLIT_GAP + 1)
-  const plain = sanitized(cut ? stderr.slice(-STDERR_SCAN_CHARS) : stderr).slice(cut ? reach : 0)
+  const reach = Math.min(STDERR_SCAN_CHARS / 4, Math.max(0, ...secrets.map((s) => s.length)) * (SPLIT_GAP + 1))
+  // The drop is made on the raw text, so a stretch of escape codes that sanitizing removes cannot eat the reason at the end.
+  const plain = sanitized(cut ? stderr.slice(-STDERR_SCAN_CHARS).slice(reach) : stderr)
   const clean = redacted(plain, secrets)
   if (hidesSecret(clean, secrets)) return '[stderr withheld: it may hold a configured secret]'
   const why = secretReason(clean, secrets)

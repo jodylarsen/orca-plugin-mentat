@@ -372,7 +372,13 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
   const stanced = withStance(prompt, config)
   fs.mkdirSync(outDir, { recursive: true, mode: 0o700 })
   // An earlier run's stderr files are not this run's, whoever fails now.
-  for (const spec of config.reviewers) fs.rmSync(path.join(outDir, `${spec.name}.stderr.txt`), { force: true })
+  for (const spec of config.reviewers) {
+    try {
+      fs.rmSync(path.join(outDir, `${spec.name}.stderr.txt`), { force: true })
+    } catch (err: any) {
+      print(`warning: could not remove an old ${spec.name}.stderr.txt: ${describeError(err)}`)
+    }
+  }
   const release = await (deps.acquireSlot ?? ((d, s) => acquireSlot(d, s, deps.sleep, () => print('waiting for a free review slot'))))(runsDir, config.slots)
   const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
   let results: ReviewerResult[]
@@ -400,7 +406,7 @@ async function runReviewers(prompt: string, deps: RunDeps, runsDir: string, outD
 function withCause(r: ReviewerResult, secrets: readonly string[]): ReviewerResult {
   const { failure, ...rest } = r
   // A reviewer that never started, timed out, or exited 0 without saying anything has a detail that says so already.
-  if (r.verdict !== 'error' || !failure || !failure.exitCode) return rest
+  if (r.verdict !== 'error' || !failure || failure.exitCode === 0 || (failure.exitCode === null && !failure.stderr.trim())) return rest
   return { ...rest, detail: `${r.detail ?? `${r.name} failed`} (${causeNote(failure, secrets)})` }
 }
 
