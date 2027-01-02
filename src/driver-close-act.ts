@@ -66,6 +66,9 @@ async function freshRow(deps: CloseActDeps, t: CloseTarget): Promise<Record<stri
   if (!found) return 'Orca no longer lists the session'
   if (found.state !== 'done') return 'the agent is no longer done'
   if (found.terminalHandle !== t.handle) return 'the session is not in the terminal that was planned'
+  // A terminal can hold another agent session since a restart in it: closing the terminal would end that one too.
+  const agents = (answer as { agents: unknown[] }).agents
+  if (agents.some((a) => a !== null && typeof a === 'object' && (a as Record<string, unknown>).terminalHandle === t.handle && (a as Record<string, unknown>).orcaSessionId !== t.sessionId)) return 'another session is listed in the same terminal'
   if (t.idleSince !== undefined && (typeof found.updatedAt !== 'number' || !Number.isFinite(found.updatedAt))) return 'it is not known when the session last did something'
   if (t.idleSince !== undefined && typeof found.updatedAt === 'number' && found.updatedAt > t.idleSince) return 'the session was active again'
   return found

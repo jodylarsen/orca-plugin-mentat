@@ -89,6 +89,13 @@ describe('closeFinishedSession', () => {
     const f = fake({ row: { ...ROW, updatedAt: NOW - 1 * MIN } })
     assert.equal((await closeFinishedSession({ ...f.deps }, { ...TARGET, idleSince: NOW - 30 * MIN })).closed, false)
   })
+  it('stops when another session is listed in the same terminal', async () => {
+    const f = fake()
+    const inner = f.deps.cli
+    const res = await closeFinishedSession({ ...f.deps, cli: async (args: string[]) => (args[0] === 'agent' ? { agents: [ROW, { ...ROW, orcaSessionId: 'sess-2', state: 'working' }] } : inner(args)) }, TARGET)
+    assert.deepEqual(res, { closed: false, why: 'another session is listed in the same terminal', held: true })
+    assert.ok(!f.calls.includes('terminal close'))
+  })
   it('stops when the session is listed under another terminal', async () => {
     const f = fake({ row: { ...ROW, terminalHandle: 'term_other' } })
     assert.equal((await closeFinishedSession(f.deps, TARGET)).closed, false)

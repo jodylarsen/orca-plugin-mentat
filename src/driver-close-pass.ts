@@ -83,6 +83,7 @@ async function closeOne(run: PassRun, o: Outcome, origins: WorktreeOrigins | nul
   const fresh = await freshFacts(run, o)
   if (fresh === null || !identity.handle) {
     run.errors.push(`closing ${sessionLabel(identity)}: its tree, stash or coordinators could not be read again, or its branch changed; it stays open`)
+    failedAt.set(retryKey(run, identity.key), run.deps.now())
     return 'no'
   }
   if (fresh.stashes === null || fresh.coordinator === null) {
