@@ -332,3 +332,29 @@ it('returns the answers and the carried Mediums on a second refused run of one h
   assert.match(second!.detail!, /Mediums not filed: denied[\s\S]*carried/)
   assert.equal(round, 2)
 })
+
+it('does not file twice after a successful publication, and drops a stale head’s answers on refusal', async t => {
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fast-once-'))
+  t.after(() => fs.rmSync(runsDir, { recursive: true, force: true }))
+  let created = 0
+  let refuse = false
+  const req: FastRequest = {
+    config: applyReviewProcess(parsePrReviewSettings({ prReviewClaudeCommand: 'claude' }).config, { ...defaultReviewProcess(), fastRounds: 1 }),
+    runsDir, key: fastPrKey('forge/a/b', 9), head: 'a'.repeat(40), secrets: [], print: () => {},
+    review: async () => [result('[High] crash\n[Medium] edge')],
+    publish: async dir => {
+      if (refuse) throw new PublishRefused('denied', 'custom next step')
+      await publishMediums(dir, 9, [], { create: async () => { created++; return 5 }, link: async () => 'linked' })
+    }
+  }
+  assert.equal((await screenChange(req))?.verdict, 'findings')
+  req.head = 'b'.repeat(40)
+  refuse = true
+  const stale = await screenChange(req)
+  assert.equal(stale?.results.length, 0, 'the answers of head a are not returned for head b')
+  assert.equal(stale?.next, 'custom next step')
+  refuse = false
+  assert.equal(await screenChange(req), null)
+  assert.equal(await screenChange(req), null)
+  assert.equal(created, 1)
+})

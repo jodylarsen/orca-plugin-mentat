@@ -68,7 +68,7 @@ const server = createMcpServer({
     if (!inOrca(process.env)) return 'this session is not inside Orca'
     const own = (await scope()).worktreePath
     if (own !== root) return `repo_dir ${root} is not the session's own Orca worktree ${own}; a folder inside it, such as a plain git worktree, does not count`
-    return (await shared.outwardProblem()) ?? null
+    return (await shared.outwardProblem()) || null
   },
   startReview: (args, logFile, publishProblem) => startDetachedReview(cliPath, args, logFile, publishProblem),
   isProcessAlive,

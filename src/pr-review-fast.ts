@@ -115,7 +115,14 @@ export function fastFindings(results: ReviewerResult[], secrets: readonly string
 }
 
 /** Publication of the Mediums was refused for a reason that is known. The round's answers are kept and returned, never thrown away. */
-export class PublishRefused extends Error {}
+export class PublishRefused extends Error {
+  /** What to do next, when the usual step (fix the cause, rerun on this head) does not apply. */
+  next: string | undefined
+  constructor(message: string, next?: string) {
+    super(message)
+    this.next = next
+  }
+}
 
 export interface FastStop {
   verdict: 'findings' | 'error'
@@ -217,7 +224,7 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
     }
     // While publication can still be refused the answers stay on record, so a second refused run returns them too.
     const pending = current.medium.length > 0 && !!req.publish
-    if (current.blocked || current.head !== head) remember({ ...current, blocked: false, head, answers: pending ? current.answers : undefined })
+    if (current.blocked || current.head !== head) remember({ ...current, blocked: false, head, answers: pending && current.head === head ? current.answers : undefined })
     if (current.medium.length) {
       if (req.publish) {
         try {
@@ -225,12 +232,14 @@ export async function screenChange(req: FastRequest): Promise<FastStop | null> {
         } catch (err) {
           if (!(err instanceof PublishRefused)) throw err
           // The round is remembered above, so a retry after the cause is gone files the Mediums and spends no round.
-          const queued = current.medium.slice(0, 10).map(m => '- ' + m.slice(0, 300)).join('\n')
-          const detail = 'Mediums not filed: ' + err.message + '\nPending Mediums (all phase 1 rounds, the answers may not show them):\n' + queued
+          const shown = current.medium.slice(0, 10).map(m => '- ' + (m.length > 300 ? m.slice(0, 300) + '… (cut)' : m))
+          const more = current.medium.length - shown.length
+          const queued = shown.join('\n') + (more > 0 ? `\n… and ${more} more (the full queue is in ${path.join(dir, 'screen.json')})` : '')
+          const detail = `Mediums not filed: ${err.message}\nPending Mediums (${current.medium.length}, from all phase 1 rounds; the answers may not show them):\n${queued}`
           print(detail)
-          const next = 'Fix the cause named in the detail, then run the review again on this head: it files the Mediums and starts phase 2 without another phase 1 round.'
+          const next = err.next ?? 'Fix the cause named in the detail, then run the review again on this head: it files the Mediums and starts phase 2 without another phase 1 round.'
           print('NEXT: ' + next)
-          return { verdict: 'findings', results: results.length ? results : (current.answers ?? []), next, outDir, round: current.rounds, detail }
+          return { verdict: 'findings', results: results.length ? results : (current.head === head ? current.answers ?? [] : []), next, outDir, round: current.rounds, detail }
         }
         remember({ ...current, blocked: false, head, answers: undefined })
       } else print('Medium findings queued for repository issues when pr_open opens the pull request.')

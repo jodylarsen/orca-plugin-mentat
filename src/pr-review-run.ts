@@ -636,15 +636,16 @@ async function runCheckedFrom(args: RunArgs, deps: RunDeps, holds: RunHolds): Pr
       },
       publish: async (dir) => {
         if (config.prOpen.problems.length) throw new PublishRefused('check the forge publication settings before filing Medium findings')
-        if ((await headNow()) !== head) throw new PublishRefused('the PR head changed during phase 1; rerun before filing issues')
+        if ((await headNow()) !== head) throw new PublishRefused('the PR head changed during phase 1', 'The PR has a newer head than the one reviewed. Run the review again: it screens the new head first (which may use another phase 1 round) and then files the pending Mediums.')
         if (args.repoDir && await originRepository(deps.git ?? runGit, args.repoDir, () => config.forgeApiUrl) !== repository) {
           throw new PublishRefused('the local origin does not match the PR forge and repository; nothing was sent')
         }
         if (!deps.followUpApi) throw new PublishRefused(deps.publishRefusal ?? 'publication is not enabled for this run')
         const api = deps.followUpApi(config.forgeApiUrl, token)
-        const account = await api.call('GET', 'user')
+        // A read: nothing has been written yet, so a failure here is a refusal that keeps the answers.
+        const account = await api.call('GET', 'user').catch((err: unknown) => ({ json: null, problem: describeError(err), status: null, sent: false }))
         const login = (account.json as { login?: unknown } | null)?.login
-        if (account.problem || typeof login !== 'string' || !login || (config.prOpen.forgeUser && login !== config.prOpen.forgeUser)) throw new CannotRun('Unexpected forge account for phase 1 follow-ups')
+        if (account.problem || typeof login !== 'string' || !login || (config.prOpen.forgeUser && login !== config.prOpen.forgeUser)) throw new PublishRefused('the forge account for phase 1 follow-ups could not be confirmed' + (account.problem ? ` (${account.problem})` : ''))
         const issuesPath = repoPath(args.repo) + '/issues'
         const ids = await publishMediums(dir, args.number, [token], {
           create: async (title, body) => {

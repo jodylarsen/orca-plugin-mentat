@@ -22,8 +22,14 @@ it('a refused run carries the false condition, as one bounded line', () => {
 
 it('tells an older server (no reason) and an unsupported value from a missing variable', () => {
   const old = publishStance({ MENTAT_REVIEW_PUBLISH: 'no' })
-  assert.match((old as { reason: string }).reason, /older than this CLI.*restart/)
+  assert.match((old as { reason: string }).reason, /older than this CLI.*restart.*standalone run/)
   const odd = publishStance({ MENTAT_REVIEW_PUBLISH: 'true' })
   assert.match((odd as { reason: string }).reason, /"true".*only "yes" or "no"/)
   assert.doesNotMatch((odd as { reason: string }).reason, /not set at all/)
+})
+
+it('never sends a blank reason', () => {
+  const env = publishEnvFor('  ')
+  assert.equal(env.MENTAT_REVIEW_PUBLISH_WHY, 'no reason was given')
+  assert.match((publishStance(env) as { reason: string }).reason, /no reason was given/)
 })
