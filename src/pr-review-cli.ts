@@ -85,6 +85,15 @@ async function main(argv: string[]): Promise<number> {
       return EXIT.cannotRun
     }
   }
+  if (resultFile) {
+    // Notes of an earlier run are help only: one that cannot be removed never stops this run.
+    try {
+      clearWaitNote(resultFile)
+      clearQueueNote(resultFile)
+    } catch {
+      // the notes are read only while a run is alive
+    }
+  }
   const stopHeartbeat = resultFile ? startHeartbeat(resultFile) : () => {}
   let outcome: Outcome
   try {

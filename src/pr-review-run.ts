@@ -66,7 +66,7 @@ import { fastFindings, refusedWrite, fastPrKey, phaseTwo, publishMediums, screen
 import { buildPrompt } from './pr-review-prompt.ts'
 import { causeNote, failureRecord } from './pr-review-stderr.ts'
 import { newOrder, type QueueNote } from './pr-review-queue.ts'
-import { exhaustedUntil, parseUsage, resetFromText, waitSentence, type WaitNote } from './pr-review-wait.ts'
+import { exhaustedUntil, namesResetTime, parseUsage, resetFromText, waitSentence, type WaitNote } from './pr-review-wait.ts'
 
 export { buildPrompt, buildWorkPrompt } from './pr-review-prompt.ts'
 
@@ -140,6 +140,8 @@ export interface RunDeps {
   queueOrder?: string
   /** Told at every poll while the run waits for a slot (place in line, time waited), and with null once it has one. */
   onQueued?: (note: QueueNote | null) => void
+  /** What the run has spent waiting for reviewers that are out of quota, over both phases. Set by `runPrReview`. */
+  quotaWait?: { started: number | null; rounds: number }
   /** The longest the run waits for one reviewer, in ms. Default `QUOTA_WAIT_MAX_MS`. */
   quotaWaitMaxMs?: number
 }
@@ -427,64 +429,73 @@ async function defaultUsage(spec: ReviewerSpec): Promise<string> {
   return out.stdout
 }
 
-/** When the reviewer is back, or null when it failed for another reason. The provider's own table decides first; a quota refusal that names its own time is the fallback. */
+/** When the reviewer is back, or null when it failed for another reason. The provider's own table decides first (a reset already past is no answer); a quota refusal that names its own time is the fallback. */
 async function backAt(spec: ReviewerSpec, r: ReviewerResult, deps: RunDeps): Promise<{ at: number; reason: string } | null> {
   const group = GROUP_OF[spec.name]
-  if (group && r.failure) {
+  // Tests that replace how reviewers run never start the real usage command.
+  const usage = deps.reviewerUsage ?? (deps.runReviewer ? undefined : defaultUsage)
+  if (group && usage && r.failure) {
     try {
-      const until = exhaustedUntil(parseUsage(await (deps.reviewerUsage ?? defaultUsage)(spec)), group)
-      if (until !== null) return { at: until, reason: 'its usage limit is used up' }
+      const until = exhaustedUntil(parseUsage(await usage(spec)), group)
+      if (until !== null && until > deps.now()) return { at: until, reason: 'its usage limit is used up' }
     } catch {
       // the table cannot be read: the reviewer's own words are next
     }
   }
-  if (r.errorKind !== 'quota' && !(r.failure && QUOTA_WORDS.test(r.failure.stderr.slice(-4096)))) return null
   const words = r.failure?.stderr ?? ''
+  if (r.errorKind !== 'quota' && !QUOTA_WORDS.test(words.slice(-4096))) return null
   // The clock is read only for a reviewer that names a time, so a run with none reads it as often as before.
-  const said = /(?:try again|retry|resets?)\s+(?:in|after|at)\s/i.test(words) ? resetFromText(words, deps.now()) : null
+  const said = namesResetTime(words) ? resetFromText(words, deps.now()) : null
   return said === null ? null : { at: said, reason: 'it refused for quota' }
 }
+
+const withWaitSentence = (r: ReviewerResult, at: number, reason: string): ReviewerResult => ({ ...r, detail: `${r.detail ?? ''}; ${waitSentence(r.name, new Date(at).toISOString())} (${reason})` })
 
 /**
  * A reviewer that failed because its quota is used up is waited for: the slot is given back, the
  * run says so in a note `review_result` reads, and that reviewer alone is run again once it is back,
- * for at most `quotaWaitMaxMs` in all. The other answers are kept as they are. A reset further off, or
- * a reviewer that stays out, ends as the error it was, with the time it is expected back in its detail.
+ * for at most `quotaWaitMaxMs` in all (counted over both phases of the run). The other answers are kept
+ * as they are. A reset further off, a reviewer that stays out, or another reviewer that failed for a reason
+ * that will not clear, ends the run as the error it was, with the time each reviewer is expected back in its detail.
  */
 async function waitForReviewers(first: ReviewerResult[], prompt: string, deps: RunDeps, runsDir: string, secrets: readonly string[]): Promise<ReviewerResult[]> {
-  const results = [...first]
+  let results = [...first]
   const limit = deps.quotaWaitMaxMs ?? QUOTA_WAIT_MAX_MS
-  let started: number | null = null
-  for (let round = 0; round < QUOTA_WAIT_ROUNDS; round++) {
-    const waiting = await Promise.all(results.map(async (r, i) => {
+  const budget = deps.quotaWait ?? { started: null, rounds: 0 }
+  for (;;) {
+    const looked = await Promise.all(results.map(async (r, i) => {
       const spec = deps.config.reviewers.find((x) => x.name === r.name)
       const back = r.verdict === 'error' && spec ? await backAt(spec, r, deps) : null
-      return back && spec ? { i, spec, ...back } : null
+      return { i, spec, r, back }
     }))
-    const due = waiting.filter((w): w is { i: number; spec: ReviewerSpec; at: number; reason: string } => w !== null)
+    const due = looked.filter((w): w is typeof w & { spec: ReviewerSpec; back: { at: number; reason: string } } => w.back !== null && w.spec !== undefined)
     if (!due.length) return results
-    started ??= deps.now()
-    const until = Math.max(...due.map((w) => w.at))
-    if (until - started > limit) return due.reduce((all, w) => all.map((r, i) => (i === w.i ? { ...r, detail: `${r.detail ?? ''}; ${waitSentence(r.name, new Date(w.at).toISOString())} (${w.reason})` } : r)), results)
-    const note = { reviewer: due.map((w) => w.spec.name).join(', '), expectedBack: new Date(until).toISOString(), since: new Date(started).toISOString(), reason: due[0].reason }
+    const annotated = () => due.reduce((all, w) => all.map((r, i) => (i === w.i ? withWaitSentence(r, w.back.at, w.back.reason) : r)), results)
+    // A reviewer that failed for a reason that will not clear makes the wait pointless: the error is said now, while it can be fixed.
+    if (looked.some((w) => w.r.verdict === 'error' && w.back === null)) return annotated()
+    budget.started ??= deps.now()
+    const until = Math.max(...due.map((w) => w.back.at))
+    if (until - budget.started > limit || budget.rounds >= QUOTA_WAIT_ROUNDS) return annotated()
+    budget.rounds++
+    const note = { reviewer: due.map((w) => w.spec.name).join(', '), expectedBack: new Date(until).toISOString(), since: new Date(budget.started).toISOString(), reason: due[0].back.reason }
     deps.onWaiting?.(note)
     deps.print(`${waitSentence(note.reviewer, note.expectedBack)}; the other answers are kept`)
     try {
       await deps.sleep(Math.max(0, until - deps.now()) + 1000)
-      const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
-      const release = await takeSlot(deps, runsDir)
-      try {
-        const again = await Promise.all(due.map((w) => runOneReviewer(w.spec, prompt, deps, workRoot, secrets)))
-        due.forEach((w, k) => { results[w.i] = again[k] })
-      } finally {
-        release()
-        fs.rmSync(workRoot, { recursive: true, force: true })
-      }
     } finally {
+      // Right after the sleep: what the caller sees next is the line for a slot or the reviewer at work, never a past time.
       deps.onWaiting?.(null)
     }
+    const release = await takeSlot(deps, runsDir)
+    const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mentat-pr-review-'))
+    try {
+      const again = await Promise.all(due.map((w) => runOneReviewer(w.spec, prompt, deps, workRoot, secrets)))
+      results = results.map((r, i) => { const k = due.findIndex((w) => w.i === i); return k === -1 ? r : again[k] })
+    } finally {
+      release()
+      fs.rmSync(workRoot, { recursive: true, force: true })
+    }
   }
-  return results
 }
 
 /** An error result whose detail also names the exit code and the error line of stderr (redacted). The raw `failure` never goes on: only the redacted file and detail do. */
@@ -891,7 +902,7 @@ export function describeError(err: unknown): string {
 /** Run one review. Never throws: every failure becomes a printed reason and exit code 4. */
 export async function runPrReview(args: RunArgs, given: RunDeps): Promise<RunResult> {
   // The run's place in the line for a review slot is taken here, once, and kept for every ask of this run (phase 1, then phase 2).
-  const deps: RunDeps = given.queueOrder ? given : { ...given, queueOrder: newOrder(Date.now()) }
+  const deps: RunDeps = given.queueOrder ? given : { ...given, queueOrder: newOrder(Date.now()), quotaWait: { started: null, rounds: 0 } }
   try {
     return args.work ? await runWork(args, deps) : args.branch !== undefined ? await runBranch(args, deps) : await runChecked(args, deps)
   } catch (err: any) {

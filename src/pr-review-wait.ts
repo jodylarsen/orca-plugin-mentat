@@ -43,16 +43,36 @@ export function exhaustedUntil(windows: readonly UsageWindow[], group: RegExp): 
 }
 
 const UNIT_MS: Record<string, number> = { second: 1000, sec: 1000, minute: 60_000, min: 60_000, hour: 3_600_000, hr: 3_600_000 }
+/** Only the end of a long stderr is read: the last refusal is the one that counts. */
+const TEXT_TAIL_CHARS = 20_000
+const LEAD = '(?:try again|retry|resets?)'
+const PART = '\\d{1,6}\\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)\\b'
+const AFTER_RE = new RegExp(`${LEAD}\\s+(?:in|after)\\s+((?:${PART}(?:\\s*(?:,|and)?\\s*)?)+)`, 'gi')
+const AT_RE = new RegExp(`${LEAD}\\s+at\\s+(\\d{4}-\\d{2}-\\d{2}T[0-9:.]+(?:Z|[+-]\\d{2}:\\d{2}))`, 'gi')
 
-/** The time a reviewer says it is back: "try again in 35 minutes", "retry after 90 seconds", "resets at <ISO time>". Null when it says none, or a past one. */
+/** Does the text name a time it is back? Reads no clock. */
+export const namesResetTime = (text: string): boolean => {
+  const tail = text.slice(-TEXT_TAIL_CHARS)
+  return new RegExp(AFTER_RE.source, 'i').test(tail) || new RegExp(AT_RE.source, 'i').test(tail)
+}
+
+const lastMatch = (re: RegExp, text: string): RegExpExecArray | null => {
+  let found: RegExpExecArray | null = null
+  for (const m of text.matchAll(re)) found = m
+  return found
+}
+
+/** The time a reviewer says it is back, from the last such words in its text: "try again in 1 hour 35 minutes", "retry after 90 seconds", "resets at <ISO time>". Null when it says none, or a past one. */
 export function resetFromText(text: string, now: number): number | null {
-  const head = text.slice(0, 20_000)
-  const after = /(?:try again|retry|resets?)\s+(?:in|after)\s+(\d{1,6})\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)\b/i.exec(head)
-  if (after) {
-    const unit = UNIT_MS[after[2].toLowerCase().replace(/s$/, '')]
-    return unit ? now + Number(after[1]) * unit : null
+  const tail = text.slice(-TEXT_TAIL_CHARS)
+  const after = lastMatch(AFTER_RE, tail)
+  const at = lastMatch(AT_RE, tail)
+  // The later of the two in the text is the current refusal.
+  if (after && (!at || (after.index ?? 0) > (at.index ?? 0))) {
+    let ms = 0
+    for (const part of after[1].matchAll(/(\d{1,6})\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)/gi)) ms += Number(part[1]) * (UNIT_MS[part[2].toLowerCase().replace(/s$/, '')] ?? 0)
+    return ms > 0 ? now + ms : null
   }
-  const at = /resets?\s+at\s+(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)/i.exec(head)
   if (at) {
     const when = Date.parse(at[1])
     return Number.isFinite(when) && when > now ? when : null

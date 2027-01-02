@@ -540,6 +540,27 @@ describe('pr-review run', () => {
       assert.equal(r.exitCode, EXIT.reviewerError)
       assert.ok(t.calls.agy <= 8)
       assert.equal(t.notes.at(-1), null)
+      assert.match(r.detail ?? '', /waiting for reviewer google, expected back 1970-01-01T/)
+    })
+
+    it('does not wait when another reviewer failed for a reason that will not clear', async () => {
+      const t = sequenced([failing])
+      t.s.deps.reviewerUsage = async () => usageAt(10 * MIN)
+      const base = t.s.deps.runReviewer!
+      t.s.deps.runReviewer = async (inv, cwd, ms) => (inv.command === 'codex' ? { code: 1, stdout: '', stderr: 'auth failed', timedOut: false } : base(inv, cwd, ms))
+      const r = await runPrReview(args, t.s.deps)
+      assert.equal(r.exitCode, EXIT.reviewerError)
+      assert.equal(t.slept(), 0)
+      assert.deepEqual(t.notes, [])
+    })
+
+    it('takes no reset that is already past from the usage table, and uses the reviewer\'s own words then', async () => {
+      const t = sequenced([{ code: 1, stdout: '', stderr: '429 RESOURCE_EXHAUSTED. retry after 20 minutes', timedOut: false }, { code: 1, stdout: '', stderr: '429 RESOURCE_EXHAUSTED. retry after 20 minutes', timedOut: false }, allClean.agy])
+      t.s.deps.now = () => 100 * MIN
+      t.s.deps.reviewerUsage = async () => usageAt(5 * MIN)
+      const r = await runPrReview(args, t.s.deps)
+      assert.equal(r.exitCode, EXIT.clean)
+      assert.ok(t.slept() >= 20 * MIN)
     })
 
     it('waits for a quota refusal that names its own time, with no usage data', async () => {

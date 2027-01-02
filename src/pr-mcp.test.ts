@@ -146,7 +146,7 @@ describe('pr_body', () => {
     const s = setup()
     s.reviewed('error', { detail: 'google exited 3; waiting for reviewer google, expected back 2027-01-02T08:43:28.000Z (its usage limit is used up)' })
     const made = await s.build()
-    assert.match(made.review, /^owed: waiting for reviewer google, expected back 2027-01-02T08:43:28\.000Z \(run 0+1\); the other reviewers' answers do not make a clean review$/)
+    assert.match(made.review, /^owed: waiting for reviewer google, expected back 2027-01-02T08:43:28\.000Z \(run 0+1 has ended; the other reviewers' answers do not make a clean review, so start a new review once it is back\)$/)
     await assert.rejects(s.open(), /waiting for reviewer google, expected back 2027-01-02T08:43:28\.000Z/)
   })
 

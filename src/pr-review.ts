@@ -1412,6 +1412,10 @@ export interface SlotOptions {
   tryLock?: (file: string) => Promise<(() => void) | null>
 }
 
+/** A run ahead that is taking a slot is looked for again this often, this many times, before the run settles into waiting. */
+const QUICK_LOOK_MS = 250
+const QUICK_LOOKS = 8
+
 const flockRelease = (holder: ChildProcess) => () => {
   holder.stdin?.end()
   holder.kill('SIGTERM')
@@ -1437,16 +1441,28 @@ export async function acquireSlot(
     return holder ? flockRelease(holder) : null
   })
   const since = now()
+  const quietly = (f: () => void): void => {
+    try {
+      f()
+    } catch {
+      // the line and the notes are help for others: a failure to tidy them never costs the run the slot it holds
+    }
+  }
   try {
     for (;;) {
       if (order) joinQueue(dir, order, now())
-      const ahead = order ? waitingAhead(dir, order, now()) : 0
+      let ahead = order ? waitingAhead(dir, order, now()) : 0
+      // With several slots the run ahead may be in the middle of taking one: look again shortly before calling it a wait.
+      for (let look = 0; ahead > 0 && ahead < slots && look < QUICK_LOOKS; look++) {
+        await sleep(QUICK_LOOK_MS)
+        ahead = waitingAhead(dir, order as string, now())
+      }
       if (!ahead) {
         for (let i = 0; i < slots; i++) {
           const release = await lock(path.join(dir, `.slot${i}`))
           if (release) {
-            if (order) leaveQueue(dir, order)
-            options.onQueued?.(null)
+            quietly(() => { if (order) leaveQueue(dir, order) })
+            quietly(() => options.onQueued?.(null))
             return release
           }
         }
@@ -1456,8 +1472,8 @@ export async function acquireSlot(
       await sleep(pollMs)
     }
   } catch (err) {
-    if (order) leaveQueue(dir, order)
-    options.onQueued?.(null)
+    quietly(() => { if (order) leaveQueue(dir, order) })
+    quietly(() => options.onQueued?.(null))
     throw err
   }
 }

@@ -13,6 +13,8 @@ export const QUEUE_FOLDER = 'queue'
 const TICKET_SUFFIX = '.ticket'
 /** A waiting run says so at every poll (20 s): a ticket silent for this long belongs to a run that is gone, whatever its process id is now. */
 export const QUEUE_STALE_MS = 10 * 60_000
+/** Only a ticket this old, or one of a process that is gone, is removed: a run that merely paused may be refreshing its own right now. */
+const QUEUE_REMOVE_MS = 60 * 60_000
 const ORDER_RE = /^\d{15}-[0-9a-f]{8}$/
 
 /** The place of a run that starts at `now`: sorts by start time, and two runs never share one. */
@@ -57,14 +59,18 @@ export function waitingAhead(dir: string, order: string, now: number, alive: (pi
     const other = name.slice(0, -TICKET_SUFFIX.length)
     if (!name.endsWith(TICKET_SUFFIX) || !ORDER_RE.test(other) || other >= order) continue
     let live = false
+    let remove = false
     try {
       const ticket = JSON.parse(fs.readFileSync(path.join(folder(dir), name), 'utf8')) as { pid?: unknown; beat?: unknown }
-      live = typeof ticket.pid === 'number' && typeof ticket.beat === 'number' && now - ticket.beat <= QUEUE_STALE_MS && alive(ticket.pid)
+      const good = typeof ticket.pid === 'number' && typeof ticket.beat === 'number'
+      const gone = good && !alive(ticket.pid as number)
+      live = good && !gone && now - (ticket.beat as number) <= QUEUE_STALE_MS
+      remove = !good || gone || now - (ticket.beat as number) > QUEUE_REMOVE_MS
     } catch {
-      live = false
+      remove = true
     }
     if (live) ahead++
-    else fs.rmSync(path.join(folder(dir), name), { force: true })
+    else if (remove) fs.rmSync(path.join(folder(dir), name), { force: true })
   }
   return ahead
 }

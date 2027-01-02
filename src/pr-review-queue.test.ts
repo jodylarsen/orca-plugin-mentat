@@ -96,4 +96,25 @@ describe('taking a slot in order', () => {
     await acquireSlot(dir, 1, sleep, undefined, 20_000, { tryLock: q.tryLock })
     assert.equal(q.state.free, 0)
   })
+
+  it('lets runs take free slots together when there are several, with no long wait', async () => {
+    const dir = tempDir()
+    const { c, sleep } = clock()
+    const p = pool(3)
+    const slept: number[] = []
+    const runs = [newOrder(1), newOrder(2), newOrder(3)].map((ord) => acquireSlot(dir, 3, async (ms) => { slept.push(ms); await sleep(ms) }, undefined, 20_000, { order: ord, now: () => c.now, tryLock: p.tryLock }))
+    await Promise.all(runs)
+    assert.equal(p.state.free, 0)
+    assert.ok(slept.every((ms) => ms < 20_000), JSON.stringify(slept))
+  })
+
+  it('keeps the slot when tidying the line or the notes fails after it was taken', async () => {
+    const dir = tempDir()
+    const { c, sleep } = clock()
+    const p = pool(1)
+    const release = await acquireSlot(dir, 1, sleep, undefined, 20_000, { order: newOrder(1), now: () => c.now, tryLock: p.tryLock, onQueued: () => { throw new Error('note cannot be removed') } })
+    assert.equal(p.state.free, 0)
+    release()
+    assert.equal(p.state.free, 1)
+  })
 })

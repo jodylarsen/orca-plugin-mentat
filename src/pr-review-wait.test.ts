@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
-import { clearWaitNote, exhaustedUntil, parseUsage, readWaitNote, resetFromText, waitSentence, writeWaitNote } from './pr-review-wait'
+import { clearWaitNote, exhaustedUntil, namesResetTime, parseUsage, readWaitNote, resetFromText, waitSentence, writeWaitNote } from './pr-review-wait'
 
 const NOW = Date.parse('2027-01-02T05:30:00Z')
 const USAGE = [
@@ -47,6 +47,17 @@ describe('reset time in a reviewer message', () => {
     assert.equal(resetFromText('retry after 90 seconds', NOW), NOW + 90_000)
     assert.equal(resetFromText('limit resets at 2027-01-02T08:43:28Z', NOW), Date.parse('2027-01-02T08:43:28Z'))
     assert.equal(resetFromText('try again in 2 hours', NOW), NOW + 2 * 3_600_000)
+  })
+
+  it('adds up a compound duration, takes the last refusal, reads the end of a long text, and reads "try again at"', () => {
+    assert.equal(resetFromText('try again in 1 hour 35 minutes', NOW), NOW + 95 * 60_000)
+    assert.equal(resetFromText('try again in 2 hours and 5 minutes', NOW), NOW + 125 * 60_000)
+    assert.equal(resetFromText('429, retry after 2 seconds\n429, retry after 2 seconds\nquota exhausted, try again in 35 minutes', NOW), NOW + 35 * 60_000)
+    assert.equal(resetFromText('x'.repeat(30_000) + ' try again in 15 minutes', NOW), NOW + 15 * 60_000)
+    assert.equal(resetFromText('try again at 2027-01-02T08:43:28+00:00', NOW), Date.parse('2027-01-02T08:43:28Z'))
+    assert.equal(resetFromText('retry at 2027-01-02T08:43:28Z', NOW), Date.parse('2027-01-02T08:43:28Z'))
+    assert.equal(namesResetTime('x'.repeat(30_000) + ' try again in 15 minutes'), true)
+    assert.equal(namesResetTime('429 too many requests'), false)
   })
 
   it('gives null when there is no time, or one in the past', () => {
