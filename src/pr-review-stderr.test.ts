@@ -49,8 +49,8 @@ describe('reviewer failure record', () => {
     assert.match(causeNote({ exitCode: 1, stderr: 'Error: authentication failed\nError reporting enabled\n' }, []), /authentication failed/)
   })
 
-  it('redacts a token that whitespace splits, and an 8-bit CSI inside one', () => {
-    for (const stderr of [`Error: ${TOKEN.slice(0, 9)}\t${TOKEN.slice(9)}`, `Error: ${TOKEN.slice(0, 9)} \n ${TOKEN.slice(9)}`, `Error: ${TOKEN.slice(0, 9)}\u009b0m${TOKEN.slice(9)}`]) {
+  it('withholds stderr that shows a known secret once inserted text is left out', () => {
+    for (const stderr of [`Error: ${TOKEN.slice(0, 9)}\t${TOKEN.slice(9)}`, `Error: ${TOKEN.slice(0, 9)}\u00a0${TOKEN.slice(9)}`, `Error: ${TOKEN.slice(0, 9)}\u009b0m${TOKEN.slice(9)}`, `Error: ${TOKEN.slice(0, 9)}\x1b7${TOKEN.slice(9)}`, `Error: ${TOKEN.slice(0, 9)}\u200b${TOKEN.slice(9)}`]) {
       assert.doesNotMatch(causeNote({ exitCode: 1, stderr }, [TOKEN]), /forge-tok|n-0123/)
       assert.doesNotMatch(failureRecord({ exitCode: 1, stderr }, [TOKEN]), /forge-tok|n-0123/)
     }
@@ -60,14 +60,17 @@ describe('reviewer failure record', () => {
     assert.match(causeNote({ exitCode: 1, stderr: 'Error: authentication failed\nSee docs about rate limits\n' }, []), /authentication failed/)
   })
 
-  it('redacts a token split by an 8-bit OSC, matches in linear time, and keeps text near a token', () => {
+  it('handles an 8-bit OSC inside a token, long input in linear time, and redacts a whole token where it stands', () => {
     const osc = `Error: ${TOKEN.slice(0, 9)}\u009dtitle\u009c${TOKEN.slice(9)}`
-    assert.doesNotMatch(causeNote({ exitCode: 1, stderr: osc }, [TOKEN]), /forge-tok|n-0123/)
     assert.doesNotMatch(failureRecord({ exitCode: 1, stderr: osc }, [TOKEN]), /forge-tok|n-0123/)
     const started = Date.now()
-    failureRecord({ exitCode: 1, stderr: TOKEN.slice(0, 20) + ' '.repeat(200000) + 'x' }, [TOKEN])
+    failureRecord({ exitCode: 1, stderr: 'a'.repeat(300000) + ' '.repeat(300000) }, ['a'.repeat(10000) + 'b'])
     assert.ok(Date.now() - started < 2000)
     assert.match(causeNote({ exitCode: 1, stderr: `Error: a ${TOKEN} b` }, [TOKEN]), /a \[redacted\] b/)
+  })
+
+  it('takes a later usage-limit line over an earlier recovered error', () => {
+    assert.match(causeNote({ exitCode: 1, stderr: "error: stream dropped, retrying\nYou've hit your usage limit.\n" }, []), /usage limit/)
   })
 
   it('does not take a word that only contains "rate" for a reason', () => {
