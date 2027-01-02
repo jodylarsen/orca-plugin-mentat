@@ -311,7 +311,7 @@ export async function retirementProblem(deps: RetireDeps, who: SessionIdentity, 
  * the checks of a retirement and no cleanup handed to the session. The target is the one the driver judged: a
  * different branch, tip or worktree is refused. Returns why nothing was removed, or null when it was.
  */
-export async function retireDirectly(deps: RetireDeps, who: SessionIdentity, branch: string, tip: string): Promise<string | null> {
+export async function retireDirectly(deps: RetireDeps, who: SessionIdentity, branch: string, tip: string, stillAllowed: () => boolean = () => true): Promise<string | null> {
   if (who.host !== LOCAL_HOST || !branch || !SHA_RE.test(tip)) return 'cannot verify the local retirement target'
   const address = addressOf(who) ?? undefined
   const folder = makeCanon(deps)(who.worktreePath)
@@ -324,6 +324,8 @@ export async function retireDirectly(deps: RetireDeps, who: SessionIdentity, bra
   if (address === undefined || row.agents.length !== 1 || row.agents[0].address !== address) return 'the session is not the one listed in the worktree'
   const verdict = judgeWorktree(facts, row, address, true)
   if (verdict.verdict !== 'retire') return `retirement held: ${verdict.reasons.map((r) => r.code).join(', ')}`
+  // The driver may have been stopped, or the setting turned off, while Orca, git and the forge were read.
+  if (!stillAllowed()) return 'the driver may no longer retire worktrees'
   const done = await retireOne(deps, request, { ...verdict, row, tip, direct: { address } })
   return done.ok && done.removed === true ? null : `not removed: ${done.error ?? 'Orca did not confirm'}`
 }

@@ -25,7 +25,8 @@ export async function retireDue(run: PassRun): Promise<void> {
     done++
     let problem: string | null
     try {
-      problem = await retireNow(o.target.identity, target.branch, target.tip)
+      const project = o.target.identity.project
+      problem = await retireNow(o.target.identity, target.branch, target.tip, () => deps.settingsNow().retireWhenDue === true && deps.mayAct(project) === null)
     } catch (err: unknown) {
       problem = `the retirement failed: ${errorText(err)}`
     }

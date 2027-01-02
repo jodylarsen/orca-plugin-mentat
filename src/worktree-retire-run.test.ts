@@ -836,6 +836,11 @@ describe('the driver retires a finished session\'s worktree itself', () => {
     assert.match(String(await retireDirectly(d, who, 'a', TIP)), /hold/)
     assert.equal(rmCalls(calls).length, 0)
   })
+  it('removes nothing when the driver is stopped while the retirement is read', async () => {
+    const { d, calls } = deps({ ps: ps([owned]), terminals: [LIVE_A] })
+    assert.match(String(await retireDirectly(d, who, 'a', TIP, () => false)), /no longer/)
+    assert.equal(rmCalls(calls).length, 0)
+  })
   it('does not take a worktree another tip or host names', async () => {
     const { d } = deps({ ps: ps([owned]), terminals: [LIVE_A] })
     assert.ok(await retireDirectly(d, { ...who, host: 'remote' }, 'a', TIP))

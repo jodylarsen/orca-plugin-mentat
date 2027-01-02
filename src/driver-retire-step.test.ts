@@ -32,7 +32,7 @@ function world(count: number, over: { retireNow?: (...a: unknown[]) => Promise<s
     errors: [] as string[],
     outcomes: new Map(Array.from({ length: count }, (_, i) => [`k${i}`, outcome(i)])),
     deps: {
-      now: () => NOW, settings: { ...settings({ idleMinutes: 10 }), retireWhenDue: over.on ?? true }, mayAct: over.mayAct ?? (() => null),
+      now: () => NOW, settings: { ...settings({ idleMinutes: 10 }), retireWhenDue: over.on ?? true }, settingsNow: () => ({ retireWhenDue: over.on ?? true }), mayAct: over.mayAct ?? (() => null),
       retireNow: over.retireNow ?? (async (...a: unknown[]) => { calls.push(a); return null }),
       paths, memory: { retireTried: new Map() }
     }
@@ -46,7 +46,8 @@ describe('the retirement step of a pass', () => {
     await retireDue(run as never)
     const journal = read()
     assert.equal(calls.length, MAX_RETIREMENTS_PER_PASS)
-    assert.deepEqual(calls[0].slice(1), ['fix-x', TIP])
+    assert.equal((calls[0][3] as () => boolean)(), true)
+    assert.deepEqual(calls[0].slice(1, 3), ['fix-x', TIP])
     assert.equal(journal.length, MAX_RETIREMENTS_PER_PASS)
     assert.ok(journal.every((l) => l.event === 'retire' && l.result === 'done'))
   })

@@ -218,11 +218,11 @@ export function createRetireService(deps: RetireServiceDeps): RetireHandler {
     const problem = await retirementProblem(run, who, branch, tip)
     return running ? 'another retirement run is in progress' : problem
   }
-  const retireNow: RetireHandler['retireNow'] = async (who, branch, tip) => {
+  const retireNow: RetireHandler['retireNow'] = async (who, branch, tip, stillAllowed) => {
     if (running) return 'another retirement run is in progress'
     running = true
     try {
-      return await retireDirectly(run, who, branch, tip)
+      return await retireDirectly(run, who, branch, tip, stillAllowed)
     } catch (err: unknown) {
       deps.logError('retireWorktrees', err)
       return errorText(err)
