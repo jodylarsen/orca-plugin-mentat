@@ -29,7 +29,7 @@ import {
   type VerdictErrorKind,
   type WorkVerdictFile
 } from './pr-review.ts'
-import { DeltaError, buildDelta, buildDeltaPrompt, drawFence, type DeltaBuild } from './pr-review-delta.ts'
+import { DeltaError, buildDelta, buildDeltaPrompt, deltaFieldsOf, drawFence, type DeltaBuild, type DeltaVerdictFields } from './pr-review-delta.ts'
 import { NOT_RECORDED_STEP, notRecorded, pendingMaxAgeMs, takePlace, workCapKey, type FoundReview, type ReviewPlace } from './pr-review-delta-cap.ts'
 import { holdVerdict } from './pr-review-held-verdict.ts'
 import { runGit, toplevel } from './pr-review-git.ts'
@@ -42,6 +42,8 @@ import {
   reviewerShortfall,
   workHistory,
   workRunDirName,
+  reviewedRuns,
+  lastReviewedHead,
   workRuns
 } from './pr-review-process.ts'
 import { WorkError, continuesReview, isAncestor, mergeBaseOf, readTreeState, readWorkHead, originRepository, repositoryKey, resolveWorkBase, type GitRunner } from './pr-review-work-git.ts'
@@ -56,6 +58,8 @@ export interface WorkRunArgs {
   base?: string
   /** `--delta-after-cap`: the owner allowed one more review past the cap on delta reviews of the review process. */
   deltaAfterCap?: boolean
+  /** `--for-pr N`: the review is also recorded for pull request N, so its whole rounds are counted with the pull request's. */
+  forPr?: number
   readContext: () => string
   outDir?: string
 }
@@ -93,6 +97,10 @@ export interface WorkRunResult {
   base: string
   baseRef: string
   fromHead: string | null
+  /** The work tree's top folder, the verdict file written for this review and, for a delta review, its delta fields: what a copy for a pull request needs. */
+  root?: string
+  saved?: WorkVerdictFile
+  deltaFields?: DeltaVerdictFields
 }
 
 /** Room in the prompt above the diff cap for what is not the diff: the opening, the branch line and the author context. */
@@ -166,6 +174,33 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
   if (history.ignored) print(`note: ${history.ignored} earlier review${history.ignored === 1 ? '' : 's'} under this branch name ${history.ignored === 1 ? 'does' : 'do'} not count here: the reviewed head does not lead to this one (another line of work, or the history was rewritten), or the review was measured from another merge base (the base has moved, or another base was named).`)
   const scope = await chooseReviewScope(config.process, history.wholeRound, history.lastHead, async () => true)
   const fromHead = scope.kind === 'delta' ? scope.fromHead : null
+  // A review given for a pull request counts with the pull request's own rounds: the whole rounds it already had, reviewed here or by the pull request flow, are spent.
+  if (args.forPr !== undefined && scope.kind === 'whole' && config.process) {
+    // The whole reviews of both histories, each head once: those of the pull request flow and copies, and those this work had here.
+    const wholeHeads = new Set([
+      ...reviewedRuns(runsDir, repo, args.forPr).filter((r) => r.fromHead === null && r.head !== head).map((r) => r.head),
+      ...runs.filter((r) => r.base === base && r.fromHead === null && r.head !== head && (r.verdict === 'clean' || r.verdict === 'findings')).map((r) => r.head)
+    ])
+    const round = wholeHeads.size + 1
+    if (round > config.process.wholeRoundCap) {
+      // The head to start from is the one reviewed last that this head leads to: one reviewed here first, else the pull request's own.
+      const last = history.lastHead ?? lastReviewedHead(runsDir, repo, args.forPr, head)
+      throw new WorkError(
+        `pull request #${args.forPr} has had ${round - 1} whole-PR reviews and whole rounds stop at ${config.process.wholeRoundCap}, so this would be round ${round}. ` +
+          `Review only the changes since the last reviewed head${last ? ` (${last})` : ''}: push the branch and use review_work with pr, or review that delta here.`
+      )
+    }
+  }
+  if (args.forPr !== undefined && scope.kind === 'delta' && config.process && !args.deltaAfterCap) {
+    // The delta reviews of both histories, each head once: those of the pull request flow and copies, and those this work had here.
+    const counted = new Set([
+      ...reviewedRuns(runsDir, repo, args.forPr).filter((r) => r.fromHead !== null && r.head !== head).map((r) => r.head),
+      ...runs.filter((r) => r.base === base && r.fromHead !== null && r.head !== head && (r.verdict === 'clean' || r.verdict === 'findings')).map((r) => r.head)
+    ])
+    if (counted.size >= config.process.deltaReviewCap) {
+      throw new WorkError(`pull request #${args.forPr} has had ${counted.size} delta reviews and the cap is ${config.process.deltaReviewCap}: the decision is the owner's. Do not review another head until the owner has decided; if the owner allows one more, repeat with delta_after_cap.`)
+    }
+  }
   if (scope.kind === 'whole' && scope.note) print(`note: ${scope.note}.`)
   if (fromHead) print(`delta review: only the changes since ${fromHead}, the head reviewed last (whole rounds stop at round ${config.process?.wholeRoundCap}).`)
   // The cap on delta reviews, before the earlier verdict of this head is cleared and before anything is built. Every review is put on record for
@@ -192,10 +227,12 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
   if (!args.outDir) clearOld(outDir)
 
   const identity = { schema: VERDICT_SCHEMA as typeof VERDICT_SCHEMA, kind: 'work' as const, repo, branch, head, base, baseRef: baseRef.ref, fromHead, startedAt }
+  let lastSaved: WorkVerdictFile | undefined
   const save = (rest: { diffHash: string | null; round: number | null; verdict: ReviewVerdict; errorKind: VerdictErrorKind | null; providers: ProviderVerdict[] }) => {
     try {
       const verdict: WorkVerdictFile = { ...identity, ...rest, finishedAt: new Date(deps.now()).toISOString() }
       writeVerdictFile(outDir, verdict)
+      lastSaved = verdict
     } catch (err) {
       warn(`could not write ${VERDICT_FILE}`, err)
     }
@@ -268,5 +305,5 @@ async function runWorkFrom(args: WorkRunArgs, deps: WorkRunDeps, holds: { place?
   print(`\nVERDICT ${verdict.toUpperCase()} ${repo} branch ${branch} ${head}`)
   const next = config.process ? nextStep(config.process, { kind: fromHead ? 'delta' : 'whole', verdict, round: history.wholeRound, deltaRound, head, flow: 'work', base: { ref: baseRef.ref, sha: base } }) : undefined
   if (next) print(`NEXT: ${next}`)
-  return { verdict, outDir, results, round, ...(next ? { next } : {}), head, base, baseRef: baseRef.ref, fromHead }
+  return { verdict, outDir, results, round, ...(next ? { next } : {}), head, base, baseRef: baseRef.ref, fromHead, root, ...(lastSaved ? { saved: lastSaved } : {}), ...(fromHead ? { deltaFields: deltaFieldsOf(built) } : {}) }
 }

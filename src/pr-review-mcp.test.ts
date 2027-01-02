@@ -173,7 +173,7 @@ describe('mentat MCP server: JSON-RPC', () => {
       for (const required of t.inputSchema.required) assert.ok(required in t.inputSchema.properties)
     }
     assert.deepEqual(tools[0].inputSchema.required, ['repo_dir'])
-    assert.deepEqual(Object.keys(tools[0].inputSchema.properties), ['repo_dir', 'base', 'pr', 'context', 'delta_after_cap'])
+    assert.deepEqual(Object.keys(tools[0].inputSchema.properties), ['repo_dir', 'base', 'pr', 'context', 'for_pr', 'delta_after_cap'])
     assert.equal(tools[0].inputSchema.properties.delta_after_cap.type, 'boolean')
     assert.deepEqual(tools[1].inputSchema.required, ['run_id'])
     assert.deepEqual(Object.keys(tools[1].inputSchema.properties), ['run_id', 'wait_seconds'])
@@ -845,7 +845,7 @@ describe('mentat MCP server: the skill that tells agents how to use it', () => {
   it('names only arguments the tools take', () => {
     const start = skill.slice(skill.indexOf('## 2. Start the review'), skill.indexOf('## 3. Wait for the result'))
     const listed = [...start.matchAll(/^- `([a-z_]+)` \(/gm)].map((m) => m[1])
-    assert.deepEqual(listed, ['repo_dir', 'base', 'pr', 'context', 'delta_after_cap'], 'the argument list of review_work in the skill')
+    assert.deepEqual(listed, ['repo_dir', 'base', 'pr', 'context', 'for_pr', 'delta_after_cap'], 'the argument list of review_work in the skill')
     assert.deepEqual(byName.get('review_work'), listed)
     assert.ok(start.includes('`repo_dir` (required)'))
     assert.deepEqual((TOOLS[0].inputSchema as { required: string[] }).required, ['repo_dir'])
@@ -854,7 +854,7 @@ describe('mentat MCP server: the skill that tells agents how to use it', () => {
     const wait = skill.slice(skill.indexOf('## 3. Wait for the result'), skill.indexOf('## 4. Follow'))
     const snake = [...new Set([...skill.matchAll(/`([a-z]+(?:_[a-z]+)+)`/g)].map((m) => m[1]))].filter((n) => !byName.has(n))
     // Every such name in the skill is an argument of a tool or a field of the result it shows.
-    assert.deepEqual(snake.sort(), ['base_ref', 'delta_after_cap', 'from_head', 'repo_dir', 'run_id', 'wait_seconds'])
+    assert.deepEqual(snake.sort(), ['base_ref', 'delta_after_cap', 'for_pr', 'from_head', 'repo_dir', 'run_id', 'wait_seconds'])
     const example = JSON.parse(/```json\n([^]*?)\n```/.exec(skill)![1])
     const all = new Set([...[...byName.values()].flat(), ...Object.keys(example)])
     for (const name of snake) assert.ok(all.has(name), name)

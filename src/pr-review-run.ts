@@ -72,12 +72,16 @@ import { holdVerdict } from './pr-review-held-verdict.ts'
 import { chooseReviewScope, lastReviewedHead, nextStep, reviewedRuns, reviewerShortfall, wholeRound, wholeRoundRefusal, withStance } from './pr-review-process.ts'
 import { runGit } from './pr-review-git.ts'
 import { runWorkReview } from './pr-review-work.ts'
+import { mirrorWorkReview } from './pr-review-mirror-run.ts'
+import { mergeBaseOf } from './pr-review-work-git.ts'
 import { answersOf, type ResultAnswer, type ReviewedRange } from './pr-review-result.ts'
 import { forgeRepositoryId, isAncestor, originRepository } from './pr-review-work-git.ts'
 
 export const EXIT = { clean: 0, findings: 1, ci: 2, reviewerError: 3, cannotRun: 4 } as const
 
 export interface RunArgs {
+  /** `--for-pr N` (with `--work`): also record the verdict for open pull request N of origin's repository, when the forge confirms the head and base. */
+  forPr?: number
   repo: string
   number: number
   contextFile?: string
@@ -172,6 +176,12 @@ export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: 
     else if (a === '--delta-after-cap') out.deltaAfterCap = true
     else if (a === '--auto-delta') out.autoDelta = true
     else if (a === '--work') out.work = true
+    else if (a === '--for-pr') {
+      const v = value()
+      if (!/^[1-9][0-9]{0,8}$/.test(v)) throw new CannotRun('--for-pr needs a pull request number')
+      if (out.forPr !== undefined) throw new CannotRun('--for-pr is given twice; give it once')
+      out.forPr = Number(v)
+    }
     else if (a === '--base') {
       // Taken as it is, even when it looks like an option: `workBaseProblem` says what is wrong with it.
       const v = argv[++i]
@@ -208,6 +218,7 @@ export function parseRunArgs(argv: readonly string[]): RunArgs & { configPath?: 
     else positional.push(a)
   }
   if (out.resultFile !== undefined && out.ciOnly) throw new CannotRun('--result-file does not apply to --ci-only, which reviews nothing')
+  if (out.forPr !== undefined && !out.work) throw new CannotRun('--for-pr needs --work')
   if (out.work) return parseWorkArgs(out, positional, artifactSpecs, tddFlags)
   if (out.base !== undefined) throw new CannotRun('--base needs --work')
   if (out.branch !== undefined) {
@@ -758,10 +769,30 @@ function knownSecretsOf(deps: RunDeps): string[] {
 /** Work mode: no PR, no forge call, no CI wait. The token is read only to keep it out of what is sent and stored. See pr-review-work.ts. */
 async function runWork(args: RunArgs, deps: RunDeps): Promise<RunResult> {
   const secrets = knownSecretsOf(deps)
-  const r = await runWorkReview(
-    { repoDir: args.repoDir ?? '', base: args.base, deltaAfterCap: args.deltaAfterCap, readContext: () => readContext(args.contextFile, deps.config.tokenFile), outDir: args.outDir },
+  let r = await runWorkReview(
+    { repoDir: args.repoDir ?? '', base: args.base, deltaAfterCap: args.deltaAfterCap, forPr: args.forPr, readContext: () => readContext(args.contextFile, deps.config.tokenFile), outDir: args.outDir },
     { config: deps.config, now: deps.now, print: deps.print, stateDir: deps.stateDir, git: deps.git, knownSecrets: secrets, onReview: deps.onReview, review: (prompt, runsDir, outDir, config, fast) => runReviewers(prompt, { ...deps, config, fast }, runsDir, outDir, secrets) }
   )
+  if (args.forPr !== undefined) {
+    const client = () => createForgeClient(deps.config.forgeApiUrl, deps.readToken(), deps.fetch)
+    const mirrored = await mirrorWorkReview(r, args.forPr, {
+      readPull: async (repo, number) => {
+        const pull = await client().json(`${repoPath(repo)}/pulls/${number}`)
+        return { state: String(pull?.state ?? ''), headSha: String(pull?.head?.sha ?? ''), baseSha: String(pull?.base?.sha ?? '') }
+      },
+      readCi: async (repo, head) => {
+        const st = await fetchCiStatus(client(), repo, head)
+        if (st.count === 0) return 'none'
+        if (!st.state || st.state === 'pending') return 'pending'
+        return st.state === 'success' || st.state === 'warning' || st.state === 'failure' ? st.state : 'error'
+      },
+      mergeBaseIs: async (root, baseSha, head, mergeBase) => (await mergeBaseOf(deps.git ?? runGit, root, { ref: baseSha, sha: baseSha }, head)) === mergeBase,
+      runsDir: path.join(deps.stateDir, 'pr-review'),
+      print: deps.print
+    })
+    const note = mirrored.recorded ? `Recorded for pull request #${args.forPr}.` : `NOT recorded for pull request #${args.forPr}: ${mirrored.reason}.`
+    r = { ...r, next: r.next ? `${r.next} ${note}` : note }
+  }
   const reviewed: ReviewedRange = { head: r.head, base: r.base, baseRef: r.baseRef, fromHead: r.fromHead, scope: r.fromHead ? 'delta' : 'whole', mode: 'work' }
   return { exitCode: exitCodeOf(r.verdict), verdict: r.verdict, outDir: r.outDir, results: r.results, round: r.round, ...(r.next ? { next: r.next } : {}), ...(r.detail ? { detail: r.detail } : errorDetail(r.results, secrets)), reviewed, answers: answersOf(r.results, secrets) }
 }
