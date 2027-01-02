@@ -282,7 +282,8 @@ export function adoptWork(input: {
   const none = (code: NoWorkCode, reason: string): { none: string; code: NoWorkCode; unfinished: boolean } => ({ none: reason, code, unfinished: dirty || ahead })
   if (!git.branch) return none('no-branch', 'HEAD is not on a branch')
   if (!base) return none('no-base', 'the base branch could not be resolved')
-  if (git.branch === base) return none(git.mainCheckout ? 'main-checkout' : 'base-branch', `the worktree is on the base branch ${quoteName(base)}`)
+  // A session on the branch the repository integrates on has no work of its own to take to a pull request.
+  if (git.branch === base || (git.integrationBranch !== undefined && git.branch === git.integrationBranch)) return none(git.mainCheckout ? 'main-checkout' : 'base-branch', `the worktree is on the base branch ${quoteName(base)}`)
   if (!dirty && !ahead && !mergedAtTip(input.pr, git, base)) {
     if (git.treeUnknown !== undefined) return none('tree-unknown', `it is not known whether the worktree has changes: ${git.treeUnknown}`)
     return distance === null ? none('distance-unknown', baseNotFound(policy, git) ?? 'the distance to the base branch is not known') : none('no-change', 'the branch has no change of its own')
