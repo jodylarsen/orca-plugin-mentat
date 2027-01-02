@@ -1,6 +1,8 @@
 /** What a failed reviewer process left: its exit code and stderr, kept in the run folder and named in the result detail. Redacted and bounded. */
 import { secretReason } from './pr-review-result.ts'
 
+/** Only the end of stderr is ever looked at: the reason is there, and every scan below stays small. */
+const STDERR_SCAN_CHARS = 65536
 export const STDERR_SAVE_CHARS = 8000
 export const STDERR_DETAIL_CHARS = 300
 const MIN_SECRET_CHARS = 8
@@ -26,7 +28,8 @@ function hidesSecret(text: string, secrets: readonly string[]): boolean {
   })
 }
 
-const OSC_RE = /(?:\x1b\]|\u009d)[^\x07\x1b\u009c]*(?:\x07|\x1b\\|\u009c)/g
+// The payload is bounded, so an introducer with no end costs a fixed amount, not a scan to the end of the text.
+const OSC_RE = /(?:\x1b\]|\u009d)[^\x07\x1b\u009c]{0,512}(?:\x07|\x1b\\|\u009c)/g
 const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[0-~]|\u009b[0-?]*[ -/]*[@-~]/g
 const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g
 
@@ -35,7 +38,7 @@ const sanitized = (text: string): string => text.replace(OSC_RE, '').replace(ANS
 
 /** Stderr safe to write: plain text, known secrets replaced, and the whole text withheld when it still looks like a credential. */
 function safeStderr(stderr: string, secrets: readonly string[]): string {
-  const plain = sanitized(stderr)
+  const plain = sanitized(stderr.length > STDERR_SCAN_CHARS ? stderr.slice(-STDERR_SCAN_CHARS) : stderr)
   const clean = redacted(plain, secrets)
   if (hidesSecret(clean, secrets)) return '[stderr withheld: it may hold a configured secret]'
   const why = secretReason(clean, secrets)

@@ -69,6 +69,12 @@ describe('reviewer failure record', () => {
     assert.match(causeNote({ exitCode: 1, stderr: `Error: a ${TOKEN} b` }, [TOKEN]), /a \[redacted\] b/)
   })
 
+  it('stays fast on a long run of unterminated OSC introducers', () => {
+    const started = Date.now()
+    failureRecord({ exitCode: 1, stderr: '\u009d'.repeat(2000000) + 'Error: x' }, [TOKEN])
+    assert.ok(Date.now() - started < 2000)
+  })
+
   it('takes a later usage-limit line over an earlier recovered error', () => {
     assert.match(causeNote({ exitCode: 1, stderr: "error: stream dropped, retrying\nYou've hit your usage limit.\n" }, []), /usage limit/)
   })
