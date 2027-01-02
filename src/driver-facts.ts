@@ -6,7 +6,7 @@
  * - `agent list`: orcaSessionId, kind, agent, state, mainAgentState, worktreeId, repo, paneKey,
  *   title, lastAssistantMessage, terminalHandle (live terminals only)
  * - `terminal list`: handle, tabId, leafId, worktreePath, connected, writable, verdict,
- *   agentIdentity, incarnationId, orphaned, executionHostId
+ *   agentIdentity, ptyId, incarnationId, orphaned, executionHostId
  * - `worktree ps --agent-wait`: worktrees[].agents[] with paneKey, address (the terminal handle, or
  *   `orca_session_id:<id>` for a chat) and agentWait: `{ source, since }` while the agent is parked
  *   on a prompt, null when Orca looked and found none, absent when it did not look
@@ -156,13 +156,15 @@ export function folderSessionIdentity(agent: unknown, terminal: unknown | undefi
  * A pane match can find a session for display even after the agent exits to a shell. Direct
  * input needs positive evidence of the live agent and the same terminal process on both reads.
  */
-export function promptIncarnation(agent: unknown, terminal: unknown): string | undefined {
+export function promptBinding(agent: unknown, terminal: unknown): { ptyId: string; incarnation: string } | undefined {
   const a = rec(agent)
   const t = rec(terminal)
   if (a.kind !== 'terminal' || !str(a.terminalHandle) || a.terminalHandle !== t.handle ||
       !str(a.paneKey) || a.paneKey !== paneKeyOf(t) || !str(a.agent) || a.agent !== t.agentIdentity ||
       t.orphaned !== false || t.verdict !== 'live' || !isReachable(a, t) || t.executionHostId !== 'local') return undefined
-  return str(t.incarnationId)
+  const ptyId = str(t.ptyId)
+  const incarnation = str(t.incarnationId)
+  return ptyId && incarnation ? { ptyId, incarnation } : undefined
 }
 
 /** The worktree an agent row is in, also when it has no session ID yet. */

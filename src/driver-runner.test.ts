@@ -417,6 +417,21 @@ describe('what a pass sends', () => {
     })
   }
 
+  it('records one hold without an intent or refusal while a terminal lacks a process binding', async () => {
+    const { world, pass, journal, dir } = setup([session('s1'), DIRTY])
+    const cli = async (args: string[], options?: { stdin?: string }) => {
+      const result = await world.cli(args, options)
+      if (args[0] === 'terminal' && args[1] === 'list') delete result.terminals[0].ptyId
+      return result
+    }
+    await pass({ cli })
+    await pass({ cli })
+    assert.equal(world.sent.length, 0)
+    assert.deepEqual(recordOf(dir, 's1').nudges, [])
+    assert.equal(journal('nudge').length, 1)
+    assert.match(journal('nudge')[0].detail ?? '', /live worker process/)
+  })
+
   it('sees a draft started while the final permission check was in progress', async () => {
     const { world, pass, journal } = setup([session('s1'), DIRTY])
     let reads = 0

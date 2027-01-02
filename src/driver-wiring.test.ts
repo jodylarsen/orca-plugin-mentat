@@ -167,6 +167,9 @@ describe('direct prompts to a session', () => {
     }
     const { res } = await sendTo(TERMINAL, fail(new Error('Command failed: --text private evidence')))
     assert.doesNotMatch(res.detail ?? '', /private evidence/)
+    const lost = await sendTo(TERMINAL, fail(new OrcaCliError('private evidence', 'ECONNRESET')))
+    assert.match(lost.res.detail ?? '', /ECONNRESET/)
+    assert.doesNotMatch(lost.res.detail ?? '', /private evidence/)
   })
 
   it('is never sent to the supervisor itself', async () => {
@@ -508,7 +511,7 @@ describe('the driver as wired', () => {
   })
 
   it('holds a terminal whose process changed, is a shell or is no longer bound to the worker', async () => {
-    for (const change of [{ agentIdentity: undefined }, { agentIdentity: 'codex' }, { orphaned: true }, { incarnationId: 'replacement' }, { leafId: 'other' }]) {
+    for (const change of [{ agentIdentity: undefined }, { agentIdentity: 'codex' }, { orphaned: true }, { ptyId: 'other-pty' }, { incarnationId: 'replacement' }, { leafId: 'other' }]) {
       const world = new FakeWorld()
       world.add([session('s1', { worktree: realWorktree() }), tree()])
       const sends: string[][] = []

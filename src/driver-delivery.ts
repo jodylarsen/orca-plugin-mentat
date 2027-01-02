@@ -75,6 +75,8 @@ export async function sendDriverNudge(deps: DeliveryDeps, request: NudgeRequest)
       return chatResult(await deps.cli(['agent', 'send', '--environment', 'local', to, text]), request)
     }
     if (!request.processIncarnation || !identity.agent) return { result: 'failed', detail: 'the terminal process is unknown' }
+    // Orca binds a live terminal handle to the PTY generation, retires it on process
+    // replacement, and checks writability before the paste. Never resolve the pane again here.
     const args = ['terminal', 'send', '--environment', 'local', '--terminal', to, '--text', terminalText(text), '--enter', '--wait-submit', '5']
     return terminalResult(await deps.cli(args), request)
   } catch (err: unknown) {
@@ -87,6 +89,8 @@ export async function sendDriverNudge(deps: DeliveryDeps, request: NudgeRequest)
     }
     if (err instanceof OrcaCliError && err.code === 'agent_prompt_blocked') return { result: 'failed', detail: 'Orca blocked input at a permission or trust prompt' }
     if (sendRefused(err)) return { result: 'failed', detail: 'Orca refused the driver prompt' }
-    return { result: 'unknown', detail: 'Orca did not confirm delivery of the driver prompt' }
+    const code = record(err).code
+    const reason = typeof code === 'string' && /^[A-Za-z][A-Za-z0-9_]{1,48}$/.test(code) ? ` (${code})` : ''
+    return { result: 'unknown', detail: 'Orca did not confirm delivery of the driver prompt' + reason }
   }
 }

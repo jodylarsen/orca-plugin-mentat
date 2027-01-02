@@ -7,7 +7,7 @@
  */
 import { isDeepStrictEqual } from 'node:util'
 import { HOUR_MS, MAX_NUDGES_PER_HOUR, type DeliveryLedger } from './driver-deliveries'
-import { promptIncarnation } from './driver-facts'
+import { promptBinding } from './driver-facts'
 import { sessionLabel, type RemoteFacts, type Target } from './driver-pass-facts'
 import { canonicalPath } from './driver-place'
 import { changedReason, draftProblem, planFor, rememberSimulated, secondLook, type Plan, type SecondLook } from './driver-pass-look'
@@ -170,12 +170,12 @@ async function confirmNudge(run: PassRun, plan: Plan): Promise<ConfirmedNudge | 
   if (look.target.identity.kind === 'terminal') {
     const first = plan.o.target.entry
     const last = look.target.entry
-    const incarnation = first && promptIncarnation(first.agent, first.terminal)
-    if (!incarnation || !last || incarnation !== promptIncarnation(last.agent, last.terminal) ||
+    const binding = first && promptBinding(first.agent, first.terminal)
+    if (!binding || !last || !isDeepStrictEqual(binding, promptBinding(last.agent, last.terminal)) ||
         first.identity.paneKey !== last.identity.paneKey || first.identity.agent !== last.identity.agent) {
       return 'could not confirm the same live agent in the worker terminal'
     }
-    return { look, nudge, processIncarnation: incarnation }
+    return { look, nudge, processIncarnation: binding.incarnation }
   }
   return { look, nudge }
 }
@@ -244,6 +244,13 @@ async function sendNudges(run: PassRun, plans: readonly Plan[]): Promise<void> {
     const nobody = run.blocked ? null : run.deps.senderProblem()
     if (nobody) {
       waitForSender(run, plan, nobody)
+      continue
+    }
+    // Old hosts and panes that have returned to a shell can stay listed indefinitely.
+    // Hold once before writing an intent. confirmNudge repeats the check on the fresh listing.
+    const { entry, identity } = plan.o.target
+    if (identity.kind === 'terminal' && (!entry || !promptBinding(entry.agent, entry.terminal))) {
+      noteHold(run, plan, 'nudge', 'could not verify a live worker process in the terminal')
       continue
     }
     // The draft is looked for first: while there is one, the longer look is not worth its reads.
